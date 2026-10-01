@@ -34,7 +34,7 @@ import type { EngineInfo, Workspace } from "@/lib/ipc";
 import type { OmpServiceTier } from "@/lib/omp-service-tier";
 import { EmptyState } from "@/components/base/empty-state";
 import { parseUsage } from "../usage";
-import { rememberContextWindow, resolveContextMax } from "../context-window-memory";
+import { rememberContextWindow, resolveContextMaxInfo } from "../context-window-memory";
 import { useWorkspaceUIHooks, workspaceAllowedEngines } from "../workspace-ui-bridge";
 import { ConversationModePane, ConversationModePicker } from "@/features/plugins/conversation/ConversationModeHost";
 import { SessionScope } from "../split/session-scope";
@@ -399,7 +399,7 @@ export const ChatConversation = memo(function ChatConversation({
   // wins; a fresh session starts from the last window this engine+model was
   // seen reporting; the model catalog is the fallback for engines that never
   // report one, and the shared constant is the last resort.
-  const contextMax = resolveContextMax({
+  const { max: contextMax, known: contextMaxKnown } = resolveContextMaxInfo({
     usage: sessionUsage,
     engine: activeEngine,
     model: displayModel,
@@ -549,6 +549,7 @@ export const ChatConversation = memo(function ChatConversation({
         onDropFiles={supportsImages ? pasteImages : undefined}
         sessionUsage={sessionUsage}
         contextMax={contextMax}
+        contextMaxKnown={contextMaxKnown}
         branch={branch}
         branches={branches}
         branchRepoName={branchRepoName}

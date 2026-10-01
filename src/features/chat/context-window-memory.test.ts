@@ -4,6 +4,7 @@ import {
   recallContextWindow,
   rememberContextWindow,
   resolveContextMax,
+  resolveContextMaxInfo,
 } from "./context-window-memory";
 
 describe("context window memory", () => {
@@ -53,6 +54,14 @@ describe("context window memory", () => {
         model: "default",
       }),
     ).toBe(1_000_000);
+  });
+
+  it("distinguishes an assumed 200K from a catalog or remembered 200K capacity", () => {
+    const opts = { usage: undefined, engine: "claude", model: "sonnet" };
+    expect(resolveContextMaxInfo(opts)).toEqual({ max: ASSUMED_CONTEXT_WINDOW, known: false });
+    expect(resolveContextMaxInfo({ ...opts, catalogWindow: 200_000 })).toEqual({ max: 200_000, known: true });
+    rememberContextWindow("claude", "sonnet", 200_000);
+    expect(resolveContextMaxInfo(opts)).toEqual({ max: 200_000, known: true });
   });
 
   it("prefers a live report, then memory, then the catalog, then the guess", () => {

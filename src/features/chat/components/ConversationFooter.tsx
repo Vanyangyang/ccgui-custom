@@ -22,6 +22,9 @@ import { ComposerSlotExtras } from "@/features/plugins/boundary/composer-slot-ex
 import { COMPOSER_DRAFT_TOPIC, pluginBus } from "@/features/plugins/runtime/events";
 import { USAGE_PART_LABEL_KEYS, usageBreakdown } from "./usage-breakdown";
 import { useComposerFileDrop } from "./use-composer-file-drop";
+import { useClaudeContextWindow } from "./use-claude-context-window";
+import { contextDisplayMax } from "../claude-context-window";
+import { ContextWindowEditor } from "./ContextWindowEditor";
 
 /** Path → trailing name (folder or file) for status-bar and chip labels.
  *  Both separators: workspace/attachment paths are native — backslashes on
@@ -195,6 +198,7 @@ function FooterStatusBar({
   workspaces,
   sessionUsage,
   contextMax,
+  contextMaxKnown,
   branch,
   branches,
   branchRepoName,
@@ -206,6 +210,7 @@ function FooterStatusBar({
   workspaces: Workspace[];
   sessionUsage: unknown;
   contextMax: number;
+  contextMaxKnown: boolean;
   branch: string | undefined;
   branches: BranchInfo[] | undefined;
   branchRepoName: string | undefined;
@@ -215,9 +220,13 @@ function FooterStatusBar({
   const { t } = useTranslation();
   // Same denominator as the breakdown card (contextMax), so the ring pill
   // and the card never disagree.
+  const activeEngine = useChatStore((s) => s.activeEngine);
+  const displayEngine = active?.engine ?? activeEngine;
+  const { window: autoCompactWindow, block: contextWindowBlock, refresh: refreshContextWindow, save: saveContextWindow } = useClaudeContextWindow(displayEngine);
+  const displayMax = contextDisplayMax(contextMax, autoCompactWindow, contextMaxKnown);
   const usage = useMemo(
-    () => usageBreakdown(sessionUsage, contextMax),
-    [sessionUsage, contextMax],
+    () => usageBreakdown(sessionUsage, displayMax),
+    [sessionUsage, displayMax],
   );
   const contextSegments: ContextSegment[] | undefined = useMemo(
     () =>
@@ -252,13 +261,13 @@ function FooterStatusBar({
     if (!active || refreshing) return;
     setRefreshing(true);
     try {
-      await refreshSessionUsage(sessionKeyValue);
+      await Promise.all([refreshSessionUsage(sessionKeyValue), refreshContextWindow()]);
     } finally {
       // No minimum-visible-busy delay here: the refresh button's feedback
       // finishes the spin lap (and checks) on its own.
       setRefreshing(false);
     }
-  }, [active, refreshing, refreshSessionUsage, sessionKeyValue]);
+  }, [active, refreshing, refreshSessionUsage, refreshContextWindow, sessionKeyValue]);
 
   const visibleWorkspaces = useMemo(
     () => {
@@ -287,8 +296,14 @@ function FooterStatusBar({
         selectedFolder={active ? baseName(active.workspacePath) : undefined}
         onFolderSelect={handleFolderSelect}
         usagePct={usage?.pct}
-        contextMax={contextMax}
+        contextMax={displayMax}
+        autoCompactWindow={autoCompactWindow}
+        modelContextMax={autoCompactWindow && contextMaxKnown ? contextMax : undefined}
         contextSegments={contextSegments}
+        onContextOpen={() => { void refreshContextWindow(); }}
+        contextSettings={displayEngine === "claude" ? <ContextWindowEditor
+          window={autoCompactWindow} modelWindow={contextMax} block={contextWindowBlock} onSave={saveContextWindow}
+        /> : undefined}
         onCompactContext={handleCompact}
         onRefreshUsage={handleRefresh}
         compacting={compacting}
@@ -345,6 +360,7 @@ export function ConversationFooter({
   onDropFiles,
   sessionUsage,
   contextMax,
+  contextMaxKnown = true,
   branch,
   branches,
   branchRepoName,
@@ -385,6 +401,7 @@ export function ConversationFooter({
   onDropFiles?: (files: File[]) => void;
   sessionUsage: unknown;
   contextMax: number;
+  contextMaxKnown?: boolean;
   branch: string | undefined;
   branches: BranchInfo[] | undefined;
   onBranchSelect: (name: string) => void;
@@ -468,6 +485,7 @@ export function ConversationFooter({
           workspaces={workspaces}
           sessionUsage={sessionUsage}
           contextMax={contextMax}
+          contextMaxKnown={contextMaxKnown}
           branch={branch}
           branches={branches}
           branchRepoName={branchRepoName}

@@ -57,16 +57,19 @@ export function recallContextWindow(
 
 /** The gauge's denominator: a live report wins, then the remembered window,
  *  then the model catalog, then the shared last-resort guess. */
-export function resolveContextMax(opts: {
+export function resolveContextMaxInfo(opts: {
   usage: unknown;
   engine: string;
   model?: string | null;
   catalogWindow?: number | null;
-}): number {
-  return (
+}): { max: number; known: boolean } {
+  const knownMax =
     parseUsage(opts.usage)?.contextWindow ||
     recallContextWindow(opts.engine, opts.model) ||
-    opts.catalogWindow ||
-    ASSUMED_CONTEXT_WINDOW
-  );
+    opts.catalogWindow || undefined;
+  return { max: knownMax ?? ASSUMED_CONTEXT_WINDOW, known: knownMax !== undefined };
+}
+
+export function resolveContextMax(opts: Parameters<typeof resolveContextMaxInfo>[0]): number {
+  return resolveContextMaxInfo(opts).max;
 }

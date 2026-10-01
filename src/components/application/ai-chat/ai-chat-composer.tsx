@@ -54,6 +54,7 @@ import {
   usePromptHistoryNav,
 } from "@/components/application/ai-chat/use-prompt-history";
 import { cx } from "@/utils/cx";
+import { formatTokens } from "@/utils/format-tokens";
 import { useDismissOnOutsidePress, useTriggerToggle } from "@/utils/use-dismiss-on-outside-press";
 import {
   compareByOrder,
@@ -474,7 +475,11 @@ export function StatusBar({
   onFolderSelect,
   usagePct,
   contextMax,
+  modelContextMax,
+  autoCompactWindow,
   contextSegments,
+  onContextOpen,
+  contextSettings,
   onCompactContext,
   onRefreshUsage,
   compacting,
@@ -497,8 +502,14 @@ export function StatusBar({
   usagePct?: number;
   /** Context window size in tokens for the breakdown card. */
   contextMax?: number;
+  /** Model capacity, kept separate when the gauge uses an auto-compact budget. */
+  modelContextMax?: number;
+  /** Explicit auto-compaction setting, including before model capacity is known. */
+  autoCompactWindow?: number;
   /** Token buckets for the breakdown card; empty until usage is reported. */
   contextSegments?: ContextSegment[];
+  onContextOpen?: () => void;
+  contextSettings?: ReactNode;
   onCompactContext?: () => void;
   onRefreshUsage?: () => void;
   compacting?: boolean;
@@ -525,7 +536,7 @@ export function StatusBar({
   );
   const limitsText = useMemo(
     () => ({
-      contextWindow: t("chat.contextWindow"),
+      contextWindow: t(autoCompactWindow ? "chat.autoCompactWindow" : "chat.contextWindow"),
       freeSpace: t("chat.freeSpace"),
       planUsageLimits: t("chat.planUsageLimits"),
       managePlan: t("chat.managePlan"),
@@ -536,7 +547,7 @@ export function StatusBar({
       refreshUsageTooltip: t("chat.refreshUsageTooltip"),
       refreshing: t("chat.refreshing"),
     }),
-    [t],
+    [t, autoCompactWindow],
   );
   return (
     <div className="flex h-[26px] w-full items-center justify-between select-none">
@@ -582,11 +593,15 @@ export function StatusBar({
         {/* Context meter is always on: 0% until the first usage report. */}
         <AriaDialogTrigger
           isOpen={contextOpen}
-          onOpenChange={(o) => allowContextOpenChange(o) && setContextOpen(o)}
+          onOpenChange={(o) => {
+            if (!allowContextOpenChange(o)) return;
+            setContextOpen(o);
+            if (o) onContextOpen?.();
+          }}
         >
           <AriaButton
             ref={contextTriggerRef}
-            aria-label={t("chat.contextWindow")}
+            aria-label={limitsText.contextWindow}
             className="flex cursor-pointer items-center gap-1 rounded-[40px] py-1 pr-2 pl-1.5 outline-none transition-colors duration-150 ease focus-visible:ring-2 focus-visible:ring-border-focus-ring"
           >
             <ContextRing pct={usagePct ?? 0} />
@@ -601,7 +616,7 @@ export function StatusBar({
             offset={8}
             className={CONTEXT_POPOVER_CLASSES}
           >
-            <AriaDialog aria-label={t("chat.contextWindow")} className="outline-none">
+            <AriaDialog aria-label={limitsText.contextWindow} className="outline-none">
               <AgentLimitsCard
                 context={limitsContext}
                 plan={EMPTY_PLAN}
@@ -613,6 +628,12 @@ export function StatusBar({
                 refreshing={refreshing}
                 canCompact={canCompact}
               />
+              {modelContextMax && (
+                <p className="px-4 pb-3 text-caption-1-regular text-text-tertiary">
+                  {t("chat.modelContextCapacity", { tokens: formatTokens(modelContextMax) })}
+                </p>
+              )}
+              {contextSettings}
             </AriaDialog>
           </AriaPopover>
         </AriaDialogTrigger>

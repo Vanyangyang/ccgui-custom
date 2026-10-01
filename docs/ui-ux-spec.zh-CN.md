@@ -227,7 +227,7 @@ const feedback = useRunningFeedback(store.loading);
 | 插件市场索引 | `src/features/plugins/hub/PluginMarketView.tsx` | `useActionFeedback` | 图标按钮位于筛选工具条（分类 chips + 排序 + 搜索）右侧；`isFailure` 读 `marketplaceStore.error` |
 | 插件重新加载 | `src/features/plugins/hub/PluginInstalledRow.tsx` | `useActionFeedback` | 成功后该行转为健康态、按钮消失 |
 | CLI 版本信息 | `src/features/settings/CliHeaderActions.tsx` | `useRunningFeedback(loading \|\| updating)` | 挂载时的自动探测同样转圈 → 对号 |
-| 刷新用量 | `src/components/application/agent-limits/agent-limits-card.tsx` | `useRunningFeedback(refreshing)` | 带文字标签的卡片按钮，图标区放反馈 |
+| 刷新用量 | `src/components/application/agent-limits/agent-limits-card.tsx` | `useRunningFeedback(refreshing)` | 带文字标签的卡片按钮，图标区放反馈；Claude 同时刷新全局自动压缩窗口，状态栏百分比与弹窗使用同一显示基准，模型容量单独标注。挂载、打开弹窗、应用重新获焦及设置变更也重新读取；读取失败或自动压缩关闭时回退模型容量 |
 | 模型目录 | `src/components/application/ai-chat/engine-model-panel.tsx` | `useActionFeedback` | — |
 | 浏览器刷新 | `src/features/browser/BrowserPane.tsx` | `useActionFeedback` | webview 无加载完成事件，对号 = 指令已下发 |
 | 状态栏「立即同步」 | `src/components/application/app-status-bar/app-status-bar.tsx` | `useRunningFeedback(syncing)` | 进度由 `scan://progress` 事件驱动 |
@@ -240,6 +240,7 @@ const feedback = useRunningFeedback(store.loading);
 | 更换密钥 | `src/features/settings/WebAuthCard.tsx` | **不加反馈** | 语义是"轮换"不是"刷新" |
 | 接力引擎列表 | `ccgui-plugin/ccgui-plugin-plan-execute-relay/main.js` | 异步动作期间禁用，失败行内告警 | 独立 ESM 插件的文本动作；不导入宿主私有反馈 hook。刷新仅重读可用引擎、渠道名和模型，不触发模型请求 |
 
+Claude 上下文弹窗提供「窗口大小（K）」「保存」「默认」控件，范围为 100–1000K；保存时重新读取官方配置，只修改 `autoCompactWindow`，保留其他设置；「默认」移除此覆盖。写入成功后立即更新显示；失败保持原配置基准并显示错误。环境覆盖、自动压缩关闭或读取失败时禁用编辑并说明原因；保存期间禁用重复操作。这是全局压缩配置，模型实际容量仅在已知时单独展示；容量未知时，显式压缩窗口优先于 200K 默认估值，已上报、记忆或目录中的容量仍作为上限。
 
 注：Worktree **创建进度行不登记**在本清单——它不是「重新读取」入口，而是一次性任务的状态表达（进行中 → 成功/失败），用 §5 的进度语言（`Loader2` + 阶段文案），不存在「再刷一次」的语义；其失败行的「重试」是重新执行创建动作，同样不是刷新。
 
