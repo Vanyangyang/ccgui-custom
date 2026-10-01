@@ -33,6 +33,7 @@ function readLastSeenVersion(): string | null {
 export function compareVersions(a: string, b: string): number {
   const segments = (version: string) =>
     normalizeVersion(version)
+      .split("+")[0]
       .split(".")
       .map((part) => (/^\d+$/.test(part) ? Number(part) : Number.NaN));
   const left = segments(a);

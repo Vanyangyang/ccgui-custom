@@ -480,12 +480,10 @@ describe("SettingsPage capabilities rail", () => {
       const skillsRow = railRow(i18n.t("settings.skills"));
       expect(skillsRow?.getAttribute("aria-current")).toBe("page");
       expect(document.body.textContent).toContain(i18n.t("common.loading"));
-      await vi.waitFor(
-        () => {
-          expect(document.body.textContent).toContain(i18n.t("skills.desktopOnly"));
-        },
-        { timeout: 10000, interval: 50 },
-      );
+      await act(async () => {
+        await vi.dynamicImportSettled();
+      });
+      expect(document.body.textContent).toContain(i18n.t("skills.desktopOnly"));
     },
     20000,
   );

@@ -480,6 +480,10 @@ export function StatusBar({
   contextSegments,
   onContextOpen,
   contextSettings,
+  planLimits,
+  planName,
+  quotaControls,
+  onContextOpenChange,
   onCompactContext,
   onRefreshUsage,
   compacting,
@@ -510,6 +514,10 @@ export function StatusBar({
   contextSegments?: ContextSegment[];
   onContextOpen?: () => void;
   contextSettings?: ReactNode;
+  planLimits?: UsageLimit[];
+  planName?: string;
+  quotaControls?: ReactNode;
+  onContextOpenChange?: (open: boolean) => void;
   onCompactContext?: () => void;
   onRefreshUsage?: () => void;
   compacting?: boolean;
@@ -596,6 +604,7 @@ export function StatusBar({
           onOpenChange={(o) => {
             if (!allowContextOpenChange(o)) return;
             setContextOpen(o);
+            onContextOpenChange?.(o);
             if (o) onContextOpen?.();
           }}
         >
@@ -619,8 +628,8 @@ export function StatusBar({
             <AriaDialog aria-label={limitsText.contextWindow} className="outline-none">
               <AgentLimitsCard
                 context={limitsContext}
-                plan={EMPTY_PLAN}
-                limits={EMPTY_LIMITS}
+                plan={planName ?? EMPTY_PLAN}
+                limits={planLimits ?? EMPTY_LIMITS}
                 text={limitsText}
                 onCompact={onCompactContext}
                 onRefresh={onRefreshUsage}
@@ -633,6 +642,7 @@ export function StatusBar({
                   {t("chat.modelContextCapacity", { tokens: formatTokens(modelContextMax) })}
                 </p>
               )}
+              {quotaControls}
               {contextSettings}
             </AriaDialog>
           </AriaPopover>

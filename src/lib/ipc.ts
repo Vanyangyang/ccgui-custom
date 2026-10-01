@@ -5,6 +5,18 @@ import { withGrantRetry } from "./grant";
 
 // ==================== Shared types (mirror Rust serde camelCase) ====================
 
+export interface ClaudeQuotaSnapshot {
+  status: "ready" | "unavailable" | "stale";
+  windows: {
+    fiveHour?: { usedPercentage: number; resetsAt?: number };
+    sevenDay?: { usedPercentage: number; resetsAt?: number };
+  };
+  /** Unix seconds. */
+  collectedAt?: number;
+  source?: "native_control" | "native_stream";
+  errorCode?: string;
+}
+
 export interface SessionMeta {
   engine: string;
   sessionId: string;
@@ -1034,6 +1046,8 @@ export interface PetPackage extends PetSummary {
 }
 
 export const ipc = {
+  claudeQuotaRead: (options: { force?: boolean; providerId?: string; workspacePath?: string } = {}) =>
+    invoke<ClaudeQuotaSnapshot>("claude_quota_read", options),
   // config
   getCliConfig: () => invoke<CliConfig>("get_cli_config"),
   upsertProvider: (engine: string, id: string, json: unknown) =>

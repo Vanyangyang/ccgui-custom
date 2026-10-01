@@ -550,6 +550,7 @@ export const ChatConversation = memo(function ChatConversation({
         sessionUsage={sessionUsage}
         contextMax={contextMax}
         contextMaxKnown={contextMaxKnown}
+        providerId={displayProviders[activeEngine]}
         branch={branch}
         branches={branches}
         branchRepoName={branchRepoName}

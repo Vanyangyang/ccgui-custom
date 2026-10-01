@@ -26,3 +26,14 @@ patchedDependencies:
 # Refuse resolutions whose trust signals (provenance/signatures) weaken
 # between updates.
 trustPolicy: no-downgrade
+
+# Vite's required compiler; no other dependency install scripts are enabled.
+allowBuilds:
+  esbuild: true
+
+# Preserve the trust policy while replacing rejected legacy transitive releases.
+# semver 7 keeps the standard comparison/range API used by Babel; build and
+# regression checks cover the consumer paths before this override is released.
+overrides:
+  "semver@6.3.1": "7.8.5"
+  "undici-types@6.21.0": "6.28.1"

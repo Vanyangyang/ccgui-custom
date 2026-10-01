@@ -6,6 +6,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { isWeb } from "@/lib/transport";
 import { getAppVersion } from "@/lib/platform";
 import { useReleaseNotesTabStore } from "./notes-tab";
+import { IS_CUSTOM_DISTRIBUTION } from "@/version/distribution";
 
 export type UpdateStage =
   | "idle"
@@ -115,6 +116,14 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
     // host serves it, so update checks are meaningless there.
     if (isWeb) return;
 
+    // Custom source changes require an upstream merge and regression checks;
+    // the official updater has no mechanism to preserve this patch set.
+    if (IS_CUSTOM_DISTRIBUTION) {
+      pendingUpdate = null;
+      set({ stage: "idle", version: undefined, notesRelease: undefined, error: undefined });
+      return;
+    }
+
     const requestId = ++checkRequestId;
     const isStale = () => checkRequestId !== requestId;
 
@@ -203,6 +212,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
   },
 
   startUpdate: async () => {
+    if (IS_CUSTOM_DISTRIBUTION) return;
     const update = pendingUpdate;
     if (!update) {
       await get().checkForUpdates({ interactive: true });

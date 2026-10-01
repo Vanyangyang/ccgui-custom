@@ -1,0 +1,73 @@
+# CC GUI 定制维护
+
+维护目录：`G:/VibeProj/ccgui-custom`，分支：`custom/protected`。
+`upstream` 指向官方 GitHub 仓库；`origin` 指向本机裸仓库
+`G:/VibeProj/ccgui-custom-backup.git`。这是本地 Git 备份，尚未发布到个人 GitHub。
+原始兼容性工作目录保留不动。
+
+## 当前补丁
+
+- 既有宿主/插件兼容修改保存为基线提交。
+- 自动压缩窗口修改与显示同步单独提交，默认沿用用户的 750K。
+- Claude 订阅额度采用 CLI 的登录、控制读取及正常请求中的窗口快照。
+- 官方安装器更新停用，避免覆盖定制代码；应用显示定制版本标识。
+
+## 上游升级
+
+1. 在维护仓库提交并推送当前改动，执行 `pnpm maint:status`。
+2. 执行 `pnpm maint:integrate vX.Y.Z`。工具会经本机代理拉取上游，
+   核对固定官方 upstream 与本地备份 origin，在 `G:/VibeProj/ccgui-integrations/`
+   创建唯一候选工作树和整合分支，不修改当前工作目录。只接受明确的安全 tag/commit；
+   已记录或已包含于当前 HEAD 的提交返回 `already_integrated`，不创建候选、不增加修订号。
+   成功合并后记录新基线和修订号，提交并推送到本地裸仓库备份。
+3. 如果报告冲突，在报告目录逐项解决并提交、推送。不得用整文件覆盖代替
+   核对上游功能。检查 `.custom/manifest.json` 中的上游基线与补丁修订号，
+   更新 `src/version/changelog.ts` 的中英文记录。
+4. 在候选目录运行 `pnpm install --frozen-lockfile`、`pnpm maint:check`。
+   类型、完整 Vitest、原生额度与差异检查全部通过才会记录验证结果。
+5. 运行 `pnpm maint:build`。它只接受已经提交且通过检查的同一版本，
+   生成带 `+protected.N` 标识的 Windows 安装包；成功后写入
+   `artifacts/custom-build.json`，记录源码 HEAD、版本、可执行文件绝对路径和 SHA256、
+   安装包路径及构建时间。过期或失败产物不会生成新的构建记录。
+6. 关闭所有客户端后运行 `pnpm maint:install`，通过「代理保护」入口启动，
+   核验窗口设置、额度、失败反馈及原有常用功能后，才推广候选分支。
+
+## 安装与恢复
+
+`maint:install` 不接受自定义安装路径、可执行文件路径、网络或令牌参数。
+它要求当前源码干净，检查记录和构建记录都属于同一 HEAD，且实际二进制 SHA256
+与构建记录一致。固定安装位置为
+`%USERPROFILE%/AppData/Local/Programs/CCGUI/ccgui-next.exe`。
+通过 Windows 进程查询发现任何 `ccgui-next.exe` 时拒绝安装，不自动结束用户工作。
+
+旧程序先保存到仓库 `artifacts/custom-install-<唯一编号>/`，复制后再次核验 SHA256；
+复制失败或校验不一致时恢复备份。原有「CC GUI（代理保护）」快捷方式及保护脚本
+保留，成功后只启动该快捷方式。普通 `Desktop/CC GUI.lnk` 如存在则在绝对路径与
+目录边界检查后移入同一备份目录。脚本拒绝符号链接和 junction，不递归删除现有路径。
+日志仅报告阶段和文件位置；检查、构建详情保存在 `artifacts/custom-check.log`、
+`artifacts/custom-build.log`。安装恢复可使用输出中的 `backup` 文件。
+
+## 额度与代理
+
+现有 `~/.claude/statusline-command.sh` 读取官方 `rate_limits` 的百分比和
+Unix 重置时间，样式与配置保留。GUI 沿用这些数据语义和 CLI 登录通道，
+不自行保存账号令牌或直接实现 OAuth HTTP 客户端。
+
+主动读取仅发送 CLI `initialize` / `get_usage` 控制消息，
+`skip_behaviors:true`，没有模型提示。这个控制协议及 stream 的
+`unifiedWindows` 目前属于实验/内部字段，已在 2.1.286 上核对；
+CLI 升级后必须回归，字段缺失或格式变化显示不可用，不猜测为 0%。
+主动请求复用 `agent-assets` 与 `claude-supervisor` 的代理/TLS/防火墙检查，
+同时要求成功退出和 JSON `ready:true`。固定本机 `127.0.0.1:7897`，
+清理通配 `NO_PROXY`；保护不成立时不启动读取。
+
+原生账号、本机与远程工作区、自定义 API 渠道、备用配置或令牌分开处理。
+当前支持本机默认 Claude 登录；其他身份场景保持不可用，避免显示另一账号额度。
+读取合并并发、限制频率；只展示未过期数据及更新时间。
+
+## 构建环境
+
+Node.js、pnpm 11.19.0、Rust/MSVC、WebView2 及现有 Strawberry Perl。
+脚本沿用本机已配置的 Perl 路径；迁移机器时更新该路径后再检查。
+保留 `trustPolicy: no-downgrade` 和七天版本成熟期，只有 esbuild 的安装脚本
+被允许。旧 lockfile 保存在忽略目录 `artifacts`；新锁文件随维护提交保存。

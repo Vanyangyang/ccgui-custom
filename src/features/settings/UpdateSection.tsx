@@ -9,6 +9,7 @@ import {
 import { getAppVersion } from "@/lib/platform";
 import { useUpdateStore, type UpdateStage } from "@/features/update/store";
 import { useUpdateDescription } from "@/features/update/stage-message";
+import { CUSTOM_UPSTREAM_RELEASE, IS_CUSTOM_DISTRIBUTION } from "@/version/distribution";
 
 /** Update page: app identity + version and the check-for-updates row. */
 export function UpdateSection() {
@@ -60,18 +61,18 @@ export function UpdateSection() {
       <div className="flex w-full flex-col gap-2">
         <SettingsSectionLabel>{t("settings.checkUpdates")}</SettingsSectionLabel>
         <SettingsCard>
-          <SettingsRow anchor="appVersion" label="CC GUI" description={t("settings.aboutDesc")}>
+          <SettingsRow anchor="appVersion" label="CC GUI" description={IS_CUSTOM_DISTRIBUTION ? t("settings.customDistribution", { upstream: CUSTOM_UPSTREAM_RELEASE }) : t("settings.aboutDesc")}>
             <span className="text-body-regular text-text-secondary">
               {version ? `v${version}` : "…"}
             </span>
           </SettingsRow>
-          <SettingsRow anchor="checkUpdates" label={t("settings.checkUpdates")} description={updateDescription}>
-            <UpdateControls
+          <SettingsRow anchor="checkUpdates" label={t("settings.checkUpdates")} description={IS_CUSTOM_DISTRIBUTION ? t("settings.customUpdateMaintenance") : updateDescription}>
+            {!IS_CUSTOM_DISTRIBUTION && <UpdateControls
               stage={updateStage}
               inFlight={updateInFlight}
               onCheck={() => void checkForUpdates({ interactive: true })}
               onStart={() => void startUpdate()}
-            />
+            />}
           </SettingsRow>
         </SettingsCard>
       </div>

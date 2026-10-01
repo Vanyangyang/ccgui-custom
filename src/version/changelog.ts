@@ -29,6 +29,22 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.1",
+    date: "2026-10-01",
+    content: {
+      zh: `定制维护版
+- **自定义自动压缩窗口**：可修改 100–1000K，与 Claude Code 配置同步；容量未知的历史会话采用配置窗口，已知模型容量仍保留。
+- Claude 订阅额度卡片显示 5 小时、7 天的已用百分比及重置时间；复用 CLI 登录与额度数据，读取失败和缺失数据如实显示。
+- 额度主动请求沿用本机代理、TLS 与防直连检查；检查未通过时停止请求。
+- 定制源码建立独立提交、完整上游历史、本地 Git 备份及合并、回归、构建流程。官方安装器自动更新停用，避免覆盖定制功能。`,
+      en: `Maintained custom build
+- **Custom auto-compaction window**: edit 100–1000K and synchronize it with Claude Code. Restored sessions without a known capacity use the configured window; known model capacity is retained.
+- Show five-hour and seven-day subscription usage and reset times using the CLI's login and quota data. Missing data and read failures are reported accurately.
+- Active quota requests require the local proxy, TLS and direct-egress checks. Failed protection checks stop the request.
+- Preserve customization as separate commits with full upstream history, a local Git backup and merge, regression and build commands. Official installer updates are disabled to preserve the custom patch set.`,
+    },
+  },
+  {
     version: "1.1.0",
     date: "2026-09-28",
     content: {

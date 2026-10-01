@@ -21,6 +21,8 @@ pub struct ClaudeEngine {
     /// Post-compaction remaining context tokens from `compact_boundary` event,
     /// used to report accurate post-compaction usage instead of the turn's billing usage.
     compact_post_tokens: Mutex<Option<i64>>,
+    /// Per-run native auth metadata; absent for custom channels.
+    quota_stamp: Mutex<Option<(String, std::path::PathBuf)>>,
 }
 
 struct PendingTool {
@@ -36,11 +38,15 @@ impl ClaudeEngine {
             tool_names: Mutex::new(HashMap::new()),
             tool_paths: Mutex::new(HashMap::new()),
             compact_post_tokens: Mutex::new(None),
+            quota_stamp: Mutex::new(None),
         }
     }
 }
 
 impl Engine for ClaudeEngine {
+    fn disable_account_metrics(&self) {
+        *self.quota_stamp.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
     fn id(&self) -> &'static str {
         "claude"
     }
@@ -65,6 +71,18 @@ impl Engine for ClaudeEngine {
     }
 
     fn build_command(&self, req: &SendRequest, bin: &str) -> Result<BuiltCommand, String> {
+        // prepare_launch owns the resolved provider snapshot. An omitted id
+        // cannot be classified here without racing a current-channel switch.
+        // Explicit official ids always route natively; custom ids never do.
+        *self.quota_stamp.lock().unwrap_or_else(|p| p.into_inner()) =
+            if matches!(
+                req.provider_id.as_deref(),
+                Some(crate::config::LOCAL_PROVIDER_ID | crate::config::LEGACY_LOCAL_CONFIG_TOML_ID)
+            ) && crate::claude_quota::local_workspace_auth_is_default(&req.workspace) {
+                crate::claude_quota::account_stamp().map(|stamp| (stamp, req.workspace.clone()))
+            } else {
+                None
+            };
         let mut cmd = command_for_binary(bin);
         cmd.arg("-p");
         cmd.arg("--input-format");
@@ -225,6 +243,20 @@ impl Engine for ClaudeEngine {
         };
         let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
         match event_type {
+            "rate_limit_event" => {
+                if line.len() <= 256 * 1024 {
+                    if let Some((stamp, workspace)) = self
+                        .quota_stamp
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                    {
+                        if crate::claude_quota::local_workspace_auth_is_default(workspace) {
+                            crate::claude_quota::ingest_stream(stamp, &value);
+                        }
+                    }
+                }
+            }
             "system" => {
                 push_session_id(&value, "session_id", out);
                 let subtype = value.get("subtype").and_then(Value::as_str);

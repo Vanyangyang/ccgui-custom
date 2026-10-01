@@ -131,6 +131,8 @@ pub enum Transport {
 pub trait Engine: Send + Sync {
     fn id(&self) -> &'static str;
     fn build_command(&self, req: &SendRequest, bin: &str) -> Result<BuiltCommand, String>;
+    /// Account-scoped local diagnostics must be disabled for remote transports.
+    fn disable_account_metrics(&self) {}
     /// The command a host-transport driver spawns, for engines whose `Own`
     /// transport is a process of their own (codex app-server, grok ACP). The
     /// driver spawns it verbatim, so channel flags/env land here exactly as
@@ -531,9 +533,16 @@ fn prepare_launch(
         own
     } else if engine == "kimi" && provider.is_some() {
         kimi::build_channel_command(&req, &bin)?
+    } else if engine == "claude" && provider.is_none() {
+        // Pass the resolved channel snapshot to the per-run parser without
+        // changing the public request or re-reading a mutable current channel.
+        let mut build_req = req.clone();
+        build_req.provider_id = Some(crate::config::LOCAL_PROVIDER_ID.to_owned());
+        engine_impl.build_command(&build_req, &bin)?
     } else {
         engine_impl.build_command(&req, &bin)?
     };
+    if wsl { engine_impl.disable_account_metrics(); }
     for (key, value) in &channel_env {
         built.command.env(key, value);
     }

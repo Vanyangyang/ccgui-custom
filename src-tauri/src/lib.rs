@@ -4,6 +4,7 @@ pub mod baidu_tongji;
 pub mod browser;
 pub mod cc_switch;
 pub mod cli_lifecycle;
+pub mod claude_quota;
 pub mod computer_use;
 pub mod computer_use_ax;
 pub mod config;
@@ -181,6 +182,7 @@ pub fn run() {
             // otherwise every provider mutation panics with "state() called
             // before manage()".
             app.manage(config::ConfigStore::default());
+            app.manage(Arc::clone(&claude_quota::STATE));
             // Virtual cursor overlay + its loopback control channel: the
             // --computer-use-mcp child posts action targets here so the
             // blue pointer can follow the agent.
@@ -322,6 +324,7 @@ pub fn run() {
             settings::restart_app,
             // config
             config::get_cli_config,
+            claude_quota::claude_quota_read,
             config::upsert_provider,
             config::delete_provider,
             config::set_current_provider,

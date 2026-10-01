@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+vi.mock("@/version/distribution", () => ({ IS_CUSTOM_DISTRIBUTION: false }));
 
 const invokeMock = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({

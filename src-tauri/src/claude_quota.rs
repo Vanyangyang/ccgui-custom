@@ -1,0 +1,1058 @@
+//! Experimental CLI control-protocol quota bridge. Never reads credential contents,
+//! issues model prompts, or forwards CLI output through logs/IPC.
+use serde::Serialize;
+use serde_json::Value;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+
+const MAX_OUTPUT: usize = 256 * 1024;
+const COOLDOWN: Duration = Duration::from_secs(120);
+const MAX_CACHE_AGE: u64 = 600;
+const PROXY: &str = "http://127.0.0.1:7897";
+const NO_PROXY: &str = "localhost,127.0.0.1,::1";
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaWindow {
+    pub used_percentage: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
+}
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaWindows {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub five_hour: Option<QuotaWindow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seven_day: Option<QuotaWindow>,
+}
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeQuotaSnapshot {
+    pub status: &'static str,
+    pub windows: QuotaWindows,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collected_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<&'static str>,
+}
+impl ClaudeQuotaSnapshot {
+    fn unavailable(code: &'static str) -> Self {
+        Self {
+            status: "unavailable",
+            windows: QuotaWindows::default(),
+            collected_at: None,
+            source: None,
+            error_code: Some(code),
+        }
+    }
+    fn expire(&mut self, now: u64) {
+        for window in [&mut self.windows.five_hour, &mut self.windows.seven_day] {
+            if window
+                .as_ref()
+                .and_then(|w| w.resets_at)
+                .is_some_and(|reset| reset <= now)
+            {
+                *window = None;
+            }
+        }
+        if self
+            .collected_at
+            .is_some_and(|at| now.saturating_sub(at) > MAX_CACHE_AGE)
+        {
+            self.windows = QuotaWindows::default();
+        }
+        if self.windows == QuotaWindows::default() {
+            self.status = "unavailable";
+            self.error_code.get_or_insert("quota_not_available");
+        }
+    }
+}
+#[derive(Default)]
+struct Cache {
+    stamp: Option<String>,
+    snapshot: Option<ClaudeQuotaSnapshot>,
+    last_attempt: Option<Instant>,
+}
+impl Cache {
+    fn bind(&mut self, stamp: &str) {
+        if self.stamp.as_deref() != Some(stamp) {
+            *self = Self {
+                stamp: Some(stamp.to_owned()),
+                ..Self::default()
+            };
+        }
+    }
+    fn failure(&mut self, code: &'static str, now: u64) -> ClaudeQuotaSnapshot {
+        let mut result = self
+            .snapshot
+            .clone()
+            .unwrap_or_else(|| ClaudeQuotaSnapshot::unavailable(code));
+        result.expire(now);
+        if result.windows != QuotaWindows::default() {
+            result.status = "stale";
+        }
+        result.error_code = Some(code);
+        self.snapshot = Some(result.clone());
+        result
+    }
+}
+#[derive(Default)]
+pub struct ClaudeQuotaState {
+    cache: Mutex<Cache>,
+    query: tokio::sync::Mutex<()>,
+}
+pub static STATE: LazyLock<Arc<ClaudeQuotaState>> =
+    LazyLock::new(|| Arc::new(ClaudeQuotaState::default()));
+fn now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Read routing configuration only. Explicit custom, disabled, missing and stale
+/// provider ids fail closed; unlike send resolution this has no migration writes.
+pub(crate) fn native_provider(provider: Option<&str>) -> bool {
+    let Ok(config) = crate::config::read_config() else {
+        return false;
+    };
+    let Some(section) = config.section("claude") else {
+        return false;
+    };
+    let id = provider
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| section.current.as_deref().unwrap_or("").trim());
+    matches!(
+        id,
+        "" | crate::config::LOCAL_PROVIDER_ID | crate::config::LEGACY_LOCAL_CONFIG_TOML_ID
+    )
+}
+/// Metadata only: changes to the native auth/config channel invalidate snapshots.
+/// No credential bytes, account names or tokens are read or returned.
+pub(crate) fn account_stamp() -> Option<String> {
+    let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from)?;
+    if !default_auth_environment() || !settings_auth_is_default(&home.join(".claude/settings.json"))
+    {
+        return None;
+    }
+    let mut stamp = home.to_string_lossy().into_owned();
+    for path in [
+        home.join(".claude/.credentials.json"),
+        home.join(".claude/settings.json"),
+    ] {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                stamp.push_str(&format!("|{}:{:?}", meta.len(), meta.modified().ok()));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                stamp.push_str("|missing")
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(stamp)
+}
+
+const AUTH_OVERRIDES: &[&str] = &[
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+];
+
+fn default_auth_environment() -> bool {
+    AUTH_OVERRIDES
+        .iter()
+        .all(|key| std::env::var_os(key).is_none_or(|value| value.is_empty()))
+}
+
+fn auth_env_is_default(env: Option<&Value>) -> bool {
+    env.and_then(Value::as_object).is_none_or(|env| {
+        env.iter().all(|(key, value)| {
+            !AUTH_OVERRIDES
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(key))
+                || value.is_null()
+                || value.as_str() == Some("")
+        })
+    })
+}
+
+fn settings_auth_is_default(path: &std::path::Path) -> bool {
+    match std::fs::read(path) {
+        Ok(bytes) if bytes.len() <= MAX_OUTPUT => serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .is_some_and(|settings| auth_env_is_default(settings.get("env"))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn local_workspace_auth_is_default(workspace: &std::path::Path) -> bool {
+    let name = workspace.to_string_lossy().to_ascii_lowercase();
+    if name.starts_with("wsl:") || name.starts_with("ssh:") || name.starts_with("\\\\wsl") {
+        return false;
+    }
+    let mut directory = Some(workspace);
+    while let Some(path) = directory {
+        if !settings_auth_is_default(&path.join(".claude/settings.json"))
+            || !settings_auth_is_default(&path.join(".claude/settings.local.json"))
+        {
+            return false;
+        }
+        directory = path.parent();
+    }
+    true
+}
+pub(crate) fn ingest_stream(stamp: &str, value: &Value) {
+    if account_stamp().as_deref() != Some(stamp) {
+        return;
+    }
+    let Some(windows) = parse_stream(value, now_seconds()) else {
+        return;
+    };
+    if windows == QuotaWindows::default() {
+        return;
+    }
+    let mut cache = STATE.cache.lock().unwrap_or_else(|p| p.into_inner());
+    cache.bind(stamp);
+    cache.snapshot = Some(ClaudeQuotaSnapshot {
+        status: "ready",
+        windows,
+        collected_at: Some(now_seconds()),
+        source: Some("native_stream"),
+        error_code: None,
+    });
+    cache.last_attempt = Some(Instant::now());
+}
+fn window(value: &Value, fraction: bool, now: u64) -> Option<QuotaWindow> {
+    let utilization = value.get("utilization")?.as_f64()?;
+    if !utilization.is_finite()
+        || utilization < 0.0
+        || utilization > if fraction { 1.0 } else { 100.0 }
+    {
+        return None;
+    }
+    let reset = value.get(if fraction { "resetsAt" } else { "resets_at" });
+    let resets_at = match reset {
+        None | Some(Value::Null) => None,
+        Some(value) if fraction => Some(value.as_u64()?),
+        Some(value) => Some(parse_iso8601(value.as_str()?)?),
+    };
+    if resets_at.is_some_and(|at| at <= now) {
+        return None;
+    }
+    Some(QuotaWindow {
+        used_percentage: utilization * if fraction { 100.0 } else { 1.0 },
+        resets_at,
+    })
+}
+pub(crate) fn parse_stream(value: &Value, now: u64) -> Option<QuotaWindows> {
+    if value.get("type")?.as_str()? != "rate_limit_event" {
+        return None;
+    }
+    let windows = value
+        .pointer("/rate_limit_info/unifiedWindows")?
+        .as_object()?;
+    Some(QuotaWindows {
+        five_hour: windows.get("five_hour").and_then(|v| window(v, true, now)),
+        seven_day: windows.get("seven_day").and_then(|v| window(v, true, now)),
+    })
+}
+fn parse_control(data: &Value, now: u64) -> Result<QuotaWindows, &'static str> {
+    match data.get("rate_limits_available").and_then(Value::as_bool) {
+        Some(true) => {}
+        Some(false) => return Err("quota_not_available"),
+        None => return Err("unsupported_response"),
+    }
+    let limits = match data.get("rate_limits") {
+        Some(Value::Null) => return Ok(QuotaWindows::default()),
+        Some(Value::Object(limits)) => limits,
+        _ => return Err("unsupported_response"),
+    };
+    Ok(QuotaWindows {
+        five_hour: limits.get("five_hour").and_then(|v| window(v, false, now)),
+        seven_day: limits.get("seven_day").and_then(|v| window(v, false, now)),
+    })
+}
+// Strict RFC3339 calendar/time parser (UTC or explicit offset), no dependency or
+// locale conversion. Reject impossible dates instead of normalizing silently.
+fn parse_iso8601(input: &str) -> Option<u64> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 20
+        || !input.is_ascii()
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let number = |a: usize, b: usize| {
+        let text = &input[a..b];
+        if text.bytes().all(|byte| byte.is_ascii_digit()) {
+            text.parse::<i64>().ok()
+        } else {
+            None
+        }
+    };
+    let (year, month, day, hour, minute, second) = (
+        number(0, 4)?,
+        number(5, 7)?,
+        number(8, 10)?,
+        number(11, 13)?,
+        number(14, 16)?,
+        number(17, 19)?,
+    );
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if !(1970..=9999).contains(&year)
+        || !(1..=days).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let mut tail = &input[19..];
+    if let Some(fraction) = tail.strip_prefix('.') {
+        let len = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        if len == 0 {
+            return None;
+        }
+        tail = &fraction[len..];
+    }
+    let offset = if tail == "Z" {
+        0
+    } else {
+        let b = tail.as_bytes();
+        if b.len() != 6 || !matches!(b[0], b'+' | b'-') || b[3] != b':' {
+            return None;
+        }
+        if !b[1..3].iter().chain(b[4..6].iter()).all(u8::is_ascii_digit) {
+            return None;
+        }
+        let h = tail[1..3].parse::<i64>().ok()?;
+        let m = tail[4..6].parse::<i64>().ok()?;
+        if h > 23 || m > 59 {
+            return None;
+        }
+        (h * 3600 + m * 60) * if b[0] == b'+' { 1 } else { -1 }
+    };
+    let y = year - i64::from(month <= 2);
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    u64::try_from(days * 86400 + hour * 3600 + minute * 60 + second - offset).ok()
+}
+fn fixed_environment(command: &mut Command) {
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        command.env(key, PROXY);
+    }
+    for key in ["NO_PROXY", "no_proxy"] {
+        command.env(key, NO_PROXY);
+    }
+    // Alternate auth/config contexts are rejected before this point; do not
+    // silently switch an existing login by stripping its environment.
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+}
+fn guard_ready(success: bool, output: &[u8]) -> bool {
+    success
+        && output.len() <= MAX_OUTPUT
+        && serde_json::from_slice::<Value>(output)
+            .ok()
+            .and_then(|v| v.get("ready").and_then(Value::as_bool))
+            == Some(true)
+}
+#[cfg(windows)]
+struct OwnedWorker {
+    child: tokio::process::Child,
+    _job: Arc<crate::engine::job::KillOnCloseJob>,
+}
+#[cfg(windows)]
+impl OwnedWorker {
+    fn spawn(mut command: Command) -> Result<Self, &'static str> {
+        command
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        fixed_environment(&mut command);
+        let child = command.spawn().map_err(|_| "worker_spawn_failed")?;
+        let job =
+            crate::engine::job::assign_kill_on_close(&child).ok_or("protection_unavailable")?;
+        Ok(Self { child, _job: job })
+    }
+    async fn finish(&mut self) {
+        drop(self.child.stdin.take());
+        // Keep the root alive until it is killed; the job sweeps descendants.
+        let _ = self.child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_millis(500), self.child.wait()).await;
+    }
+}
+#[cfg(windows)]
+async fn run_guard(command: Command) -> Result<(), &'static str> {
+    let mut worker = OwnedWorker::spawn(command)?;
+    drop(worker.child.stdin.take());
+    let mut stdout = worker.child.stdout.take().ok_or("protection_unavailable")?;
+    let mut output = Vec::new();
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        (&mut stdout)
+            .take((MAX_OUTPUT + 1) as u64)
+            .read_to_end(&mut output)
+            .await
+            .map_err(|_| "protection_unavailable")?;
+        if output.len() > MAX_OUTPUT {
+            return Err("protection_unavailable");
+        }
+        let exit = worker
+            .child
+            .wait()
+            .await
+            .map_err(|_| "protection_unavailable")?;
+        if guard_ready(exit.success(), &output) {
+            Ok(())
+        } else {
+            Err("protection_unavailable")
+        }
+    })
+    .await
+    .unwrap_or(Err("protection_timeout"));
+    worker.finish().await;
+    result
+}
+#[cfg(windows)]
+async fn protected_query() -> Result<QuotaWindows, &'static str> {
+    let home = std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .ok_or("protection_unavailable")?;
+    let cli = home.join(".local/bin/claude.exe");
+    let node = std::path::PathBuf::from("C:/Program Files/nodejs/node.exe");
+    let powershell =
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("protection_unavailable")?)
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let preflight = home.join("agent-assets/scripts/ccgui-network-preflight.mjs");
+    let supervisor = home.join("plugins/claude-supervisor/scripts/firewall.ps1");
+    let app_firewall = home.join("agent-assets/scripts/ccgui-firewall.ps1");
+    if [
+        &cli,
+        &node,
+        &powershell,
+        &preflight,
+        &supervisor,
+        &app_firewall,
+    ]
+    .iter()
+    .any(|p| !p.is_file())
+    {
+        return Err("protection_unavailable");
+    }
+    let mut gate = Command::new(node);
+    gate.arg(preflight);
+    run_guard(gate).await?;
+    let mut gate = Command::new(&powershell);
+    gate.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+    ])
+    .arg(supervisor)
+    .args(["-Mode", "Check", "-ClaudeExe"])
+    .arg(&cli);
+    run_guard(gate).await?;
+    let mut gate = Command::new(powershell);
+    gate.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+    ])
+    .arg(app_firewall)
+    .args(["-Mode", "Check"]);
+    run_guard(gate).await?;
+    let mut command = Command::new(cli);
+    command.current_dir(&home).args([
+        "--print",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--no-session-persistence",
+        "--setting-sources",
+        "user",
+        "--strict-mcp-config",
+        "--mcp-config",
+        "{\"mcpServers\":{}}",
+    ]);
+    let mut worker = OwnedWorker::spawn(command)?;
+    let result = async {
+        let mut stdin = worker.child.stdin.take().ok_or("unsupported_response")?;
+        let stdout = worker.child.stdout.take().ok_or("unsupported_response")?;
+        let mut reader = BufReader::new(stdout);
+        let mut budget = MAX_OUTPUT;
+        for (id, request) in [
+            ("quota-init", serde_json::json!({"subtype":"initialize"})),
+            (
+                "quota-read",
+                serde_json::json!({"subtype":"get_usage","skip_behaviors":true}),
+            ),
+        ] {
+            let frame =
+                serde_json::json!({"type":"control_request","request_id":id,"request":request});
+            stdin
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .map_err(|_| "unsupported_response")?;
+            stdin.flush().await.map_err(|_| "unsupported_response")?;
+            let data = matching_response(&mut reader, id, &mut budget).await?;
+            if id == "quota-read" {
+                drop(stdin);
+                return parse_control(&data, now_seconds());
+            }
+        }
+        Err("unsupported_response")
+    }
+    .await;
+    worker.finish().await;
+    result
+}
+#[cfg(not(windows))]
+async fn protected_query() -> Result<QuotaWindows, &'static str> {
+    Err("protection_unavailable")
+}
+
+async fn matching_response<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    id: &str,
+    budget: &mut usize,
+) -> Result<Value, &'static str> {
+    loop {
+        if *budget == 0 {
+            return Err("output_limit");
+        }
+        let mut line = Vec::new();
+        let len = (&mut *reader)
+            .take((*budget + 1) as u64)
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|_| "unsupported_response")?;
+        if len == 0 {
+            return Err("unexpected_eof");
+        }
+        if len > *budget {
+            return Err("output_limit");
+        }
+        *budget -= len;
+        let frame: Value = serde_json::from_slice(&line).map_err(|_| "unsupported_response")?;
+        // Unexpected inference output means the CLI violated the no-prompt contract.
+        if matches!(
+            frame.get("type").and_then(Value::as_str),
+            Some("assistant" | "user" | "stream_event")
+        ) {
+            return Err("unexpected_inference");
+        }
+        if frame.get("type").and_then(Value::as_str) != Some("control_response") {
+            continue;
+        }
+        let response = frame.get("response").ok_or("unsupported_response")?;
+        if response.get("request_id").and_then(Value::as_str) != Some(id) {
+            continue;
+        }
+        if response.get("subtype").and_then(Value::as_str) != Some("success") {
+            return Err("unsupported_control");
+        }
+        return Ok(response.get("response").cloned().unwrap_or(Value::Null));
+    }
+}
+impl ClaudeQuotaState {
+    async fn read(&self, provider: Option<&str>, _force: bool) -> ClaudeQuotaSnapshot {
+        if !native_provider(provider) {
+            return ClaudeQuotaSnapshot::unavailable("custom_channel");
+        }
+        let Some(stamp) = account_stamp() else {
+            return ClaudeQuotaSnapshot::unavailable("auth_metadata_unavailable");
+        };
+        self.read_bound(&stamp, protected_query(), || {
+            native_provider(provider) && account_stamp().as_deref() == Some(stamp.as_str())
+        })
+        .await
+    }
+    async fn read_bound(
+        &self,
+        stamp: &str,
+        query: impl std::future::Future<Output = Result<QuotaWindows, &'static str>>,
+        channel_unchanged: impl Fn() -> bool,
+    ) -> ClaudeQuotaSnapshot {
+        let _query = self.query.lock().await;
+        if !channel_unchanged() {
+            return ClaudeQuotaSnapshot::unavailable("auth_changed");
+        }
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.bind(stamp);
+            if cache.last_attempt.is_some_and(|at| at.elapsed() < COOLDOWN) {
+                let mut result = cache
+                    .snapshot
+                    .clone()
+                    .unwrap_or_else(|| ClaudeQuotaSnapshot::unavailable("refresh_cooldown"));
+                result.expire(now_seconds());
+                if !channel_unchanged() {
+                    return ClaudeQuotaSnapshot::unavailable("auth_changed");
+                }
+                return result;
+            }
+            cache.last_attempt = Some(Instant::now());
+        }
+        let result = tokio::time::timeout(Duration::from_secs(27), query)
+            .await
+            .unwrap_or(Err("query_timeout"));
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if !channel_unchanged() {
+            return ClaudeQuotaSnapshot::unavailable("auth_changed");
+        }
+        cache.bind(stamp);
+        match result {
+            Ok(windows) if windows == QuotaWindows::default() => {
+                cache.failure("quota_not_available", now_seconds())
+            }
+            Ok(windows) => {
+                let mut result = ClaudeQuotaSnapshot {
+                    status: "ready",
+                    windows,
+                    collected_at: Some(now_seconds()),
+                    source: Some("native_control"),
+                    error_code: None,
+                };
+                result.expire(now_seconds());
+                cache.snapshot = Some(result.clone());
+                result
+            }
+            Err(code) => cache.failure(code, now_seconds()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn known_window() -> QuotaWindows {
+        QuotaWindows {
+            five_hour: Some(QuotaWindow {
+                used_percentage: 80.0,
+                resets_at: Some(now_seconds() + 3600),
+            }),
+            seven_day: None,
+        }
+    }
+    #[test]
+    fn control_percent_and_stream_fraction_are_distinct() {
+        let stream = |n| json!({"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":n,"resetsAt":2000000000}}}});
+        assert_eq!(
+            parse_stream(&stream(0.8), 0)
+                .unwrap()
+                .five_hour
+                .unwrap()
+                .used_percentage,
+            80.0
+        );
+        assert!(parse_stream(&stream(80.0), 0).unwrap().five_hour.is_none());
+        let control = |n| json!({"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":n,"resets_at":"2033-05-18T03:33:20Z"}}});
+        assert_eq!(
+            parse_control(&control(80.0), 0)
+                .unwrap()
+                .five_hour
+                .unwrap()
+                .used_percentage,
+            80.0
+        );
+        assert_eq!(
+            parse_control(&control(0.8), 0)
+                .unwrap()
+                .five_hour
+                .unwrap()
+                .used_percentage,
+            0.8
+        );
+        assert_eq!(
+            parse_control(&control(0.0), 0)
+                .unwrap()
+                .five_hour
+                .unwrap()
+                .used_percentage,
+            0.0
+        );
+    }
+    #[test]
+    fn null_unknown_malformed_and_expired_windows_never_invent_zero() {
+        for limits in [
+            Value::Null,
+            json!({}),
+            json!({"other":{"utilization":10}}),
+            json!({"five_hour":{"utilization":null}}),
+            json!({"five_hour":{"utilization":-1}}),
+            json!({"five_hour":{"utilization":101}}),
+            json!({"five_hour":{"utilization":50,"resets_at":"2026-02-30T00:00:00Z"}}),
+        ] {
+            assert_eq!(
+                parse_control(
+                    &json!({"rate_limits_available":true,"rate_limits":limits}),
+                    0
+                )
+                .unwrap(),
+                QuotaWindows::default()
+            );
+        }
+        assert_eq!(
+            parse_control(&json!({"rate_limits_available":true}), 0),
+            Err("unsupported_response")
+        );
+        assert_eq!(
+            parse_control(&json!({"rate_limits_available":false,"rate_limits":{}}), 0),
+            Err("quota_not_available")
+        );
+        assert!(window(&json!({"utilization":0.5,"resetsAt":10}), true, 10).is_none());
+        assert!(window(&json!({"utilization":0.5,"resetsAt":-1}), true, 0).is_none());
+        let without_reset = window(&json!({"utilization":0.0,"resets_at":null}), false, 0).unwrap();
+        assert_eq!(without_reset.resets_at, None);
+    }
+    #[test]
+    fn strict_calendar_and_offsets() {
+        assert_eq!(parse_iso8601("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_iso8601("1970-01-01T08:00:00.123+08:00"), Some(0));
+        assert_eq!(parse_iso8601("2033-05-18T03:33:20Z"), Some(2000000000));
+        for bad in [
+            "2026-02-29T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:00:00",
+            "2026-01-01T00:00:00+24:00",
+            "２０２６-01-01T00:00:00Z",
+        ] {
+            assert!(parse_iso8601(bad).is_none(), "{bad}");
+        }
+    }
+    #[test]
+    fn every_guard_requires_success_and_ready_true() {
+        assert!(guard_ready(true, br#"{"ready":true}"#));
+        assert!(!guard_ready(true, br#"{"ready":false}"#));
+        assert!(!guard_ready(false, br#"{"ready":true}"#));
+        assert!(!guard_ready(true, br#"{"status":"ready"}"#));
+        assert!(!guard_ready(true, br#"diagnostic\n{"ready":true}"#));
+        assert!(!guard_ready(true, &vec![b' '; MAX_OUTPUT + 1]));
+    }
+    #[test]
+    fn fixed_proxy_replaces_bypasses_without_switching_auth_accounts() {
+        let mut cmd = Command::new("not-executed");
+        cmd.env("HTTPS_PROXY", "https://unsafe.example")
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .env("ANTHROPIC_API_KEY", "not-a-secret");
+        fixed_environment(&mut cmd);
+        let env: std::collections::HashMap<_, _> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        // Windows environment names compare case-insensitively; Unix retains both.
+        let lookup = |key: &str| {
+            env.iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                .unwrap()
+                .1
+                .as_deref()
+        };
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            assert_eq!(lookup(key), Some(PROXY));
+        }
+        for key in ["NO_PROXY", "no_proxy"] {
+            assert_eq!(lookup(key), Some(NO_PROXY));
+        }
+        assert_eq!(env["ANTHROPIC_API_KEY"].as_deref(), Some("not-a-secret"));
+    }
+    #[test]
+    fn alternate_auth_channels_are_rejected_instead_of_silently_replaced() {
+        assert!(!auth_env_is_default(Some(
+            &serde_json::json!({"anthropic_api_key":"alternate-context"})
+        )));
+        assert!(auth_env_is_default(None));
+        assert!(auth_env_is_default(Some(
+            &serde_json::json!({"HTTPS_PROXY": PROXY})
+        )));
+        for key in AUTH_OVERRIDES {
+            let mut env = serde_json::Map::new();
+            env.insert(
+                (*key).to_owned(),
+                Value::String("alternate-context".to_owned()),
+            );
+            assert!(!auth_env_is_default(Some(&Value::Object(env))), "{key}");
+        }
+        assert!(!local_workspace_auth_is_default(std::path::Path::new(
+            "wsl://Ubuntu/project"
+        )));
+        assert!(!local_workspace_auth_is_default(std::path::Path::new(
+            "ssh://server/project"
+        )));
+    }
+    #[tokio::test]
+    async fn cached_reply_rechecks_channel_after_the_cache_lock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let state = ClaudeQuotaState::default();
+        {
+            let mut cache = state.cache.lock().unwrap();
+            cache.bind("test-account");
+            cache.last_attempt = Some(Instant::now());
+            cache.snapshot = Some(ClaudeQuotaSnapshot {
+                status: "ready",
+                windows: QuotaWindows {
+                    five_hour: Some(QuotaWindow {
+                        used_percentage: 20.0,
+                        resets_at: None,
+                    }),
+                    seven_day: None,
+                },
+                collected_at: Some(now_seconds()),
+                source: Some("native_stream"),
+                error_code: None,
+            });
+        }
+        let checks = AtomicUsize::new(0);
+        let reply = state
+            .read_bound(
+                "test-account",
+                async {
+                    panic!("cached read must not query");
+                },
+                || checks.fetch_add(1, Ordering::SeqCst) == 0,
+            )
+            .await;
+        assert_eq!(reply.status, "unavailable");
+        assert_eq!(reply.error_code, Some("auth_changed"));
+        assert_eq!(reply.windows, QuotaWindows::default());
+    }
+    #[tokio::test]
+    async fn matching_frame_eof_errors_and_output_cap() {
+        let frames = b"{\"type\":\"control_response\",\"response\":{\"request_id\":\"other\",\"subtype\":\"success\"}}\n{\"type\":\"control_response\",\"response\":{\"request_id\":\"quota-read\",\"subtype\":\"success\",\"response\":{\"rate_limits_available\":true,\"rate_limits\":null}}}\n";
+        let mut reader = &frames[..];
+        let mut budget = MAX_OUTPUT;
+        assert_eq!(
+            matching_response(&mut reader, "quota-read", &mut budget)
+                .await
+                .unwrap()["rate_limits"],
+            Value::Null
+        );
+        for (bytes,code) in [(b"".as_slice(),"unexpected_eof"), (b"malformed\n".as_slice(),"unsupported_response"), (b"{\"type\":\"assistant\"}\n".as_slice(),"unexpected_inference"), (b"{\"type\":\"control_response\",\"response\":{\"request_id\":\"quota-read\",\"subtype\":\"error\"}}\n".as_slice(),"unsupported_control")] {
+            let mut reader=bytes; let mut budget=MAX_OUTPUT;
+            assert_eq!(matching_response(&mut reader,"quota-read",&mut budget).await,Err(code));
+        }
+        let oversized = vec![b' '; MAX_OUTPUT + 1];
+        let mut reader = &oversized[..];
+        let mut budget = MAX_OUTPUT;
+        assert_eq!(
+            matching_response(&mut reader, "quota-read", &mut budget).await,
+            Err("output_limit")
+        );
+    }
+    #[tokio::test]
+    async fn coalescing_cooldown_error_preservation_and_account_isolation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let state = ClaudeQuotaState::default();
+        let query = || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Ok(known_window())
+        };
+        let (one, two) = tokio::join!(
+            state.read_bound("account-a", query(), || true),
+            state.read_bound("account-a", query(), || true)
+        );
+        assert_eq!(one, two);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        state.cache.lock().unwrap().last_attempt = None;
+        let failed = state
+            .read_bound("account-a", async { Err("protection_unavailable") }, || {
+                true
+            })
+            .await;
+        assert_eq!(failed.status, "stale");
+        assert_eq!(failed.windows, one.windows);
+        let cooldown = state
+            .read_bound(
+                "account-a",
+                async { panic!("cooldown must not query") },
+                || true,
+            )
+            .await;
+        assert_eq!(failed, cooldown);
+        let other = state
+            .read_bound("account-b", async { Err("query_timeout") }, || true)
+            .await;
+        assert_eq!(other.status, "unavailable");
+        assert_eq!(other.windows, QuotaWindows::default());
+        assert_eq!(other.collected_at, None);
+        let changed = state
+            .read_bound(
+                "account-c",
+                async { panic!("invalid stamp must not query") },
+                || false,
+            )
+            .await;
+        assert_eq!(changed.error_code, Some("auth_changed"));
+    }
+    #[tokio::test]
+    async fn null_query_preserves_fresh_stream_and_drops_expired_windows() {
+        let state = ClaudeQuotaState::default();
+        let known = state
+            .read_bound("a", async { Ok(known_window()) }, || true)
+            .await;
+        state.cache.lock().unwrap().last_attempt = None;
+        let missing = state
+            .read_bound("a", async { Ok(QuotaWindows::default()) }, || true)
+            .await;
+        assert_eq!(missing.status, "stale");
+        assert_eq!(missing.windows, known.windows);
+        let mut expired = missing.clone();
+        expired.expire(now_seconds() + 3600);
+        assert_eq!(expired.windows, QuotaWindows::default());
+        assert_eq!(expired.status, "unavailable");
+        let mut old = missing;
+        old.collected_at = Some(0);
+        old.expire(MAX_CACHE_AGE + 1);
+        assert_eq!(old.windows, QuotaWindows::default());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn query_deadline_returns_error_and_preserves_known_snapshot() {
+        let state = ClaudeQuotaState::default();
+        let known = state
+            .read_bound("a", async { Ok(known_window()) }, || true)
+            .await;
+        state.cache.lock().unwrap().last_attempt = None;
+        let result = state.read_bound("a", std::future::pending(), || true).await;
+        assert_eq!(result.error_code, Some("query_timeout"));
+        assert_eq!(result.status, "stale");
+        assert_eq!(result.windows, known.windows);
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn ready_false_exit_zero_blocks_next_worker_and_timeout_drops_owned_process() {
+        let powershell = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let mut gate = Command::new(&powershell);
+        gate.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::Write('{\"ready\":false}'); exit 0",
+        ]);
+        let mut launched = false;
+        let guarded = async {
+            run_guard(gate).await?;
+            launched = true;
+            Ok::<(), &'static str>(())
+        }
+        .await;
+        assert_eq!(guarded, Err("protection_unavailable"));
+        assert!(!launched);
+        let pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let reported = Arc::clone(&pid);
+        let timeout = tokio::time::timeout(Duration::from_millis(100), async {
+            let mut fake = Command::new(powershell);
+            fake.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 60",
+            ]);
+            let mut owned = OwnedWorker::spawn(fake).unwrap();
+            reported.store(
+                owned.child.id().unwrap(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            let _ = owned.child.wait().await;
+        })
+        .await;
+        assert!(timeout.is_err());
+        let pid = sysinfo::Pid::from_u32(pid.load(std::sync::atomic::Ordering::SeqCst));
+        assert_ne!(pid.as_u32(), 0);
+        let mut system = sysinfo::System::new();
+        for _ in 0..80 {
+            system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+            if system.process(pid).is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("owned worker survived timeout");
+    }
+}
+#[tauri::command]
+pub async fn claude_quota_read(
+    state: tauri::State<'_, Arc<ClaudeQuotaState>>,
+    provider_id: Option<String>,
+    force: Option<bool>,
+    workspace_path: Option<String>,
+) -> Result<ClaudeQuotaSnapshot, String> {
+    if workspace_path
+        .as_ref()
+        .is_some_and(|path| !local_workspace_auth_is_default(std::path::Path::new(path)))
+    {
+        return Ok(ClaudeQuotaSnapshot::unavailable("unsupported_auth_context"));
+    }
+    // Bound coalescing waits too. Cancellation drops kill-on-close workers.
+    Ok(tokio::time::timeout(
+        Duration::from_secs(29),
+        state.read(provider_id.as_deref(), force.unwrap_or(false)),
+    )
+    .await
+    .unwrap_or_else(|_| ClaudeQuotaSnapshot::unavailable("query_timeout")))
+}
