@@ -6,7 +6,9 @@ import {
   resetPluginBusForTests,
   SESSION_ACTIVATED_TOPIC,
   USAGE_UPDATED_TOPIC,
+  bridgeHostChatFocusEvents,
 } from "./events";
+import type { HostChatSession } from "@ccgui/plugin-sdk";
 
 describe("pluginBus retained topics", () => {
   beforeEach(() => resetPluginBusForTests());
@@ -77,5 +79,42 @@ describe("pluginBus retained topics", () => {
     ).not.toThrow();
     pluginBus.on(SESSION_ACTIVATED_TOPIC, good);
     expect(good).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("host native window attention", () => {
+  beforeEach(() => resetPluginBusForTests());
+  const target: HostChatSession = { client: "ccgui", engine: "claude", nativeSessionId: "11111111-1111-1111-1111-111111111111",
+    guiSessionId: "11111111-1111-1111-1111-111111111111", workspacePath: "G:/one", clientInstanceId: "desktop-1", windowId: "window-1", status: "idle" };
+  it("emits exact host focus metadata once native focus arrives, retains it, and leaves selection on blur", async () => {
+    let focus!: (focused: boolean) => void; const unlisten = vi.fn(); const current = vi.fn(async () => target);
+    emitSessionActivated("claude", target.nativeSessionId);
+    const listener = vi.fn(); pluginBus.on(SESSION_ACTIVATED_TOPIC, listener);
+    const dispose = await bridgeHostChatFocusEvents({ desktop: true, current, onFocusChanged: async (cb) => { focus = cb; return unlisten; } });
+    expect(current).not.toHaveBeenCalled(); focus(false); expect(listener).toHaveBeenCalledTimes(1);
+    focus(true);
+    await vi.waitFor(() => expect(listener).toHaveBeenLastCalledWith({ engine: "claude", sessionId: target.nativeSessionId, origin: "host", reason: "window-focus", target }));
+    const attention = listener.mock.calls.at(-1)![0]; expect(Object.isFrozen(attention)).toBe(true); expect(Object.isFrozen(attention.target)).toBe(true);
+    focus(false); const late = vi.fn(); pluginBus.on(SESSION_ACTIVATED_TOPIC, late); expect(late).toHaveBeenCalledWith(attention);
+    dispose(); focus(true); expect(current).toHaveBeenCalledTimes(1); expect(unlisten).toHaveBeenCalledTimes(1);
+  });
+  it("suppresses async focus reads after blur, disposal, and missing native target", async () => {
+    let focus!: (focused: boolean) => void; let resolve!: (value: HostChatSession | null) => void;
+    const dispose = await bridgeHostChatFocusEvents({ desktop: true, current: () => new Promise((r) => { resolve = r; }), onFocusChanged: async (cb) => { focus = cb; return () => {}; } });
+    const listener = vi.fn(); pluginBus.on(SESSION_ACTIVATED_TOPIC, listener);
+    focus(true); focus(false); resolve(target); await new Promise((r) => setTimeout(r, 0)); expect(listener).not.toHaveBeenCalled();
+    focus(true); resolve(null); await new Promise((r) => setTimeout(r, 0)); expect(listener).not.toHaveBeenCalled();
+    focus(true); dispose(); resolve(target); await new Promise((r) => setTimeout(r, 0)); expect(listener).not.toHaveBeenCalled();
+  });
+  it("does not register native focus or claim desktop attention on a Web surface", async () => {
+    const onFocusChanged = vi.fn(); const current = vi.fn();
+    (await bridgeHostChatFocusEvents({ desktop: false, current, onFocusChanged }))();
+    expect(onFocusChanged).not.toHaveBeenCalled(); expect(current).not.toHaveBeenCalled();
+  });
+  it("cleans up a native registration that resolves after pagehide", async () => {
+    let registered!: (unlisten: () => void) => void; const unlisten = vi.fn();
+    const setup = bridgeHostChatFocusEvents({ desktop: true, current: async () => target, onFocusChanged: () => new Promise((r) => { registered = r; }) });
+    window.dispatchEvent(new Event("pagehide")); registered(unlisten); const dispose = await setup; dispose();
+    expect(unlisten).toHaveBeenCalledTimes(1);
   });
 });

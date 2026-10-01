@@ -44,6 +44,23 @@ function manifest(permissions: string[]): PluginManifest {
 }
 
 describe("createPluginContext", () => {
+  it("gates every existing-host-chat operation and refuses desktop impersonation on web", async () => {
+    const backend = fakeStorage();
+    const denied = createPluginContext(manifest([]), backend, { appVersion: "1" });
+    await expect(denied.ctx.chat.identity()).rejects.toThrow(/host:chat/);
+    await expect(denied.ctx.chat.current()).rejects.toThrow(/host:chat/);
+    await expect(denied.ctx.chat.receipt("one")).rejects.toThrow(/host:chat/);
+    await expect(denied.ctx.chat.inspect({} as never)).rejects.toThrow(/host:chat/);
+    await expect(denied.ctx.chat.submit({} as never)).rejects.toThrow(/host:chat/);
+    expect(() => denied.ctx.chat.onEvent(() => {})).toThrow(/host:chat/);
+    // jsdom has no __TAURI_INTERNALS__, so the host transport is Web.
+    const web = createPluginContext(manifest(["host:chat"]), backend, { appVersion: "1" });
+    await expect(web.ctx.chat.identity()).rejects.toThrow(/desktop/);
+    await expect(web.ctx.chat.current()).rejects.toThrow(/desktop/);
+    expect(() => web.ctx.chat.onEvent(() => {})).toThrow(/desktop/);
+    expect(backend.data.size).toBe(0);
+    expect(backend.bridgeInvoke).not.toHaveBeenCalled();
+  });
   it("preserves the native interrupt routed boolean for recovery", async () => {
     const backend = fakeStorage();
     const { ctx } = createPluginContext(manifest(["agent"]), backend, { appVersion: "1" });

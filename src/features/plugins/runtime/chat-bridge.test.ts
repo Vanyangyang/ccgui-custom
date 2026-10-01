@@ -1,0 +1,406 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { HostChatTarget, HostChatSession, HostChatReceipt } from "@ccgui/plugin-sdk";
+import type { EngineEventPayload } from "@/lib/events";
+import { HostChatBusyError } from "@/features/chat/store/types";
+import { createHostChatBridge, hostChatLedgerKey, type HostChatFacade } from "./chat-bridge";
+
+const bridges: Array<ReturnType<typeof createHostChatBridge>> = [];
+afterEach(() => { bridges.splice(0).forEach((bridge) => bridge.dispose()); });
+const a: HostChatTarget = { client: "ccgui", engine: "claude", nativeSessionId: "11111111-1111-1111-1111-111111111111",
+  guiSessionId: "11111111-1111-1111-1111-111111111111", workspacePath: "G:/one", clientInstanceId: "desktop-1", windowId: "window-1" };
+const b: HostChatTarget = { ...a, nativeSessionId: "22222222-2222-2222-2222-222222222222", guiSessionId: "22222222-2222-2222-2222-222222222222", workspacePath: "G:/two" };
+
+function fixture(pluginId = "one", data = new Map<string, unknown>(), identity: HostChatFacade["identity"] = a) {
+  const documentIdentity = { clientInstanceId: identity.clientInstanceId, windowId: identity.windowId };
+  const localA = { ...a, ...documentIdentity }; const localB = { ...b, ...documentIdentity };
+  const sessions = new Map<string, HostChatSession>([[a.nativeSessionId, { ...localA, status: "idle" }], [b.nativeSessionId, { ...localB, status: "idle" }]]);
+  let active = localA;
+  const observers = new Set<() => void>();
+  let receive: (events: EngineEventPayload[]) => void = () => {};
+  const backend = {
+    get: vi.fn(async (id: string, key: string) => structuredClone(data.get(`${id}:${key}`) ?? null)),
+    set: vi.fn(async (id: string, key: string, value: unknown) => { data.set(`${id}:${key}`, structuredClone(value)); }),
+    delete: vi.fn(async () => {}),
+  };
+  const host: HostChatFacade = {
+    identity: { clientInstanceId: identity.clientInstanceId, windowId: identity.windowId },
+    current: () => sessions.get(active.nativeSessionId) ?? null,
+    inspect: (target) => {
+      const session = sessions.get(target.nativeSessionId);
+      return session && Object.keys(a).every((key) => session[key as keyof HostChatTarget] === target[key as keyof HostChatTarget]) ? { ...session } : null;
+    },
+    send: vi.fn(async (target, _prompt, runId) => {
+      sessions.set(target.nativeSessionId, { ...target, status: "busy" });
+      return { runId, sessionId: target.nativeSessionId };
+    }),
+    subscribe: (cb) => { observers.add(cb); return () => { observers.delete(cb); }; },
+    wasInterrupted: vi.fn(() => false),
+  };
+  const bridge = createHostChatBridge(pluginId, backend, { host: async () => host,
+    listen: async (cb) => { receive = cb; return () => { receive = () => {}; }; } });
+  bridges.push(bridge);
+  return { bridge, host, backend, data, sessions,
+    activate: (target: HostChatTarget) => { active = target; observers.forEach((cb) => cb()); },
+    idle: (target: HostChatTarget) => { sessions.set(target.nativeSessionId, { ...target, status: "idle" }); observers.forEach((cb) => cb()); },
+    event: (receipt: HostChatReceipt, seq: number, kind: EngineEventPayload["kind"], value: unknown, patch: Partial<EngineEventPayload> = {}) =>
+      receive([{ runId: receipt.runId, engine: receipt.target.engine, sessionId: receipt.target.nativeSessionId, seq, kind, data: value, ...patch }]),
+  };
+}
+async function sent(f: ReturnType<typeof fixture>, count = 1) {
+  await vi.waitFor(() => expect(f.host.send).toHaveBeenCalledTimes(count));
+}
+
+describe("desktop existing host chat request ledger", () => {
+  it("returns exact desktop identity without requiring or reading a current conversation", async () => {
+    const f = fixture(); f.sessions.clear(); const current = vi.spyOn(f.host, "current");
+    const identity = await f.bridge.identity();
+    expect(identity).toEqual({ clientInstanceId: a.clientInstanceId, windowId: a.windowId });
+    expect(current).not.toHaveBeenCalled(); expect(await f.bridge.current()).toBeNull();
+    (identity as { clientInstanceId: string }).clientInstanceId = "mutated";
+    expect((await f.bridge.identity()).clientInstanceId).toBe(a.clientInstanceId);
+    expect(f.host.send).not.toHaveBeenCalled();
+  });
+  it("persists acceptance and executing fence before exact original timeline send", async () => {
+    const f = fixture();
+    const order: string[] = [];
+    f.backend.set.mockImplementation(async (id, key, value) => {
+      order.push((value as { entries: Array<{ receipt: HostChatReceipt }> }).entries[0].receipt.status);
+      f.data.set(`${id}:${key}`, structuredClone(value));
+    });
+    vi.mocked(f.host.send).mockImplementation(async (target, prompt, runId) => {
+      order.push("send");
+      expect(target).toEqual(a); expect(prompt).toBe("Canvas instruction");
+      return { runId, sessionId: a.nativeSessionId };
+    });
+    const receipt = await f.bridge.submit({ requestId: "request-1", target: a, prompt: "Canvas instruction" });
+    await sent(f);
+    expect(order.slice(0, 3)).toEqual(["received", "executing", "send"]);
+    expect(receipt.target).toEqual(a);
+    expect(await f.bridge.current()).toMatchObject(a);
+  });
+
+  it("keeps two sessions and a busy queue bound to the frozen target after active switch", async () => {
+    const f = fixture();
+    f.sessions.set(a.nativeSessionId, { ...a, status: "busy" });
+    const receipt = await f.bridge.submit({ requestId: "queued", target: a, prompt: "A only" });
+    expect(receipt.status).toBe("queued");
+    f.activate(b);
+    await f.bridge.submit({ requestId: "other", target: b, prompt: "B only" });
+    await sent(f);
+    expect(vi.mocked(f.host.send).mock.calls[0][0]).toEqual(b);
+    f.idle(a);
+    await sent(f, 2);
+    expect(vi.mocked(f.host.send).mock.calls[1][0]).toEqual(a);
+  });
+
+  it("rejects mismatched source, missing native ID and unreachable targets without substitution", async () => {
+    const f = fixture();
+    for (const target of [{ ...a, clientInstanceId: "other" }, { ...a, workspacePath: "wrong" }, { ...a, nativeSessionId: "" }, { ...a, guiSessionId: b.guiSessionId }]) {
+      await expect(f.bridge.submit({ requestId: "bad", target, prompt: "never" })).rejects.toThrow();
+    }
+    f.sessions.delete(a.nativeSessionId);
+    expect(await f.bridge.inspect(a)).toBeNull();
+    await expect(f.bridge.submit({ requestId: "closed", target: a, prompt: "never" })).rejects.toThrow(/unavailable/);
+    expect(f.host.send).not.toHaveBeenCalled();
+  });
+
+  it("serializes identical duplicates and rejects changed payloads while isolating plugins", async () => {
+    const data = new Map<string, unknown>();
+    const f = fixture("one", data);
+    const request = { requestId: "same", target: a, prompt: "once" };
+    const receipts = await Promise.all([f.bridge.submit(request), f.bridge.submit(request)]);
+    await sent(f);
+    expect(receipts[0].runId).toBe(receipts[1].runId);
+    await expect(f.bridge.submit({ ...request, prompt: "changed" })).rejects.toThrow(/different/);
+    await expect(f.bridge.submit({ ...request, target: b })).rejects.toThrow(/different/);
+    const other = fixture("two", data);
+    expect(await other.bridge.receipt("same")).toBeNull();
+    const received = vi.fn(); other.bridge.onEvent(received);
+    f.event(receipts[0], 1, "delta", "owned");
+    await vi.waitFor(async () => expect((await f.bridge.receipt("same"))?.text).toBe("owned"));
+    expect(received).not.toHaveBeenCalled();
+  });
+
+  it("does not acknowledge or send when acceptance storage fails", async () => {
+    const f = fixture(); f.backend.set.mockRejectedValueOnce(new Error("disk"));
+    await expect(f.bridge.submit({ requestId: "disk", target: a, prompt: "never" })).rejects.toThrow(/could not be persisted/);
+    expect(f.host.send).not.toHaveBeenCalled(); expect(await f.bridge.receipt("disk")).toBeNull();
+  });
+
+  it("fences an acceptance write that committed but lost its acknowledgement", async () => {
+    const f = fixture(); f.backend.set.mockImplementationOnce(async (id, key, value) => {
+      f.data.set(`${id}:${key}`, structuredClone(value)); throw new Error("ack lost");
+    });
+    await expect(f.bridge.submit({ requestId: "lost-ack", target: a, prompt: "never replay" })).rejects.toThrow(/could not be persisted/);
+    expect(f.host.send).not.toHaveBeenCalled(); f.bridge.dispose();
+    const recovered = fixture("one", f.data);
+    expect((await recovered.bridge.receipt("lost-ack"))?.status).toBe("unknown");
+    await recovered.bridge.submit({ requestId: "lost-ack", target: a, prompt: "never replay" });
+    expect(recovered.host.send).not.toHaveBeenCalled();
+  });
+
+  it("never starts a restored busy acceptance whose queued write committed then threw", async () => {
+    const f = fixture(); f.sessions.set(a.nativeSessionId, { ...a, status: "busy" });
+    f.backend.set.mockImplementationOnce(async (id, key, value) => {
+      f.data.set(`${id}:${key}`, structuredClone(value)); throw new Error("queued ack lost");
+    });
+    await expect(f.bridge.submit({ requestId: "busy-lost-ack", target: a, prompt: "never replay" })).rejects.toThrow(/could not be persisted/);
+    expect(await f.bridge.receipt("busy-lost-ack")).toBeNull(); expect(f.host.send).not.toHaveBeenCalled(); f.bridge.dispose();
+    const recovered = fixture("one", f.data); // Same document, now idle.
+    expect((await recovered.bridge.receipt("busy-lost-ack"))?.status).toBe("unknown");
+    expect((await recovered.bridge.submit({ requestId: "busy-lost-ack", target: a, prompt: "never replay" })).status).toBe("unknown");
+    recovered.idle(a); await recovered.bridge.receipt("busy-lost-ack");
+    expect(recovered.host.send).not.toHaveBeenCalled();
+  });
+
+  it("fences a crash/failed durable executing transition before spawn", async () => {
+    const f = fixture();
+    f.backend.set.mockImplementationOnce(async (id, key, value) => { f.data.set(`${id}:${key}`, structuredClone(value)); }).mockRejectedValueOnce(new Error("disk"));
+    await f.bridge.submit({ requestId: "fence", target: a, prompt: "never" });
+    await vi.waitFor(async () => expect((await f.bridge.receipt("fence"))?.status).toBe("unknown"));
+    expect(f.host.send).not.toHaveBeenCalled();
+  });
+
+  it("preserves an old document ledger without loading or replaying its started/queued requests", async () => {
+    const f = fixture();
+    await f.bridge.submit({ requestId: "started", target: a, prompt: "once" }); await sent(f);
+    f.sessions.set(b.nativeSessionId, { ...b, status: "busy" });
+    await f.bridge.submit({ requestId: "queued", target: b, prompt: "later" });
+    f.bridge.dispose();
+    const previous = structuredClone(f.data.get(`one:${hostChatLedgerKey(a)}`));
+    const recovered = fixture("one", f.data, { clientInstanceId: "new-document", windowId: "new-window" });
+    expect(await recovered.bridge.receipt("started")).toBeNull();
+    expect(await recovered.bridge.receipt("queued")).toBeNull();
+    expect(await recovered.bridge.inspect(a)).toBeNull();
+    await expect(recovered.bridge.submit({ requestId: "started", target: a, prompt: "once" })).rejects.toThrow(/different desktop document/);
+    expect(recovered.host.send).not.toHaveBeenCalled();
+    expect(f.data.get(`one:${hostChatLedgerKey(a)}`)).toEqual(previous);
+  });
+
+  it("keeps simultaneous documents of the same plugin in separate durable keys without clobber or foreign adoption", async () => {
+    const data = new Map<string, unknown>();
+    const first = fixture("one", data);
+    const second = fixture("one", data, { clientInstanceId: "desktop-2", windowId: "window-2" });
+    const secondTarget = (await second.bridge.current())!;
+    await Promise.all([
+      first.bridge.submit({ requestId: "first", target: a, prompt: "first document" }),
+      second.bridge.submit({ requestId: "second", target: secondTarget, prompt: "second document" }),
+    ]);
+    await sent(first); await sent(second);
+    expect(data.has(`one:${hostChatLedgerKey(a)}`)).toBe(true);
+    expect(data.has(`one:${hostChatLedgerKey(secondTarget)}`)).toBe(true);
+    expect(await first.bridge.receipt("second")).toBeNull(); expect(await second.bridge.receipt("first")).toBeNull();
+    expect(await first.bridge.inspect(secondTarget)).toBeNull(); expect(await second.bridge.inspect(a)).toBeNull();
+    await expect(second.bridge.submit({ requestId: "foreign", target: a, prompt: "never" })).rejects.toThrow(/different desktop document/);
+    expect(first.host.send).toHaveBeenCalledTimes(1); expect(second.host.send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["queued", "received", "executing", "awaiting_permission"])("does not replay a reloaded %s request even in the same test document identity", async (status) => {
+    const f = fixture(); f.sessions.set(a.nativeSessionId, { ...a, status: "busy" });
+    await f.bridge.submit({ requestId: "crash", target: a, prompt: "once" }); f.bridge.dispose();
+    const ledger = structuredClone(f.data.get(`one:${hostChatLedgerKey(a)}`)) as { entries: Array<{ receipt: { status: string } }> };
+    ledger.entries[0].receipt.status = status; f.data.set(`one:${hostChatLedgerKey(a)}`, ledger);
+    const recovered = fixture("one", f.data);
+    expect((await recovered.bridge.receipt("crash"))?.status).toBe("unknown"); expect(recovered.host.send).not.toHaveBeenCalled();
+  });
+
+  it("keeps permission/question cards in GUI and ignores wrong/duplicate/late events", async () => {
+    const f = fixture(); const changes = vi.fn(); f.bridge.onEvent(changes);
+    const receipt = await f.bridge.submit({ requestId: "events", target: a, prompt: "act" }); await sent(f);
+    f.event(receipt, 100, "delta", "wrong", { sessionId: b.nativeSessionId });
+    f.event(receipt, 101, "delta", "wrong", { engine: "codex" });
+    f.event(receipt, 1, "question", { secret: "do not expose raw input" });
+    await vi.waitFor(async () => expect((await f.bridge.receipt("events"))?.status).toBe("awaiting_permission"));
+    expect(changes.mock.calls.flat().some((r) => JSON.stringify(r).includes("secret"))).toBe(false);
+    f.event(receipt, 2, "question_settled", {});
+    f.event(receipt, 3, "delta", "result"); f.event(receipt, 3, "delta", "duplicate");
+    f.event(receipt, 4, "done", {}); f.event(receipt, 5, "delta", "late");
+    await vi.waitFor(async () => expect(await f.bridge.receipt("events")).toMatchObject({ status: "completed", text: "result", target: a }));
+    expect(f.host.send).toHaveBeenCalledTimes(1);
+  });
+
+  it("bounds output, returns failures and preserves terminal state on duplicate done", async () => {
+    const f = fixture(); const receipt = await f.bridge.submit({ requestId: "bounded", target: a, prompt: "act" }); await sent(f);
+    f.event(receipt, 1, "delta", "x".repeat(100_000));
+    f.event(receipt, 2, "error", "e".repeat(3000)); f.event(receipt, 3, "done", {});
+    await vi.waitFor(async () => {
+      const result = await f.bridge.receipt("bounded");
+      expect(result?.status).toBe("failed"); expect(result?.text).toHaveLength(65_536); expect(result?.error).toHaveLength(1024); expect(result?.truncated).toBe(true);
+    });
+  });
+
+  it("marks and persists a surrogate-safe truncated prefix without stitching later text onto it", async () => {
+    const f = fixture(); const notices = vi.fn(); f.bridge.onEvent(notices);
+    const receipt = await f.bridge.submit({ requestId: "unicode", target: a, prompt: "act" }); await sent(f);
+    f.event(receipt, 1, "delta", "中".repeat(65_535) + "😀原完整结果");
+    f.event(receipt, 2, "delta", "later"); f.event(receipt, 3, "done", {});
+    await vi.waitFor(async () => expect(await f.bridge.receipt("unicode")).toMatchObject({ status: "completed", text: "中".repeat(65_535), truncated: true }));
+    const saved = f.data.get(`one:${hostChatLedgerKey(a)}`) as { entries: Array<{ receipt: HostChatReceipt }> };
+    expect(saved.entries[0].receipt.truncated).toBe(true);
+    expect(notices.mock.calls.some(([value]) => value.truncated === true)).toBe(true);
+    expect(saved.entries[0].receipt.text).not.toMatch(/[\uD800-\uDBFF]$/);
+  });
+
+  it("never rebinds an unexpected native session announcement", async () => {
+    const f = fixture(); const receipt = await f.bridge.submit({ requestId: "session", target: a, prompt: "act" }); await sent(f);
+    f.event(receipt, 1, "session", b.nativeSessionId); f.event(receipt, 2, "done", {});
+    await vi.waitFor(async () => expect(await f.bridge.receipt("session")).toMatchObject({ status: "unknown", target: a }));
+  });
+
+  it.each(["run", "session", "rejected"])("holds an early done until ACK, then emits unknown for a %s ACK mismatch/failure", async (kind) => {
+    const f = fixture(); const changes = vi.fn(); f.bridge.onEvent(changes);
+    let resolve!: (v: { runId: string; sessionId: string | null }) => void;
+    let reject!: (reason: unknown) => void;
+    vi.mocked(f.host.send).mockImplementation(() => new Promise((r, j) => { resolve = r; reject = j; }));
+    const receipt = await f.bridge.submit({ requestId: "early", target: a, prompt: "act" }); await sent(f);
+    f.event(receipt, 1, "delta", "early"); f.event(receipt, 2, "done", {});
+    await vi.waitFor(async () => expect(await f.bridge.receipt("early")).toMatchObject({ status: "executing", text: "early" }));
+    expect(changes.mock.calls.some(([value]) => value.status === "completed" || value.status === "failed")).toBe(false);
+    if (kind === "rejected") reject(new Error("ACK transport lost"));
+    else resolve({ runId: kind === "run" ? "different" : receipt.runId, sessionId: kind === "session" ? b.nativeSessionId : a.nativeSessionId });
+    await vi.waitFor(async () => expect((await f.bridge.receipt("early"))?.status).toBe("unknown"));
+    expect(changes.mock.calls.some(([value]) => value.status === "completed" || value.status === "failed")).toBe(false);
+  });
+
+  it.each(["done", "error"] as const)("publishes a buffered early %s terminal exactly once after matching delayed ACK", async (kind) => {
+    const f = fixture(); const changes = vi.fn(); f.bridge.onEvent(changes);
+    let resolve!: (v: { runId: string; sessionId: string | null }) => void;
+    vi.mocked(f.host.send).mockImplementation(() => new Promise((r) => { resolve = r; }));
+    const receipt = await f.bridge.submit({ requestId: "delayed", target: a, prompt: "act" }); await sent(f);
+    f.event(receipt, 1, "delta", "early"); f.event(receipt, 2, kind, kind === "error" ? "engine failed" : {});
+    await vi.waitFor(async () => expect(await f.bridge.receipt("delayed")).toMatchObject({ status: "executing", text: "early" }));
+    expect(changes.mock.calls.some(([value]) => value.status === "completed" || value.status === "failed")).toBe(false);
+    resolve({ runId: receipt.runId, sessionId: a.nativeSessionId });
+    const expected = kind === "done" ? "completed" : "failed";
+    await vi.waitFor(async () => expect((await f.bridge.receipt("delayed"))?.status).toBe(expected));
+    f.event(receipt, 3, kind, "duplicate"); await f.bridge.receipt("delayed");
+    expect(changes.mock.calls.filter(([value]) => value.status === expected)).toHaveLength(1);
+  });
+
+  it("honors resumed Claude wire ACK {runId,sessionId:null} and waits for native session identity while B is current", async () => {
+    const f = fixture(); const changes = vi.fn(); f.bridge.onEvent(changes);
+    // engine/mod.rs returns BuiltCommand.preassigned_session_id; Claude leaves
+    // it None even for --resume. serde sends null, not the requested UUID.
+    vi.mocked(f.host.send).mockImplementation(async (target, _prompt, runId) => {
+      f.sessions.set(target.nativeSessionId, { ...target, status: "busy" });
+      return JSON.parse(JSON.stringify({ runId, sessionId: null }));
+    });
+    const receipt = await f.bridge.submit({ requestId: "claude-wire", target: a, prompt: "act" }); await sent(f); f.activate(b);
+    f.event(receipt, 1, "model", "session-model", { sessionId: null });
+    f.event(receipt, 2, "effort", "high", { sessionId: null });
+    expect((await f.bridge.receipt("claude-wire"))?.status).toBe("received");
+    expect(changes.mock.calls.some(([value]) => value.status === "executing" || value.status === "completed")).toBe(false);
+    // reader::adopt_session_id sets native UUID before publishing "session".
+    f.event(receipt, 3, "session", a.nativeSessionId);
+    await vi.waitFor(async () => expect((await f.bridge.receipt("claude-wire"))?.status).toBe("executing"));
+    f.event(receipt, 4, "delta", "wire result"); f.event(receipt, 5, "done", { usage: null });
+    await vi.waitFor(async () => expect(await f.bridge.receipt("claude-wire")).toMatchObject({ status: "completed", text: "wire result", target: a }));
+    expect(await f.bridge.current()).toMatchObject(b); expect(f.host.send).toHaveBeenCalledWith(a, "act", receipt.runId);
+    expect(changes.mock.calls.filter(([value]) => value.status === "completed")).toHaveLength(1);
+  });
+
+  it.each(["done", "error"] as const)("accepts native identity/%s before delayed null-session ACK without publishing terminal early", async (kind) => {
+    const f = fixture(); const changes = vi.fn(); f.bridge.onEvent(changes);
+    let resolve!: (value: { runId: string; sessionId: string | null }) => void;
+    vi.mocked(f.host.send).mockImplementation(() => new Promise((r) => { resolve = r; }));
+    const receipt = await f.bridge.submit({ requestId: "claude-early-wire", target: a, prompt: "act" }); await sent(f);
+    f.event(receipt, 1, "session", a.nativeSessionId); f.event(receipt, 2, "delta", "early wire");
+    f.event(receipt, 3, kind, kind === "done" ? { usage: null } : "wire error");
+    await vi.waitFor(async () => expect(await f.bridge.receipt("claude-early-wire")).toMatchObject({ status: "executing", text: "early wire" }));
+    expect(changes.mock.calls.some(([value]) => value.status === "completed" || value.status === "failed")).toBe(false);
+    resolve(JSON.parse(JSON.stringify({ runId: receipt.runId, sessionId: null })));
+    const terminal = kind === "done" ? "completed" : "failed";
+    await vi.waitFor(async () => expect((await f.bridge.receipt("claude-early-wire"))?.status).toBe(terminal));
+    expect(changes.mock.calls.filter(([value]) => value.status === terminal)).toHaveLength(1);
+  });
+
+  it("does not infer UUID from target when null-session ACK and native envelopes supply no identity", async () => {
+    const f = fixture(); const changes = vi.fn(); f.bridge.onEvent(changes);
+    vi.mocked(f.host.send).mockImplementation(async (_target, _prompt, runId) => ({ runId, sessionId: null }));
+    const receipt = await f.bridge.submit({ requestId: "no-native-identity", target: a, prompt: "act" }); await sent(f);
+    f.event(receipt, 1, "model", "session-model", { sessionId: null });
+    f.event(receipt, 2, "done", { usage: null }, { sessionId: null });
+    expect((await f.bridge.receipt("no-native-identity"))?.status).toBe("received");
+    expect(changes.mock.calls.some(([value]) => value.status === "completed")).toBe(false); f.bridge.dispose();
+    const recovered = fixture("one", f.data);
+    expect((await recovered.bridge.receipt("no-native-identity"))?.status).toBe("unknown"); expect(recovered.host.send).not.toHaveBeenCalled();
+  });
+
+  it("rejects explicit wrong native session announcement after null-session ACK without rebinding", async () => {
+    const f = fixture(); const changes = vi.fn(); f.bridge.onEvent(changes);
+    vi.mocked(f.host.send).mockImplementation(async (_target, _prompt, runId) => ({ runId, sessionId: null }));
+    const receipt = await f.bridge.submit({ requestId: "wrong-native-identity", target: a, prompt: "act" }); await sent(f);
+    f.event(receipt, 1, "session", b.nativeSessionId, { sessionId: b.nativeSessionId });
+    await vi.waitFor(async () => expect(await f.bridge.receipt("wrong-native-identity")).toMatchObject({ status: "unknown", target: a }));
+    expect(changes.mock.calls.some(([value]) => value.status === "completed")).toBe(false);
+  });
+
+  it("publishes unknown if persisting buffered completion fails after matching ACK and never replays", async () => {
+    const f = fixture(); const changes = vi.fn(); f.bridge.onEvent(changes);
+    let resolve!: (v: { runId: string; sessionId: string | null }) => void;
+    vi.mocked(f.host.send).mockImplementation(() => new Promise((r) => { resolve = r; }));
+    const receipt = await f.bridge.submit({ requestId: "ack-disk", target: a, prompt: "act" }); await sent(f);
+    f.event(receipt, 1, "delta", "early"); f.event(receipt, 2, "done", {});
+    await vi.waitFor(async () => expect(await f.bridge.receipt("ack-disk")).toMatchObject({ status: "executing", text: "early" }));
+    f.backend.set.mockRejectedValueOnce(new Error("disk after ACK")); resolve({ runId: receipt.runId, sessionId: a.nativeSessionId });
+    await vi.waitFor(async () => expect((await f.bridge.receipt("ack-disk"))?.status).toBe("unknown"));
+    expect(changes.mock.calls.some(([value]) => value.status === "completed")).toBe(false); f.bridge.dispose();
+    const recovered = fixture("one", f.data);
+    expect((await recovered.bridge.receipt("ack-disk"))?.status).toBe("unknown"); expect(recovered.host.send).not.toHaveBeenCalled();
+  });
+
+  it("keeps a typed pre-spawn busy race private from onEvent, receipt polls and duplicate submit", async () => {
+    const f = fixture(); const changes = vi.fn(); f.bridge.onEvent(changes); const nativeStarts = vi.fn();
+    let release!: () => void; const beforeSpawn = new Promise<void>((r) => { release = r; });
+    vi.mocked(f.host.send).mockImplementationOnce(async (target, _prompt, runId) => {
+      await beforeSpawn;
+      if (f.host.inspect(target)?.status !== "idle") throw new HostChatBusyError();
+      nativeStarts(); return { runId, sessionId: target.nativeSessionId };
+    });
+    const request = { requestId: "private-busy", target: a, prompt: "act" };
+    await f.bridge.submit(request); await sent(f);
+    const polls = await Promise.all([f.bridge.receipt(request.requestId), f.bridge.receipt(request.requestId), f.bridge.submit(request)]);
+    expect(polls.every((value) => value?.status === "received")).toBe(true);
+    f.sessions.set(a.nativeSessionId, { ...a, status: "busy" }); release();
+    await vi.waitFor(async () => expect((await f.bridge.receipt(request.requestId))?.status).toBe("queued"));
+    expect(changes.mock.calls.some(([value]) => value.status === "executing")).toBe(false);
+    expect(nativeStarts).not.toHaveBeenCalled(); expect(f.host.send).toHaveBeenCalledTimes(1);
+  });
+
+  it("queues a pre-spawn busy race and never auto-replays ambiguous invoke failure", async () => {
+    const f = fixture();
+    vi.mocked(f.host.send).mockImplementationOnce(async () => {
+      f.sessions.set(a.nativeSessionId, { ...a, status: "busy" }); throw new HostChatBusyError();
+    });
+    await f.bridge.submit({ requestId: "race", target: a, prompt: "act" }); await sent(f);
+    await vi.waitFor(async () => expect((await f.bridge.receipt("race"))?.status).toBe("queued"));
+    vi.mocked(f.host.send).mockRejectedValueOnce(new Error("transport closed")); f.idle(a);
+    await vi.waitFor(async () => expect((await f.bridge.receipt("race"))?.status).toBe("unknown"));
+    expect(f.host.send).toHaveBeenCalledTimes(2);
+  });
+
+  it("copies mutable submissions/receipts and disposes subscriptions on unload", async () => {
+    const f = fixture(); f.sessions.set(a.nativeSessionId, { ...a, status: "busy" });
+    const target = { ...a }; const submission = { requestId: "copy", target, prompt: "original" };
+    const pending = f.bridge.submit(submission); submission.prompt = "mutated"; target.workspacePath = "mutated";
+    const receipt = await pending; (receipt.target as { workspacePath: string }).workspacePath = "changed";
+    expect((await f.bridge.receipt("copy"))?.target).toEqual(a);
+    const listener = vi.fn(); f.bridge.onEvent(listener); f.bridge.dispose(); f.idle(a);
+    expect(f.host.send).not.toHaveBeenCalled(); expect(listener).not.toHaveBeenCalled();
+    expect(f.data.has(`one:${hostChatLedgerKey(a)}`)).toBe(true);
+  });
+
+  it("does not let a disposed bridge's late native acknowledgement overwrite its replacement ledger", async () => {
+    const old = fixture(); let resolve!: (v: { runId: string; sessionId: string | null }) => void;
+    vi.mocked(old.host.send).mockImplementationOnce(() => new Promise((r) => { resolve = r; }));
+    await old.bridge.submit({ requestId: "old", target: a, prompt: "old" }); await sent(old); old.bridge.dispose();
+    const replacement = fixture("one", old.data);
+    expect((await replacement.bridge.receipt("old"))?.status).toBe("unknown");
+    await replacement.bridge.submit({ requestId: "new", target: b, prompt: "new" }); await sent(replacement);
+    const saved = structuredClone(old.data.get(`one:${hostChatLedgerKey(a)}`));
+    resolve({ runId: "unexpected-old", sessionId: a.nativeSessionId });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(old.data.get(`one:${hostChatLedgerKey(a)}`)).toEqual(saved);
+    expect(await replacement.bridge.receipt("new")).not.toBeNull();
+  });
+});

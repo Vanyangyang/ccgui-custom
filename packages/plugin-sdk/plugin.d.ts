@@ -32,6 +32,51 @@ export interface PluginAgentCatalogEntry {
   models: { id: string; label: string }[];
 }
 
+/** Exact host desktop document/window identity, even without a current chat. */
+export interface HostChatIdentity {
+  readonly clientInstanceId: string;
+  readonly windowId: string;
+}
+/** Exact host-provided desktop timeline identity; never infer it from cwd. */
+export interface HostChatTarget extends HostChatIdentity {
+  readonly client: "ccgui";
+  readonly engine: string;
+  readonly nativeSessionId: string;
+  readonly guiSessionId: string;
+  readonly workspacePath: string;
+}
+export interface HostChatSession extends HostChatTarget {
+  readonly status: "idle" | "busy" | "awaiting_permission";
+}
+export type HostChatReceiptStatus = "queued" | "received" | "executing" |
+  "awaiting_permission" | "completed" | "failed" | "unknown";
+export interface HostChatReceipt {
+  readonly requestId: string;
+  readonly target: HostChatTarget;
+  readonly runId: string;
+  readonly status: HostChatReceiptStatus;
+  readonly acceptedAt: number;
+  readonly updatedAt: number;
+  readonly text?: string;
+  /** Bounded prefix only; full output remains in the original GUI timeline. */
+  readonly truncated?: boolean;
+  readonly error?: string;
+}
+export interface HostChatSubmission {
+  requestId: string;
+  target: HostChatTarget;
+  prompt: string;
+}
+/** Retained `session://activated`: native focus adds exact target metadata;
+ * blur keeps selection, background heartbeats never claim attention. */
+export interface HostChatActivationEvent {
+  engine: string | null;
+  sessionId: string | null;
+  origin?: "host";
+  reason?: "window-focus";
+  target?: HostChatSession;
+}
+
 /** 信任层级（ADR-1）：declarative = 零 JS 声明式。 */
 export type PluginTier = "declarative" | "js";
 
@@ -310,6 +355,28 @@ export interface PluginContext {
       id: string;
       list: () => Promise<ExternalSessionRow[]>;
     }): Disposer;
+  };
+  /** Desktop `host:chat`: only open, loaded existing timelines. Acceptance is
+   * persisted per plugin before resolving. Busy targets queue without stop;
+   * all restored nonterminal requests (queued included) become unknown on
+   * same-document plugin recreation and never replay. Live busy queues work
+   * normally. Terminal results require matching run ACK and native session
+   * proof (a null-session Claude ACK waits for the native announcement/envelope).
+   * Private durable start fencing is not public executing status; that needs
+   * matching ACK or native start evidence. Proven pre-spawn busy stays queued.
+   * Ledgers are scoped by plugin AND document. A new document preserves but cannot load or
+   * replay old records (the pinned caller reports unknown/unreachable).
+   * Preserves original model/effort/provider and GUI permission/question flow. */
+  chat: {
+    /** Exact desktop identity even when current() is null; scopes plugin KV. */
+    identity(): Promise<HostChatIdentity>;
+    current(): Promise<HostChatSession | null>;
+    inspect(target: HostChatTarget): Promise<HostChatSession | null>;
+    submit(request: HostChatSubmission): Promise<HostChatReceipt>;
+    /** Current plugin/document only. Null can mean old/unknown/unreachable;
+     * never treat it as permission to replay or resubmit to a new target. */
+    receipt(requestId: string): Promise<HostChatReceipt | null>;
+    onEvent(callback: (receipt: HostChatReceipt) => void): Disposer;
   };
   /** Agent 轮次（权限 `agent`，0.3.13 起）：经宿主引擎管线拉起 agent
    *  进程——渠道注入、进程注册与聊天发送同构。事件经 `agent://<pluginId>`

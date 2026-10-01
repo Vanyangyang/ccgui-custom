@@ -7,6 +7,12 @@ import type {
   PluginContext,
   PluginConversationProps,
   PluginAgentCatalogEntry,
+  HostChatTarget,
+  HostChatIdentity,
+  HostChatSession,
+  HostChatReceipt,
+  HostChatSubmission,
+  HostChatActivationEvent,
   PluginManifest,
   PluginTier,
   SessionMenuTarget,
@@ -49,6 +55,13 @@ type _Disposer = Assert<Mutual<Disposer, Pub.Disposer>>;
 type _ConversationProps = Assert<Mutual<PluginConversationProps, Pub.PluginConversationProps>>;
 type _AgentCatalogEntry = Assert<Mutual<PluginAgentCatalogEntry, Pub.PluginAgentCatalogEntry>>;
 type _AgentShape = Assert<Mutual<PluginContext["agent"], Pub.PluginContext["agent"]>>;
+type _ChatTarget = Assert<Mutual<HostChatTarget, Pub.HostChatTarget>>;
+type _ChatIdentity = Assert<Mutual<HostChatIdentity, Pub.HostChatIdentity>>;
+type _ChatSession = Assert<Mutual<HostChatSession, Pub.HostChatSession>>;
+type _ChatReceipt = Assert<Mutual<HostChatReceipt, Pub.HostChatReceipt>>;
+type _ChatSubmission = Assert<Mutual<HostChatSubmission, Pub.HostChatSubmission>>;
+type _ChatActivation = Assert<Mutual<HostChatActivationEvent, Pub.HostChatActivationEvent>>;
+type _ChatShape = Assert<Mutual<PluginContext["chat"], Pub.PluginContext["chat"]>>;
 
 // --- PluginContext：顶层与各能力组 key 完全对齐 ------------------------------
 

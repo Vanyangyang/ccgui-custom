@@ -35,6 +35,7 @@ import { addPluginWorkspace, openPluginSession } from "./workspace-bridge";
 import { registerSessionSource } from "./session-source";
 import { usePluginTabsStore } from "./center-tabs";
 import { runAsPlugin } from "./hardening";
+import { createHostChatBridge } from "./chat-bridge";
 
 /** Storage transport the context talks to; the loader binds the IPC-backed
  *  implementation, tests bind fakes. */
@@ -136,6 +137,16 @@ export function createPluginContext(
   const track = (d: Disposer): Disposer => {
     disposers.push(d);
     return d;
+  };
+
+  let chatBridge: ReturnType<typeof createHostChatBridge> | undefined;
+  const chat = () => {
+    if (isWeb) throw new Error("host:chat is available only in the desktop host");
+    if (!chatBridge) {
+      chatBridge = createHostChatBridge(id, backend);
+      track(chatBridge.dispose);
+    }
+    return chatBridge;
   };
 
   const ctx: PluginContext = {
@@ -425,6 +436,17 @@ export function createPluginContext(
         return track(
           registerSessionSource(id, def.id, () => runAsPlugin(def.list)),
         );
+      },
+    },
+    chat: {
+      async identity() { requirePermission("host:chat"); return chat().identity(); },
+      async current() { requirePermission("host:chat"); return chat().current(); },
+      async inspect(target) { requirePermission("host:chat"); return chat().inspect(target); },
+      async submit(request) { requirePermission("host:chat"); return chat().submit(request); },
+      async receipt(requestId) { requirePermission("host:chat"); return chat().receipt(requestId); },
+      onEvent(callback) {
+        requirePermission("host:chat");
+        return track(chat().onEvent((receipt) => runAsPlugin(() => callback(receipt))));
       },
     },
     agent: {

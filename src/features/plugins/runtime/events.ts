@@ -1,6 +1,6 @@
-import { listen } from "@/lib/transport";
+import { listen, isWeb } from "@/lib/transport";
 import { listenEngineEvents, type EngineEventPayload } from "@/lib/events";
-import type { Disposer } from "@ccgui/plugin-sdk";
+import type { Disposer, HostChatSession, HostChatActivationEvent } from "@ccgui/plugin-sdk";
 
 /**
  * Plugin event bus (plan §5.2 ctx.events). Carries host→plugin topics (e.g.
@@ -20,7 +20,9 @@ export const USAGE_UPDATED_TOPIC = "usage://updated";
 export const USAGE_DONE_TOPIC = "usage://done";
 
 /** Active-session switches (SDK 0.3.8): `{ engine, sessionId }`; a pending
- *  tab reports sessionId null, clearing all tabs reports both null. */
+ * tab reports sessionId null, clearing all tabs reports both null. Actual
+ * native window focus also carries { origin: "host", reason: "window-focus",
+ * target: HostChatSession }. Blur preserves selection; no heartbeat emits it. */
 export const SESSION_ACTIVATED_TOPIC = "session://activated";
 
 /** Host→plugin topic carrying the composer's in-progress draft (plan §5.2). */
@@ -135,6 +137,9 @@ export function bridgePluginAgentEvents(): void {
 export function bridgeUsageEvents(): void {
   if (bridged) return;
   bridged = true;
+  void bridgeHostChatFocusEvents().catch(() => {
+    console.warn("[plugins] native host chat focus listener unavailable");
+  });
   void listenEngineEvents((batch) => {
     for (const event of batch) {
       if (event.kind === "usage") pluginBus.emit(USAGE_UPDATED_TOPIC, event);
@@ -147,6 +152,54 @@ export function bridgeUsageEvents(): void {
  *  from activateTab/selectSession). Not part of bridgeUsageEvents: the source
  *  is the store, not the engine stream. Retained, so plugins that finish
  *  loading later still receive the latest value when they subscribe. */
-export function emitSessionActivated(engine: string | null, sessionId: string | null): void {
-  pluginBus.emit(SESSION_ACTIVATED_TOPIC, { engine, sessionId });
+export function emitSessionActivated(engine: string | null, sessionId: string | null,
+  attention?: Pick<HostChatActivationEvent, "origin" | "reason" | "target">): void {
+  const payload = { engine, sessionId, ...attention } satisfies HostChatActivationEvent;
+  if (payload.target) {
+    payload.target = Object.freeze({ ...payload.target });
+    Object.freeze(payload);
+  }
+  pluginBus.emit(SESSION_ACTIVATED_TOPIC, payload);
+}
+
+/** Host-owned native focus signal. Desktop-only, no DOM focus heuristic or
+ * polling. The loader binds usage/focus once per document; pagehide and the
+ * returned disposer release the native listener, including async setup races. */
+export async function bridgeHostChatFocusEvents(deps: {
+  desktop?: boolean;
+  current?: () => Promise<HostChatSession | null>;
+  onFocusChanged?: (callback: (focused: boolean) => void) => Promise<Disposer>;
+} = {}): Promise<Disposer> {
+  if (!(deps.desktop ?? !isWeb)) return () => {};
+  let disposed = false;
+  let generation = 0;
+  let unlisten: Disposer | undefined;
+  const stop = () => {
+    if (disposed) return;
+    disposed = true;
+    generation++;
+    window.removeEventListener("pagehide", stop);
+    unlisten?.();
+  };
+  window.addEventListener("pagehide", stop, { once: true });
+  const current = deps.current ?? (async () => {
+    const { desktopChatFacade } = await import("./chat-bridge");
+    return (await desktopChatFacade()).current();
+  });
+  const onFocusChanged = deps.onFocusChanged ?? (async (callback: (focused: boolean) => void) => {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    return getCurrentWindow().onFocusChanged(({ payload }) => callback(payload));
+  });
+  try {
+    unlisten = await onFocusChanged((focused) => {
+      const selectedGeneration = ++generation;
+      if (!focused || disposed) return;
+      void current().then((target) => {
+        if (disposed || generation !== selectedGeneration || !target) return;
+        emitSessionActivated(target.engine, target.nativeSessionId, { origin: "host", reason: "window-focus", target });
+      }).catch(() => { console.warn("[plugins] native focus target unavailable"); });
+    });
+    if (disposed) unlisten();
+    return stop;
+  } catch (error) { stop(); throw error; }
 }

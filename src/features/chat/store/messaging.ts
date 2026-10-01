@@ -40,7 +40,7 @@ import {
 } from "./engine-events";
 import { ASK_OTHER_OPTION, askLoops, beginAskSubmit, revertAskSubmit } from "./ask-loop";
 import { engineSupportsComputerUse } from "../computer-use";
-import type { SendOptions } from "./types";
+import { HostChatBusyError, type SendOptions } from "./types";
 import { patchPlanReview } from "./plan-review";
 import { effectivePermission } from "./permissions";
 import {
@@ -137,6 +137,21 @@ export function createMessagingActions(
     options?: SendOptions,
   ) {
     if (!prompt.trim() && images.length === 0) return;
+    const assertHostIdle = () => {
+      if (!options?.requestedRunId) return;
+      const state = get();
+      const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+      const session = state.bySession[key];
+      if (!state.initialized || !tab.sessionId || !session || session.loading || state.archivedSessionKeys[key] ||
+        !state.openTabs.some((t) => t.engine === tab.engine && t.sessionId === tab.sessionId && t.workspacePath === tab.workspacePath)) {
+        throw new Error("Exact host chat target is no longer reachable");
+      }
+      if (session.streaming || session.queue.length || session.messages.some((m) => m.question?.status === "pending" || m.grant?.status === "pending" ||
+        m.planReview?.status === "awaiting_review" || m.planReview?.status === "deferred" || m.planReview?.status === "submitting")) {
+        throw new HostChatBusyError();
+      }
+    };
+    assertHostIdle();
     // A pinned agent's instructions ride along as a tail block the
     // transcript keeps (the bubble strips it back out for display). Slash
     // prompts ("/compact") never get it, and a re-sent committed message
@@ -232,6 +247,9 @@ export function createMessagingActions(
       }
     }
     // Optimistic user message.
+    // Built-in agent resolution above can yield: recheck immediately before
+    // claiming this timeline so an external queued send cannot overlap a user.
+    assertHostIdle();
     set((s) => ({
       streamingByKey: setStreamingFlag(s.streamingByKey, key, true),
     }));
@@ -264,7 +282,7 @@ export function createMessagingActions(
     );
     // Refresh independently: a slow history read must not delay sending or Stop.
     void get().refreshSessionUsage(key);
-    const requestedRunId = `run-${newId()}`;
+    const requestedRunId = options?.requestedRunId ?? `run-${newId()}`;
     settleOrphanedRuns(set, routeRun(requestedRunId, key));
     if (agentResolveError) {
       patchSession(set, key, { error: agentResolveError });
@@ -293,6 +311,7 @@ export function createMessagingActions(
         providerId: provider,
         computerUse: options?.computerUse === true,
       });
+      options?.onRunStarted?.(result);
       // Older backends choose their own id. Retire the provisional route.
       if (result.runId !== requestedRunId) {
         runRouting.delete(requestedRunId);
@@ -438,6 +457,7 @@ export function createMessagingActions(
       // the queue instead of looping.
       void get().refreshSessionUsage(failedKey);
       if (!get().bySession[failedKey]?.interrupted) drainQueue(failedKey);
+      if (options?.requestedRunId) throw error;
     }
   }
 

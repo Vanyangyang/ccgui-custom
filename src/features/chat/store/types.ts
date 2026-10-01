@@ -26,6 +26,16 @@ export interface SendOptions {
    *  server + virtual pointer overlay) for this turn. Engines that cannot
    *  mount it are refused before the send (see computer-use.ts). */
   computerUse?: boolean;
+  /** Host correlation only: frozen before sending an existing timeline.
+   * Such sends reject busy targets and propagate spawn errors to the host
+   * bridge after preserving the normal timeline's error handling. */
+  requestedRunId?: string;
+  onRunStarted?: (result: { runId: string; sessionId: string | null }) => void;
+}
+
+/** Distinguishes a pre-spawn busy race from an ambiguous transport failure. */
+export class HostChatBusyError extends Error {
+  constructor() { super("Host chat target is busy"); }
 }
 
 export interface ChatStore {

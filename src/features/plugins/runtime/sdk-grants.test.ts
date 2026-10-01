@@ -8,11 +8,12 @@ import {
 import spec from "../../../../packages/plugin-sdk/spec/permissions.json";
 
 describe("isKnownPermission", () => {
-  it("accepts every base permission (23 项)", () => {
+  it("accepts every base permission (24 项)", () => {
     for (const p of Object.keys(KNOWN_PERMISSIONS)) {
       expect(isKnownPermission(p)).toBe(true);
     }
-    expect(Object.keys(KNOWN_PERMISSIONS)).toHaveLength(23);
+    expect(Object.keys(KNOWN_PERMISSIONS)).toHaveLength(24);
+    expect(isKnownPermission("host:chat")).toBe(true);
     expect(isKnownPermission("ui:conversation-mode")).toBe(true);
   });
 

@@ -269,7 +269,9 @@ fn summarize_stderr(stderr: &str) -> String {
     let text = stderr.trim();
     const CAP: usize = 300;
     if text.len() > CAP {
-        format!("{}…", &text[..text.floor_char_boundary(CAP)])
+        let mut end = CAP;
+        while !text.is_char_boundary(end) { end -= 1; }
+        format!("{}…", &text[..end])
     } else {
         text.to_string()
     }

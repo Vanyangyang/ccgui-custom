@@ -1,7 +1,7 @@
 <!-- 由 src/features/plugins/skill/creator-skill-docs.ts 从源码生成，请勿手改。 -->
 <!-- 重新生成：pnpm plugin-skill:docs（测试 creator-skill-docs.test.ts 会断言本文件与源码一致）。 -->
 
-# CC GUI 插件 SDK 参考（SDK 0.3.15）
+# CC GUI 插件 SDK 参考（SDK 0.3.16）
 
 本文件由脚本从 `packages/plugin-sdk`（公共契约）与宿主运行时（权限门禁）派生，属于 `ccgui-plugin-creator` skill。
 字段、方法、权限以本文件为准：**文中没有的 API 一律视为不存在**，不要凭记忆猜测方法名或权限名。
@@ -67,7 +67,7 @@ export default function activate(ctx: PluginContext): void | (() => void) {
 | `ctx.i18n.addBundle` | `i18n` | — |
 | `ctx.storage.set` | `storage` | — |
 | `ctx.storage.delete` | `storage` | — |
-| `ctx.events.on` | `events` | — |
+| `ctx.events.on` | `events` | `session://activated` is retained; see HostChatActivationEvent for native window-focus metadata. Plugins cannot emit this host topic. |
 | `ctx.events.emit` | `events` | — |
 | `ctx.composer.setDraft` | `composer:draft` | — |
 | `ctx.workspaces.add` | `host:workspace`（`host:workspace:remote` 按需） | — |
@@ -75,6 +75,12 @@ export default function activate(ctx: PluginContext): void | (() => void) {
 | `ctx.sessions.refresh` | `host:session` | 请求宿主立即刷新会话目录（侧栏/标签页），0.3.7 起。 插件绕过宿主直写会话数据（如 sqlite custom_title、转录 title 行）后 调用——否则变更要等用户手动同步或下次常规刷新才可见。 |
 | `ctx.sessions.setEffort` | `host:session` | 修改已有会话的 effort 档位，0.3.10 起。直写宿主会话状态并持久化 （等价于用户在会话内切换档位，refreshSessions 不会回滚）。未知会话 或空 effort 以 rejection 失败——不会创建幽灵会话条目。 |
 | `ctx.sessions.registerSource` | `host:session` | — |
+| `ctx.chat.identity` | `host:chat` | Exact desktop identity even if current() is null; use it to scope plugin KV. This does not create, select or infer a conversation. |
+| `ctx.chat.current` | `host:chat` | — |
+| `ctx.chat.inspect` | `host:chat` | — |
+| `ctx.chat.submit` | `host:chat` | — |
+| `ctx.chat.receipt` | `host:chat` | This plugin/document's ledger only; a new document returns null for an old document's request ID. Null can mean old/unknown/unreachable, never permission to replay or resubmit to a new ID/target. |
+| `ctx.chat.onEvent` | `host:chat` | This plugin's receipts only; automatically disposed on unload. |
 | `ctx.agent.catalog` | `agent` | — |
 | `ctx.agent.start` | `agent` | 启动一个 agent 轮次；返回的 runId 用于事件过滤与 interrupt。 |
 | `ctx.agent.interrupt` | `agent` | 中断本插件启动的 run（run id 属主前缀由宿主强制）。 |
@@ -204,6 +210,27 @@ sessions: {
 }
 ```
 
+### ctx.chat
+
+Desktop existing-chat delivery (permission `host:chat`). Reuses the original timeline, model/effort/provider and permission/question cards. Only open, loaded native conversations are reachable. Busy targets queue without interrupting. Acceptance is persisted per plugin before resolving; duplicate request IDs must have identical target and prompt. This is not an exactly-once guarantee: every restored nonterminal request, including queued, becomes unknown on plugin recreation in the same document and is never replayed. Live busy queues continue normally. Terminal completion or failure requires the exact frozen run ACK and native session identity. Claude's spawn ACK may have sessionId:null; the original native session announcement/envelope then supplies UUID proof, never the requested target. A private durable may-have-started fence is not public executing status; executing requires matching ACK or native start evidence. Typed pre-spawn busy returns queued without reporting a start that never happened. Durable ledgers are scoped per plugin AND document: a new document preserves but cannot load or replay old records; the pinned caller treats that old source as unknown/unreachable. Receipt text is a bounded prefix: `truncated: true` requires a notice and a jump back to the original GUI conversation, which keeps the full result. Old document identities are never rebound. No approval, session creation, settings override or independent agent capability.
+
+```ts
+chat: {
+  /** 权限：host:chat */
+  identity(): Promise<HostChatIdentity>;
+  /** 权限：host:chat */
+  current(): Promise<HostChatSession | null>;
+  /** 权限：host:chat */
+  inspect(target: HostChatTarget): Promise<HostChatSession | null>;
+  /** 权限：host:chat */
+  submit(request: HostChatSubmission): Promise<HostChatReceipt>;
+  /** 权限：host:chat */
+  receipt(requestId: string): Promise<HostChatReceipt | null>;
+  /** 权限：host:chat */
+  onEvent(callback: (receipt: HostChatReceipt) => void): Disposer;
+}
+```
+
 ### ctx.agent
 
 Agent 轮次（权限 `agent`，0.3.13 起）：经宿主引擎管线拉起 agent 进程——渠道注入、进程注册与聊天发送同构。事件走独立的 `agent://<pluginId>` 总线话题（ctx.events.on 订阅；payload 为引擎 事件信封 { runId, sessionId, engine, seq, kind, data, ts }，kind ∈ delta | tool | usage | done | error …）。桌面专属（isWeb 下不可用的 插件要自呈现）。
@@ -275,6 +302,7 @@ ctx.react: typeof React; // Shared host React instance: external bundles can't r
 | `network:none` | — |
 | `composer:draft` | `ctx.composer.setDraft` |
 | `host:session` | `ctx.sessions.selectSession`、`ctx.sessions.refresh`、`ctx.sessions.setEffort`、`ctx.sessions.registerSource` |
+| `host:chat` | `ctx.chat.identity`、`ctx.chat.current`、`ctx.chat.inspect`、`ctx.chat.submit`、`ctx.chat.receipt`、`ctx.chat.onEvent` |
 | `host:workspace` | `ctx.workspaces.add` |
 | `host:workspace:remote` | `ctx.workspaces.add` |
 

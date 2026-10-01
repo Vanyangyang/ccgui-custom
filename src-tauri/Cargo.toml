@@ -1,6 +1,9 @@
+# This local host-patch checkout is nested under Spellcast's workspace.
+[workspace]
+
 [package]
 name = "ccgui-next"
-version = "1.1.0"
+version = "1.1.1"
 description = "CC GUI - multi-CLI AI chat desktop"
 edition = "2021"
 rust-version = "1.77.2"

@@ -39,6 +39,64 @@ export interface PluginAgentCatalogEntry {
   models: { id: string; label: string }[];
 }
 
+/** Exact desktop document/window identity, available even without a loaded
+ * conversation. Fresh per document lifetime; never inferred from store/DOM. */
+export interface HostChatIdentity {
+  readonly clientInstanceId: string;
+  readonly windowId: string;
+}
+
+/** Exact desktop timeline identity. IDs are host-provided, never inferred
+ * from cwd or the most recent transcript. In CC GUI native/gui IDs coincide. */
+export interface HostChatTarget extends HostChatIdentity {
+  readonly client: "ccgui";
+  readonly engine: string;
+  readonly nativeSessionId: string;
+  readonly guiSessionId: string;
+  readonly workspacePath: string;
+}
+
+export interface HostChatSession extends HostChatTarget {
+  readonly status: "idle" | "busy" | "awaiting_permission";
+}
+
+export type HostChatReceiptStatus = "queued" | "received" | "executing" |
+  "awaiting_permission" | "completed" | "failed" | "unknown";
+
+export interface HostChatReceipt {
+  readonly requestId: string;
+  readonly target: HostChatTarget;
+  readonly runId: string;
+  readonly status: HostChatReceiptStatus;
+  readonly acceptedAt: number;
+  readonly updatedAt: number;
+  /** Only this request's assistant output, capped at 65,536 characters. */
+  readonly text?: string;
+  /** True when receipt output is a bounded prefix. The full result remains in
+   * the original GUI conversation; show a truncation notice and jump back. */
+  readonly truncated?: boolean;
+  /** Bounded diagnostic; no raw engine envelope or unrelated history. */
+  readonly error?: string;
+}
+
+export interface HostChatSubmission {
+  requestId: string;
+  target: HostChatTarget;
+  prompt: string;
+}
+
+/** Payload of retained host `session://activated`. Legacy selection events
+ * contain engine/sessionId only. Actual native window focus adds the exact
+ * loaded target and host origin/reason. Blur does not clear the selected
+ * session; background heartbeats are not attention events. */
+export interface HostChatActivationEvent {
+  engine: string | null;
+  sessionId: string | null;
+  origin?: "host";
+  reason?: "window-focus";
+  target?: HostChatSession;
+}
+
 export interface PluginContext {
   pluginId: string;
   version: string;
@@ -190,6 +248,8 @@ export interface PluginContext {
     delete(key: string): Promise<void>;
   };
   events: {
+    /** `session://activated` is retained; see HostChatActivationEvent for
+     * native window-focus metadata. Plugins cannot emit this host topic. */
     on(topic: string, cb: (data: unknown) => void): Disposer;
     emit(topic: string, data: unknown): void;
   };
@@ -231,6 +291,41 @@ export interface PluginContext {
       id: string;
       list: () => Promise<ExternalSessionRow[]>;
     }): Disposer;
+  };
+  /** Desktop existing-chat delivery (permission `host:chat`). Reuses the
+   * original timeline, model/effort/provider and permission/question cards.
+   * Only open, loaded native conversations are reachable. Busy targets queue
+   * without interrupting. Acceptance is persisted per plugin before resolving;
+   * duplicate request IDs must have identical target and prompt. This is not
+   * an exactly-once guarantee: every restored nonterminal request, including
+   * queued, becomes unknown on plugin recreation in the same document and is
+   * never replayed. Live busy queues continue normally. Terminal completion or
+   * failure requires the exact frozen run ACK and native session identity.
+   * Claude's spawn ACK may have sessionId:null; the original native session
+   * announcement/envelope then supplies UUID proof, never the requested target.
+   * A private durable may-have-started fence is not public executing status;
+   * executing requires matching ACK or native start evidence. Typed pre-spawn
+   * busy returns queued without reporting a start that never happened.
+   * Durable ledgers are scoped
+   * per plugin AND document: a new document preserves but cannot load or replay
+   * old records; the pinned caller treats that old source as unknown/unreachable.
+   * Receipt text is a bounded prefix: `truncated: true` requires a notice and
+   * a jump back to the original GUI conversation, which keeps the full result.
+   * Old document identities are never rebound. No approval,
+   * session creation, settings override or independent agent capability. */
+  chat: {
+    /** Exact desktop identity even if current() is null; use it to scope
+     * plugin KV. This does not create, select or infer a conversation. */
+    identity(): Promise<HostChatIdentity>;
+    current(): Promise<HostChatSession | null>;
+    inspect(target: HostChatTarget): Promise<HostChatSession | null>;
+    submit(request: HostChatSubmission): Promise<HostChatReceipt>;
+    /** This plugin/document's ledger only; a new document returns null for an
+     * old document's request ID. Null can mean old/unknown/unreachable, never
+     * permission to replay or resubmit to a new ID/target. */
+    receipt(requestId: string): Promise<HostChatReceipt | null>;
+    /** This plugin's receipts only; automatically disposed on unload. */
+    onEvent(callback: (receipt: HostChatReceipt) => void): Disposer;
   };
   /** Agent 轮次（权限 `agent`，0.3.13 起）：经宿主引擎管线拉起 agent
    *  进程——渠道注入、进程注册与聊天发送同构。事件走独立的
