@@ -33,12 +33,12 @@ export const CHANGELOG_DATA: ChangelogEntry[] = [
     date: "2026-10-02",
     content: {
       zh: `定制维护版
-- Claude 五小时、七天订阅额度移到输入框下方，点击查看重置时间、倒计时及最近更新时间。
+- **输入框附近额度**：Claude 五小时、七天订阅额度移到输入框下方，点击查看重置时间、倒计时及最近更新时间。
 - 正常对话收到额度后自动更新；挂载、获焦及定时检查仅读取缓存，主动查询由「刷新额度」触发，继续经过代理与防火墙保护。
 - 缺失额度显示「—」，真实 0% 保留；旧数据标注状态，过期数据清空。账号、渠道、项目认证及远程工作区变化后重新校验；手动读取不会覆盖期间收到的新对话数据。
 - 保留 750K 自动压缩窗口编辑和同步功能。`,
       en: `Maintained custom build
-- Move five-hour and seven-day Claude subscription usage below the composer. Click for reset times, countdowns and the last update.
+- **Quota beside the composer**: move five-hour and seven-day Claude subscription usage below the composer. Click for reset times, countdowns and the last update.
 - Normal conversation quota reports update the display automatically. Mount, focus and periodic checks read only the cache; explicit Refresh requests retain proxy and firewall protection.
 - Missing windows show an em dash while real zero usage is retained. Older data is marked and expired values are cleared. Revalidate account, provider, workspace authentication and remote boundaries; manual reads cannot overwrite newer conversation reports.
 - Preserve the 750K auto-compaction editor and synchronization.`,
