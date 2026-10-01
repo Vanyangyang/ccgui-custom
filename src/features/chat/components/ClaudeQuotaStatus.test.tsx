@@ -1,0 +1,86 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import i18n from "@/lib/i18n";
+import { ClaudeQuotaStatus } from "./ClaudeQuotaStatus";
+import type { ClaudeQuotaSnapshot } from "@/lib/ipc";
+
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+const NOW = 1_900_000_000;
+
+describe("composer subscription quota status", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  const refresh = vi.fn(async () => {});
+  beforeEach(async () => {
+    await i18n.changeLanguage("en");
+    refresh.mockClear();
+    container = document.createElement("div"); document.body.appendChild(container); root = createRoot(container);
+  });
+  afterEach(async () => { await act(async () => root.unmount()); container.remove(); });
+  async function render(snapshot?: ClaudeQuotaSnapshot, loading = false) {
+    await act(async () => root.render(<ClaudeQuotaStatus snapshot={snapshot} loading={loading} refresh={refresh} now={NOW} />));
+  }
+  async function openDetails() {
+    const trigger = container.querySelector("button")!;
+    await act(async () => trigger.click());
+    return document.querySelector('[role="dialog"]')!;
+  }
+  it("shows real zero, fractional percent, and a missing window without false zeros", async () => {
+    await render({ status: "ready", collectedAt: NOW, windows: { fiveHour: { usedPercentage: 0 } } });
+    expect(container.textContent).toBe("5h 0% · 7d —");
+    expect(container.querySelector("button")?.getAttribute("aria-label")).toContain("Claude subscription · 5h 0% · 7d —");
+    await render({ status: "ready", collectedAt: NOW, windows: { fiveHour: { usedPercentage: 0.8 }, sevenDay: { usedPercentage: 62 } } });
+    expect(container.textContent).toBe("5h 0.8% · 7d 62%");
+    await render(); expect(container.textContent).toBe("5h — · 7d —");
+    expect(refresh).not.toHaveBeenCalled();
+  });
+  it("opens independent details with exact local reset, countdown and collection time", async () => {
+    await render({ status: "ready", collectedAt: NOW - 30, windows: { fiveHour: { usedPercentage: 35, resetsAt: NOW + 3660 }, sevenDay: { usedPercentage: 62 } } });
+    const details = await openDetails();
+    expect(details).not.toBeNull();
+    expect(details.textContent).toContain("5-hour usage");
+    expect(details.textContent).toContain("7-day usage");
+    expect(details.textContent).toContain(new Date((NOW + 3660) * 1000).toLocaleString("en"));
+    expect(details.textContent).toContain("in 1h 1m");
+    expect(details.textContent).toContain(new Date((NOW - 30) * 1000).toLocaleString("en"));
+    expect(details.textContent).toContain("Reset time unavailable");
+    expect(refresh).not.toHaveBeenCalled();
+    const button = [...details.querySelectorAll("button")].find(button => button.textContent?.includes("Refresh usage"))!;
+    await act(async () => button.click());
+    expect(refresh).toHaveBeenCalledOnce();
+  });
+  it("exposes stale status accessibly and hides malformed or expired values", async () => {
+    await render({ status: "ready", collectedAt: NOW - 120, windows: { fiveHour: { usedPercentage: 35 }, sevenDay: { usedPercentage: Infinity } } });
+    expect(container.querySelector("button")?.getAttribute("aria-label")).toContain("Stale");
+    const details = await openDetails();
+    expect(details.textContent).toContain("Last known usage");
+    expect(details.textContent).not.toContain("Infinity");
+    await render({ status: "ready", collectedAt: NOW - 600, windows: { fiveHour: { usedPercentage: 35 } } });
+    expect(container.textContent).toBe("5h — · 7d —");
+  });
+  it("supports keyboard opening and Escape closing, and prevents refresh while busy", async () => {
+    await render({ status: "ready", collectedAt: NOW, windows: {} }, true);
+    const trigger = container.querySelector("button")!;
+    await act(async () => {
+      trigger.focus();
+      trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      trigger.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    const details = document.querySelector('[role="dialog"]')!;
+    expect(details).not.toBeNull();
+    expect(details.querySelector("button")?.disabled).toBe(true);
+    await act(async () => details.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(refresh).not.toHaveBeenCalled();
+  });
+  it("localizes details in Chinese", async () => {
+    await i18n.changeLanguage("zh");
+    await render({ status: "stale", collectedAt: NOW - 150, windows: { fiveHour: { usedPercentage: 35, resetsAt: NOW + 3660 } } });
+    const details = await openDetails();
+    expect(details.textContent).toContain("Claude 订阅");
+    expect(details.textContent).toContain("5 小时额度");
+    expect(details.textContent).toContain("1 小时 1 分钟后");
+    expect(details.textContent).toContain("旧数据");
+  });
+});

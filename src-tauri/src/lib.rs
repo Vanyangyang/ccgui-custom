@@ -183,6 +183,7 @@ pub fn run() {
             // before manage()".
             app.manage(config::ConfigStore::default());
             app.manage(Arc::clone(&claude_quota::STATE));
+            claude_quota::install_events(app.handle());
             // Virtual cursor overlay + its loopback control channel: the
             // --computer-use-mcp child posts action targets here so the
             // blue pointer can follow the agent.

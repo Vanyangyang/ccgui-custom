@@ -1046,7 +1046,7 @@ export interface PetPackage extends PetSummary {
 }
 
 export const ipc = {
-  claudeQuotaRead: (options: { force?: boolean; providerId?: string; workspacePath?: string } = {}) =>
+  claudeQuotaRead: (options: { force?: boolean; cacheOnly?: boolean; providerId?: string; workspacePath?: string } = {}) =>
     invoke<ClaudeQuotaSnapshot>("claude_quota_read", options),
   // config
   getCliConfig: () => invoke<CliConfig>("get_cli_config"),

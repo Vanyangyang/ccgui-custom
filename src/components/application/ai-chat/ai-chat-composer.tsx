@@ -480,10 +480,7 @@ export function StatusBar({
   contextSegments,
   onContextOpen,
   contextSettings,
-  planLimits,
-  planName,
-  quotaControls,
-  onContextOpenChange,
+  quotaStatus,
   onCompactContext,
   onRefreshUsage,
   compacting,
@@ -514,10 +511,8 @@ export function StatusBar({
   contextSegments?: ContextSegment[];
   onContextOpen?: () => void;
   contextSettings?: ReactNode;
-  planLimits?: UsageLimit[];
-  planName?: string;
-  quotaControls?: ReactNode;
-  onContextOpenChange?: (open: boolean) => void;
+  /** Account quota status has its own details, independent of the context meter. */
+  quotaStatus?: ReactNode;
   onCompactContext?: () => void;
   onRefreshUsage?: () => void;
   compacting?: boolean;
@@ -558,8 +553,8 @@ export function StatusBar({
     [t, autoCompactWindow],
   );
   return (
-    <div className="flex h-[26px] w-full items-center justify-between select-none">
-      <div className="flex items-center gap-3">
+    <div className="flex min-h-[26px] w-full flex-wrap items-center justify-between gap-x-2 select-none">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-3">
         {folders && folders.length > 0 && (
           <ProjectFolderMenu
             folders={folders}
@@ -596,7 +591,8 @@ export function StatusBar({
           );
         })}
       </div>
-      <div className="flex items-center gap-3">
+      <div className="ml-auto flex shrink-0 items-center gap-1.5">
+        {quotaStatus}
         <ProxyQuickToggle />
         {/* Context meter is always on: 0% until the first usage report. */}
         <AriaDialogTrigger
@@ -604,7 +600,6 @@ export function StatusBar({
           onOpenChange={(o) => {
             if (!allowContextOpenChange(o)) return;
             setContextOpen(o);
-            onContextOpenChange?.(o);
             if (o) onContextOpen?.();
           }}
         >
@@ -628,8 +623,8 @@ export function StatusBar({
             <AriaDialog aria-label={limitsText.contextWindow} className="outline-none">
               <AgentLimitsCard
                 context={limitsContext}
-                plan={planName ?? EMPTY_PLAN}
-                limits={planLimits ?? EMPTY_LIMITS}
+                plan={EMPTY_PLAN}
+                limits={EMPTY_LIMITS}
                 text={limitsText}
                 onCompact={onCompactContext}
                 onRefresh={onRefreshUsage}
@@ -642,7 +637,6 @@ export function StatusBar({
                   {t("chat.modelContextCapacity", { tokens: formatTokens(modelContextMax) })}
                 </p>
               )}
-              {quotaControls}
               {contextSettings}
             </AriaDialog>
           </AriaPopover>

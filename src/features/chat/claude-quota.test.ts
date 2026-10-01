@@ -1,20 +1,44 @@
 import { describe, expect, it } from "vitest";
-import { claudeQuotaLimits, isClaudeNativeProvider } from "./claude-quota";
+import { validClaudeQuotaSnapshot, quotaResetCountdown, isClaudeNativeProvider } from "./claude-quota";
+import type { ClaudeQuotaSnapshot } from "@/lib/ipc";
 
-const labels = { fiveHour: "5h", sevenDay: "7d", resetUnknown: "unknown", resetAt: (date: Date) => date.toISOString() };
+const now = 1_900_000_000;
+const snapshot = (windows: ClaudeQuotaSnapshot["windows"], collectedAt = now): ClaudeQuotaSnapshot => ({ status: "ready", windows, collectedAt });
 
 describe("Claude account quota display", () => {
   it("uses percent units and retains a real zero separately from missing data", () => {
-    const limits = claudeQuotaLimits({ status: "ready", windows: { fiveHour: { usedPercentage: 0 }, sevenDay: { usedPercentage: 80, resetsAt: 2_000_000_000 } } }, labels, 1_900_000_000);
-    expect(limits).toEqual([{ label: "5h", used: 0, resets: "unknown" }, { label: "7d", used: 0.8, resets: new Date(2_000_000_000 * 1000).toISOString() }]);
-    expect(claudeQuotaLimits({ status: "unavailable", windows: {} }, labels)).toEqual([]);
+    expect(validClaudeQuotaSnapshot(snapshot({ fiveHour: { usedPercentage: 0 }, sevenDay: { usedPercentage: 80, resetsAt: now + 100 } }), now).windows)
+      .toEqual({ fiveHour: { usedPercentage: 0 }, sevenDay: { usedPercentage: 80, resetsAt: now + 100 } });
+    expect(validClaudeQuotaSnapshot(snapshot({ fiveHour: { usedPercentage: 0 } }), now).windows.sevenDay).toBeUndefined();
   });
   it("drops expired or malformed windows without inventing percentages", () => {
-    expect(claudeQuotaLimits({ status: "stale", windows: { fiveHour: { usedPercentage: 80, resetsAt: 100 }, sevenDay: { usedPercentage: NaN } } }, labels, 101)).toEqual([]);
-    expect(claudeQuotaLimits(undefined, labels)).toEqual([]);
+    for (const usedPercentage of [NaN, Infinity, -1, 100.1]) {
+      expect(validClaudeQuotaSnapshot(snapshot({ fiveHour: { usedPercentage } }), now).windows).toEqual({});
+    }
+    for (const resetsAt of [now, now - 1, NaN, Infinity, 1e20]) {
+      expect(validClaudeQuotaSnapshot(snapshot({ fiveHour: { usedPercentage: 80, resetsAt }, sevenDay: { usedPercentage: 30 } }), now).windows)
+        .toEqual({ sevenDay: { usedPercentage: 30 } });
+    }
   });
-  it("keeps 0.8 percent as 0.008 of a display bar", () => {
-    expect(claudeQuotaLimits({ status: "ready", windows: { fiveHour: { usedPercentage: 0.8 } } }, labels)[0]?.used).toBe(0.008);
+  it("keeps fractional percentage units and validates cache age", () => {
+    const data = snapshot({ fiveHour: { usedPercentage: 0.8 } });
+    expect(validClaudeQuotaSnapshot(data, now).windows.fiveHour?.usedPercentage).toBe(0.8);
+    expect(validClaudeQuotaSnapshot(data, now + 119).status).toBe("ready");
+    expect(validClaudeQuotaSnapshot(data, now + 120).status).toBe("stale");
+    expect(validClaudeQuotaSnapshot(data, now + 600).windows).toEqual({});
+    expect(validClaudeQuotaSnapshot({ ...data, status: "unavailable" }, now).windows).toEqual({});
+    for (const collectedAt of [undefined, NaN, Infinity, 0, now + 1]) {
+      expect(validClaudeQuotaSnapshot({ ...data, collectedAt }, now).windows).toEqual({});
+    }
+  });
+  it("rounds reset countdown up to the next minute", () => {
+    expect(quotaResetCountdown(now + 3601, now)).toEqual({ hours: 1, minutes: 1 });
+  });
+  it("reports unavailable when every window is absent or expired and keeps explicit guard errors", () => {
+    for (const windows of [{}, { fiveHour: { usedPercentage: 35, resetsAt: now } }]) {
+      expect(validClaudeQuotaSnapshot(snapshot(windows), now)).toMatchObject({ status: "unavailable", windows: {}, errorCode: "quota_not_available" });
+    }
+    expect(validClaudeQuotaSnapshot({ ...snapshot({}), errorCode: "provider_auth_unavailable" }, now).errorCode).toBe("provider_auth_unavailable");
   });
   it("recognizes native aliases while excluding custom API channels", () => {
     expect(isClaudeNativeProvider()).toBe(true);

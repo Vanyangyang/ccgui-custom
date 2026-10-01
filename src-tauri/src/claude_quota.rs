@@ -69,6 +69,12 @@ impl ClaudeQuotaSnapshot {
         if self.windows == QuotaWindows::default() {
             self.status = "unavailable";
             self.error_code.get_or_insert("quota_not_available");
+        } else if self.status == "ready"
+            && self
+                .collected_at
+                .is_some_and(|at| now.saturating_sub(at) > COOLDOWN.as_secs())
+        {
+            self.status = "stale";
         }
     }
 }
@@ -77,12 +83,14 @@ struct Cache {
     stamp: Option<String>,
     snapshot: Option<ClaudeQuotaSnapshot>,
     last_attempt: Option<Instant>,
+    revision: u64,
 }
 impl Cache {
     fn bind(&mut self, stamp: &str) {
         if self.stamp.as_deref() != Some(stamp) {
             *self = Self {
                 stamp: Some(stamp.to_owned()),
+                revision: self.revision.wrapping_add(1),
                 ..Self::default()
             };
         }
@@ -105,9 +113,20 @@ impl Cache {
 pub struct ClaudeQuotaState {
     cache: Mutex<Cache>,
     query: tokio::sync::Mutex<()>,
+    changed: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 pub static STATE: LazyLock<Arc<ClaudeQuotaState>> =
     LazyLock::new(|| Arc::new(ClaudeQuotaState::default()));
+
+/// Never emit quota values or account metadata on the global event channel.
+/// Every consumer re-reads through the account/project-validated cache command.
+pub(crate) fn install_events(app: &tauri::AppHandle) {
+    use tauri::Emitter;
+    let app = app.clone();
+    STATE.set_notifier(move || {
+        let _ = app.emit("claude-quota://changed", ());
+    });
+}
 fn now_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -226,16 +245,7 @@ pub(crate) fn ingest_stream(stamp: &str, value: &Value) {
     if windows == QuotaWindows::default() {
         return;
     }
-    let mut cache = STATE.cache.lock().unwrap_or_else(|p| p.into_inner());
-    cache.bind(stamp);
-    cache.snapshot = Some(ClaudeQuotaSnapshot {
-        status: "ready",
-        windows,
-        collected_at: Some(now_seconds()),
-        source: Some("native_stream"),
-        error_code: None,
-    });
-    cache.last_attempt = Some(Instant::now());
+    STATE.ingest_bound(stamp, windows);
 }
 fn window(value: &Value, fraction: bool, now: u64) -> Option<QuotaWindow> {
     let utilization = value.get("utilization")?.as_f64()?;
@@ -603,17 +613,81 @@ async fn matching_response<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 impl ClaudeQuotaState {
-    async fn read(&self, provider: Option<&str>, _force: bool) -> ClaudeQuotaSnapshot {
+    fn set_notifier(&self, notifier: impl Fn() + Send + Sync + 'static) {
+        *self.changed.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(notifier));
+    }
+    fn notify_changed(&self) {
+        if let Some(notify) = self
+            .changed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            notify();
+        }
+    }
+    fn ingest_bound(&self, stamp: &str, windows: QuotaWindows) {
+        if windows == QuotaWindows::default() {
+            return;
+        }
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.bind(stamp);
+            cache.snapshot = Some(ClaudeQuotaSnapshot {
+                status: "ready",
+                windows,
+                collected_at: Some(now_seconds()),
+                source: Some("native_stream"),
+                error_code: None,
+            });
+            cache.last_attempt = Some(Instant::now());
+            cache.revision = cache.revision.wrapping_add(1);
+        }
+        self.notify_changed();
+    }
+    fn cached_bound(
+        &self,
+        stamp: &str,
+        channel_unchanged: impl Fn() -> bool,
+    ) -> ClaudeQuotaSnapshot {
+        if !channel_unchanged() {
+            return ClaudeQuotaSnapshot::unavailable("auth_changed");
+        }
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.bind(stamp);
+        let mut result = cache
+            .snapshot
+            .clone()
+            .unwrap_or_else(|| ClaudeQuotaSnapshot::unavailable("not_loaded"));
+        result.expire(now_seconds());
+        if !channel_unchanged() {
+            return ClaudeQuotaSnapshot::unavailable("auth_changed");
+        }
+        result
+    }
+    async fn read(
+        &self,
+        provider: Option<&str>,
+        cache_only: bool,
+        workspace: Option<&std::path::Path>,
+    ) -> ClaudeQuotaSnapshot {
         if !native_provider(provider) {
             return ClaudeQuotaSnapshot::unavailable("custom_channel");
         }
         let Some(stamp) = account_stamp() else {
             return ClaudeQuotaSnapshot::unavailable("auth_metadata_unavailable");
         };
-        self.read_bound(&stamp, protected_query(), || {
-            native_provider(provider) && account_stamp().as_deref() == Some(stamp.as_str())
-        })
-        .await
+        let channel_unchanged = || {
+            native_provider(provider)
+                && account_stamp().as_deref() == Some(stamp.as_str())
+                && workspace.is_none_or(local_workspace_auth_is_default)
+        };
+        // Cache-only reads never acquire the query lock or poll the CLI/API.
+        if cache_only {
+            return self.cached_bound(&stamp, channel_unchanged);
+        }
+        self.read_bound(&stamp, protected_query(), channel_unchanged)
+            .await
     }
     async fn read_bound(
         &self,
@@ -625,7 +699,7 @@ impl ClaudeQuotaState {
         if !channel_unchanged() {
             return ClaudeQuotaSnapshot::unavailable("auth_changed");
         }
-        {
+        let query_revision = {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             cache.bind(stamp);
             if cache.last_attempt.is_some_and(|at| at.elapsed() < COOLDOWN) {
@@ -640,7 +714,8 @@ impl ClaudeQuotaState {
                 return result;
             }
             cache.last_attempt = Some(Instant::now());
-        }
+            cache.revision
+        };
         let result = tokio::time::timeout(Duration::from_secs(27), query)
             .await
             .unwrap_or(Err("query_timeout"));
@@ -649,7 +724,17 @@ impl ClaudeQuotaState {
             return ClaudeQuotaSnapshot::unavailable("auth_changed");
         }
         cache.bind(stamp);
-        match result {
+        // A normal response can arrive during a manual query. It is newer than
+        // that query's initial state and must not be overwritten or made stale.
+        if cache.revision != query_revision {
+            let mut latest = cache
+                .snapshot
+                .clone()
+                .unwrap_or_else(|| ClaudeQuotaSnapshot::unavailable("not_loaded"));
+            latest.expire(now_seconds());
+            return latest;
+        }
+        let snapshot = match result {
             Ok(windows) if windows == QuotaWindows::default() => {
                 cache.failure("quota_not_available", now_seconds())
             }
@@ -666,7 +751,11 @@ impl ClaudeQuotaState {
                 result
             }
             Err(code) => cache.failure(code, now_seconds()),
-        }
+        };
+        cache.revision = cache.revision.wrapping_add(1);
+        drop(cache);
+        self.notify_changed();
+        snapshot
     }
 }
 
@@ -682,6 +771,111 @@ mod tests {
             }),
             seven_day: None,
         }
+    }
+    #[test]
+    fn passive_updates_notify_and_cache_reads_never_wait_for_active_query() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let state = ClaudeQuotaState::default();
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&notifications);
+        state.set_notifier(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        state.ingest_bound("account-a", QuotaWindows::default());
+        assert_eq!(notifications.load(Ordering::SeqCst), 0);
+        state.ingest_bound("account-a", known_window());
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+        let _active_query = state.query.try_lock().unwrap();
+        let cached = state.cached_bound("account-a", || true);
+        assert_eq!(cached.status, "ready");
+        assert_eq!(cached.source, Some("native_stream"));
+        assert_eq!(cached.windows, known_window());
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+        let other = state.cached_bound("account-b", || true);
+        assert_eq!(other.windows, QuotaWindows::default());
+        assert_eq!(other.collected_at, None);
+    }
+    #[test]
+    fn cache_only_reply_rechecks_auth_and_workspace_and_ages_without_network() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let state = ClaudeQuotaState::default();
+        state.ingest_bound("account-a", known_window());
+        let checks = AtomicUsize::new(0);
+        let changed =
+            state.cached_bound("account-a", || checks.fetch_add(1, Ordering::SeqCst) == 0);
+        assert_eq!(changed.error_code, Some("auth_changed"));
+        assert_eq!(changed.windows, QuotaWindows::default());
+        let mut aged = state.cached_bound("account-a", || true);
+        let at = aged.collected_at.unwrap();
+        aged.expire(at + COOLDOWN.as_secs() + 1);
+        assert_eq!(aged.status, "stale");
+        assert!(aged.windows.five_hour.is_some());
+        aged.expire(at + MAX_CACHE_AGE + 1);
+        assert_eq!(aged.status, "unavailable");
+        assert_eq!(aged.windows, QuotaWindows::default());
+    }
+    #[tokio::test]
+    async fn older_manual_success_or_failure_cannot_overwrite_new_conversation_quota() {
+        for query_result in [Ok(known_window()), Err("query_timeout")] {
+            let state = ClaudeQuotaState::default();
+            let fresh = QuotaWindows {
+                five_hour: Some(QuotaWindow {
+                    used_percentage: 0.0,
+                    resets_at: None,
+                }),
+                seven_day: None,
+            };
+            let query = async {
+                tokio::task::yield_now().await;
+                state.ingest_bound("account-a", fresh.clone());
+                query_result
+            };
+            let reply = state.read_bound("account-a", query, || true).await;
+            assert_eq!(reply.windows, fresh);
+            assert_eq!(reply.status, "ready");
+            assert_eq!(reply.source, Some("native_stream"));
+            assert_eq!(reply.error_code, None);
+        }
+    }
+    #[tokio::test]
+    async fn auth_change_during_manual_query_discards_all_quota_data() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let state = ClaudeQuotaState::default();
+        let allowed = AtomicBool::new(true);
+        let reply = state
+            .read_bound(
+                "account-a",
+                async {
+                    allowed.store(false, Ordering::SeqCst);
+                    Ok(known_window())
+                },
+                || allowed.load(Ordering::SeqCst),
+            )
+            .await;
+        assert_eq!(reply.error_code, Some("auth_changed"));
+        assert_eq!(reply.windows, QuotaWindows::default());
+    }
+    #[tokio::test]
+    async fn manual_cache_change_notifies_other_composers_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let state = ClaudeQuotaState::default();
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&notifications);
+        state.set_notifier(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        state
+            .read_bound("account-a", async { Ok(known_window()) }, || true)
+            .await;
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+        state
+            .read_bound(
+                "account-a",
+                async { panic!("cooldown cannot query") },
+                || true,
+            )
+            .await;
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
     }
     #[test]
     fn control_percent_and_stream_fraction_are_distinct() {
@@ -1040,8 +1234,11 @@ pub async fn claude_quota_read(
     state: tauri::State<'_, Arc<ClaudeQuotaState>>,
     provider_id: Option<String>,
     force: Option<bool>,
+    cache_only: Option<bool>,
     workspace_path: Option<String>,
 ) -> Result<ClaudeQuotaSnapshot, String> {
+    // Kept for IPC compatibility; manual callers cannot bypass the cooldown.
+    let _ = force;
     if workspace_path
         .as_ref()
         .is_some_and(|path| !local_workspace_auth_is_default(std::path::Path::new(path)))
@@ -1051,7 +1248,13 @@ pub async fn claude_quota_read(
     // Bound coalescing waits too. Cancellation drops kill-on-close workers.
     Ok(tokio::time::timeout(
         Duration::from_secs(29),
-        state.read(provider_id.as_deref(), force.unwrap_or(false)),
+        // `force` is retained for old callers; the active query cooldown is
+        // mandatory even for a manual refresh. Only cache_only controls I/O.
+        state.read(
+            provider_id.as_deref(),
+            cache_only.unwrap_or(false),
+            workspace_path.as_deref().map(std::path::Path::new),
+        ),
     )
     .await
     .unwrap_or_else(|_| ClaudeQuotaSnapshot::unavailable("query_timeout")))

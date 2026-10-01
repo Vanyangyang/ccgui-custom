@@ -69,6 +69,11 @@ export function listenSessionsChanged(cb: () => void): Promise<UnlistenFn> {
 export function listenUsageChanged(cb: () => void): Promise<UnlistenFn> {
   return listen("usage://changed", () => cb());
 }
+
+/** Invalidation only: read through scoped IPC to validate account and workspace. */
+export function listenClaudeQuotaChanged(cb: () => void): Promise<UnlistenFn> {
+  return listen("claude-quota://changed", () => cb());
+}
 export interface ScanProgress {
   done: number;
   total: number;

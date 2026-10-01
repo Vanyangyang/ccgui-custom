@@ -26,8 +26,7 @@ import { useClaudeContextWindow } from "./use-claude-context-window";
 import { contextDisplayMax } from "../claude-context-window";
 import { ContextWindowEditor } from "./ContextWindowEditor";
 import { useClaudeQuota } from "./use-claude-quota";
-import { claudeQuotaLimits } from "../claude-quota";
-import { ClaudeQuotaControls } from "./ClaudeQuotaControls";
+import { ClaudeQuotaStatus } from "./ClaudeQuotaStatus";
 
 /** Path → trailing name (folder or file) for status-bar and chip labels.
  *  Both separators: workspace/attachment paths are native — backslashes on
@@ -222,17 +221,12 @@ function FooterStatusBar({
   onBranchSelect: (name: string) => void;
   startNewChat: (workspacePath: string) => void;
 }) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   // Same denominator as the breakdown card (contextMax), so the ring pill
   // and the card never disagree.
   const activeEngine = useChatStore((s) => s.activeEngine);
   const displayEngine = active?.engine ?? activeEngine;
-  const [quotaVisible, setQuotaVisible] = useState(false);
-  const quota = useClaudeQuota(displayEngine, providerId, quotaVisible, active?.workspacePath);
-  const planLimits = claudeQuotaLimits(quota.snapshot, {
-    fiveHour: t("chat.quotaFiveHour"), sevenDay: t("chat.quotaSevenDay"), resetUnknown: t("chat.quotaResetUnknown"),
-    resetAt: (date) => t("chat.quotaResetAt", { time: date.toLocaleString(i18n.language, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) }),
-  });
+  const quota = useClaudeQuota(displayEngine, providerId, active?.workspacePath);
   const { window: autoCompactWindow, block: contextWindowBlock, refresh: refreshContextWindow, save: saveContextWindow } = useClaudeContextWindow(displayEngine);
   const displayMax = contextDisplayMax(contextMax, autoCompactWindow, contextMaxKnown);
   const usage = useMemo(
@@ -312,10 +306,7 @@ function FooterStatusBar({
         modelContextMax={autoCompactWindow && contextMaxKnown ? contextMax : undefined}
         contextSegments={contextSegments}
         onContextOpen={() => { void refreshContextWindow(); }}
-        onContextOpenChange={setQuotaVisible}
-        planName={quota.enabled ? t("chat.quotaPlan") : undefined}
-        planLimits={planLimits}
-        quotaControls={quota.enabled ? <ClaudeQuotaControls snapshot={quota.snapshot} loading={quota.loading} refresh={quota.refresh} /> : undefined}
+        quotaStatus={quota.enabled ? <ClaudeQuotaStatus snapshot={quota.snapshot} now={quota.now} loading={quota.loading} refresh={quota.refresh} /> : undefined}
         contextSettings={displayEngine === "claude" ? <ContextWindowEditor
           window={autoCompactWindow} modelWindow={contextMax} block={contextWindowBlock} onSave={saveContextWindow}
         /> : undefined}

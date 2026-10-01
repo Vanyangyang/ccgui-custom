@@ -1,25 +1,31 @@
 import type { ClaudeQuotaSnapshot } from "@/lib/ipc";
-import type { UsageLimit } from "@/components/application/agent-limits/agent-limits-card";
+
+export const CLAUDE_QUOTA_STALE_AGE = 120;
+export const CLAUDE_QUOTA_MAX_AGE = 600;
 
 export function isClaudeNativeProvider(providerId?: string): boolean {
   return !providerId || providerId === "__local_settings_json__" || providerId === "__local_config_toml__";
 }
 
-/** The same percent and Unix-reset semantics used by Claude Code's status UI. */
-export function claudeQuotaLimits(
-  snapshot: ClaudeQuotaSnapshot | undefined,
-  labels: { fiveHour: string; sevenDay: string; resetUnknown: string; resetAt: (date: Date) => string },
-  now = Date.now() / 1000,
-): UsageLimit[] {
-  if (!snapshot) return [];
-  return (["fiveHour", "sevenDay"] as const).flatMap((name) => {
-    const w = snapshot.windows[name];
-    if (!w || !Number.isFinite(w.usedPercentage) || w.usedPercentage < 0) return [];
-    if (w.resetsAt !== undefined && (!Number.isFinite(w.resetsAt) || w.resetsAt <= now)) return [];
-    return [{
-      label: labels[name],
-      used: w.usedPercentage / 100,
-      resets: w.resetsAt === undefined ? labels.resetUnknown : labels.resetAt(new Date(w.resetsAt * 1000)),
-    }];
-  });
+/** Native quota percentages are already in 0–100 units. Never synthesize a zero. */
+export function validClaudeQuotaSnapshot(snapshot: ClaudeQuotaSnapshot, now = Date.now() / 1000): ClaudeQuotaSnapshot {
+  const collectedAt = snapshot.collectedAt;
+  const validTime = collectedAt !== undefined && Number.isFinite(collectedAt) && collectedAt > 0 && collectedAt <= now;
+  if (snapshot.status === "unavailable" || !validTime || now - collectedAt >= CLAUDE_QUOTA_MAX_AGE) {
+    return { ...snapshot, status: "unavailable", windows: {}, errorCode: snapshot.errorCode ?? "quota_not_available" };
+  }
+  const windows: ClaudeQuotaSnapshot["windows"] = {};
+  for (const name of ["fiveHour", "sevenDay"] as const) {
+    const window = snapshot.windows[name];
+    if (!window || !Number.isFinite(window.usedPercentage) || window.usedPercentage < 0 || window.usedPercentage > 100) continue;
+    if (window.resetsAt !== undefined && (!Number.isFinite(window.resetsAt) || window.resetsAt <= now || !Number.isFinite(new Date(window.resetsAt * 1000).getTime()))) continue;
+    windows[name] = window;
+  }
+  if (!Object.keys(windows).length) return { ...snapshot, status: "unavailable", windows, errorCode: snapshot.errorCode ?? "quota_not_available" };
+  return { ...snapshot, windows, status: snapshot.status === "stale" || now - collectedAt >= CLAUDE_QUOTA_STALE_AGE ? "stale" : "ready" };
+}
+
+export function quotaResetCountdown(resetsAt: number, now = Date.now() / 1000): { hours: number; minutes: number } {
+  const totalMinutes = Math.max(0, Math.ceil((resetsAt - now) / 60));
+  return { hours: Math.floor(totalMinutes / 60), minutes: totalMinutes % 60 };
 }

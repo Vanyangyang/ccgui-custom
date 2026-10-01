@@ -1,58 +1,90 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ipc, type ClaudeQuotaSnapshot } from "@/lib/ipc";
-import { isClaudeNativeProvider } from "../claude-quota";
+import { listenClaudeQuotaChanged } from "@/lib/events";
+import { CLAUDE_QUOTA_MAX_AGE, CLAUDE_QUOTA_STALE_AGE, isClaudeNativeProvider, validClaudeQuotaSnapshot } from "../claude-quota";
 
 const EMPTY: ClaudeQuotaSnapshot = { status: "unavailable", windows: {}, errorCode: "not_loaded" };
 
-export function useClaudeQuota(engine: string, providerId: string | undefined, visible: boolean, workspacePath?: string) {
+export function useClaudeQuota(engine: string, providerId: string | undefined, workspacePath?: string) {
   const enabled = engine === "claude" && isClaudeNativeProvider(providerId) && !/^(wsl:|ssh:|\\\\wsl)/i.test(workspacePath ?? "");
-  const [snapshot, setSnapshot] = useState<ClaudeQuotaSnapshot>(EMPTY);
-  const [loading, setLoading] = useState(false);
-  const generation = useRef(0);
-  const inFlight = useRef(false);
-  const mounted = useRef(true);
-  const currentRoute = useRef({ engine, providerId, workspacePath });
-  currentRoute.current = { engine, providerId, workspacePath };
-
-  const refresh = useCallback(async (force = false) => {
-    if (!enabled || inFlight.current) return;
-    const route = { engine, providerId, workspacePath };
-    const ticket = ++generation.current;
-    inFlight.current = true;
-    setLoading(true);
-    try {
-      const next = await ipc.claudeQuotaRead({ force, providerId, workspacePath });
-      if (mounted.current && ticket === generation.current && currentRoute.current.engine === route.engine && currentRoute.current.providerId === route.providerId && currentRoute.current.workspacePath === route.workspacePath) setSnapshot(next);
-    } catch {
-      if (mounted.current && ticket === generation.current) {
-        setSnapshot((previous) => ({ ...previous, status: previous.collectedAt ? "stale" : "unavailable", errorCode: "read_failed" }));
-      }
-    } finally {
-      if (ticket === generation.current) {
-        inFlight.current = false;
-        if (mounted.current) setLoading(false);
-      }
-    }
-  }, [engine, providerId, workspacePath, enabled]);
+  const route = JSON.stringify([engine, providerId, workspacePath]);
+  const currentRoute = useRef(route);
+  currentRoute.current = route;
+  const request = useRef<{ route: string; refresh: () => Promise<void> }>();
+  const [state, setState] = useState({ route, snapshot: EMPTY, loading: false });
+  const [now, setNow] = useState(() => Date.now() / 1000);
 
   useEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; generation.current++; };
+    let disposed = false;
+    let subscribed = false;
+    let inFlight = false;
+    let queued = false;
+    let unlisten: (() => void) | undefined;
+    const current = () => !disposed && currentRoute.current === route;
+    setState({ route, snapshot: EMPTY, loading: false });
+    if (!enabled) { request.current = undefined; return; }
+
+    const read = async (cacheOnly = true): Promise<void> => {
+      if (!current() || !subscribed) return;
+      if (inFlight) { if (cacheOnly) queued = true; return; }
+      inFlight = true;
+      setState(previous => ({ ...previous, loading: true }));
+      try {
+        const snapshot = await ipc.claudeQuotaRead({ cacheOnly, force: !cacheOnly, providerId, workspacePath });
+        if (current()) {
+          setNow(Date.now() / 1000);
+          setState({ route, snapshot, loading: true });
+        }
+      } catch {
+        // A transport failure cannot confirm that the account still matches.
+        // Native validated stale replies may retain values; an IPC rejection may not.
+        if (current()) setState({ route, snapshot: { ...EMPTY, errorCode: "read_failed" }, loading: true });
+      } finally {
+        inFlight = false;
+        if (current()) {
+          setState(previous => ({ ...previous, loading: false }));
+          // Invalidation during a query needs a subsequent read of the newest cache.
+          if (queued) { queued = false; await read(); }
+        }
+      }
+    };
+    request.current = { route, refresh: () => read(false) };
+    const refreshCache = () => { if (current()) { setNow(Date.now() / 1000); void read(); } };
+    // Subscribe before reading to avoid missing an update during mount.
+    void listenClaudeQuotaChanged(refreshCache).then(stop => {
+      if (!current()) { stop(); return; }
+      unlisten = stop;
+      subscribed = true;
+      refreshCache();
+    }).catch(() => {
+      if (current()) { subscribed = true; refreshCache(); }
+    });
+    window.addEventListener("focus", refreshCache);
+    const timer = window.setInterval(refreshCache, 60_000);
+    return () => {
+      disposed = true;
+      unlisten?.();
+      window.removeEventListener("focus", refreshCache);
+      window.clearInterval(timer);
+      if (request.current?.route === route) request.current = undefined;
+    };
+  }, [route, engine, providerId, workspacePath, enabled]);
+
+  const snapshot = enabled && state.route === route ? validClaudeQuotaSnapshot(state.snapshot, now) : undefined;
+  // Expire reset windows and freshness exactly between minute cache reads.
+  const deadlines = snapshot?.collectedAt && Number.isFinite(snapshot.collectedAt) && snapshot.collectedAt <= now
+    ? [snapshot.collectedAt + CLAUDE_QUOTA_STALE_AGE, snapshot.collectedAt + CLAUDE_QUOTA_MAX_AGE,
+      ...Object.values(snapshot.windows).map(window => window?.resetsAt ?? 0)].filter(time => time > now)
+    : [];
+  const nextDeadline = deadlines.length ? Math.min(...deadlines) : undefined;
+  useEffect(() => {
+    if (nextDeadline === undefined) return;
+    const timer = window.setTimeout(() => setNow(Date.now() / 1000), Math.max(1, nextDeadline * 1000 - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [nextDeadline]);
+
+  const refresh = useCallback(async () => {
+    if (request.current?.route === currentRoute.current) await request.current.refresh();
   }, []);
-  useEffect(() => {
-    generation.current++;
-    inFlight.current = false;
-    setLoading(false);
-    setSnapshot(EMPTY);
-  }, [engine, providerId, workspacePath]);
-  useEffect(() => {
-    if (!enabled || !visible) return;
-    void refresh();
-    const focus = () => { void refresh(); };
-    window.addEventListener("focus", focus);
-    // Reads share the native cache; the API's own cooldown prevents frequent calls.
-    const timer = window.setInterval(focus, 60_000);
-    return () => { window.removeEventListener("focus", focus); window.clearInterval(timer); };
-  }, [enabled, visible, refresh]);
-  return { enabled, snapshot: enabled ? snapshot : undefined, loading, refresh };
+  return { enabled, snapshot, now, loading: enabled && state.route === route && state.loading, refresh };
 }
