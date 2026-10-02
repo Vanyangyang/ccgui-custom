@@ -32,3 +32,17 @@ export function quotaResetCountdown(resetsAt: number, now = Date.now() / 1000): 
   const totalMinutes = Math.max(0, Math.ceil((resetsAt - now) / 60));
   return { hours: Math.floor(totalMinutes / 60), minutes: totalMinutes % 60 };
 }
+
+/** Compact local reset label. Weekly and cross-day windows need a date. */
+export function compactQuotaReset(resetsAt: number | undefined, window: "fiveHour" | "sevenDay", locale: string, now = Date.now() / 1000): string | undefined {
+  if (resetsAt === undefined || !Number.isFinite(resetsAt) || !Number.isFinite(now) || resetsAt <= now) return undefined;
+  const reset = new Date(resetsAt * 1000);
+  const current = new Date(now * 1000);
+  if (!Number.isFinite(reset.getTime()) || !Number.isFinite(current.getTime())) return undefined;
+  const otherYear = reset.getFullYear() !== current.getFullYear();
+  const otherDay = otherYear || reset.getMonth() !== current.getMonth() || reset.getDate() !== current.getDate();
+  const time = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(reset);
+  if (window === "fiveHour" && !otherDay) return time;
+  const date = new Intl.DateTimeFormat(locale, { month: "numeric", day: "numeric", ...(otherYear ? { year: "numeric" as const } : {}) }).format(reset);
+  return `${date} ${time}`;
+}

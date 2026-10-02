@@ -6,7 +6,7 @@ import { ActionFeedbackIcon } from "@/components/base/action-feedback";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import type { ClaudeQuotaSnapshot } from "@/lib/ipc";
 import { useDismissOnOutsidePress, useTriggerToggle } from "@/utils/use-dismiss-on-outside-press";
-import { quotaResetCountdown, validClaudeQuotaSnapshot } from "../claude-quota";
+import { compactQuotaReset, quotaResetCountdown, validClaudeQuotaSnapshot } from "../claude-quota";
 
 export function ClaudeQuotaStatus({ snapshot, loading, refresh, now = Date.now() / 1000 }: {
   snapshot?: ClaudeQuotaSnapshot;
@@ -26,6 +26,16 @@ export function ClaudeQuotaStatus({ snapshot, loading, refresh, now = Date.now()
     fiveHour: percentage(quota?.windows.fiveHour?.usedPercentage),
     sevenDay: percentage(quota?.windows.sevenDay?.usedPercentage),
   });
+  const resets = (["fiveHour", "sevenDay"] as const).flatMap(name => {
+    const resetsAt = quota?.windows[name]?.resetsAt;
+    const time = compactQuotaReset(resetsAt, name, i18n.language, now);
+    return time === undefined || resetsAt === undefined ? [] : [{
+      name,
+      date: new Date(resetsAt * 1000),
+      label: t(name === "fiveHour" ? "chat.quotaFiveHourResetShort" : "chat.quotaSevenDayResetShort", { time }),
+    }];
+  });
+  const resetSummary = resets.map(reset => reset.label).join(" · ");
   const stale = quota?.status === "stale";
   const error = quota?.errorCode;
   const errorKey = error && /proxy|guard|firewall|protection/.test(error)
@@ -38,11 +48,15 @@ export function ClaudeQuotaStatus({ snapshot, loading, refresh, now = Date.now()
   return <DialogTrigger isOpen={open} onOpenChange={next => { if (allowOpenChange(next)) setOpen(next); }}>
     <AriaButton
       ref={triggerRef}
-      aria-label={`${t("chat.quotaPlan")} · ${summary}${stale ? ` · ${t("chat.quotaStaleShort")}` : ""}`}
-      className="flex shrink-0 cursor-pointer items-center gap-1 rounded-full px-1.5 py-1 text-caption-1-regular whitespace-nowrap text-text-tertiary outline-none transition-colors duration-150 hover:bg-background-tertiary-default active:bg-background-tertiary-default focus-visible:ring-2 focus-visible:ring-border-focus-ring motion-reduce:transition-none"
+      aria-label={`${t("chat.quotaPlan")} · ${summary}${resetSummary ? ` · ${resetSummary}` : ""}${stale ? ` · ${t("chat.quotaStaleShort")}` : ""}`}
+      className="flex min-w-0 max-w-full cursor-pointer flex-wrap items-center justify-end gap-x-3 rounded-full px-1.5 py-1 text-caption-1-regular text-text-tertiary outline-none transition-colors duration-150 hover:bg-background-tertiary-default active:bg-background-tertiary-default focus-visible:ring-2 focus-visible:ring-border-focus-ring motion-reduce:transition-none"
     >
-      <span>{summary}</span>
-      {stale && <span className="text-text-warning-primary" aria-hidden>· {t("chat.quotaStaleShort")}</span>}
+      {resets.length > 0 && <span className="flex min-w-0 flex-wrap items-center justify-end gap-x-2">
+        {resets.map(reset => <time key={reset.name} dateTime={reset.date.toISOString()}
+          title={t("chat.quotaResetAt", { time: reset.date.toLocaleString(i18n.language) })}
+          className="whitespace-nowrap">{reset.label}</time>)}
+      </span>}
+      <span className="whitespace-nowrap">{summary}{stale && <span className="text-text-warning-primary" aria-hidden> · {t("chat.quotaStaleShort")}</span>}</span>
     </AriaButton>
     <Popover ref={popoverRef} isNonModal placement="top end" offset={8}
       className="w-72 max-w-[calc(100vw-2rem)] origin-bottom-right rounded-xl border border-border-button-default bg-background-primary-default p-3 shadow-dropdown outline-none transition duration-150 ease-out data-[entering]:scale-95 data-[entering]:opacity-0 data-[exiting]:scale-95 data-[exiting]:opacity-0 motion-reduce:transition-none">

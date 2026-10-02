@@ -18,8 +18,8 @@ describe("composer subscription quota status", () => {
     container = document.createElement("div"); document.body.appendChild(container); root = createRoot(container);
   });
   afterEach(async () => { await act(async () => root.unmount()); container.remove(); });
-  async function render(snapshot?: ClaudeQuotaSnapshot, loading = false) {
-    await act(async () => root.render(<ClaudeQuotaStatus snapshot={snapshot} loading={loading} refresh={refresh} now={NOW} />));
+  async function render(snapshot?: ClaudeQuotaSnapshot, loading = false, now = NOW) {
+    await act(async () => root.render(<ClaudeQuotaStatus snapshot={snapshot} loading={loading} refresh={refresh} now={now} />));
   }
   async function openDetails() {
     const trigger = container.querySelector("button")!;
@@ -49,6 +49,29 @@ describe("composer subscription quota status", () => {
     const button = [...details.querySelectorAll("button")].find(button => button.textContent?.includes("Update info"))!;
     await act(async () => button.click());
     expect(refresh).toHaveBeenCalledOnce();
+  });
+  it("shows reset times beside percentages without opening details and clears invalidated times", async () => {
+    await i18n.changeLanguage("zh");
+    const current = new Date(2026, 9, 2, 21, 0).getTime() / 1000;
+    const fiveHourReset = new Date(2026, 9, 2, 23, 49).getTime() / 1000;
+    const weeklyReset = new Date(2026, 9, 5, 3, 59).getTime() / 1000;
+    const snapshot: ClaudeQuotaSnapshot = { status: "ready", collectedAt: current, windows: {
+      fiveHour: { usedPercentage: 31, resetsAt: fiveHourReset },
+      sevenDay: { usedPercentage: 4, resetsAt: weeklyReset },
+    } };
+    await render(snapshot, false, current);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect([...container.querySelectorAll("time")].map(node => node.textContent)).toEqual(["5h 23:49 重置", "7d 10/5 03:59 重置"]);
+    expect(container.textContent).toContain("5h 31% · 7d 4%");
+    expect(container.querySelector("time")?.dateTime).toBe(new Date(fiveHourReset * 1000).toISOString());
+    expect(container.querySelector("time")?.title).toContain(new Date(fiveHourReset * 1000).toLocaleString("zh"));
+    expect(container.querySelector("button")?.getAttribute("aria-label")).toContain("5h 23:49 重置");
+    expect(refresh).not.toHaveBeenCalled();
+    await render({ ...snapshot, collectedAt: fiveHourReset + 1 }, false, fiveHourReset + 1);
+    expect([...container.querySelectorAll("time")].map(node => node.textContent)).toEqual(["7d 10/5 03:59 重置"]);
+    expect(container.textContent).toContain("5h — · 7d 4%");
+    await render({ status: "unavailable", windows: {}, errorCode: "auth_changed" }, false, current);
+    expect(container.querySelector("time")).toBeNull();
   });
   it("exposes stale status accessibly and hides malformed or expired values", async () => {
     await render({ status: "ready", collectedAt: NOW - 120, windows: { fiveHour: { usedPercentage: 35 }, sevenDay: { usedPercentage: Infinity } } });

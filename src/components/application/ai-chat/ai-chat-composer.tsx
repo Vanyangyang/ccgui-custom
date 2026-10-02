@@ -591,7 +591,7 @@ export function StatusBar({
           );
         })}
       </div>
-      <div className="ml-auto flex shrink-0 items-center gap-1.5">
+      <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-x-1.5">
         {quotaStatus}
         <ProxyQuickToggle />
         {/* Context meter is always on: 0% until the first usage report. */}

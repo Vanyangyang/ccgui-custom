@@ -353,6 +353,8 @@ export const en: Messages = {
     quotaIdentityUnknown: "Not available",
     quotaDetails: "Claude subscription usage details",
     quotaSummary: "5h {{fiveHour}} · 7d {{sevenDay}}",
+    quotaFiveHourResetShort: "5h resets {{time}}",
+    quotaSevenDayResetShort: "7d resets {{time}}",
     quotaStaleShort: "Stale",
     quotaResetCountdown: "in {{hours}}h {{minutes}}m",
     quotaFiveHour: "5-hour usage",

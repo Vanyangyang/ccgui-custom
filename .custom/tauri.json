@@ -1,5 +1,5 @@
 {
-  "version": "1.1.1+protected.5",
+  "version": "1.1.1+protected.6",
   "bundle": {
     "createUpdaterArtifacts": false,
     "targets": ["nsis"],

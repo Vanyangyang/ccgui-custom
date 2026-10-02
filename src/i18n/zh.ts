@@ -338,6 +338,8 @@ export const zh = {
     quotaIdentityUnknown: "未提供",
     quotaDetails: "Claude 订阅额度详情",
     quotaSummary: "5h {{fiveHour}} · 7d {{sevenDay}}",
+    quotaFiveHourResetShort: "5h {{time}} 重置",
+    quotaSevenDayResetShort: "7d {{time}} 重置",
     quotaStaleShort: "旧数据",
     quotaResetCountdown: "{{hours}} 小时 {{minutes}} 分钟后",
     quotaFiveHour: "5 小时额度",

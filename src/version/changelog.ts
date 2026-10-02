@@ -29,6 +29,20 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.6",
+    date: "2026-10-02",
+    content: {
+      zh: `定制维护版
+- **常驻重置时间**：在订阅额度百分比左侧显示五小时重置时间与七天重置日期、时间；五小时跨日补日期，跨年补年份，悬停可看完整时间。
+- 窄状态栏自然换行；缺失、过期或身份校验失败时隐藏无效时间。复用已有额度数据，不新增查询。
+- 包含「更新信息」按钮及同步的加载提示。`,
+      en: `Maintained custom build
+- **Reset times beside usage**: show the five-hour reset time and weekly reset date/time to the left of subscription percentages. Include the date across midnight and the year across New Year, with the full timestamp on hover.
+- Wrap narrow footers and hide missing, expired or invalidated timestamps. Reuse existing quota data without extra queries.
+- Include the Update info button and matching loading label.`,
+    },
+  },
+  {
     version: "1.1.1+protected.5",
     date: "2026-10-02",
     content: {

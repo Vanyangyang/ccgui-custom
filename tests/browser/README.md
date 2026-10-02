@@ -1,5 +1,12 @@
 # Chat streaming regression
 
+Open `/tests/browser/quota-status.html` (add `?lang=en` for English) for the real
+composer status bar and Claude quota trigger at 768, 480 and 320 px. Synthetic
+reset times remain visible beside the percentages without opening details. The
+fixture reports PASS only when neither date overflows and both precede usage at
+the wide size. Narrow footers wrap, preserving the proxy/context controls.
+This uses mocked IPC and no native app, model or quota request.
+
 Open `/tests/browser/relay-plugin.html` for the installable Relay plugin's actual
 React UI with a fake Agent transport. The plugin source is a sibling checkout at
 `../ccgui-plugin/ccgui-plugin-plan-execute-relay` (dev server allows sibling

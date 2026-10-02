@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { validClaudeQuotaSnapshot, quotaResetCountdown, isClaudeNativeProvider } from "./claude-quota";
+import { validClaudeQuotaSnapshot, compactQuotaReset, quotaResetCountdown, isClaudeNativeProvider } from "./claude-quota";
 import type { ClaudeQuotaSnapshot } from "@/lib/ipc";
 
 const now = 1_900_000_000;
@@ -35,6 +35,22 @@ describe("Claude account quota display", () => {
   });
   it("rounds reset countdown up to the next minute", () => {
     expect(quotaResetCountdown(now + 3601, now)).toEqual({ hours: 1, minutes: 1 });
+  });
+  it("formats local reset times with dates for weekly, cross-day and cross-year windows", () => {
+    const local = (year: number, month: number, day: number, hour: number, minute: number) => new Date(year, month - 1, day, hour, minute).getTime() / 1000;
+    const current = local(2026, 10, 2, 21, 0);
+    expect(compactQuotaReset(local(2026, 10, 2, 23, 49), "fiveHour", "zh-CN", current)).toBe("23:49");
+    expect(compactQuotaReset(local(2026, 10, 3, 0, 10), "fiveHour", "zh-CN", current)).toBe("10/3 00:10");
+    expect(compactQuotaReset(local(2026, 10, 5, 3, 59), "sevenDay", "zh-CN", current)).toBe("10/5 03:59");
+    expect(compactQuotaReset(local(2026, 10, 5, 3, 59), "sevenDay", "en-US", current)).toBe("10/5 03:59");
+    expect(compactQuotaReset(local(2026, 10, 2, 23, 49), "sevenDay", "zh-CN", current)).toBe("10/2 23:49");
+    expect(compactQuotaReset(local(2027, 1, 1, 0, 10), "fiveHour", "zh-CN", local(2026, 12, 31, 22, 0))).toBe("2027/1/1 00:10");
+  });
+  it("does not display missing, malformed or expired reset times", () => {
+    for (const reset of [undefined, NaN, Infinity, 1e20, now, now - 1]) {
+      expect(compactQuotaReset(reset, "fiveHour", "zh-CN", now)).toBeUndefined();
+    }
+    expect(compactQuotaReset(now + 100, "sevenDay", "en", NaN)).toBeUndefined();
   });
   it("reports unavailable when every window is absent or expired and keeps explicit guard errors", () => {
     for (const windows of [{}, { fiveHour: { usedPercentage: 35, resetsAt: now } }]) {
