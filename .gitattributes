@@ -3,3 +3,6 @@
 # by default, which flips those bytes and breaks the hash check — pin them to
 # LF on every platform so the on-disk content matches the recorded hash.
 src-tauri/resources/agent-catalogs/** text eol=lf
+
+# This generated reference is checked byte-for-byte against the LF generator.
+src-tauri/resources/skills/ccgui-plugin-creator/references/sdk-api.md text eol=lf

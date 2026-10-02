@@ -76,9 +76,9 @@ async function check() {
     await run('maintenance safety', process.execPath, ['--test', 'scripts/custom-maintain.test.mjs'], ROOT, env, log);
     await run('privacy boundary', process.execPath, ['--experimental-strip-types', '--test', 'tests/privacy-boundary.test.ts'], ROOT, env, log);
     await run('types', process.execPath, ['node_modules/typescript/bin/tsc', '--noEmit'], ROOT, env, log);
-    // Avoid exhausting the transform server with one jsdom worker per logical
-    // CPU: lazy UI chunks otherwise exceed their existing test deadlines.
-    await run('vitest', process.execPath, ['node_modules/vitest/vitest.mjs', 'run', '--maxWorkers', '4'], ROOT, env, log);
+    // Bound cold lazy-UI transforms while native work runs in other checkouts.
+    // Keep all tests and their existing deadlines; only reduce contention.
+    await run('vitest', process.execPath, ['node_modules/vitest/vitest.mjs', 'run', '--maxWorkers', '2'], ROOT, env, log);
     await run('native Claude and quota', 'cargo', ['test', '--quiet', 'claude', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
     await run('native host chat', 'cargo', ['test', '--quiet', 'host_chat', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
     await run('native plugin boundaries', 'cargo', ['test', '--quiet', 'plugin_caps', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
