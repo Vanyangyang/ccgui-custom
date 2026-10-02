@@ -408,6 +408,34 @@ fn list_engines_blocking() -> Vec<EngineInfo> {
 /// under both its run id and its session alias, so an entry count would
 /// halve the real ceiling.
 const MAX_CONCURRENT_RUNS: usize = 64;
+/// How long a new claude send waits for the session's previous process to
+/// exit. Longer than `reader::LINGER_GRACE`, so by the time it gives up the
+/// UI already shows that process's continuation as running.
+const PREVIOUS_PROCESS_GRACE: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// A claude turn can report Done while its CLI keeps running (a background
+/// subagent). Resuming the same session in a second process would have both
+/// append to one transcript and fork it, so wait for the old process to
+/// leave the registry; if it is still working, refuse instead of racing it.
+async fn wait_for_previous_process(
+    registry: &registry::ProcessRegistry,
+    session_id: &str,
+    grace: std::time::Duration,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        let alive = registry
+            .get(session_id)
+            .is_some_and(|entry| entry.child.is_some() && entry.pid != 0);
+        if !alive {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("这个会话上一轮的 Claude 进程还在后台运行（例如后台子代理还没完成）。等它结束后再发，或先点停止。".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
 /// 显式计划请求的能力门禁:计划审批是用户决策,能力不足必须报错,禁止
 /// 降级——auto/bypass、resolve_permission 的静默回退和自动批准参数
 /// (如 --plan-yolo)都不能代替用户批准(PRD §1 原则 1/4、§3.1)。
@@ -896,6 +924,19 @@ async fn send_reserved(
             codex_provider_env::apply(&mut launch.built.command).await;
         }
         return send_host_stream(state, launch, engine, run_id, killed, reader_abort).await;
+    }
+    if engine == "claude" {
+        if let Some(session) = launch.req.session_id.clone() {
+            if let Err(error) =
+                wait_for_previous_process(&state.processes, &session, PREVIOUS_PROCESS_GRACE).await
+            {
+                cleanup_staged_files(&launch.built.cleanup_files);
+                if let Some(restore) = &launch.built.mcp_restore {
+                    restore.restore();
+                }
+                return Err(error);
+            }
+        }
     }
     let (mut command, extra_cleanup, skip_local_cwd) = match &wsl_tp {
         Some(tp) => {
@@ -2531,6 +2572,213 @@ mod retry_lifecycle_tests {
             0,
             "settled run must drain its registry entries"
         );
+    }
+
+    fn live_entry(child: &Arc<TokioMutex<tokio::process::Child>>, pid: u32, run_id: &str) -> ChildEntry {
+        ChildEntry {
+            child: Some(Arc::clone(child)),
+            pid,
+            run_id: run_id.to_string(),
+            killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reader_abort: Arc::new(std::sync::OnceLock::new()),
+            stdin: None,
+            questions: Arc::new(Mutex::new(HashMap::new())),
+            plans: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// A shell that prints `first`, waits, then prints `second`.
+    fn staged_output(first: &std::path::Path, wait_ms: u64, second: &std::path::Path) -> tokio::process::Command {
+        #[cfg(windows)]
+        {
+            let mut command = tokio::process::Command::new("powershell");
+            command.args([
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "Get-Content -Raw '{}'; Start-Sleep -Milliseconds {wait_ms}; Get-Content -Raw '{}'",
+                    first.display(),
+                    second.display()
+                ),
+            ]);
+            command
+        }
+        #[cfg(not(windows))]
+        {
+            let mut command = tokio::process::Command::new("sh");
+            command.arg("-c").arg(format!(
+                "cat '{}'; sleep {}; cat '{}'",
+                first.display(),
+                wait_ms as f64 / 1000.0,
+                second.display()
+            ));
+            command
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_turn_started_after_done_is_published_as_a_continuation_run() {
+        let emitter = Arc::new(CollectingEmitter::default());
+        let registry = Arc::new(ProcessRegistry::default());
+        registry.insert(
+            "run-1".to_string(),
+            ChildEntry {
+                child: None,
+                pid: 7,
+                run_id: "run-1".to_string(),
+                killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                reader_abort: Arc::new(std::sync::OnceLock::new()),
+                stdin: None,
+                questions: Arc::new(Mutex::new(HashMap::new())),
+                plans: Arc::new(Mutex::new(HashMap::new())),
+            },
+        );
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(emitter.clone()),
+            registry: Arc::clone(&registry),
+            engine_id: "claude".to_string(),
+            run_id: "run-1".to_string(),
+            db: None,
+        };
+        let mut state = TurnState::new(Some("sess-1".to_string()));
+        for event in [
+            EngineEvent::Delta("first".into()),
+            EngineEvent::Done { session_id: None, usage: None },
+            // Not a turn on its own: a trailing report must not reopen anything.
+            EngineEvent::Usage(serde_json::json!({"input_tokens": 1})),
+            EngineEvent::Delta("background result".into()),
+            EngineEvent::Done { session_id: None, usage: None },
+        ] {
+            core.dispatch_event(&mut state, event);
+        }
+        core.sink.flush();
+        let events = std::mem::take(&mut *emitter.0.lock().unwrap());
+        let seen: Vec<_> = events
+            .iter()
+            .map(|e| (e["kind"].as_str().unwrap().to_string(), e["runId"].as_str().unwrap().to_string()))
+            .collect();
+        let expect = |kind: &str, run: &str| (kind.to_string(), run.to_string());
+        assert_eq!(
+            seen,
+            [
+                expect("delta", "run-1"),
+                expect("done", "run-1"),
+                expect("session", "run-1-c1"),
+                expect("delta", "run-1-c1"),
+                expect("done", "run-1-c1"),
+            ]
+        );
+        assert_eq!(events[3]["data"], "background result");
+        assert_eq!(events[2]["sessionId"], "sess-1");
+        // Stop by the continuation id reaches the same process; settling the
+        // spawn's run drains the alias with it.
+        assert_eq!(registry.get("run-1-c1").map(|e| e.pid), Some(7));
+        registry.remove_run_if_pid("run-1", 7);
+        assert!(registry.get("run-1-c1").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_lingering_claude_process_shows_its_continuation_running_until_it_reports() {
+        let dir = std::env::temp_dir().join(format!("ccgui-linger-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let delta = |text: &str| {
+            serde_json::json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,
+                "delta":{"type":"text_delta","text":text}}})
+            .to_string()
+        };
+        let result = serde_json::json!({"type":"result","subtype":"success","is_error":false,
+            "session_id":"sess-linger","usage":{"input_tokens":1,"output_tokens":1}})
+        .to_string();
+        let first = dir.join("first.jsonl");
+        let second = dir.join("second.jsonl");
+        std::fs::write(&first, format!("{}\n{}\n", delta("turn one"), result)).unwrap();
+        std::fs::write(&second, format!("{}\n{}\n", delta("from the subagent"), result)).unwrap();
+        let wait_ms = reader::LINGER_GRACE.as_millis() as u64 + 1500;
+        let mut command = staged_output(&first, wait_ms, &second);
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = command.spawn().unwrap();
+        let pid = child.id().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let child = Arc::new(TokioMutex::new(child));
+        let emitter = Arc::new(CollectingEmitter::default());
+        let registry = Arc::new(ProcessRegistry::default());
+        registry.insert("run-linger".to_string(), live_entry(&child, pid, "run-linger"));
+        let ctx = RunContext {
+            core: TurnCore {
+                sink: event_sink::EventSink::new(emitter.clone()),
+                registry: Arc::clone(&registry),
+                engine_id: "claude".to_string(),
+                run_id: "run-linger".to_string(),
+                db: None,
+            },
+            engine_impl: Box::new(claude::ClaudeEngine::new()),
+            pid,
+            preassigned_session_id: Some("sess-linger".to_string()),
+            initial_model: None,
+            initial_effort: None,
+            child,
+            killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cleanup_files: Vec::new(),
+            mcp_restore: None,
+            stderr_buf: Arc::new(Mutex::new(String::new())),
+            stdout_plain_buf: Arc::new(Mutex::new(String::new())),
+            #[cfg(windows)]
+            _tree_guard: None,
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), run_reader(stdout, ctx))
+            .await
+            .expect("reader settles once the lingering process exits");
+        let _ = std::fs::remove_dir_all(&dir);
+        let events = std::mem::take(&mut *emitter.0.lock().unwrap());
+        let seen: Vec<_> = events
+            .iter()
+            .filter(|e| e["kind"] != "usage")
+            .map(|e| format!("{}@{}", e["kind"].as_str().unwrap(), e["runId"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                "delta@run-linger",
+                "done@run-linger",
+                // Announced by the linger check, before the subagent reports.
+                "session@run-linger-c1",
+                "delta@run-linger-c1",
+                "done@run-linger-c1",
+            ],
+            "{events:#?}"
+        );
+        assert_eq!(registry.0.lock().unwrap().len(), 0, "the run and its continuation alias drain");
+    }
+
+    #[tokio::test]
+    async fn a_new_claude_send_waits_for_the_previous_process_and_refuses_a_lingering_one() {
+        let registry = Arc::new(ProcessRegistry::default());
+        assert!(wait_for_previous_process(&registry, "sess", std::time::Duration::from_millis(50))
+            .await
+            .is_ok());
+        let empty = std::env::temp_dir().join(format!("ccgui-guard-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&empty, "").unwrap();
+        let mut command = staged_output(&empty, 20_000, &empty);
+        command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let child = command.spawn().unwrap();
+        let pid = child.id().unwrap();
+        let child = Arc::new(TokioMutex::new(child));
+        registry.insert("sess".to_string(), live_entry(&child, pid, "run-old"));
+        let refused = wait_for_previous_process(&registry, "sess", std::time::Duration::from_millis(300)).await;
+        assert!(refused.unwrap_err().contains("还在后台运行"));
+        let leaving = Arc::clone(&registry);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            leaving.remove_if_pid("sess", pid);
+        });
+        assert!(wait_for_previous_process(&registry, "sess", std::time::Duration::from_secs(5))
+            .await
+            .is_ok());
+        let _ = child.lock().await.kill().await;
+        let _ = std::fs::remove_file(&empty);
     }
 }
 #[cfg(test)]

@@ -9,13 +9,15 @@ export const SDK_VERSION = "0.3.16";
  * Compare dotted numeric versions; >0 when a is newer. 缺省段按 0 计
  * （"0.3" 与 "0.3.0" 相等）。
  *
- * 段必须是非负整数字符串：任何非数字段（含空段、负数、小数）抛出 Error，
- * 而不是静默返回 NaN 让比较结果失真。调用方（loader）的版本串已由
- * validateManifest / Rust 安装期校验把关，正常路径不会触发。
+ * semver 构建元数据（`+` 之后）不参与比较：定制构建的应用版本形如
+ * "1.1.1+protected.3"，与 "1.1.1" 等价。
+ *
+ * 其余段必须是非负整数字符串：任何非数字段（含空段、负数、小数）抛出 Error，
+ * 而不是静默返回 NaN 让比较结果失真。
  */
 export function compareVersions(a: string, b: string): number {
-  const pa = a.split(".");
-  const pb = b.split(".");
+  const pa = a.split("+", 1)[0].split(".");
+  const pb = b.split("+", 1)[0].split(".");
   for (const segs of [pa, pb]) {
     for (const seg of segs) {
       if (!/^\d+$/.test(seg)) {

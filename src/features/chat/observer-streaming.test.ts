@@ -123,4 +123,30 @@ describe("a turn this client did not start", () => {
     expect(useChatStore.getState().bySession[KEY]!.streaming).toBe(true);
     expect(runRouting.get("run-next")).toBe(KEY);
   });
+
+  // The claude CLI can outlive its turn's done: a background subagent keeps it
+  // running, and it reports in a new turn of the same process. The engine
+  // publishes that turn under a continuation run id; it must show up, and the
+  // session must read as running meanwhile so the next message queues.
+  it("shows a turn the same process starts after done", () => {
+    handleEngineEvents([observed("delta", 1, "turn one"), observed("done", 2, { usage: null })], deps());
+    expect(useChatStore.getState().bySession[KEY]!.streaming).toBe(false);
+
+    const continuation = (kind: "session" | "delta" | "done", seq: number, data: unknown) =>
+      ({ ...observed(kind, seq, data), runId: "run-7-c1" });
+    handleEngineEvents([continuation("session", 3, "s-1")], deps());
+    expect(useChatStore.getState().bySession[KEY]!.streaming).toBe(true);
+    expect(runRouting.get("run-7-c1")).toBe(KEY);
+
+    handleEngineEvents([continuation("delta", 4, "from the subagent")], deps());
+    expect(useChatStore.getState().bySession[KEY]!.streaming).toBe(true);
+
+    handleEngineEvents([continuation("done", 5, { usage: null })], deps());
+    // Deltas are buffered until a flush; done flushes them.
+    const texts = useChatStore.getState().bySession[KEY]!.messages.map((m) => m.text).join("|");
+    expect(texts).toContain("turn one");
+    expect(texts).toContain("from the subagent");
+    expect(useChatStore.getState().bySession[KEY]!.streaming).toBe(false);
+    expect(useChatStore.getState().streamingByKey[KEY]).toBeUndefined();
+  });
 });

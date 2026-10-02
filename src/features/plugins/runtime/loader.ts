@@ -220,7 +220,17 @@ export async function loadPlugin(
   loading.add(id);
   try {
     const appVersion = await backend.appVersion();
-    if (info.minAppVersion && compareVersions(info.minAppVersion, appVersion) > 0) {
+    // This gate sits outside the activation try below: a throw here would
+    // escape as an unhandled rejection and leave an enabled plugin silently
+    // never activated, with no state or error to show.
+    let tooOld: boolean;
+    try {
+      tooOld = Boolean(info.minAppVersion) && compareVersions(info.minAppVersion!, appVersion) > 0;
+    } catch (error) {
+      setState(id, "incompatible", `cannot compare app ${appVersion} with minAppVersion ${info.minAppVersion}: ${String(error)}`);
+      return;
+    }
+    if (tooOld) {
       setState(id, "incompatible", `requires app ≥ ${info.minAppVersion}`);
       return;
     }

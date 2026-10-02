@@ -190,6 +190,40 @@ describe("loader", () => {
     expect(getPluginState("lp-future")).toBe("incompatible");
   });
 
+  it("loads a plugin with minAppVersion on a custom build carrying build metadata", async () => {
+    const backend = { ...fakeBackend(), appVersion: async () => "1.1.1+protected.3" };
+    let ran = false;
+    await loadPlugin(
+      {
+        info: info("lp-custom-build", { minAppVersion: "1.1.1" }),
+        manifest: builtinManifest("lp-custom-build"),
+        builtinActivate: () => {
+          ran = true;
+        },
+      },
+      backend,
+    );
+    expect(ran).toBe(true);
+    expect(getPluginState("lp-custom-build")).toBe("active");
+  });
+
+  it("marks a plugin incompatible instead of rejecting when versions cannot be compared", async () => {
+    const backend = { ...fakeBackend(), appVersion: async () => "1.1.1-beta" };
+    let ran = false;
+    await expect(loadPlugin(
+      {
+        info: info("lp-odd-version", { minAppVersion: "1.1.1" }),
+        manifest: builtinManifest("lp-odd-version"),
+        builtinActivate: () => {
+          ran = true;
+        },
+      },
+      backend,
+    )).resolves.toBeUndefined();
+    expect(ran).toBe(false);
+    expect(getPluginState("lp-odd-version")).toBe("incompatible");
+  });
+
   it("loads a declarative plugin from directory files and unloads its CSS", async () => {
     const backend = fakeBackend({
       "lp-css/manifest.json": JSON.stringify({

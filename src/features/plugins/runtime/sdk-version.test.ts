@@ -74,6 +74,12 @@ describe("compareVersions", () => {
     expect(compareVersions("0.2.9", "0.10.0")).toBeLessThan(0);
   });
 
+  it("ignores semver build metadata such as custom-build app versions", () => {
+    expect(compareVersions("1.1.1", "1.1.1+protected.3")).toBe(0);
+    expect(compareVersions("1.1.2", "1.1.1+protected.3")).toBeGreaterThan(0);
+    expect(compareVersions("1.1.0+a.b", "1.1.1")).toBeLessThan(0);
+  });
+
   it("throws a clear Error on non-numeric segments instead of returning NaN", () => {
     expect(() => compareVersions("0.a.1", "0.1.0")).toThrow(/non-numeric segment/);
     expect(() => compareVersions("0.1.0", "latest")).toThrow(/non-numeric segment/);

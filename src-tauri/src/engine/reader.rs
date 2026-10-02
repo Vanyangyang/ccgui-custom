@@ -38,6 +38,10 @@ pub(crate) const POST_EXIT_DRAIN: std::time::Duration = std::time::Duration::fro
 /// `BufReader::lines` has no limit, so a runaway engine writing without
 /// newlines would buffer the line whole and OOM the host.
 pub(crate) const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// How long a claude CLI may take to exit after its turn's Done before the
+/// reader treats it as still working (a background subagent) and shows a new
+/// running turn. A normal exit, SessionEnd hooks included, fits well inside.
+pub(crate) const LINGER_GRACE: std::time::Duration = std::time::Duration::from_secs(4);
 /// Stdin payload writer: engines consuming stream-json stdin get the payload,
 /// then EOF (drop closes the pipe) — unless `keep_open`, where the handle is
 /// returned instead so control responses can follow on the same pipe.
@@ -154,6 +158,13 @@ pub(crate) struct TurnState {
     gen_explicit: bool,
     /// Generation milliseconds closed but not yet attached to a usage report.
     gen_ms: u64,
+    /// Run id of a turn this process started by itself after Done (claude
+    /// reporting a background subagent's result). Its events carry this id,
+    /// so the UI shows them as a new turn instead of dropping them.
+    pub(crate) continuation: Option<String>,
+    continuations: u32,
+    /// When the current turn reported Done; arms the linger check.
+    done_at: Option<Instant>,
 }
 impl TurnState {
     pub(crate) fn new(preassigned: Option<String>) -> Self {
@@ -169,6 +180,9 @@ impl TurnState {
             gen_open_since: None,
             gen_explicit: false,
             gen_ms: 0,
+            continuation: None,
+            continuations: 0,
+            done_at: None,
         }
     }
 
@@ -312,6 +326,40 @@ pub(crate) fn expire_parked_plans(core: &TurnCore, state: &mut TurnState, key: &
 }
 
 impl TurnCore {
+    /// The claude CLI can outlive its turn's Done: with a background subagent
+    /// running it stays alive and reports the result in a new turn of the
+    /// same process.
+    pub(crate) fn continues_after_done(&self) -> bool {
+        self.engine_id == "claude"
+    }
+
+    /// The run id events are published under: the spawn's, or the current
+    /// continuation's. Registry lookups keep using `self.run_id`.
+    pub(crate) fn current_run_id(&self, state: &TurnState) -> String {
+        state.continuation.clone().unwrap_or_else(|| self.run_id.clone())
+    }
+
+    /// Open a new turn on the same process after Done: a fresh run id (the UI
+    /// adopts it like a turn another client started), fresh terminal state,
+    /// and a registry alias so Stop by that id reaches this process. The alias
+    /// clones the spawn entry, so the settle path drains it with the run.
+    pub(crate) fn begin_continuation(&self, state: &mut TurnState) {
+        state.continuations += 1;
+        let id = format!("{}-c{}", self.run_id, state.continuations);
+        if let Some(entry) = self.registry.get(&self.run_id) {
+            self.registry.insert_alias(id.clone(), entry);
+        }
+        state.continuation = Some(id.clone());
+        state.saw_done = false;
+        state.done_at = None;
+        state.gen_open_since = None;
+        state.gen_explicit = false;
+        state.gen_ms = 0;
+        if let Some(session) = state.native_session_id.clone() {
+            state.push(&self.sink, &id, &self.engine_id, "session", Value::String(session));
+        }
+    }
+
     /// Adopt a native session id: rekey the registry entry (no overwrite) and
     /// remember it for subsequent event payloads.
     fn adopt_session_id(&self, state: &mut TurnState, id: &str, announce: bool) {
@@ -321,9 +369,10 @@ impl TurnCore {
         state.native_session_id = Some(id.to_string());
         self.registry.rekey(&self.run_id, id.to_string());
         if announce {
+            let run_id = self.current_run_id(state);
             state.push(
                 &self.sink,
-                &self.run_id,
+                &run_id,
                 &self.engine_id,
                 "session",
                 Value::String(id.to_string()),
@@ -338,14 +387,25 @@ impl TurnCore {
         // raced the CLI's session announcement must still rekey/announce, or
         // the conversation strands under its provisional key.
         if (state.saw_done || state.saw_error) && !matches!(event, EngineEvent::SessionId(_)) {
-            return;
+            // The exception is a claude process that starts another turn by
+            // itself (a background subagent finished): that output is a new
+            // turn, published under its own run id, never a revival.
+            let continues = state.saw_done
+                && !state.saw_error
+                && self.continues_after_done()
+                && opens_turn(&event);
+            if !continues {
+                return;
+            }
+            self.begin_continuation(state);
         }
+        let run_id = self.current_run_id(state);
         match event {
             EngineEvent::Delta(text) => {
                 state.gen_begin(false);
                 state.push(
                     &self.sink,
-                    &self.run_id,
+                    &run_id,
                     &self.engine_id,
                     "delta",
                     Value::String(text),
@@ -355,7 +415,7 @@ impl TurnCore {
                 state.gen_begin(false);
                 state.push(
                     &self.sink,
-                    &self.run_id,
+                    &run_id,
                     &self.engine_id,
                     "thinking",
                     Value::String(text),
@@ -409,7 +469,7 @@ impl TurnCore {
                 }
                 state.push(
                     &self.sink,
-                    &self.run_id,
+                    &run_id,
                     &self.engine_id,
                     "message",
                     payload,
@@ -421,7 +481,7 @@ impl TurnCore {
                 let gen_ms = state.take_gen_ms();
                 state.push_with_gen_ms(
                     &self.sink,
-                    &self.run_id,
+                    &run_id,
                     &self.engine_id,
                     "usage",
                     usage,
@@ -434,7 +494,7 @@ impl TurnCore {
                 crate::mcp::mark_run_ended(&self.run_id);
                 state.push(
                     &self.sink,
-                    &self.run_id,
+                    &run_id,
                     &self.engine_id,
                     "error",
                     Value::String(error),
@@ -462,7 +522,7 @@ impl TurnCore {
                 state.gen_end();
                 state.push(
                     &self.sink,
-                    &self.run_id,
+                    &run_id,
                     &self.engine_id,
                     "compaction",
                     serde_json::json!({ "active": active, "reason": reason }),
@@ -474,7 +534,7 @@ impl TurnCore {
                 state.gen_end();
                 state.push(
                     &self.sink,
-                    &self.run_id,
+                    &run_id,
                     &self.engine_id,
                     "warn",
                     Value::String(error),
@@ -492,7 +552,7 @@ impl TurnCore {
                 state.gen_end();
                 state.push(
                     &self.sink,
-                    &self.run_id,
+                    &run_id,
                     &self.engine_id,
                     "retry",
                     serde_json::json!({ "attempt": attempt, "max": max, "message": message }),
@@ -508,7 +568,7 @@ impl TurnCore {
                 state.gen_end();
                 state.push(
                     &self.sink,
-                    &self.run_id,
+                    &run_id,
                     &self.engine_id,
                     "permission_denied",
                     serde_json::json!({ "tool": tool, "path": path, "message": message }),
@@ -530,7 +590,7 @@ impl TurnCore {
                 }
                 state.push(
                     &self.sink,
-                    &self.run_id,
+                    &run_id,
                     &self.engine_id,
                     "question",
                     serde_json::json!({
@@ -548,7 +608,7 @@ impl TurnCore {
                 // 草稿只是预览:不落盘为可审批版本,UI 不得据此激活批准。
                 state.push(
                     &self.sink,
-                    &self.run_id,
+                    &run_id,
                     &self.engine_id,
                     "plan_draft",
                     serde_json::json!({
@@ -607,7 +667,7 @@ impl TurnCore {
                 }
                 let payload = serde_json::to_value(&record)
                     .unwrap_or_else(|_| serde_json::json!({ "planId": record.plan_id }));
-                state.push(&self.sink, &self.run_id, &self.engine_id, "plan_review", payload);
+                state.push(&self.sink, &run_id, &self.engine_id, "plan_review", payload);
             }
             EngineEvent::PlanReviewSettled {
                 plan_id,
@@ -621,7 +681,7 @@ impl TurnCore {
                 }
                 state.push(
                     &self.sink,
-                    &self.run_id,
+                    &run_id,
                     &self.engine_id,
                     "plan_review_settled",
                     serde_json::json!({
@@ -652,7 +712,7 @@ impl TurnCore {
                 }
                 state.push(
                     &self.sink,
-                    &self.run_id,
+                    &run_id,
                     &self.engine_id,
                     "question_settled",
                     serde_json::json!({ "requestId": request_id }),
@@ -690,7 +750,7 @@ impl TurnCore {
             EngineEvent::Model(model) => {
                 state.push(
                     &self.sink,
-                    &self.run_id,
+                    &run_id,
                     &self.engine_id,
                     "model",
                     Value::String(model),
@@ -699,7 +759,7 @@ impl TurnCore {
             EngineEvent::Effort(effort) => {
                 state.push(
                     &self.sink,
-                    &self.run_id,
+                    &run_id,
                     &self.engine_id,
                     "effort",
                     Value::String(effort),
@@ -718,6 +778,7 @@ impl TurnCore {
             EngineEvent::Done { session_id, usage } => {
                 let gen_ms = state.take_gen_ms();
                 state.saw_done = true;
+                state.done_at = Some(Instant::now());
                 crate::mcp::mark_run_ended(&self.run_id);
                 if let Some(id) = session_id {
                     self.adopt_session_id(state, &id, false);
@@ -727,7 +788,7 @@ impl TurnCore {
                 self.registry.close_stdin(&self.run_id);
                 state.push_with_gen_ms(
                     &self.sink,
-                    &self.run_id,
+                    &run_id,
                     &self.engine_id,
                     "done",
                     serde_json::json!({ "usage": usage }),
@@ -736,6 +797,23 @@ impl TurnCore {
             }
         }
     }
+}
+/// Events only a model turn produces. After Done, one of these from the same
+/// process means the CLI began another turn by itself.
+fn opens_turn(event: &EngineEvent) -> bool {
+    matches!(
+        event,
+        EngineEvent::Delta(_)
+            | EngineEvent::Thinking(_)
+            | EngineEvent::Message { .. }
+            | EngineEvent::Generation { active: true }
+            | EngineEvent::Compaction { active: true, .. }
+            | EngineEvent::Retry { .. }
+            | EngineEvent::PermissionDenied { .. }
+            | EngineEvent::Question { .. }
+            | EngineEvent::PlanDraft { .. }
+            | EngineEvent::PlanReviewReady { .. }
+    )
 }
 /// Everything the stdout reader task needs (moved in at spawn).
 pub(crate) struct RunContext {
@@ -953,9 +1031,24 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
         });
     }
     let mut child_exited = false;
+    let continues = ctx.core.continues_after_done();
     loop {
+        // Evaluated even while the branch is disabled; never polled then.
+        let linger_deadline = tokio::time::Instant::from_std(
+            state.done_at.unwrap_or_else(Instant::now) + LINGER_GRACE,
+        );
         let read = tokio::select! {
             line = read_line_capped(&mut reader, &mut line_buf) => line,
+            _ = tokio::time::sleep_until(linger_deadline),
+                if continues && state.done_at.is_some() && !state.saw_error && !child_exited => {
+                // Done arrived, yet the CLI outlived a normal exit: it is
+                // finishing background work and will report in a new turn.
+                // Show that turn as running now, so the UI queues the next
+                // message instead of resuming this session in a second
+                // process, and Stop reaches this one.
+                ctx.core.begin_continuation(&mut state);
+                continue;
+            }
             _ = &mut exit_rx, if !child_exited => {
                 child_exited = true;
                 continue;
@@ -1103,10 +1196,11 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
         .map(|g| redact_secrets(g.trim()))
         .unwrap_or_default();
     let failed = status.map(|s| !s.success()).unwrap_or(true);
+    let run_id = ctx.core.current_run_id(&state);
     if failed && !state.saw_error && !stderr_tail.is_empty() {
         state.push(
             &ctx.core.sink,
-            &ctx.core.run_id,
+            &run_id,
             &ctx.core.engine_id,
             "warn",
             Value::String(format!("engine stderr: {stderr_tail}")),
@@ -1120,7 +1214,7 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
             // normal turn end — a SIGKILL'd child is not a failure.
             state.push(
                 &ctx.core.sink,
-                &ctx.core.run_id,
+                &run_id,
                 &ctx.core.engine_id,
                 "done",
                 serde_json::json!({ "usage": null }),
@@ -1152,7 +1246,7 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
             }
             state.push(
                 &ctx.core.sink,
-                &ctx.core.run_id,
+                &run_id,
                 &ctx.core.engine_id,
                 "error",
                 Value::String(message),
@@ -1161,7 +1255,7 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
             // Clean EOF without an explicit done line (kimi).
             state.push(
                 &ctx.core.sink,
-                &ctx.core.run_id,
+                &run_id,
                 &ctx.core.engine_id,
                 "done",
                 serde_json::json!({ "usage": null }),
