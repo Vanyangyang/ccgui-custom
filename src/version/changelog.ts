@@ -29,6 +29,16 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.5",
+    date: "2026-10-02",
+    content: {
+      zh: `定制维护版
+- **更新信息**：订阅详情按钮由「更新用量」改为「更新信息」，同步加载提示，说明它会更新账号、计划和额度。`,
+      en: `Maintained custom build
+- **Update info**: rename the subscription details action and its loading label to reflect that it updates the account, plan and usage.`,
+    },
+  },
+  {
     version: "1.1.1+protected.4",
     date: "2026-10-02",
     content: {

@@ -46,7 +46,7 @@ describe("composer subscription quota status", () => {
     expect(details.textContent).toContain(new Date((NOW - 30) * 1000).toLocaleString("en"));
     expect(details.textContent).toContain("Reset time unavailable");
     expect(refresh).not.toHaveBeenCalled();
-    const button = [...details.querySelectorAll("button")].find(button => button.textContent?.includes("Refresh usage"))!;
+    const button = [...details.querySelectorAll("button")].find(button => button.textContent?.includes("Update info"))!;
     await act(async () => button.click());
     expect(refresh).toHaveBeenCalledOnce();
   });
