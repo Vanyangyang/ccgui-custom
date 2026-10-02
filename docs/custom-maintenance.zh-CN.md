@@ -26,7 +26,7 @@
    核对上游功能。检查 `.custom/manifest.json` 中的上游基线与补丁修订号，
    更新 `src/version/changelog.ts` 的中英文记录。
 4. 在候选目录运行 `pnpm install --frozen-lockfile`、`pnpm maint:check`。
-   类型、完整 Vitest、原生额度与差异检查全部通过才会记录验证结果。
+   类型、完整 Vitest、原生额度、宿主聊天投递与差异检查全部通过才会记录验证结果。
 5. 运行 `pnpm maint:build`。它只接受已经提交且通过检查的同一版本，
    生成带 `+protected.N` 标识的 Windows 安装包；成功后写入
    `artifacts/custom-build.json`，记录源码 HEAD、版本、可执行文件绝对路径和 SHA256、
