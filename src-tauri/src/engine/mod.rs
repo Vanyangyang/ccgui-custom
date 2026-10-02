@@ -302,6 +302,10 @@ fn settings_codex_home() -> Option<PathBuf> {
 /// USERPROFILE env instead, because `dirs` ignores env on Windows and would
 /// scan the real profile.
 fn fallback_home() -> PathBuf {
+    #[cfg(feature = "test-harness")]
+    if let Some(home) = crate::test_harness::home_dir() {
+        return home;
+    }
     #[cfg(test)]
     {
         if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {

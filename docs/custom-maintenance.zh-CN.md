@@ -14,7 +14,8 @@
 - 额度详情顶部显示 CLI 原生订阅账号的邮箱与计划名称，直接复用现有初始化回复；缺失字段显示「未提供」。
 - 常驻额度百分比左侧显示重置时间：五小时显示本地时分（跨日带日期），七天带日期与时分，跨年带年份；悬停查看完整时间，窄状态栏换行。
 - 官方安装器更新停用，避免覆盖定制代码；应用显示定制版本标识。
-- 本机桌面 Claude 原聊天挂载内置 `ccgui` MCP：`list_chats` 查询已保存聊天，`send_message` 后台加载并投递到目标，`get_message_status` 查询发送方隔离的回执。空闲目标通过正常 resume 启动；忙碌、审批或残留进程期间排队。复用目标模型/effort/渠道与当前权限，不使用 Claude 原生 `SendMessage` 寻址 GUI 聊天。插件 agent、只读任务节点和 WSL 不挂载此入口；本机 relay 按进程轮次令牌鉴权，实际进程结束才撤销令牌。
+- 本机桌面 Claude / Codex 原聊天挂载内置 `ccgui` MCP：`list_chats` 查询已保存聊天，`send_message` 后台加载并投递到目标，`get_message_status` 查询发送方隔离的回执。空闲目标通过正常 resume 启动；忙碌、审批或残留进程期间排队。复用目标模型/effort/渠道与当前权限，不使用 Claude 原生 `SendMessage` 寻址 GUI 聊天。插件 agent、只读任务节点和 WSL 不挂载此入口；本机 relay 按进程轮次令牌鉴权，实际进程结束才撤销令牌。
+- 已有本地会话可启用 Leader，以 `leader_*` 工具创建和管理混合引擎子分支；只有直属父会话可回收整棵子树。回收会清理宿主保存的任务正文和结果副本，只保留身份与请求摘要用于阻止重复执行；TTL 到期只触发检查，不自动删除或重派。
 
 ## 上游升级
 
@@ -32,7 +33,8 @@
    核对上游功能。检查 `.custom/manifest.json` 中的上游基线与补丁修订号，
    更新 `src/version/changelog.ts` 的中英文记录。
 4. 在候选目录运行 `pnpm install --frozen-lockfile`、`pnpm maint:check`。
-   隐私边界、类型、完整 Vitest、原生额度、宿主聊天、插件网络与差异检查全部通过才会记录验证结果。
+   隐私边界、类型、完整 Vitest、原生额度、宿主聊天、插件网络、Leader、隔离发送链路与差异检查全部通过才会记录验证结果。
+   检查开始与结束必须属于同一干净提交；期间源码变化则拒绝记录，需重新验证最终版本。
 5. 运行 `pnpm maint:build`。它只接受已经提交且通过检查的同一版本，
    生成带 `+protected.N` 标识的 Windows 安装包；成功后写入
    `artifacts/custom-build.json`，记录源码 HEAD、版本、可执行文件绝对路径和 SHA256、
@@ -120,3 +122,8 @@ Node.js、pnpm 11.19.0、Rust/MSVC、WebView2 及现有 Strawberry Perl。
 维护回归的 Vitest 最多使用两个并行 worker，减少多个工作树同时构建时的资源争用，
 避免设置页延迟加载模块超过现有等待期限；测试集合、等待期限与断言保持一致。
 生成的插件 SDK 参考固定以 LF 检出，与生成器的逐字节校验一致。
+
+发送和中断集成回归使用 `cargo test --features test-harness --test send_path`。
+该非默认 feature 只用于 debug 测试，发行构建会拒绝启用；测试在独立临时目录内
+注册假 CLI，隔离用户配置、认证环境和程序搜索，禁止回落到真实安装的引擎。
+IPC、事件输出、取消、设置持久化与模型/tier 断言仍走实际宿主链路，不调用真实模型。

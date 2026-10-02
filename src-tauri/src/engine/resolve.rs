@@ -533,6 +533,10 @@ fn build_search_paths(custom_bin: Option<&str>) -> std::ffi::OsString {
 /// locations. Plugin exec must set this on the child — resolving an absolute
 /// shim path is not enough for `/usr/bin/env` to find the interpreter.
 pub(crate) fn cli_search_path() -> std::ffi::OsString {
+    #[cfg(feature = "test-harness")]
+    if let Some(path) = crate::test_harness::cli_search_path() {
+        return path;
+    }
     build_search_paths(None)
 }
 /// [`cli_search_path`] merged after a caller-supplied PATH: caller entries
@@ -540,6 +544,10 @@ pub(crate) fn cli_search_path() -> std::ffi::OsString {
 /// appended so shebang shims still find their interpreter. Order-preserving,
 /// deduped.
 pub(crate) fn merge_cli_search_path(base: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+    #[cfg(feature = "test-harness")]
+    if let Some(path) = crate::test_harness::cli_search_path() {
+        return path;
+    }
     let mut all_paths: Vec<PathBuf> = Vec::new();
     if let Some(base) = base {
         for p in std::env::split_paths(base) {
@@ -623,13 +631,33 @@ fn windows_wrapper(bin: &str) -> Option<(&'static str, Vec<String>)> {
 /// `cmd /c` and `.ps1` via `powershell -File`; everything else (and all of
 /// Unix) spawns directly. Args are appended by the caller afterwards.
 pub(crate) fn command_for_binary(bin: &str) -> Command {
+    #[cfg(feature = "test-harness")]
+    let fixture_binary = crate::test_harness::launchable_binary(bin).map(strip_verbatim);
+    #[cfg(feature = "test-harness")]
+    let bin = fixture_binary
+        .as_ref()
+        .and_then(|path| path.to_str())
+        .unwrap_or(bin);
     #[cfg(windows)]
     if let Some((program, leading)) = windows_wrapper(bin) {
+        #[cfg(feature = "test-harness")]
+        let fixture_wrapper = crate::test_harness::wrapper_program(program).map(strip_verbatim);
+        #[cfg(feature = "test-harness")]
+        let program = fixture_wrapper
+            .as_ref()
+            .and_then(|path| path.to_str())
+            .unwrap_or(program);
         let mut cmd = Command::new(program);
         cmd.args(leading);
+        #[cfg(feature = "test-harness")]
+        crate::test_harness::configure_command(&mut cmd);
         return cmd;
     }
-    Command::new(bin)
+    #[allow(unused_mut)]
+    let mut command = Command::new(bin);
+    #[cfg(feature = "test-harness")]
+    crate::test_harness::configure_command(&mut command);
+    command
 }
 
 // ── public resolution entry points ──────────────────────────────────────────
@@ -653,6 +681,10 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
 /// directly first (more reliable than PATH/PATHEXT), and any extensionless
 /// shim result is upgraded to its executable variant.
 pub(crate) fn find_cli_binary(name: &str, custom_bin: Option<&str>) -> Option<PathBuf> {
+    #[cfg(feature = "test-harness")]
+    if let Some(binary) = crate::test_harness::find_cli_binary(name, custom_bin) {
+        return binary.map(strip_verbatim);
+    }
     if let Some(bin) = custom_bin.filter(|v| !v.trim().is_empty()) {
         let bin_path = Path::new(bin.trim());
         if bin_path.exists() {
@@ -689,6 +721,10 @@ pub(crate) fn find_cli_binary(name: &str, custom_bin: Option<&str>) -> Option<Pa
 /// [`find_cli_binary`], and missing path-like inputs pass through untouched
 /// (the spawn error names the path the user configured).
 pub(crate) fn resolve_launchable_cli_binary(name_or_path: &str) -> String {
+    #[cfg(feature = "test-harness")]
+    if let Some(binary) = crate::test_harness::launchable_binary(name_or_path) {
+        return strip_verbatim(binary).to_string_lossy().into_owned();
+    }
     let trimmed = name_or_path.trim();
     if trimmed.is_empty() {
         return String::new();

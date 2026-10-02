@@ -154,6 +154,70 @@ fn settle(f: &Fixture, id: &str, run: &str, session: &str) {
     assert_eq!(branch(f, id).state, "completed");
 }
 
+fn reload(f: &Fixture) -> Result<LeaderManager, String> {
+    let clock = f.clock.clone();
+    LeaderManager::with_services(
+        f.manager.db.clone(),
+        Arc::new(crate::engine::ProcessRegistry::default()),
+        f.emitter.clone(),
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+        Arc::new(|_, _, _| Ok(())),
+    )
+}
+
+fn content_rows(f: &Fixture) -> Vec<String> {
+    let conn = f.manager.db.0.lock();
+    let mut stmt = conn
+        .prepare("SELECT record_json FROM leader_branches UNION ALL SELECT record_json FROM leader_requests ORDER BY record_json")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    rows
+}
+
+fn assert_erased(record: &BranchRecord) {
+    assert_eq!(record.branch.state, "reclaimed");
+    assert!(record.branch.title.is_empty());
+    assert!(record.branch.task.is_empty());
+    assert!(record.branch.model.is_none());
+    assert!(record.branch.effort.is_none());
+    assert!(record.branch.result.is_empty());
+    assert!(!record.branch.result_truncated);
+    assert!(record.branch.error.is_none());
+    assert!(record.output.stream_start.is_none());
+    assert!(!record.output.stream_prefix_truncated);
+    assert!(record.questions.is_empty());
+    assert!(record.plans.is_empty());
+}
+
+// Emulate the on-disk format predating fingerprints without changing the
+// running manager. The next manager must migrate it before becoming usable.
+fn legacy_request(f: &Fixture, request_id: &str, arguments: Value, state: &str) {
+    let mut raw = encoded(
+        f.manager
+            .inner
+            .lock()
+            .requests
+            .get(&(key(&f.parent), request_id.into()))
+            .unwrap(),
+    )
+    .unwrap();
+    raw.as_object_mut().unwrap().remove("arguments_fingerprint");
+    raw["arguments"] = arguments;
+    raw["state"] = json!(state);
+    raw["error"] = json!("legacy-private-request-error");
+    raw["response"] = json!({"requestId":request_id,"requestState":state,
+        "branch":{"task":"legacy-private-cached-task","result":"legacy-private-cached-result"},
+        "error":"legacy-private-cached-error"});
+    f.manager.db.0.lock().execute(
+        "UPDATE leader_requests SET record_json=?1 WHERE parent_engine=?2 AND parent_session_id=?3 AND workspace_path=?4 AND request_id=?5",
+        params![raw.to_string(), f.parent.engine, f.parent.session_id, f.parent.workspace_path, request_id],
+    ).unwrap();
+}
+
 #[test]
 fn argument_schemas_reject_parent_spoofing_permission_and_invalid_ttl() {
     let mut args = encoded(&args("one")).unwrap();
@@ -605,6 +669,21 @@ async fn reclaim_walks_descendants_postorder_and_keeps_other_roots() {
         vec!["grandchild-session", "child-session"]
     );
     assert_eq!(branch(&f, &nested_id).state, "reclaimed");
+    {
+        let inner = f.manager.inner.lock();
+        assert_erased(inner.branches.get(&id).unwrap());
+        assert_erased(inner.branches.get(&nested_id).unwrap());
+        let nested_request = inner
+            .requests
+            .get(&(key(&child_parent), "nested".into()))
+            .unwrap();
+        assert_eq!(nested_request.state, "reclaimed");
+        assert!(nested_request.arguments.is_null());
+        assert_eq!(
+            nested_request.response.as_ref().unwrap()["branch"]["task"],
+            ""
+        );
+    }
     assert_eq!(branch(&f, &other_id).state, "completed");
     assert!(f.manager.inner.lock().leaders.contains_key(&key(&f.parent)));
     assert_eq!(f.manager.snapshot().unwrap().branches.len(), 1);
@@ -1065,4 +1144,763 @@ async fn tombstone_checkpoint_failure_clears_reclaim_fences_and_preserves_identi
         f.manager.reclaim(&f.parent, &id).await.unwrap().state,
         "reclaimed"
     );
+}
+
+#[test]
+fn request_fingerprints_match_json_equality_and_validated_arguments() {
+    let first: Value = serde_json::from_str(
+        r#"{"nested":{"第二":"🙂","first":[null,true,{"b":2,"a":1}]},"numbers":[0,18446744073709551615,-1,1.0,-0.0]}"#,
+    )
+    .unwrap();
+    let reordered: Value = serde_json::from_str(
+        r#"{"numbers":[0,18446744073709551615,-1,1.0,0.0],"nested":{"first":[null,true,{"a":1,"b":2}],"第二":"🙂"}}"#,
+    )
+    .unwrap();
+    assert_eq!(first, reordered);
+    let fingerprint = arguments_fingerprint(&first).unwrap();
+    assert_eq!(fingerprint, arguments_fingerprint(&reordered).unwrap());
+    assert_eq!(fingerprint.len(), 64);
+    assert!(fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let mut different = reordered.clone();
+    different["numbers"][3] = json!(1);
+    assert_ne!(first, different);
+    assert_ne!(fingerprint, arguments_fingerprint(&different).unwrap());
+    different = reordered.clone();
+    different["nested"]["first"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    assert_ne!(fingerprint, arguments_fingerprint(&different).unwrap());
+
+    let validated = validate_arguments("leader_spawn", encoded(&args("one")).unwrap()).unwrap();
+    let reordered: Value = serde_json::from_str(
+        r#"{"ttl_seconds":60,"effort":null,"task":"Check the parser and report concrete evidence.","model":null,"title":"Inspect parsing","engine":"codex","request_id":"one"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        arguments_fingerprint(&validated).unwrap(),
+        arguments_fingerprint(&validate_arguments("leader_spawn", reordered).unwrap()).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn reclamation_erases_branch_and_all_requests_without_touching_sibling() {
+    let f = basic();
+    let mut spawn_args = args("private-spawn");
+    spawn_args.title = "private-title-sentinel".into();
+    spawn_args.task = "private-task-sentinel".into();
+    spawn_args.model = Some("private-model-sentinel".into());
+    spawn_args.effort = Some("private-effort-sentinel".into());
+    let Reservation::Start((id, run)) = f
+        .manager
+        .reserve_spawn(
+            &f.caller,
+            &f.parent,
+            "manual",
+            &spawn_args,
+            encoded(&spawn_args).unwrap(),
+            spawn_args.model.clone(),
+            spawn_args.effort.clone(),
+        )
+        .unwrap()
+    else {
+        panic!("expected start")
+    };
+    {
+        let inner = f.manager.inner.lock();
+        let request = inner
+            .requests
+            .get(&(key(&f.parent), "private-spawn".into()))
+            .unwrap();
+        assert!(request.arguments.is_null());
+        assert_eq!(
+            request.arguments_fingerprint.as_deref(),
+            Some(
+                arguments_fingerprint(&encoded(&spawn_args).unwrap())
+                    .unwrap()
+                    .as_str()
+            )
+        );
+        let serialized = serde_json::to_string(request).unwrap();
+        assert!(!serialized.contains("private-task-sentinel"));
+        assert!(!serialized.contains("private-title-sentinel"));
+    }
+    observe(
+        &f,
+        &run,
+        "private-session",
+        "session",
+        json!("private-session"),
+        1,
+    );
+    observe(
+        &f,
+        &run,
+        "private-session",
+        "delta",
+        json!("private-first-result-sentinel"),
+        2,
+    );
+    observe(
+        &f,
+        &run,
+        "private-session",
+        "permission_denied",
+        json!({"message":"private-first-error-sentinel"}),
+        3,
+    );
+    observe(&f, &run, "private-session", "done", json!({}), 4);
+    f.manager.finish(&run);
+    let cached = f
+        .manager
+        .acknowledge(
+            &f.parent,
+            "private-spawn",
+            &run,
+            Ok(crate::engine::SendResult {
+                run_id: run.clone(),
+                session_id: Some("private-session".into()),
+            }),
+        )
+        .unwrap();
+    assert_eq!(cached["branch"]["result"], "private-first-result-sentinel");
+
+    let send_args = SendArgs {
+        branch_id: id.clone(),
+        request_id: "private-send".into(),
+        message: "private-message-sentinel".into(),
+    };
+    let Reservation::Start((_, send_run)) = f
+        .manager
+        .reserve_send(
+            &f.caller,
+            &f.parent,
+            "manual",
+            &send_args,
+            encoded(&send_args).unwrap(),
+        )
+        .unwrap()
+    else {
+        panic!("expected send")
+    };
+    observe(
+        &f,
+        &send_run,
+        "private-session",
+        "delta",
+        json!("private-second-result-sentinel"),
+        1,
+    );
+    observe(
+        &f,
+        &send_run,
+        "private-session",
+        "question",
+        json!({"requestId":"private-question-sentinel"}),
+        2,
+    );
+    observe(
+        &f,
+        &send_run,
+        "private-session",
+        "plan_review",
+        json!({"planId":"private-plan-sentinel"}),
+        3,
+    );
+    observe(
+        &f,
+        &send_run,
+        "private-session",
+        "permission_denied",
+        json!({"message":"private-second-error-sentinel"}),
+        4,
+    );
+    f.manager.finish(&send_run);
+    assert!(f
+        .manager
+        .acknowledge(
+            &f.parent,
+            "private-send",
+            &send_run,
+            Err("private-request-error-sentinel".into())
+        )
+        .is_err());
+    {
+        let mut inner = f.manager.inner.lock();
+        let record = inner.branches.get_mut(&id).unwrap();
+        assert!(record.output.stream_start.is_some());
+        assert!(!record.questions.is_empty());
+        assert!(!record.plans.is_empty());
+        record.branch.result_truncated = true;
+        record.output.stream_prefix_truncated = true;
+        record.dirty = true;
+    }
+    f.manager.checkpoint().unwrap();
+    let (sibling_id, sibling_run) = spawn(&f, "sibling");
+    observe(
+        &f,
+        &sibling_run,
+        "sibling-session",
+        "delta",
+        json!("sibling-result-preserved"),
+        1,
+    );
+    observe(&f, &sibling_run, "sibling-session", "done", json!({}), 2);
+    f.manager.finish(&sibling_run);
+    f.manager
+        .acknowledge(
+            &f.parent,
+            "sibling",
+            &sibling_run,
+            Ok(crate::engine::SendResult {
+                run_id: sibling_run.clone(),
+                session_id: Some("sibling-session".into()),
+            }),
+        )
+        .unwrap();
+    let sibling_before = encoded(&branch(&f, &sibling_id)).unwrap();
+    let sibling_request_before = encoded(
+        f.manager
+            .inner
+            .lock()
+            .requests
+            .get(&(key(&f.parent), "sibling".into()))
+            .unwrap(),
+    )
+    .unwrap();
+    let count_before = f.manager.inner.lock().runs.len();
+    let sentinels = [
+        "private-title-sentinel",
+        "private-task-sentinel",
+        "private-model-sentinel",
+        "private-effort-sentinel",
+        "private-first-result-sentinel",
+        "private-first-error-sentinel",
+        "private-message-sentinel",
+        "private-second-result-sentinel",
+        "private-second-error-sentinel",
+        "private-request-error-sentinel",
+        "private-question-sentinel",
+        "private-plan-sentinel",
+    ];
+    let before = content_rows(&f).join("\n");
+    assert!(before.contains("private-first-result-sentinel"));
+    assert!(before.contains("private-second-result-sentinel"));
+    assert!(before.contains("private-request-error-sentinel"));
+    let reclaimed = f.manager.reclaim(&f.parent, &id).await.unwrap();
+    assert_eq!(reclaimed.session_id.as_deref(), Some("private-session"));
+    assert_eq!(reclaimed.run_id.as_deref(), Some(send_run.as_str()));
+    {
+        let inner = f.manager.inner.lock();
+        assert_erased(inner.branches.get(&id).unwrap());
+        for request in inner
+            .requests
+            .values()
+            .filter(|request| request.branch_id == id)
+        {
+            assert!(request.arguments.is_null());
+            assert!(request.arguments_fingerprint.is_some());
+            assert_eq!(request.state, "reclaimed");
+            assert!(request.error.is_none());
+            assert_eq!(
+                request.response.as_ref().unwrap()["requestState"],
+                "reclaimed"
+            );
+            let raw = serde_json::to_string(request).unwrap();
+            for sentinel in sentinels {
+                assert!(!raw.contains(sentinel), "retained {sentinel}");
+            }
+        }
+    }
+    for raw in content_rows(&f) {
+        for sentinel in sentinels {
+            assert!(!raw.contains(sentinel), "retained {sentinel}");
+        }
+    }
+    assert_eq!(encoded(&branch(&f, &sibling_id)).unwrap(), sibling_before);
+    assert_eq!(
+        encoded(
+            f.manager
+                .inner
+                .lock()
+                .requests
+                .get(&(key(&f.parent), "sibling".into()))
+                .unwrap()
+        )
+        .unwrap(),
+        sibling_request_before
+    );
+    let Reservation::Replay(reply) = f
+        .manager
+        .reserve_spawn(
+            &f.caller,
+            &f.parent,
+            "manual",
+            &spawn_args,
+            encoded(&spawn_args).unwrap(),
+            spawn_args.model.clone(),
+            spawn_args.effort.clone(),
+        )
+        .unwrap()
+    else {
+        panic!("reclaimed spawn was launched again")
+    };
+    assert_eq!(reply["requestState"], "reclaimed");
+    let Reservation::Replay(reply) = f
+        .manager
+        .reserve_send(
+            &f.caller,
+            &f.parent,
+            "manual",
+            &send_args,
+            encoded(&send_args).unwrap(),
+        )
+        .unwrap()
+    else {
+        panic!("reclaimed send was launched again")
+    };
+    assert_eq!(reply["requestState"], "reclaimed");
+    assert_eq!(f.manager.inner.lock().runs.len(), count_before);
+    assert_eq!(f.manager.inner.lock().branches.len(), 2);
+    let mut changed_spawn = spawn_args.clone();
+    changed_spawn.task.push_str(" changed");
+    assert!(f
+        .manager
+        .reserve_spawn(
+            &f.caller,
+            &f.parent,
+            "manual",
+            &changed_spawn,
+            encoded(&changed_spawn).unwrap(),
+            None,
+            None
+        )
+        .is_err());
+    let mut changed_send = send_args.clone();
+    changed_send.message.push_str(" changed");
+    assert!(f
+        .manager
+        .reserve_send(
+            &f.caller,
+            &f.parent,
+            "manual",
+            &changed_send,
+            encoded(&changed_send).unwrap()
+        )
+        .is_err());
+
+    let recovered = reload(&f).unwrap();
+    let inner = recovered.inner.lock();
+    assert_erased(inner.branches.get(&id).unwrap());
+    assert_eq!(
+        encoded(&inner.branches.get(&sibling_id).unwrap().branch).unwrap(),
+        sibling_before
+    );
+    for (request_id, method, arguments) in [
+        (
+            "private-spawn",
+            "leader_spawn",
+            encoded(&spawn_args).unwrap(),
+        ),
+        ("private-send", "leader_send", encoded(&send_args).unwrap()),
+    ] {
+        let reply = recovered
+            .replay(&inner, &f.parent, request_id, method, &arguments)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["requestState"], "reclaimed");
+        assert_eq!(reply["branch"]["state"], "reclaimed");
+        let raw = reply.to_string();
+        for sentinel in sentinels {
+            assert!(!raw.contains(sentinel), "replayed {sentinel}");
+        }
+    }
+    assert_eq!(recovered.processes.active_run_count(), 0);
+}
+
+#[test]
+fn legacy_arguments_and_already_reclaimed_content_are_migrated_on_load() {
+    let f = basic();
+    let (active_id, active_run) = spawn(&f, "legacy-active");
+    settle(&f, &active_id, &active_run, "active-session");
+    legacy_request(
+        &f,
+        "legacy-active",
+        encoded(&args("legacy-active")).unwrap(),
+        "acknowledged",
+    );
+    let (deleted_id, _) = spawn(&f, "legacy-deleted");
+    let mut legacy_branch = f
+        .manager
+        .inner
+        .lock()
+        .branches
+        .get(&deleted_id)
+        .unwrap()
+        .clone();
+    legacy_branch.branch.state = "reclaimed".into();
+    legacy_branch.branch.title = "legacy-private-title".into();
+    legacy_branch.branch.task = "legacy-private-task".into();
+    legacy_branch.branch.result = "legacy-private-result".into();
+    legacy_branch.branch.result_truncated = true;
+    legacy_branch.branch.error = Some("legacy-private-error".into());
+    write_branch(&f.manager.db.0.lock(), &legacy_branch).unwrap();
+    legacy_request(
+        &f,
+        "legacy-deleted",
+        encoded(&args("legacy-deleted")).unwrap(),
+        "acknowledged",
+    );
+
+    let recovered = reload(&f).unwrap();
+    let inner = recovered.inner.lock();
+    assert_erased(inner.branches.get(&deleted_id).unwrap());
+    assert_eq!(
+        inner.branches.get(&active_id).unwrap().branch.task,
+        args("legacy-active").task
+    );
+    for request_id in ["legacy-active", "legacy-deleted"] {
+        let request = inner
+            .requests
+            .get(&(key(&f.parent), request_id.into()))
+            .unwrap();
+        assert!(request.arguments.is_null());
+        assert_eq!(
+            request.arguments_fingerprint.as_deref(),
+            Some(
+                arguments_fingerprint(&encoded(&args(request_id)).unwrap())
+                    .unwrap()
+                    .as_str()
+            )
+        );
+    }
+    let active_reply = recovered
+        .replay(
+            &inner,
+            &f.parent,
+            "legacy-active",
+            "leader_spawn",
+            &encoded(&args("legacy-active")).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(active_reply["requestState"], "acknowledged");
+    assert_eq!(active_reply["branch"]["task"], args("legacy-active").task);
+    let deleted_reply = recovered
+        .replay(
+            &inner,
+            &f.parent,
+            "legacy-deleted",
+            "leader_spawn",
+            &encoded(&args("legacy-deleted")).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(deleted_reply["requestState"], "reclaimed");
+    assert!(!deleted_reply.to_string().contains("legacy-private"));
+    let mut changed = args("legacy-deleted");
+    changed.task.push_str(" changed");
+    assert!(recovered
+        .replay(
+            &inner,
+            &f.parent,
+            "legacy-deleted",
+            "leader_spawn",
+            &encoded(&changed).unwrap()
+        )
+        .is_err());
+    let raw = serde_json::to_string(
+        inner
+            .requests
+            .get(&(key(&f.parent), "legacy-deleted".into()))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!raw.contains("legacy-private"));
+    drop(inner);
+    for raw in content_rows(&f) {
+        let value: Value = serde_json::from_str(&raw).unwrap();
+        if value.get("arguments").is_some() {
+            assert!(value["arguments"].is_null());
+            assert!(value["arguments_fingerprint"].is_string());
+        }
+        if value["id"] == deleted_id || value["branch_id"] == deleted_id {
+            assert!(!raw.contains("legacy-private"));
+        }
+    }
+    assert_eq!(recovered.processes.active_run_count(), 0);
+}
+
+#[test]
+fn legacy_reclaimed_request_never_replays_cached_or_live_content() {
+    let f = basic();
+    let (id, run) = spawn(&f, "legacy-request-tombstone");
+    settle(&f, &id, &run, "child-session");
+    legacy_request(
+        &f,
+        "legacy-request-tombstone",
+        encoded(&args("legacy-request-tombstone")).unwrap(),
+        "reclaimed",
+    );
+    let recovered = reload(&f).unwrap();
+    let reply = recovered
+        .replay(
+            &recovered.inner.lock(),
+            &f.parent,
+            "legacy-request-tombstone",
+            "leader_spawn",
+            &encoded(&args("legacy-request-tombstone")).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply["requestState"], "reclaimed");
+    assert!(reply["branch"].is_null());
+    assert!(!reply.to_string().contains("legacy-private"));
+    let reply = recovered
+        .acknowledge(
+            &f.parent,
+            "legacy-request-tombstone",
+            &run,
+            Err("private-late-legacy-error".into()),
+        )
+        .unwrap();
+    assert_eq!(reply["requestState"], "reclaimed");
+    assert!(reply["branch"].is_null());
+    let request = recovered
+        .inner
+        .lock()
+        .requests
+        .get(&(key(&f.parent), "legacy-request-tombstone".into()))
+        .unwrap()
+        .clone();
+    assert!(request.arguments.is_null());
+    assert!(request.error.is_none());
+    assert!(!serde_json::to_string(&request)
+        .unwrap()
+        .contains("legacy-private"));
+}
+
+#[test]
+fn failed_legacy_scrub_rolls_back_migration_and_does_not_publish_manager() {
+    let f = basic();
+    let (id, _) = spawn(&f, "legacy-failed");
+    let mut record = f.manager.inner.lock().branches.get(&id).unwrap().clone();
+    record.branch.state = "reclaimed".into();
+    record.branch.result = "legacy-private-persisted-result".into();
+    write_branch(&f.manager.db.0.lock(), &record).unwrap();
+    legacy_request(
+        &f,
+        "legacy-failed",
+        encoded(&args("legacy-failed")).unwrap(),
+        "acknowledged",
+    );
+    let before = content_rows(&f);
+    f.manager.db.0.lock().execute_batch(
+        "CREATE TRIGGER reject_legacy_scrub BEFORE UPDATE ON leader_branches WHEN NEW.state='reclaimed' BEGIN SELECT RAISE(ABORT,'legacy scrub unavailable'); END;",
+    ).unwrap();
+    let error = reload(&f).err().expect("failed scrub published a manager");
+    assert!(error.contains("legacy scrub unavailable"));
+    assert_eq!(content_rows(&f), before);
+    assert!(before
+        .join("\n")
+        .contains("legacy-private-persisted-result"));
+    assert!(before.join("\n").contains("\"arguments\":{\""));
+    f.manager
+        .db
+        .0
+        .lock()
+        .execute_batch("DROP TRIGGER reject_legacy_scrub;")
+        .unwrap();
+    let recovered = reload(&f).unwrap();
+    assert_erased(recovered.inner.lock().branches.get(&id).unwrap());
+}
+
+#[tokio::test]
+async fn request_scrub_failure_preserves_recoverable_content_and_reclaim_retry() {
+    let deletes = Arc::new(AtomicI64::new(0));
+    let count = deletes.clone();
+    let f = fixture(Arc::new(move |_, _, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }));
+    let (id, run) = spawn(&f, "failed-scrub");
+    observe(
+        &f,
+        &run,
+        "child-session",
+        "delta",
+        json!("recoverable-private-result"),
+        1,
+    );
+    observe(&f, &run, "child-session", "done", json!({}), 2);
+    f.manager.finish(&run);
+    f.manager
+        .acknowledge(
+            &f.parent,
+            "failed-scrub",
+            &run,
+            Ok(crate::engine::SendResult {
+                run_id: run.clone(),
+                session_id: Some("child-session".into()),
+            }),
+        )
+        .unwrap();
+    let request_key = (key(&f.parent), "failed-scrub".into());
+    let request_before =
+        encoded(f.manager.inner.lock().requests.get(&request_key).unwrap()).unwrap();
+    f.manager.db.0.lock().execute_batch(
+        "CREATE TRIGGER reject_request_scrub BEFORE UPDATE ON leader_requests WHEN json_extract(NEW.record_json,'$.state')='reclaimed' BEGIN SELECT RAISE(ABORT,'request scrub unavailable'); END;",
+    ).unwrap();
+    let error = f.manager.reclaim(&f.parent, &id).await.unwrap_err();
+    assert!(error.contains("transcript may already have been removed"));
+    assert!(error.contains("request scrub unavailable"));
+    assert_eq!(deletes.load(Ordering::SeqCst), 1);
+    let record = branch(&f, &id);
+    assert_eq!(record.state, "unknown");
+    assert_eq!(record.session_id.as_deref(), Some("child-session"));
+    assert_eq!(record.title, args("failed-scrub").title);
+    assert_eq!(record.task, args("failed-scrub").task);
+    assert_eq!(record.result, "recoverable-private-result");
+    assert!(record
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("request scrub unavailable"));
+    assert!(!f.manager.inner.lock().branches.get(&id).unwrap().stopping);
+    assert_eq!(
+        encoded(f.manager.inner.lock().requests.get(&request_key).unwrap()).unwrap(),
+        request_before
+    );
+    let persisted = content_rows(&f);
+    assert!(persisted
+        .iter()
+        .any(|raw| raw.contains("recoverable-private-result")));
+    assert!(!persisted
+        .iter()
+        .any(|raw| serde_json::from_str::<Value>(raw).unwrap()["state"] == "reclaimed"));
+    let persisted_request: String = f
+        .manager
+        .db
+        .0
+        .lock()
+        .query_row(
+            "SELECT record_json FROM leader_requests WHERE request_id='failed-scrub'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&persisted_request).unwrap(),
+        request_before
+    );
+    assert!(ensure_unmanaged(&f.manager.db, "codex", "child-session").is_err());
+    f.manager
+        .db
+        .0
+        .lock()
+        .execute_batch("DROP TRIGGER reject_request_scrub;")
+        .unwrap();
+    f.manager.reclaim(&f.parent, &id).await.unwrap();
+    assert_eq!(deletes.load(Ordering::SeqCst), 2);
+    assert_erased(f.manager.inner.lock().branches.get(&id).unwrap());
+    assert!(!content_rows(&f)
+        .join("\n")
+        .contains("recoverable-private-result"));
+}
+
+#[tokio::test]
+async fn late_acknowledgements_errors_and_events_cannot_repopulate_reclaimed_content() {
+    let f = basic();
+    let (id, run) = spawn(&f, "late-ack");
+    settle(&f, &id, &run, "child-session");
+    f.manager.reclaim(&f.parent, &id).await.unwrap();
+    let before = content_rows(&f);
+    let request_before = encoded(
+        f.manager
+            .inner
+            .lock()
+            .requests
+            .get(&(key(&f.parent), "late-ack".into()))
+            .unwrap(),
+    )
+    .unwrap();
+    let reply = f
+        .manager
+        .acknowledge(
+            &f.parent,
+            "late-ack",
+            &run,
+            Ok(crate::engine::SendResult {
+                run_id: run.clone(),
+                session_id: Some("unexpected-late-session".into()),
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["requestState"], "reclaimed");
+    assert_eq!(reply["branch"]["sessionId"], "child-session");
+    let reply = f
+        .manager
+        .acknowledge(
+            &f.parent,
+            "late-ack",
+            &run,
+            Err("private-late-ack-error".into()),
+        )
+        .unwrap();
+    assert_eq!(reply["requestState"], "reclaimed");
+    assert!(!reply.to_string().contains("private-late"));
+    for (index, (kind, data)) in [
+        ("session", json!("unexpected-late-session")),
+        ("delta", json!("private-late-text")),
+        (
+            "message",
+            json!({"role":"assistant","text":"private-late-message"}),
+        ),
+        ("error", json!("private-late-error")),
+        ("question", json!({"requestId":"private-late-question"})),
+        ("plan_review", json!({"planId":"private-late-plan"})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut late = event(
+            &format!("{run}-c1"),
+            Some("child-session"),
+            kind,
+            data,
+            index as u64 + 50,
+        );
+        f.manager.observe(&mut late);
+        assert_eq!(late["leader"]["reclaimed"], true);
+        assert_eq!(late["leader"]["title"], "");
+        assert!(late["leader"].get("assignment").is_none());
+    }
+    f.manager.finish(&run);
+    f.manager.checkpoint().unwrap();
+    assert_erased(f.manager.inner.lock().branches.get(&id).unwrap());
+    assert_eq!(
+        encoded(
+            f.manager
+                .inner
+                .lock()
+                .requests
+                .get(&(key(&f.parent), "late-ack".into()))
+                .unwrap()
+        )
+        .unwrap(),
+        request_before
+    );
+    assert_eq!(content_rows(&f), before);
+    let recovered = reload(&f).unwrap();
+    let reply = recovered
+        .acknowledge(
+            &f.parent,
+            "late-ack",
+            &run,
+            Err("private-late-after-restart".into()),
+        )
+        .unwrap();
+    assert_eq!(reply["requestState"], "reclaimed");
+    assert_erased(recovered.inner.lock().branches.get(&id).unwrap());
+    assert_eq!(content_rows(&f), before);
 }

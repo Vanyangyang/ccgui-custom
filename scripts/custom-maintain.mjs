@@ -68,6 +68,8 @@ function paths(root = ROOT) {
   return artifacts;
 }
 async function check() {
+  const checkedHead = git(['rev-parse', 'HEAD']);
+  if (git(['status', '--porcelain=v1'])) throw new Error('Commit local work before verification');
   const artifacts = paths();
   const filename = path.join(artifacts, 'custom-check.log');
   const log = fs.createWriteStream(filename);
@@ -82,8 +84,10 @@ async function check() {
     await run('native Claude and quota', 'cargo', ['test', '--quiet', 'claude', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
     await run('native host chat', 'cargo', ['test', '--quiet', 'host_chat', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
     await run('native plugin boundaries', 'cargo', ['test', '--quiet', 'plugin_caps', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
+    await run('native Leader', 'cargo', ['test', '--quiet', 'leader', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
+    await run('native isolated send path', 'cargo', ['test', '--quiet', '--features', 'test-harness', '--test', 'send_path'], path.join(ROOT, 'src-tauri'), env, log);
     git(['diff', '--check']);
-    fs.writeFileSync(path.join(artifacts, 'custom-verification.json'), JSON.stringify({ head: git(['rev-parse', 'HEAD']), clean: !git(['status', '--porcelain=v1']), checkedAt: new Date().toISOString(), checks: ['maintenance safety', 'privacy boundary', 'types', 'vitest', 'native quota', 'native host chat', 'native plugin boundaries', 'diff'] }, null, 2) + '\n');
+    recordVerification(production, checkedHead, ['maintenance safety', 'privacy boundary', 'types', 'vitest', 'native quota', 'native host chat', 'native plugin boundaries', 'native Leader', 'native isolated send path', 'diff']);
     console.log(JSON.stringify({ passed: true, log: filename }));
   } finally { log.end(); }
 }
@@ -141,6 +145,15 @@ function integrate(context, ref) {
   return { status: 'merged_candidate', directory, branch, upstream: commit, next: ['pnpm install --frozen-lockfile', 'pnpm maint:check', 'pnpm maint:build'] };
 }
 function sha256(filename) { return createHash('sha256').update(fs.readFileSync(filename)).digest('hex'); }
+function recordVerification(context, checkedHead, checks) {
+  const { root } = context;
+  if (git(['rev-parse', 'HEAD'], root) !== checkedHead || git(['status', '--porcelain=v1'], root)) {
+    throw new Error('Source changed during verification; verify the final committed revision again');
+  }
+  const report = { head: checkedHead, clean: true, checkedAt: new Date().toISOString(), checks };
+  fs.writeFileSync(path.join(paths(root), 'custom-verification.json'), JSON.stringify(report, null, 2) + '\n');
+  return report;
+}
 function verifiedHead(root) {
   const report = JSON.parse(fs.readFileSync(checkedPath(root, 'artifacts/custom-verification.json'), 'utf8'));
   const head = git(['rev-parse', 'HEAD'], root);
@@ -223,7 +236,7 @@ export function fixtureMaintenance(root, hooks = {}) {
   const backup = fs.realpathSync(git(['remote', 'get-url', 'origin'], root));
   inside(fs.realpathSync(os.tmpdir()), backup);
   const context = { root, upstream, backup, fixture: true, userProfile: checkedPath(root, 'profile'), running: hooks.running ?? (() => 0), launch: hooks.launch ?? (() => {}), copy: hooks.copy };
-  return { integrate: ref => integrate(context, ref), recordBuild: (version, startedAt) => recordBuild(context, version, startedAt), install: () => install(context) };
+  return { integrate: ref => integrate(context, ref), recordVerification: head => recordVerification(context, head, ['fixture']), recordBuild: (version, startedAt) => recordBuild(context, version, startedAt), install: () => install(context) };
 }
 export async function main(args = process.argv.slice(2)) {
   if (args.length !== (args[0] === 'integrate' ? 2 : 1)) throw new Error('Use only the documented command arguments');

@@ -10,6 +10,10 @@ use std::path::PathBuf;
 /// scratch HOME and expect `~/.ccgui` under it; without this the v0.9
 /// legacy scan kept looking at the real profile and found nothing.
 pub(crate) fn home_dir() -> PathBuf {
+    #[cfg(feature = "test-harness")]
+    if let Some(home) = crate::test_harness::home_dir() {
+        return home;
+    }
     #[cfg(test)]
     {
         if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {

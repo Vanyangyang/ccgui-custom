@@ -29,6 +29,20 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.9",
+    date: "2026-10-02",
+    content: {
+      zh: `定制维护版
+- **回收同步清理正文**：删除 Leader 子树时，同时清理宿主保存的任务、结果与旧回执副本；只保留防止重复执行所需的身份和请求摘要，迟到事件不能恢复正文。
+- **发送链路验证**：Windows IPC、发送、停止及模型设置回归在隔离临时目录使用假引擎执行，避免读取真实账户配置或调用已安装的模型。
+- **发布一致性**：检查前后必须是同一干净提交，并在安装前核验构建来源与程序哈希。包含上一版的隐私加固与 Leader 会话树。`,
+      en: `Maintained custom build
+- **Erase reclaimed branch content**: reclaiming a Leader subtree also clears host-owned task, result and cached receipt copies. Retain only identity and request fingerprints needed to prevent duplicate execution; late events cannot restore content.
+- **Send-path verification**: exercise Windows IPC, sending, interruption and model settings with fake engines in isolated temporary directories, without reading real account configuration or invoking installed models.
+- **Release consistency**: verification must begin and end on the same clean commit, with build provenance and executable hashes checked before installation. Includes the preceding privacy hardening and Leader conversation trees.`,
+    },
+  },
+  {
     version: "1.1.1+protected.8",
     date: "2026-10-02",
     content: {

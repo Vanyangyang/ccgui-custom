@@ -142,6 +142,21 @@ test('CLI rejects arbitrary install paths and extra parameters before any operat
   await assert.rejects(main(['integrate', 'v1', '--token=secret']), /documented command arguments/);
 });
 
+test('verification cannot certify a commit or uncommitted edit introduced while checks ran', t => {
+  const f = fixture(t);
+  const checkedHead = git(['rev-parse', 'HEAD'], f.root);
+  assert.equal(f.api.recordVerification(checkedHead).head, checkedHead);
+  const filename = path.join(f.root, 'artifacts/custom-verification.json');
+  const before = fs.readFileSync(filename, 'utf8');
+  write(f.root, 'shared.txt', 'changed during checks\n');
+  assert.throws(() => f.api.recordVerification(checkedHead), /Source changed during verification/);
+  assert.equal(fs.readFileSync(filename, 'utf8'), before);
+  const nextHead = commit(f.root, 'concurrent change');
+  assert.throws(() => f.api.recordVerification(checkedHead), /Source changed during verification/);
+  assert.equal(fs.readFileSync(filename, 'utf8'), before);
+  assert.equal(f.api.recordVerification(nextHead).head, nextHead);
+});
+
 function preparedBuild(f) {
   const head = git(['rev-parse', 'HEAD'], f.root);
   write(f.root, 'artifacts/custom-verification.json', JSON.stringify({ head, clean: true }));

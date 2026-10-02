@@ -25,6 +25,8 @@ pub mod metrics;
 pub mod mission;
 pub mod open_app;
 pub mod paths;
+#[cfg(feature = "test-harness")]
+pub mod test_harness;
 pub mod pet_overlay;
 pub mod pets;
 pub mod plugin_caps;

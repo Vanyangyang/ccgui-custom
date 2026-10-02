@@ -8,6 +8,7 @@ use rmcp::schemars;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -174,7 +175,7 @@ fn trim_tool_field(value: &mut Value, field: &str, chars: usize) -> bool {
     true
 }
 
-// Durable/UI records retain their content. These previews stay below the
+// Unreclaimed durable/UI records retain their content. These previews stay below the
 // relay's 1 MiB envelope, even with 128 children or a large native error.
 fn tool_branch(branch: &LeaderBranch, budget: usize) -> Result<Value, String> {
     let mut value = encoded(branch)?;
@@ -270,10 +271,49 @@ struct Request {
     request_id: String,
     method: String,
     arguments: Value,
+    #[serde(default)]
+    arguments_fingerprint: Option<String>,
     branch_id: String,
     state: String,
     response: Option<Value>,
     error: Option<String>,
+}
+
+// serde_json uses preserve_order in this crate. Object order must not change
+// request identity; arrays retain their order and numeric types retain Value's
+// equality semantics (including equal positive/negative floating-point zero).
+fn arguments_fingerprint(arguments: &Value) -> Result<String, String> {
+    fn canonical(value: &Value) -> Value {
+        match value {
+            Value::Object(fields) => {
+                let mut keys: Vec<_> = fields.keys().collect();
+                keys.sort();
+                Value::Object(
+                    keys.into_iter()
+                        .map(|key| (key.clone(), canonical(&fields[key])))
+                        .collect(),
+                )
+            }
+            Value::Array(values) => Value::Array(values.iter().map(canonical).collect()),
+            Value::Number(number) if number.is_f64() && number.as_f64() == Some(0.0) => {
+                json!(0.0)
+            }
+            _ => value.clone(),
+        }
+    }
+    let bytes = serde_json::to_vec(&canonical(arguments))
+        .map_err(|_| "Unable to fingerprint Leader request arguments".to_string())?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+impl Request {
+    fn erase_arguments(&mut self) -> Result<(), String> {
+        if self.arguments_fingerprint.is_none() {
+            self.arguments_fingerprint = Some(arguments_fingerprint(&self.arguments)?);
+        }
+        self.arguments = Value::Null;
+        Ok(())
+    }
 }
 
 #[derive(Default, Clone)]
@@ -298,6 +338,37 @@ struct BranchRecord {
     plans: HashSet<String>,
     stopping: bool,
     dirty: bool,
+}
+
+fn erase_branch_content(record: &mut BranchRecord) {
+    record.branch.title.clear();
+    record.branch.task.clear();
+    record.branch.model = None;
+    record.branch.effort = None;
+    record.branch.result.clear();
+    record.branch.result_truncated = false;
+    record.branch.error = None;
+    record.output = Output::default();
+    record.questions.clear();
+    record.plans.clear();
+}
+
+fn reclaimed_response(request_id: &str, branch: Option<&LeaderBranch>) -> Result<Value, String> {
+    Ok(
+        json!({"requestId":request_id,"requestState":"reclaimed","branch":branch
+        .map(|branch| tool_branch(branch, MAX_TOOL_RESPONSE_BYTES - 8192)).transpose()?}),
+    )
+}
+
+fn erase_reclaimed_request(
+    request: &mut Request,
+    branch: Option<&LeaderBranch>,
+) -> Result<(), String> {
+    request.erase_arguments()?;
+    request.state = "reclaimed".into();
+    request.error = None;
+    request.response = Some(reclaimed_response(&request.request_id, branch)?);
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -459,7 +530,7 @@ impl LeaderManager {
         ensure_schema(&db)?;
         let mut inner = Inner::default();
         {
-            let conn = db.0.lock();
+            let mut conn = db.0.lock();
             let mut stmt = conn
                 .prepare("SELECT engine,session_id,workspace_path,enabled FROM leader_roles")
                 .map_err(|e| e.to_string())?;
@@ -477,6 +548,7 @@ impl LeaderManager {
                 .map_err(|e| e.to_string())?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
+            drop(stmt);
             for (leader, enabled) in leaders {
                 if enabled {
                     inner.leaders.insert(key(&leader), leader);
@@ -492,6 +564,7 @@ impl LeaderManager {
                 .map_err(|e| e.to_string())?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
+            drop(stmt);
             for (raw, permission) in rows {
                 let mut b: LeaderBranch = serde_json::from_str(&raw)
                     .map_err(|e| format!("invalid Leader branch record: {e}"))?;
@@ -520,7 +593,7 @@ impl LeaderManager {
                         },
                     );
                 }
-                let record = BranchRecord {
+                let mut record = BranchRecord {
                     branch: b,
                     permission,
                     output: Output::default(),
@@ -529,6 +602,16 @@ impl LeaderManager {
                     stopping: false,
                     dirty: uncertain,
                 };
+                if record.branch.state == "reclaimed" {
+                    record.dirty |= !record.branch.title.is_empty()
+                        || !record.branch.task.is_empty()
+                        || record.branch.model.is_some()
+                        || record.branch.effort.is_some()
+                        || !record.branch.result.is_empty()
+                        || record.branch.result_truncated
+                        || record.branch.error.is_some();
+                    erase_branch_content(&mut record);
+                }
                 inner.branches.insert(record.branch.id.clone(), record);
             }
             let mut stmt = conn
@@ -539,20 +622,47 @@ impl LeaderManager {
                 .map_err(|e| e.to_string())?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
+            drop(stmt);
+            let mut migrated_requests = Vec::new();
             for raw in rows {
                 let mut request: Request = serde_json::from_str(&raw)
                     .map_err(|e| format!("invalid Leader request record: {e}"))?;
+                let mut changed =
+                    request.arguments_fingerprint.is_none() || !request.arguments.is_null();
+                request.erase_arguments()?;
                 if request.state == "starting" {
                     request.state = "unknown".into();
                     request.error = Some("Application restarted before launch acknowledgement; this request will never be replayed.".into());
-                    write_request(&conn, &request)?;
+                    changed = true;
+                }
+                let reclaimed_branch = inner
+                    .branches
+                    .get(&request.branch_id)
+                    .filter(|record| record.branch.state == "reclaimed")
+                    .map(|record| &record.branch);
+                if reclaimed_branch.is_some() || request.state == "reclaimed" {
+                    erase_reclaimed_request(&mut request, reclaimed_branch)?;
+                    changed = true;
+                }
+                if changed {
+                    migrated_requests.push(request.clone());
                 }
                 inner
                     .requests
                     .insert((key(&request.parent), request.request_id.clone()), request);
             }
-            for record in inner.branches.values_mut().filter(|r| r.dirty) {
-                write_branch(&conn, record)?;
+            // Publish no manager until every legacy argument and reclaimed
+            // record has been scrubbed durably. A storage failure rolls the
+            // whole migration back and is returned to the caller.
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            for request in &migrated_requests {
+                write_request(&tx, request)?;
+            }
+            for record in inner.branches.values().filter(|r| r.dirty) {
+                write_branch(&tx, record)?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            for record in inner.branches.values_mut() {
                 record.dirty = false;
             }
         }
@@ -710,10 +820,24 @@ impl LeaderManager {
         let Some(request) = inner.requests.get(&(key(parent), request_id.into())) else {
             return Ok(None);
         };
-        if request.method != method || request.arguments != *arguments {
+        if request.method != method
+            || request.arguments_fingerprint.as_deref()
+                != Some(arguments_fingerprint(arguments)?.as_str())
+        {
             return Err(
                 "request_id was already used with different arguments or a different method".into(),
             );
+        }
+        if request.state == "reclaimed" {
+            return reclaimed_response(
+                request_id,
+                inner
+                    .branches
+                    .get(&request.branch_id)
+                    .filter(|record| record.branch.state == "reclaimed")
+                    .map(|record| &record.branch),
+            )
+            .map(Some);
         }
         if let Some(response) = &request.response {
             let mut response = response.clone();
@@ -803,7 +927,8 @@ impl LeaderManager {
             parent: parent.clone(),
             request_id: args.request_id.clone(),
             method: "leader_spawn".into(),
-            arguments,
+            arguments_fingerprint: Some(arguments_fingerprint(&arguments)?),
+            arguments: Value::Null,
             branch_id: id.clone(),
             state: "starting".into(),
             response: None,
@@ -882,7 +1007,8 @@ impl LeaderManager {
             parent: parent.clone(),
             request_id: args.request_id.clone(),
             method: "leader_send".into(),
-            arguments,
+            arguments_fingerprint: Some(arguments_fingerprint(&arguments)?),
+            arguments: Value::Null,
             branch_id: args.branch_id.clone(),
             state: "starting".into(),
             response: None,
@@ -922,6 +1048,27 @@ impl LeaderManager {
         result: Result<crate::engine::SendResult, String>,
     ) -> Result<Value, String> {
         let mut inner = self.inner.lock();
+        let request_key = (key(parent), request_id.into());
+        let mut request = inner
+            .requests
+            .get(&request_key)
+            .cloned()
+            .ok_or("Launch request is missing")?;
+        let branch = &inner
+            .branches
+            .get(&request.branch_id)
+            .ok_or("Launch branch is missing")?
+            .branch;
+        // Reclamation is authoritative even if launch acknowledgement arrives
+        // after process retirement/deletion. Never cache its result or error.
+        if branch.state == "reclaimed" || request.state == "reclaimed" {
+            let response =
+                reclaimed_response(request_id, (branch.state == "reclaimed").then_some(branch))?;
+            if let Some(run) = inner.runs.get_mut(run_id) {
+                run.launch_pending = false;
+            }
+            return Ok(response);
+        }
         let result = match result {
             Ok(sent) => {
                 if let Some(session) = &sent.session_id {
@@ -952,12 +1099,6 @@ impl LeaderManager {
             }
             Err(error) => Err(error),
         };
-        let request_key = (key(parent), request_id.into());
-        let mut request = inner
-            .requests
-            .get(&request_key)
-            .cloned()
-            .ok_or("Launch request is missing")?;
         if let Some(run) = inner.runs.get_mut(run_id) {
             run.launch_pending = false;
         }
@@ -2017,18 +2158,33 @@ impl LeaderManager {
     ) -> Result<(), String> {
         // An explicit stack supports deep valid delegation without imposing
         // an arbitrary product depth limit or risking Rust stack overflow.
-        let mut stack=vec![(id.to_string(),false)];
-        while let Some((id,exit))=stack.pop() {
-            if exit {out.push(id);continue;}
-            if !visiting.insert(id.clone()) {return Err("Ownership ledger contains a cycle; reclamation refused".into());}
-            let branch=&inner.branches.get(&id).ok_or("Unknown subtree branch")?.branch;
-            stack.push((id,true));
-            if let Some(session)=&branch.session_id {
-                let parent=identity(&branch.engine,session,&branch.workspace_path);
-                let mut children:Vec<_>=inner.branches.values().filter(|r|belongs(&r.branch,&parent) && r.branch.state!="reclaimed")
-                    .map(|r|r.branch.id.clone()).collect();
+        let mut stack = vec![(id.to_string(), false)];
+        while let Some((id, exit)) = stack.pop() {
+            if exit {
+                out.push(id);
+                continue;
+            }
+            if !visiting.insert(id.clone()) {
+                return Err("Ownership ledger contains a cycle; reclamation refused".into());
+            }
+            let branch = &inner
+                .branches
+                .get(&id)
+                .ok_or("Unknown subtree branch")?
+                .branch;
+            stack.push((id, true));
+            if let Some(session) = &branch.session_id {
+                let parent = identity(&branch.engine, session, &branch.workspace_path);
+                let mut children: Vec<_> = inner
+                    .branches
+                    .values()
+                    .filter(|r| belongs(&r.branch, &parent) && r.branch.state != "reclaimed")
+                    .map(|r| r.branch.id.clone())
+                    .collect();
                 children.sort();
-                for child in children.into_iter().rev() {stack.push((child,false));}
+                for child in children.into_iter().rev() {
+                    stack.push((child, false));
+                }
             }
         }
         Ok(())
@@ -2077,6 +2233,7 @@ impl LeaderManager {
         record.branch.updated_at = (self.clock)();
         record.stopping = false;
         record.dirty = false;
+        erase_branch_content(&mut record);
         let removed_identity = record.branch.session_id.as_ref().map(|session| {
             identity(
                 &record.branch.engine,
@@ -2087,6 +2244,15 @@ impl LeaderManager {
         let mut conn = self.db.0.lock();
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         write_branch(&tx, &record)?;
+        let mut requests = Vec::new();
+        for (request_key, request) in &inner.requests {
+            if request.branch_id == id {
+                let mut request = request.clone();
+                erase_reclaimed_request(&mut request, Some(&record.branch))?;
+                write_request(&tx, &request)?;
+                requests.push((request_key.clone(), request));
+            }
+        }
         if let Some(parent) = &removed_identity {
             tx.execute(
                 "DELETE FROM leader_roles WHERE engine=?1 AND session_id=?2 AND workspace_path=?3",
@@ -2096,6 +2262,9 @@ impl LeaderManager {
         }
         tx.commit().map_err(|e| e.to_string())?;
         inner.branches.insert(id.into(), record);
+        for (request_key, request) in requests {
+            inner.requests.insert(request_key, request);
+        }
         if let Some(parent) = removed_identity {
             inner.leaders.remove(&key(&parent));
             inner.disabled.remove(&key(&parent));
