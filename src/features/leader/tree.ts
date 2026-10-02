@@ -1,0 +1,51 @@
+import type { AiChatThread } from "@/components/application/ai-chat/sidebar-types";
+import type { LeaderBranch, LeaderSnapshot } from "./types";
+
+export function groupLeaderThreads(threads: AiChatThread[], snapshot: LeaderSnapshot, workspacePath: string): AiChatThread[] {
+  const branches = snapshot.branches.filter((b) => b.workspacePath === workspacePath && b.state !== "reclaimed");
+  if (!branches.length && !snapshot.leaders.some((p) => p.workspacePath === workspacePath)) return threads;
+  const rows = new Map(threads.filter((t) => t.id).map((t) => [t.id!, { ...t }]));
+  const childIds = new Set<string>();
+  for (const branch of branches) {
+    const id = branch.sessionId ? `${branch.engine}/${branch.sessionId}` : `leader-branch:${branch.id}`;
+    childIds.add(id);
+    const row = rows.get(id) ?? { id, label: branch.title, engine: branch.engine, time: "" };
+    rows.set(id, { ...row, label: row.label || branch.title, leaderBranch: branch, protectedFromDeletion: true, selectable: !!branch.sessionId });
+    const parentId = `${branch.parentEngine}/${branch.parentSessionId}`;
+    if (!rows.has(parentId)) rows.set(parentId, { id: parentId, label: branch.parentSessionId.slice(0, 8), engine: branch.parentEngine, time: "", leaderParentFallback: true });
+  }
+  for (const parent of snapshot.leaders) {
+    if (parent.workspacePath !== workspacePath) continue;
+    const row = rows.get(`${parent.engine}/${parent.sessionId}`);
+    if (row) row.isLeader = true;
+  }
+  for (const branch of branches) {
+    const id = branch.sessionId ? `${branch.engine}/${branch.sessionId}` : `leader-branch:${branch.id}`;
+    const parent = rows.get(`${branch.parentEngine}/${branch.parentSessionId}`)!;
+    parent.protectedFromDeletion = true;
+    (parent.children ??= []).push(rows.get(id)!);
+  }
+  // Backend prohibits ancestry cycles; guard rendering against malformed data.
+  const visited = new Set<string>();
+  const prune = (row: AiChatThread): AiChatThread | null => {
+    if (row.id && visited.has(row.id)) return null;
+    if (row.id) visited.add(row.id);
+    if (row.children) row.children = row.children.map(prune).filter((t): t is AiChatThread => !!t);
+    return row;
+  };
+  const roots = [...rows.values()].filter((row) => !row.id || !childIds.has(row.id)).map(prune).filter((t): t is AiChatThread => !!t);
+  for (const row of rows.values()) if (row.id && !visited.has(row.id)) { const fallback = prune(row); if (fallback) roots.push(fallback); }
+  return roots;
+}
+
+export function threadContains(row: AiChatThread, id: string): boolean {
+  return row.id === id || !!row.children?.some((child) => threadContains(child, id));
+}
+
+export function flattenLeaderThreads(rows: AiChatThread[]): AiChatThread[] {
+  return rows.flatMap((row) => [row, ...flattenLeaderThreads(row.children ?? [])]);
+}
+
+export function parentOfBranch(branch: LeaderBranch) {
+  return { engine: branch.parentEngine, sessionId: branch.parentSessionId, workspacePath: branch.workspacePath };
+}

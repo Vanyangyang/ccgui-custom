@@ -80,6 +80,32 @@ fn apply_computer_use(
     Ok(())
 }
 
+/// Add only this desktop run's private MCP capability, without replacing any
+/// other configured server or leaking the token into persisted settings.
+pub(super) fn apply_host_chat(
+    cmd: &mut tokio::process::Command,
+    server: Option<&Value>,
+) -> Result<(), String> {
+    let Some(server) = server else { return Ok(()); };
+    let command = server.get("command").and_then(Value::as_str)
+        .ok_or("Invalid host chat MCP command")?;
+    let args = server.get("args").and_then(Value::as_array)
+        .ok_or("Invalid host chat MCP arguments")?;
+    let args = args.iter().map(|arg| arg.as_str().map(toml_string)
+        .ok_or("Invalid host chat MCP argument")).collect::<Result<Vec<_>, _>>()?;
+    let env = server.get("env").and_then(Value::as_object)
+        .ok_or("Invalid host chat MCP environment")?;
+    let name = crate::host_chat::MCP_SERVER_NAME;
+    cmd.arg("-c").arg(format!("mcp_servers.{name}.command={}", toml_string(command)));
+    cmd.arg("-c").arg(format!("mcp_servers.{name}.args=[{}]", args.join(",")));
+    for key in ["CCGUI_HOST_CHAT_URL", "CCGUI_HOST_CHAT_TOKEN"] {
+        let value = env.get(key).and_then(Value::as_str)
+            .ok_or("Missing host chat MCP environment value")?;
+        cmd.arg("-c").arg(format!("mcp_servers.{name}.env.{key}={}", toml_string(value)));
+    }
+    Ok(())
+}
+
 /// Process-scoped equivalents of the provider keys formerly written into
 /// config.toml/auth.json. Explicit model/effort picks still win.
 pub(super) fn apply_channel(
@@ -254,8 +280,21 @@ impl Engine for CodexEngine {
     /// from [`apply_channel`] like any child; only the switch that enables the
     /// question tool has to be here.
     fn host_command(&self, req: &SendRequest, bin: &str) -> Result<BuiltCommand, String> {
+        self.host_command_with_host_chat(req, bin, None)
+    }
+
+    fn host_command_with_host_chat(
+        &self,
+        req: &SendRequest,
+        bin: &str,
+        host_chat_server: Option<&Value>,
+    ) -> Result<BuiltCommand, String> {
+        if host_chat_server.is_some() && (req.allowed_tools.is_some() || super::codex_read_only::requested(req)) {
+            return Err("Constrained Codex runs cannot mount the host chat bridge".into());
+        }
         let mut cmd = command_for_binary(bin);
         apply_computer_use(&mut cmd, req)?;
+        apply_host_chat(&mut cmd, host_chat_server)?;
         cmd.arg("app-server");
         // Without this the model never asks: it emits a plain agent message
         // (plus a sleep item) instead of a client request.
@@ -620,6 +659,7 @@ mod tests {
 
     fn base_req() -> SendRequest {
         SendRequest {
+            host_instructions: None,
             session_id: None,
             workspace: std::path::PathBuf::from("/tmp"),
             prompt: "hi".into(),
@@ -711,6 +751,35 @@ mod tests {
         // Off by default: no driver on an ordinary turn.
         let off = CodexEngine.host_command(&base_req(), "fake-bin").unwrap();
         assert!(overrides(&off.command).get("mcp_servers").is_none());
+    }
+
+    #[test]
+    fn host_chat_and_computer_use_keep_separate_process_scoped_mcp_servers() {
+        let mut req = base_req();
+        req.computer_use = Some(true);
+        let server = serde_json::json!({
+            "command": "C:\\CC GUI\\app.exe", "args": ["--host-chat-mcp"],
+            "env": {"CCGUI_HOST_CHAT_URL":"http://127.0.0.1:1234/host-chat", "CCGUI_HOST_CHAT_TOKEN":"test-token"},
+        });
+        let built = CodexEngine.host_command_with_host_chat(&req, "fake-bin", Some(&server)).unwrap();
+        let args: Vec<String> = built.command.as_std().get_args()
+            .map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let tables: Vec<toml::Table> = args.windows(2).filter(|pair| pair[0] == "-c")
+            .map(|pair| toml::from_str(&pair[1]).unwrap()).collect();
+        let mounted = |name: &str, field: &str| tables.iter().find_map(|table|
+            table.get("mcp_servers")?.get(name)?.get(field));
+        let name = crate::host_chat::MCP_SERVER_NAME;
+        assert_eq!(mounted(name, "command").and_then(toml::Value::as_str), Some("C:\\CC GUI\\app.exe"));
+        assert_eq!(mounted(name, "args").and_then(toml::Value::as_array), Some(&vec![toml::Value::from("--host-chat-mcp")]));
+        assert!(mounted(crate::computer_use::MCP_SERVER_NAME, "command").is_some());
+        assert!(tables.iter().any(|table| table.get("mcp_servers").and_then(|t| t.get(name))
+            .and_then(|t| t.get("env")).and_then(|t| t.get("CCGUI_HOST_CHAT_TOKEN"))
+            .and_then(toml::Value::as_str) == Some("test-token")));
+        let subcommand = args.iter().position(|arg| arg == "app-server").unwrap();
+        assert!(args.iter().rposition(|arg| arg.starts_with("mcp_servers.")).unwrap() < subcommand);
+        req.permission = Some(super::super::codex_read_only::PERMISSION.into());
+        assert!(CodexEngine.host_command_with_host_chat(&req, "fake-bin", Some(&server)).is_err());
+        assert!(CodexEngine.build_command_with_host_chat(&base_req(), "fake-bin", Some(&server)).is_err());
     }
 
     /// Codex 的人工计划审批能力声明:类型化 next_turn,且 plan 重新出现在

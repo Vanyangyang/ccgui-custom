@@ -842,6 +842,7 @@ mod tests {
             },
         );
         let req = SendRequest {
+            host_instructions: None,
             session_id: None,
             workspace: std::path::PathBuf::from("/tmp"),
             prompt: "测试提问".to_string(),

@@ -33,6 +33,27 @@ fn send_args(id: &str) -> Value {
 }
 
 #[tokio::test]
+async fn leader_requests_keep_verified_sender_and_expire_with_its_capability() {
+    let (relay, mut rx, token) = fixture(REQUEST_TIMEOUT);
+    relay.set_ready(true).unwrap();
+    let args = json!({"request_id":"child-one","engine":"codex","title":"Review","task":"Inspect only"});
+    let pending = dispatch(&relay, &token, "leader_spawn", args);
+    let event = request(rx.recv().await.unwrap());
+    assert_eq!(event.sender.run_id, "trusted-run");
+    assert_eq!(event.sender.session_id.as_deref(), Some("source-session-id"));
+    assert_eq!(event.sender.workspace_path, "G:\\trusted-workspace");
+    assert!(relay.request_is_live(&event.request_id));
+    relay.retire_process("trusted-run");
+    assert!(!relay.request_is_live(&event.request_id));
+    assert!(pending.await.unwrap().is_err());
+    assert!(validate_arguments("leader_spawn", json!({
+        "request_id":"child-two","engine":"claude","title":"Work","task":"Work",
+        "parent_session_id":"forged", "permission":"bypass",
+    })).is_err());
+    assert!(validate_arguments("leader_reclaim", json!({"branch_id":"a","sender":{"session_id":"forged"}})).is_err());
+}
+
+#[tokio::test]
 async fn process_retirement_wakes_queues_without_granting_a_chat_capability() {
     let (relay, mut rx, token) = fixture(REQUEST_TIMEOUT);
     let count = relay.inner.lock().runs.len();

@@ -1,0 +1,2421 @@
+//! Durable local chat delegation. Transcript cache rows are deliberately not
+//! the ownership ledger: history scanning may replace or remove those rows.
+
+use crate::db::Db;
+use crate::event_sink::Emit;
+use parking_lot::Mutex;
+use rmcp::schemars;
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use tauri::Manager;
+use tokio::sync::Notify;
+
+const CHANGED: &str = "leader://changed";
+const DEFAULT_TTL: u64 = 1800;
+const MAX_DIRECT_BRANCHES: usize = 128;
+const MAX_RESULT_CHARS: usize = 65_536;
+const MAX_INPUT_CHARS: usize = 130_000;
+const MAX_TOOL_RESPONSE_BYTES: usize = 768 * 1024;
+const IDLE_ADVISORY_MS: i64 = 300_000;
+const RETIRE_TIMEOUT: Duration = Duration::from_secs(20);
+static MANAGER: OnceLock<Arc<LeaderManager>> = OnceLock::new();
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaderIdentity {
+    pub engine: String,
+    pub session_id: String,
+    pub workspace_path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaderBranch {
+    pub id: String,
+    pub parent_engine: String,
+    pub parent_session_id: String,
+    pub workspace_path: String,
+    pub engine: String,
+    pub session_id: Option<String>,
+    pub title: String,
+    pub task: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub run_id: Option<String>,
+    pub state: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_activity_at: i64,
+    pub deadline_at: i64,
+    pub expired: bool,
+    pub result: String,
+    pub result_truncated: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaderSnapshot {
+    pub leaders: Vec<LeaderIdentity>,
+    pub branches: Vec<LeaderBranch>,
+}
+
+/// This identity must come from host_chat's authenticated run, never tool input.
+#[derive(Clone, Debug)]
+pub struct Caller {
+    pub run_id: String,
+    pub engine: String,
+    pub session_id: String,
+    pub workspace_path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnArgs {
+    pub request_id: String,
+    pub engine: String,
+    pub title: String,
+    pub task: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub ttl_seconds: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SendArgs {
+    pub branch_id: String,
+    pub request_id: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BranchArgs {
+    pub branch_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RenewArgs {
+    pub branch_id: String,
+    pub ttl_seconds: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WaitArgs {
+    pub branch_ids: Option<Vec<String>>,
+    pub timeout_seconds: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListArgs {}
+
+pub fn is_method(method: &str) -> bool {
+    matches!(
+        method,
+        "leader_spawn"
+            | "leader_list"
+            | "leader_wait"
+            | "leader_send"
+            | "leader_renew"
+            | "leader_stop"
+            | "leader_reclaim"
+    )
+}
+
+fn text_limit(value: &str, name: &str, max: usize) -> Result<(), String> {
+    if value.trim().is_empty() || value.chars().count() > max || value.contains('\0') {
+        return Err(format!(
+            "{name} must contain 1..{max} characters and no NUL"
+        ));
+    }
+    Ok(())
+}
+
+fn ttl(value: u64) -> Result<u64, String> {
+    if !(60..=86_400).contains(&value) {
+        return Err("ttl_seconds must be between 60 and 86400".into());
+    }
+    Ok(value)
+}
+
+fn supported(engine: &str) -> Result<(), String> {
+    if !matches!(engine, "claude" | "codex") {
+        return Err("Leader supports local Claude and Codex chats only".into());
+    }
+    Ok(())
+}
+
+fn decode<T: serde::de::DeserializeOwned>(arguments: Value) -> Result<T, String> {
+    serde_json::from_value(arguments).map_err(|e| format!("invalid Leader arguments: {e}"))
+}
+
+fn encoded<T: Serialize>(arguments: &T) -> Result<Value, String> {
+    serde_json::to_value(arguments).map_err(|e| e.to_string())
+}
+
+fn trim_tool_field(value: &mut Value, field: &str, chars: usize) -> bool {
+    let Some(text) = value.get(field).and_then(Value::as_str) else {
+        return false;
+    };
+    if text.chars().count() <= chars {
+        return false;
+    }
+    let preview: String = text.chars().take(chars).collect();
+    value[field] = Value::String(preview);
+    value[format!("{field}Truncated")] = Value::Bool(true);
+    true
+}
+
+// Durable/UI records retain their content. These previews stay below the
+// relay's 1 MiB envelope, even with 128 children or a large native error.
+fn tool_branch(branch: &LeaderBranch, budget: usize) -> Result<Value, String> {
+    let mut value = encoded(branch)?;
+    trim_tool_field(&mut value, "task", 512);
+    while serde_json::to_vec(&value).map_err(|e| e.to_string())?.len() > budget {
+        let largest = [
+            "result",
+            "task",
+            "error",
+            "workspacePath",
+            "title",
+            "model",
+            "effort",
+        ]
+        .into_iter()
+        .filter_map(|field| {
+            value
+                .get(field)
+                .and_then(Value::as_str)
+                .map(|text| (field, text.len(), text.chars().count()))
+        })
+        .filter(|(_, _, chars)| *chars > 0)
+        .max_by_key(|(_, bytes, _)| *bytes);
+        let Some((field, _, chars)) = largest else {
+            return Err("Leader identity metadata exceeds the tool response budget".into());
+        };
+        trim_tool_field(&mut value, field, chars / 2);
+    }
+    Ok(value)
+}
+
+pub fn validate_arguments(method: &str, arguments: Value) -> Result<Value, String> {
+    match method {
+        "leader_spawn" => {
+            let a: SpawnArgs = decode(arguments)?;
+            supported(&a.engine)?;
+            text_limit(&a.request_id, "request_id", 128)?;
+            text_limit(&a.title, "title", 256)?;
+            text_limit(&a.task, "task", MAX_INPUT_CHARS)?;
+            for (name, value) in [("model", &a.model), ("effort", &a.effort)] {
+                if let Some(value) = value {
+                    text_limit(value, name, 256)?;
+                }
+            }
+            ttl(a.ttl_seconds.unwrap_or(DEFAULT_TTL))?;
+            encoded(&a)
+        }
+        "leader_send" => {
+            let a: SendArgs = decode(arguments)?;
+            text_limit(&a.branch_id, "branch_id", 128)?;
+            text_limit(&a.request_id, "request_id", 128)?;
+            text_limit(&a.message, "message", MAX_INPUT_CHARS)?;
+            encoded(&a)
+        }
+        "leader_stop" | "leader_reclaim" => {
+            let a: BranchArgs = decode(arguments)?;
+            text_limit(&a.branch_id, "branch_id", 128)?;
+            encoded(&a)
+        }
+        "leader_renew" => {
+            let a: RenewArgs = decode(arguments)?;
+            text_limit(&a.branch_id, "branch_id", 128)?;
+            ttl(a.ttl_seconds)?;
+            encoded(&a)
+        }
+        "leader_list" => encoded(&decode::<ListArgs>(arguments)?),
+        "leader_wait" => {
+            let a: WaitArgs = decode(arguments)?;
+            if a.timeout_seconds.unwrap_or(20) > 20 {
+                return Err("timeout_seconds must be at most 20".into());
+            }
+            if let Some(ids) = &a.branch_ids {
+                if ids.len() > MAX_DIRECT_BRANCHES {
+                    return Err("too many branch_ids".into());
+                }
+                for id in ids {
+                    text_limit(id, "branch_id", 128)?;
+                }
+            }
+            encoded(&a)
+        }
+        _ => Err("unknown Leader method".into()),
+    }
+}
+
+type IdentityKey = (String, String, String);
+type RequestKey = (IdentityKey, String);
+type Delete = dyn Fn(&Db, &str, &str) -> Result<(), String> + Send + Sync;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Request {
+    parent: LeaderIdentity,
+    request_id: String,
+    method: String,
+    arguments: Value,
+    branch_id: String,
+    state: String,
+    response: Option<Value>,
+    error: Option<String>,
+}
+
+#[derive(Default, Clone)]
+struct Output {
+    /// Uncommitted streamed assistant text; a following assistant snapshot
+    /// replaces this segment instead of appending the same text twice.
+    stream_start: Option<usize>,
+    stream_prefix_truncated: bool,
+}
+
+enum Reservation<T> {
+    Replay(Value),
+    Start(T),
+}
+
+#[derive(Clone)]
+struct BranchRecord {
+    branch: LeaderBranch,
+    permission: String,
+    output: Output,
+    questions: HashSet<String>,
+    plans: HashSet<String>,
+    stopping: bool,
+    dirty: bool,
+}
+
+#[derive(Clone)]
+struct Run {
+    engine: String,
+    session_id: Option<String>,
+    workspace_path: String,
+    permission: String,
+    branch_id: Option<String>,
+    launch_pending: bool,
+    retired: bool,
+    last_seq: HashMap<String, u64>,
+}
+
+#[derive(Default)]
+struct Inner {
+    leaders: HashMap<IdentityKey, LeaderIdentity>,
+    disabled: HashSet<IdentityKey>,
+    branches: HashMap<String, BranchRecord>,
+    requests: HashMap<RequestKey, Request>,
+    runs: HashMap<String, Run>,
+    retiring: HashSet<(String, String)>,
+    shutdown: bool,
+}
+
+pub struct LeaderManager {
+    db: Arc<Db>,
+    processes: Arc<crate::engine::ProcessRegistry>,
+    emitter: Arc<dyn Emit>,
+    inner: Mutex<Inner>,
+    changed: Notify,
+    stopped: Notify,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    delete: Arc<Delete>,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn identity(engine: &str, session: &str, workspace: &str) -> LeaderIdentity {
+    LeaderIdentity {
+        engine: engine.into(),
+        session_id: session.into(),
+        workspace_path: workspace.into(),
+    }
+}
+
+fn key(parent: &LeaderIdentity) -> IdentityKey {
+    (
+        parent.engine.clone(),
+        parent.session_id.clone(),
+        parent.workspace_path.clone(),
+    )
+}
+
+fn belongs(branch: &LeaderBranch, parent: &LeaderIdentity) -> bool {
+    branch.parent_engine == parent.engine
+        && branch.parent_session_id == parent.session_id
+        && branch.workspace_path == parent.workspace_path
+}
+
+fn fenced(state: &str) -> bool {
+    matches!(state, "reclaiming" | "reclaimed")
+}
+fn terminal(state: &str) -> bool {
+    matches!(
+        state,
+        "completed" | "failed" | "stopped" | "unknown" | "reclaimed"
+    )
+}
+
+fn ensure_schema(db: &Db) -> Result<(), String> {
+    db.0.lock().execute_batch(
+        "CREATE TABLE IF NOT EXISTS leader_roles (
+            engine TEXT NOT NULL, session_id TEXT NOT NULL, workspace_path TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY(engine, session_id, workspace_path));
+         CREATE TABLE IF NOT EXISTS leader_branches (
+            id TEXT PRIMARY KEY, parent_engine TEXT NOT NULL, parent_session_id TEXT NOT NULL,
+            workspace_path TEXT NOT NULL, engine TEXT NOT NULL, session_id TEXT,
+            state TEXT NOT NULL, record_json TEXT NOT NULL, permission TEXT NOT NULL);
+         CREATE INDEX IF NOT EXISTS leader_branches_parent
+            ON leader_branches(parent_engine,parent_session_id,workspace_path);
+         CREATE INDEX IF NOT EXISTS leader_branches_session ON leader_branches(engine,session_id);
+         CREATE TABLE IF NOT EXISTS leader_requests (
+            parent_engine TEXT NOT NULL, parent_session_id TEXT NOT NULL, workspace_path TEXT NOT NULL,
+            request_id TEXT NOT NULL, record_json TEXT NOT NULL,
+            PRIMARY KEY(parent_engine,parent_session_id,workspace_path,request_id));"
+    ).map_err(|e| e.to_string())?;
+    let conn = db.0.lock();
+    let has_enabled = conn
+        .prepare("PRAGMA table_info(leader_roles)")
+        .map_err(|e| e.to_string())?
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?
+        .iter()
+        .any(|name| name == "enabled");
+    if !has_enabled {
+        conn.execute(
+            "ALTER TABLE leader_roles ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn write_branch(conn: &rusqlite::Connection, record: &BranchRecord) -> Result<(), String> {
+    let b = &record.branch;
+    let serialized = serde_json::to_string(b).map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO leader_branches(id,parent_engine,parent_session_id,workspace_path,engine,session_id,state,record_json,permission)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(id) DO UPDATE SET
+         session_id=excluded.session_id,state=excluded.state,record_json=excluded.record_json,permission=excluded.permission",
+        params![b.id,b.parent_engine,b.parent_session_id,b.workspace_path,b.engine,b.session_id,b.state,serialized,record.permission]
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn write_request(conn: &rusqlite::Connection, request: &Request) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO leader_requests(parent_engine,parent_session_id,workspace_path,request_id,record_json)
+         VALUES(?1,?2,?3,?4,?5) ON CONFLICT(parent_engine,parent_session_id,workspace_path,request_id)
+         DO UPDATE SET record_json=excluded.record_json",
+        params![request.parent.engine,request.parent.session_id,request.parent.workspace_path,
+            request.request_id,serde_json::to_string(request).map_err(|e| e.to_string())?]
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+impl LeaderManager {
+    fn new(
+        db: Arc<Db>,
+        processes: Arc<crate::engine::ProcessRegistry>,
+        emitter: Arc<dyn Emit>,
+    ) -> Result<Self, String> {
+        Self::with_services(
+            db,
+            processes,
+            emitter,
+            Arc::new(now_ms),
+            Arc::new(crate::history::reader::delete_session_blocking),
+        )
+    }
+
+    fn with_services(
+        db: Arc<Db>,
+        processes: Arc<crate::engine::ProcessRegistry>,
+        emitter: Arc<dyn Emit>,
+        clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+        delete: Arc<Delete>,
+    ) -> Result<Self, String> {
+        ensure_schema(&db)?;
+        let mut inner = Inner::default();
+        {
+            let conn = db.0.lock();
+            let mut stmt = conn
+                .prepare("SELECT engine,session_id,workspace_path,enabled FROM leader_roles")
+                .map_err(|e| e.to_string())?;
+            let leaders = stmt
+                .query_map([], |r| {
+                    Ok((
+                        identity(
+                            &r.get::<_, String>(0)?,
+                            &r.get::<_, String>(1)?,
+                            &r.get::<_, String>(2)?,
+                        ),
+                        r.get::<_, bool>(3)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            for (leader, enabled) in leaders {
+                if enabled {
+                    inner.leaders.insert(key(&leader), leader);
+                } else {
+                    inner.disabled.insert(key(&leader));
+                }
+            }
+            let mut stmt = conn
+                .prepare("SELECT record_json,permission FROM leader_branches")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            for (raw, permission) in rows {
+                let mut b: LeaderBranch = serde_json::from_str(&raw)
+                    .map_err(|e| format!("invalid Leader branch record: {e}"))?;
+                let uncertain = matches!(
+                    b.state.as_str(),
+                    "starting" | "running" | "waiting" | "reclaiming"
+                );
+                if uncertain {
+                    b.state = "unknown".into();
+                    b.error = Some("Application restarted; the previous run's outcome is unknown. Inspect before sending again.".into());
+                    b.updated_at = clock();
+                }
+                b.expired = clock() >= b.deadline_at;
+                if let Some(run_id) = &b.run_id {
+                    inner.runs.insert(
+                        run_id.clone(),
+                        Run {
+                            engine: b.engine.clone(),
+                            session_id: b.session_id.clone(),
+                            workspace_path: b.workspace_path.clone(),
+                            permission: permission.clone(),
+                            branch_id: Some(b.id.clone()),
+                            launch_pending: false,
+                            retired: true,
+                            last_seq: HashMap::new(),
+                        },
+                    );
+                }
+                let record = BranchRecord {
+                    branch: b,
+                    permission,
+                    output: Output::default(),
+                    questions: HashSet::new(),
+                    plans: HashSet::new(),
+                    stopping: false,
+                    dirty: uncertain,
+                };
+                inner.branches.insert(record.branch.id.clone(), record);
+            }
+            let mut stmt = conn
+                .prepare("SELECT record_json FROM leader_requests")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            for raw in rows {
+                let mut request: Request = serde_json::from_str(&raw)
+                    .map_err(|e| format!("invalid Leader request record: {e}"))?;
+                if request.state == "starting" {
+                    request.state = "unknown".into();
+                    request.error = Some("Application restarted before launch acknowledgement; this request will never be replayed.".into());
+                    write_request(&conn, &request)?;
+                }
+                inner
+                    .requests
+                    .insert((key(&request.parent), request.request_id.clone()), request);
+            }
+            for record in inner.branches.values_mut().filter(|r| r.dirty) {
+                write_branch(&conn, record)?;
+                record.dirty = false;
+            }
+        }
+        Ok(Self {
+            db,
+            processes,
+            emitter,
+            inner: Mutex::new(inner),
+            changed: Notify::new(),
+            stopped: Notify::new(),
+            clock,
+            delete,
+        })
+    }
+
+    fn emit(&self) {
+        self.changed.notify_waiters();
+        self.emitter.emit_json(CHANGED, "null");
+    }
+
+    fn save(&self, record: &mut BranchRecord) -> Result<(), String> {
+        write_branch(&self.db.0.lock(), record)?;
+        record.dirty = false;
+        Ok(())
+    }
+
+    fn checkpoint(&self) -> Result<(), String> {
+        let now = (self.clock)();
+        let mut changed = false;
+        {
+            let mut inner = self.inner.lock();
+            let conn = self.db.0.lock();
+            for record in inner.branches.values_mut() {
+                let expired = now >= record.branch.deadline_at;
+                if expired != record.branch.expired {
+                    record.branch.expired = expired;
+                    record.branch.updated_at = now;
+                    record.dirty = true;
+                    changed = true;
+                }
+                if record.dirty {
+                    write_branch(&conn, record)?;
+                    record.dirty = false;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.emit();
+        }
+        Ok(())
+    }
+
+    fn snapshot(&self) -> Result<LeaderSnapshot, String> {
+        self.checkpoint()?;
+        let inner = self.inner.lock();
+        let mut leaders: Vec<_> = inner.leaders.values().cloned().collect();
+        leaders.sort_by(|a, b| key(a).cmp(&key(b)));
+        let mut branches: Vec<_> = inner
+            .branches
+            .values()
+            .filter(|r| r.branch.state != "reclaimed")
+            .map(|r| r.branch.clone())
+            .collect();
+        branches.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        Ok(LeaderSnapshot { leaders, branches })
+    }
+
+    fn active(&self, inner: &Inner, branch: &LeaderBranch) -> bool {
+        branch
+            .run_id
+            .as_deref()
+            .map(|run_id| {
+                inner
+                    .runs
+                    .get(run_id)
+                    .map(|r| r.launch_pending && !r.retired)
+                    .unwrap_or(false)
+                    || self.processes.get(run_id).is_some()
+            })
+            .unwrap_or(false)
+    }
+
+    fn authorize(
+        &self,
+        inner: &Inner,
+        caller: &Caller,
+    ) -> Result<(LeaderIdentity, String), String> {
+        if inner.shutdown {
+            return Err("Leader coordinator is shutting down".into());
+        }
+        if inner
+            .retiring
+            .contains(&(caller.engine.clone(), caller.session_id.clone()))
+        {
+            return Err("Parent chat is being archived or deleted".into());
+        }
+        let run = inner
+            .runs
+            .get(&caller.run_id)
+            .ok_or("Caller has no trusted local run")?;
+        if run.retired
+            || run.engine != caller.engine
+            || run.session_id.as_deref() != Some(&caller.session_id)
+            || run.workspace_path != caller.workspace_path
+            || self.processes.get(&caller.run_id).is_none()
+        {
+            return Err("Caller does not match an active trusted local chat".into());
+        }
+        let parent = identity(&caller.engine, &caller.session_id, &caller.workspace_path);
+        if let Some(id) = &run.branch_id {
+            let record = inner.branches.get(id).ok_or("Caller branch is missing")?;
+            if fenced(&record.branch.state)
+                || matches!(
+                    record.branch.state.as_str(),
+                    "failed" | "unknown" | "stopped"
+                )
+                || record.stopping
+                || record.branch.engine != caller.engine
+                || record.branch.session_id.as_deref() != Some(&caller.session_id)
+                || record.branch.workspace_path != caller.workspace_path
+            {
+                return Err("Caller does not match an available managed branch identity".into());
+            }
+        } else if !inner.leaders.contains_key(&key(&parent)) {
+            return Err("Leader mode is not enabled for this chat".into());
+        }
+        Ok((parent, run.permission.clone()))
+    }
+
+    fn child<'a>(
+        &self,
+        inner: &'a Inner,
+        parent: &LeaderIdentity,
+        id: &str,
+    ) -> Result<&'a BranchRecord, String> {
+        let record = inner.branches.get(id).ok_or("Unknown child branch")?;
+        if !belongs(&record.branch, parent) {
+            return Err("Only the direct parent may operate this branch".into());
+        }
+        if record.branch.state == "reclaimed" {
+            return Err("This branch has already been reclaimed".into());
+        }
+        Ok(record)
+    }
+
+    fn replay(
+        &self,
+        inner: &Inner,
+        parent: &LeaderIdentity,
+        request_id: &str,
+        method: &str,
+        arguments: &Value,
+    ) -> Result<Option<Value>, String> {
+        let Some(request) = inner.requests.get(&(key(parent), request_id.into())) else {
+            return Ok(None);
+        };
+        if request.method != method || request.arguments != *arguments {
+            return Err(
+                "request_id was already used with different arguments or a different method".into(),
+            );
+        }
+        if let Some(response) = &request.response {
+            let mut response = response.clone();
+            if let Some(record) = inner.branches.get(&request.branch_id) {
+                response["branch"] = tool_branch(&record.branch, MAX_TOOL_RESPONSE_BYTES - 8192)?;
+            }
+            return Ok(Some(response));
+        }
+        if request.state == "failed" {
+            return Err(request
+                .error
+                .clone()
+                .unwrap_or_else(|| "The recorded launch failed".into()));
+        }
+        let branch = inner
+            .branches
+            .get(&request.branch_id)
+            .map(|r| tool_branch(&r.branch, MAX_TOOL_RESPONSE_BYTES - 8192))
+            .transpose()?;
+        Ok(Some(
+            json!({"requestId":request_id,"requestState":request.state,"branch":branch,
+            "error":request.error,"mayHaveStarted":true,"replayed":false}),
+        ))
+    }
+
+    fn reserve_spawn(
+        &self,
+        caller: &Caller,
+        parent: &LeaderIdentity,
+        permission: &str,
+        args: &SpawnArgs,
+        arguments: Value,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Result<Reservation<(String, String)>, String> {
+        let mut inner = self.inner.lock();
+        self.authorize(&inner, caller)?;
+        if let Some(response) =
+            self.replay(&inner, parent, &args.request_id, "leader_spawn", &arguments)?
+        {
+            return Ok(Reservation::Replay(response));
+        }
+        if inner
+            .branches
+            .values()
+            .filter(|r| belongs(&r.branch, parent) && r.branch.state != "reclaimed")
+            .count()
+            >= MAX_DIRECT_BRANCHES
+        {
+            return Err(format!("This parent has {MAX_DIRECT_BRANCHES} unreclaimed branches; reclaim branches before creating more"));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let now = (self.clock)();
+        let branch = LeaderBranch {
+            id: id.clone(),
+            parent_engine: parent.engine.clone(),
+            parent_session_id: parent.session_id.clone(),
+            workspace_path: parent.workspace_path.clone(),
+            engine: args.engine.clone(),
+            session_id: None,
+            title: args.title.clone(),
+            task: args.task.clone(),
+            model,
+            effort,
+            run_id: Some(run_id.clone()),
+            state: "starting".into(),
+            created_at: now,
+            updated_at: now,
+            last_activity_at: now,
+            deadline_at: now + args.ttl_seconds.unwrap_or(DEFAULT_TTL) as i64 * 1000,
+            expired: false,
+            result: String::new(),
+            result_truncated: false,
+            error: None,
+        };
+        let record = BranchRecord {
+            branch,
+            permission: permission.into(),
+            output: Output::default(),
+            questions: HashSet::new(),
+            plans: HashSet::new(),
+            stopping: false,
+            dirty: false,
+        };
+        let request = Request {
+            parent: parent.clone(),
+            request_id: args.request_id.clone(),
+            method: "leader_spawn".into(),
+            arguments,
+            branch_id: id.clone(),
+            state: "starting".into(),
+            response: None,
+            error: None,
+        };
+        let mut conn = self.db.0.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        write_branch(&tx, &record)?;
+        write_request(&tx, &request)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        inner.runs.insert(
+            run_id.clone(),
+            Run {
+                engine: args.engine.clone(),
+                session_id: None,
+                workspace_path: parent.workspace_path.clone(),
+                permission: permission.into(),
+                branch_id: Some(id.clone()),
+                launch_pending: true,
+                retired: false,
+                last_seq: HashMap::new(),
+            },
+        );
+        inner.branches.insert(id.clone(), record);
+        inner
+            .requests
+            .insert((key(parent), args.request_id.clone()), request);
+        Ok(Reservation::Start((id, run_id)))
+    }
+
+    fn reserve_send(
+        &self,
+        caller: &Caller,
+        parent: &LeaderIdentity,
+        permission: &str,
+        args: &SendArgs,
+        arguments: Value,
+    ) -> Result<Reservation<(LeaderBranch, String)>, String> {
+        let mut inner = self.inner.lock();
+        self.authorize(&inner, caller)?;
+        if let Some(response) =
+            self.replay(&inner, parent, &args.request_id, "leader_send", &arguments)?
+        {
+            return Ok(Reservation::Replay(response));
+        }
+        let previous = self.child(&inner, parent, &args.branch_id)?;
+        if fenced(&previous.branch.state)
+            || previous.stopping
+            || self.active(&inner, &previous.branch)
+        {
+            return Err(
+                "Child is still running or being reclaimed; wait or stop it before sending".into(),
+            );
+        }
+        if previous.branch.session_id.is_none() {
+            return Err("Child has no native session identity; inspect or reclaim it".into());
+        }
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let mut record = BranchRecord {
+            branch: previous.branch.clone(),
+            permission: permission.into(),
+            output: Output::default(),
+            questions: HashSet::new(),
+            plans: HashSet::new(),
+            stopping: false,
+            dirty: false,
+        };
+        record.branch.run_id = Some(run_id.clone());
+        record.branch.state = "starting".into();
+        record.branch.updated_at = (self.clock)();
+        record.branch.last_activity_at = record.branch.updated_at;
+        record.branch.result.clear();
+        record.branch.result_truncated = false;
+        record.branch.error = None;
+        let request = Request {
+            parent: parent.clone(),
+            request_id: args.request_id.clone(),
+            method: "leader_send".into(),
+            arguments,
+            branch_id: args.branch_id.clone(),
+            state: "starting".into(),
+            response: None,
+            error: None,
+        };
+        let mut conn = self.db.0.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        write_branch(&tx, &record)?;
+        write_request(&tx, &request)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        let branch = record.branch.clone();
+        inner.runs.insert(
+            run_id.clone(),
+            Run {
+                engine: branch.engine.clone(),
+                session_id: branch.session_id.clone(),
+                workspace_path: branch.workspace_path.clone(),
+                permission: permission.into(),
+                branch_id: Some(branch.id.clone()),
+                launch_pending: true,
+                retired: false,
+                last_seq: HashMap::new(),
+            },
+        );
+        inner.branches.insert(branch.id.clone(), record);
+        inner
+            .requests
+            .insert((key(parent), args.request_id.clone()), request);
+        Ok(Reservation::Start((branch, run_id)))
+    }
+
+    fn acknowledge(
+        &self,
+        parent: &LeaderIdentity,
+        request_id: &str,
+        run_id: &str,
+        result: Result<crate::engine::SendResult, String>,
+    ) -> Result<Value, String> {
+        let mut inner = self.inner.lock();
+        let result = match result {
+            Ok(sent) => {
+                if let Some(session) = &sent.session_id {
+                    let already_bound = inner
+                        .runs
+                        .get(run_id)
+                        .and_then(|run| run.branch_id.as_ref())
+                        .and_then(|id| inner.branches.get(id))
+                        .is_some_and(|record| record.branch.session_id.as_deref() == Some(session));
+                    if already_bound {
+                        Ok(sent)
+                    } else {
+                        self.check_binding(
+                            &inner,
+                            run_id,
+                            &inner
+                                .runs
+                                .get(run_id)
+                                .map(|run| run.engine.clone())
+                                .unwrap_or_default(),
+                            session,
+                        )
+                        .map(|_| sent)
+                    }
+                } else {
+                    Ok(sent)
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let request_key = (key(parent), request_id.into());
+        let mut request = inner
+            .requests
+            .get(&request_key)
+            .cloned()
+            .ok_or("Launch request is missing")?;
+        if let Some(run) = inner.runs.get_mut(run_id) {
+            run.launch_pending = false;
+        }
+        let record = inner
+            .branches
+            .get_mut(&request.branch_id)
+            .ok_or("Launch branch is missing")?;
+        match result {
+            Ok(sent) => {
+                let sent_session = sent.session_id.clone();
+                if record.branch.run_id.as_deref() == Some(run_id) && !fenced(&record.branch.state)
+                {
+                    if record.branch.session_id.is_none() {
+                        record.branch.session_id = sent.session_id;
+                    }
+                    if record.branch.state == "starting" {
+                        record.branch.state = "running".into();
+                    }
+                }
+                request.state = "acknowledged".into();
+                request.response = Some(
+                    json!({"requestId":request_id,"requestState":"acknowledged","branch":tool_branch(&record.branch,MAX_TOOL_RESPONSE_BYTES-8192)?}),
+                );
+                let response = request.response.clone().unwrap_or(Value::Null);
+                let mut conn = self.db.0.lock();
+                let tx = conn.transaction().map_err(|e| e.to_string())?;
+                write_branch(&tx, record)?;
+                write_request(&tx, &request)?;
+                tx.commit().map_err(|e| e.to_string())?;
+                record.dirty = false;
+                inner.requests.insert(request_key, request);
+                if let Some(run) = inner.runs.get_mut(run_id) {
+                    if run.session_id.is_none() {
+                        run.session_id = sent_session;
+                    }
+                }
+                drop(inner);
+                self.emit();
+                Ok(response)
+            }
+            Err(error) => {
+                if record.branch.run_id.as_deref() == Some(run_id)
+                    && !fenced(&record.branch.state)
+                    && !matches!(
+                        record.branch.state.as_str(),
+                        "completed" | "waiting" | "stopped"
+                    )
+                {
+                    record.branch.state = "failed".into();
+                    record.branch.error = Some(error.clone());
+                    record.branch.updated_at = (self.clock)();
+                }
+                request.state = "failed".into();
+                request.error = Some(error.clone());
+                let mut conn = self.db.0.lock();
+                let tx = conn.transaction().map_err(|e| e.to_string())?;
+                write_branch(&tx, record)?;
+                write_request(&tx, &request)?;
+                tx.commit().map_err(|e| e.to_string())?;
+                record.dirty = false;
+                inner.requests.insert(request_key, request);
+                if let Some(run) = inner.runs.get_mut(run_id) {
+                    run.retired = self.processes.get(run_id).is_none();
+                }
+                drop(inner);
+                self.emit();
+                Err(error)
+            }
+        }
+    }
+}
+
+pub fn init(app: &tauri::AppHandle) -> Result<(), String> {
+    if MANAGER.get().is_some() {
+        return Ok(());
+    }
+    let state = app.state::<crate::AppState>();
+    let manager = Arc::new(LeaderManager::new(
+        Arc::clone(&state.db),
+        Arc::clone(&state.processes),
+        state.emitters.clone(),
+    )?);
+    MANAGER
+        .set(Arc::clone(&manager))
+        .map_err(|_| "Leader coordinator already initialized".to_string())?;
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tokio::select! {
+                _ = manager.stopped.notified() => break,
+                _ = interval.tick() => {
+                    if manager.inner.lock().shutdown { break; }
+                    // A failed write leaves dirty memory for the next checkpoint;
+                    // snapshot/mutations surface persistence errors to callers.
+                    let _ = manager.checkpoint();
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+fn manager() -> Result<&'static Arc<LeaderManager>, String> {
+    MANAGER
+        .get()
+        .ok_or_else(|| "Leader coordinator is unavailable".into())
+}
+
+pub fn shutdown() {
+    if let Some(manager) = MANAGER.get() {
+        manager.inner.lock().shutdown = true;
+        let _ = manager.checkpoint();
+        manager.stopped.notify_waiters();
+        manager.changed.notify_waiters();
+    }
+}
+
+fn validate_workspace(db: &Db, workspace: &str) -> Result<(), String> {
+    let conn = db.0.lock();
+    let row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT id,meta FROM workspaces WHERE path=?1",
+            [workspace],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let (id, meta) = row.ok_or("Workspace is not a registered local workspace")?;
+    if let Some(raw) = meta {
+        let meta: Value =
+            serde_json::from_str(&raw).map_err(|_| "Workspace metadata is invalid")?;
+        if meta.get("wsl").is_some() {
+            return Err("Leader does not support WSL or remote workspaces".into());
+        }
+    }
+    drop(conn);
+    if !std::path::Path::new(workspace).is_dir() {
+        return Err("Local workspace directory is unavailable".into());
+    }
+    if crate::settings::read_settings()?
+        .archived_workspaces
+        .contains(&id)
+    {
+        return Err("Workspace is archived".into());
+    }
+    Ok(())
+}
+
+fn validate_parent(db: &Db, parent: &LeaderIdentity, managed: bool) -> Result<(), String> {
+    supported(&parent.engine)?;
+    text_limit(&parent.session_id, "session_id", 256)?;
+    validate_workspace(db, &parent.workspace_path)?;
+    let conn = db.0.lock();
+    let archived: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_archives WHERE engine=?1 AND session_id=?2)",
+            params![parent.engine, parent.session_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if archived {
+        return Err("Parent chat is archived".into());
+    }
+    let workspace: Option<String> = conn
+        .query_row(
+            "SELECT workspace_path FROM sessions WHERE engine=?1 AND session_id=?2",
+            params![parent.engine, parent.session_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    match workspace {
+        Some(path) if path == parent.workspace_path => Ok(()),
+        None if managed => Ok(()), // Managed first turn may precede history scan.
+        _ => Err("Parent chat is not a saved chat in this exact workspace".into()),
+    }
+}
+
+fn require_main(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Leader controls are available only in the main local window".into());
+    }
+    Ok(())
+}
+
+fn role(child: bool) -> String {
+    if child {
+        "You own this managed chat's assigned task. Work within its responsibility and report useful results and remaining uncertainty to your parent. You may delegate appropriate work to independent chats with Leader tools. Operate only your own direct children; your direct parent alone may renew, stop, or reclaim this chat. Branches remain until explicitly reclaimed.".into()
+    } else {
+        "You are this chat's Leader. Use Leader tools when independent Claude or Codex chats help: give clear responsibilities, inspect or wait for results, and continue the user's work. You control only your direct children and explicitly reclaim branches when appropriate; reclaiming a child also reclaims its descendants. TTL expiry asks for attention and never deletes or retries work.".into()
+    }
+}
+
+pub fn prepare_run(
+    db: &Db,
+    run_id: &str,
+    engine: &str,
+    session_id: Option<&str>,
+    workspace_path: &str,
+    permission: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(manager) = MANAGER.get() else {
+        ensure_schema(db)?;
+        return Ok(None);
+    };
+    manager.prepare(run_id, engine, session_id, workspace_path, permission)
+}
+
+impl LeaderManager {
+    fn prepare(
+        &self,
+        run_id: &str,
+        engine: &str,
+        session_id: Option<&str>,
+        workspace_path: &str,
+        permission: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        if !matches!(engine, "claude" | "codex") {
+            return Ok(None);
+        }
+        let mut inner = self.inner.lock();
+        if inner.shutdown {
+            return Err("Leader coordinator is shutting down".into());
+        }
+        if session_id
+            .is_some_and(|session| inner.retiring.contains(&(engine.into(), session.into())))
+        {
+            return Err("This chat is being archived or deleted".into());
+        }
+        let registered = inner.runs.get(run_id).and_then(|r| r.branch_id.clone());
+        let branch_id = registered.or_else(|| {
+            session_id.and_then(|session| {
+                inner
+                    .branches
+                    .values()
+                    .find(|r| {
+                        r.branch.engine == engine && r.branch.session_id.as_deref() == Some(session)
+                    })
+                    .map(|r| r.branch.id.clone())
+            })
+        });
+        let mut enabled = false;
+        let mut disabled = false;
+        if let Some(id) = &branch_id {
+            let record = inner.branches.get(id).ok_or("Managed branch is missing")?;
+            if record.branch.engine != engine
+                || record.branch.workspace_path != workspace_path
+                || (record.branch.session_id.is_some()
+                    && record.branch.session_id.as_deref() != session_id)
+            {
+                return Err("Managed run identity does not match its branch".into());
+            }
+            if fenced(&record.branch.state) || record.stopping {
+                return Err("This branch is being retired or has been reclaimed".into());
+            }
+            if record.branch.run_id.as_deref() != Some(run_id)
+                && self.active(&inner, &record.branch)
+            {
+                return Err("This managed branch already has an active run".into());
+            }
+            enabled = true;
+        } else if let Some(session) = session_id {
+            let parent_key = key(&identity(engine, session, workspace_path));
+            enabled = inner.leaders.contains_key(&parent_key);
+            disabled = inner.disabled.contains(&parent_key);
+        }
+        let permission = permission.unwrap_or("auto");
+        if !matches!(permission, "auto" | "manual" | "plan" | "bypass") {
+            return Err("Unknown trusted launch permission".into());
+        }
+        if let Some(existing) = inner.runs.get(run_id) {
+            if existing.retired
+                || existing.engine != engine
+                || existing.workspace_path != workspace_path
+                || existing.session_id.as_deref() != session_id
+            {
+                return Err(
+                    "Run identity was already registered with different details or retired".into(),
+                );
+            }
+        }
+        inner.runs.insert(
+            run_id.into(),
+            Run {
+                engine: engine.into(),
+                session_id: session_id.map(str::to_string),
+                workspace_path: workspace_path.into(),
+                permission: permission.into(),
+                branch_id: branch_id.clone(),
+                launch_pending: true,
+                retired: false,
+                last_seq: HashMap::new(),
+            },
+        );
+        if let Some(id) = branch_id {
+            let record = inner
+                .branches
+                .get_mut(&id)
+                .ok_or("Managed branch is missing")?;
+            if record.branch.run_id.as_deref() != Some(run_id) {
+                record.branch.run_id = Some(run_id.into());
+                record.branch.result.clear();
+                record.branch.result_truncated = false;
+                record.branch.error = None;
+                record.output = Output::default();
+                record.questions.clear();
+                record.plans.clear();
+            }
+            record.permission = permission.into();
+            record.branch.state = "starting".into();
+            record.branch.updated_at = (self.clock)();
+            self.save(record)?;
+        }
+        // Bound unrelated finished-run identities, while keeping every managed
+        // run tombstone to fence late output after reclamation.
+        if inner.runs.len() > 2048 {
+            inner
+                .runs
+                .retain(|_, r| !r.retired || r.branch_id.is_some());
+        }
+        Ok(if enabled {
+            Some(role(
+                inner
+                    .runs
+                    .get(run_id)
+                    .and_then(|r| r.branch_id.as_ref())
+                    .is_some(),
+            ))
+        } else if disabled {
+            Some(String::new())
+        } else {
+            None
+        })
+    }
+}
+
+pub fn observe_event(event: &mut Value) {
+    if let Some(manager) = MANAGER.get() {
+        manager.observe(event);
+    }
+}
+
+pub fn validate_session_binding(
+    run_id: &str,
+    engine: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    if let Some(manager) = MANAGER.get() {
+        let inner = manager.inner.lock();
+        manager.check_binding(&inner, run_id, engine, session_id)
+    } else {
+        Ok(())
+    }
+}
+
+impl LeaderManager {
+    fn check_binding(
+        &self,
+        inner: &Inner,
+        run_id: &str,
+        engine: &str,
+        session: &str,
+    ) -> Result<(), String> {
+        let Some(run) = inner.runs.get(run_id) else {
+            return Ok(());
+        };
+        let Some(id) = &run.branch_id else {
+            return Ok(());
+        };
+        text_limit(session, "native session_id", 256)?;
+        let record = inner.branches.get(id).ok_or("Managed branch is missing")?;
+        if run.engine != engine
+            || record.branch.engine != engine
+            || run.retired
+            || fenced(&record.branch.state)
+        {
+            return Err("Native session binding does not match an active managed run".into());
+        }
+        if let Some(expected) = &record.branch.session_id {
+            if expected != session {
+                return Err("Engine changed this branch's native session identity".into());
+            }
+            return Ok(());
+        }
+        let owned = inner
+            .leaders
+            .keys()
+            .chain(inner.disabled.iter())
+            .any(|(e, s, _)| e == engine && s == session)
+            || inner.branches.values().any(|other| {
+                other.branch.id != *id
+                    && other.branch.engine == engine
+                    && other.branch.session_id.as_deref() == Some(session)
+            })
+            || inner.branches.values().any(|other| {
+                other.branch.parent_engine == engine && other.branch.parent_session_id == session
+            });
+        if owned {
+            return Err(
+                "Engine announced a session owned by another chat; child identity was not rebound"
+                    .into(),
+            );
+        }
+        let conn = self.db.0.lock();
+        let known: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE engine=?1 AND session_id=?2)
+            OR EXISTS(SELECT 1 FROM session_archives WHERE engine=?1 AND session_id=?2)",
+                params![engine, session],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if known {
+            return Err("Engine announced an existing saved or archived chat; child identity was not rebound".into());
+        }
+        Ok(())
+    }
+}
+
+fn append_bounded(target: &mut String, text: &str, truncated: &mut bool) {
+    let remaining = MAX_RESULT_CHARS.saturating_sub(target.chars().count());
+    let mut chars = text.chars();
+    target.extend(chars.by_ref().take(remaining));
+    if chars.next().is_some() {
+        *truncated = true;
+    }
+}
+
+impl LeaderManager {
+    fn observe(&self, event: &mut Value) {
+        let Some(run_id) = event
+            .get("runId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            return;
+        };
+        let Some(engine) = event
+            .get("engine")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            return;
+        };
+        let kind = event
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let session = event
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                if kind == "session" {
+                    event.get("data").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+            .map(str::to_string);
+        let data = event.get("data").cloned().unwrap_or(Value::Null);
+        let seq = event.get("seq").and_then(Value::as_u64);
+        let now = (self.clock)();
+        let mut inner = self.inner.lock();
+        let base = if inner.runs.contains_key(&run_id) {
+            run_id.clone()
+        } else if let Some((prefix, suffix)) =
+            run_id.rsplit_once("-c").filter(|(prefix, suffix)| {
+                !suffix.is_empty()
+                    && suffix.bytes().all(|b| b.is_ascii_digit())
+                    && inner.runs.contains_key(*prefix)
+            })
+        {
+            let _ = suffix;
+            prefix.to_string()
+        } else {
+            let Some(entry) = self.processes.get(&run_id) else {
+                return;
+            };
+            if !inner.runs.contains_key(&entry.run_id) {
+                return;
+            }
+            entry.run_id
+        };
+        let Some(run) = inner.runs.get(&base) else {
+            return;
+        };
+        if run.engine != engine {
+            return;
+        }
+        let branch_id = run.branch_id.clone();
+        let retired = run.retired;
+        if let Some(id) = &branch_id {
+            let Some(record) = inner.branches.get(id) else {
+                return;
+            };
+            event["leader"] = json!({"branchId":record.branch.id,"workspacePath":record.branch.workspace_path,"title":record.branch.title});
+            if fenced(&record.branch.state) {
+                event["leader"]["reclaimed"] = Value::Bool(true);
+                return;
+            }
+            if kind == "session" {
+                event["leader"]["assignment"] = Value::String(record.branch.task.clone());
+            }
+            if record.branch.run_id.as_deref() != Some(base.as_str()) || retired {
+                return;
+            }
+        } else if retired {
+            return;
+        }
+        if let Some(session) = &session {
+            if let Err(error) = self.check_binding(&inner, &base, &engine, session) {
+                if let Some(id) = &branch_id {
+                    event["leader"]["identityRejected"] = Value::Bool(true);
+                    if let Some(record) = inner.branches.get_mut(id) {
+                        record.branch.state = "failed".into();
+                        record.branch.error = Some(error);
+                        record.branch.updated_at = now;
+                        record.dirty = true;
+                        let _ = self.save(record);
+                    }
+                }
+                drop(inner);
+                self.emit();
+                return;
+            }
+        }
+        let Some(run) = inner.runs.get_mut(&base) else {
+            return;
+        };
+        if let Some(seq) = seq {
+            if run.last_seq.get(&run_id).is_some_and(|last| seq <= *last) {
+                return;
+            }
+            run.last_seq.insert(run_id.clone(), seq);
+        }
+        run.launch_pending = false;
+        if let Some(session) = &session {
+            run.session_id = Some(session.clone());
+        }
+        let Some(id) = branch_id else {
+            return;
+        };
+        let Some(record) = inner.branches.get_mut(&id) else {
+            return;
+        };
+        let mut lifecycle = false;
+        if let Some(session) = session {
+            if record.branch.session_id.as_ref() != Some(&session) {
+                if record.branch.session_id.is_some() {
+                    record.branch.state = "failed".into();
+                    record.branch.error =
+                        Some("Engine changed this branch's native session identity".into());
+                } else {
+                    record.branch.session_id = Some(session);
+                }
+                lifecycle = true;
+            }
+        }
+        let previous = record.branch.state.clone();
+        // Continuation ids identify genuinely new turns on a still-live Claude
+        // process. A same-run late tail cannot revive terminal state.
+        let continuation = run_id != base;
+        if record.branch.state == "starting"
+            || (record.branch.state == "completed"
+                && continuation
+                && matches!(kind.as_str(), "session" | "delta" | "thinking" | "message"))
+        {
+            record.branch.state = "running".into();
+        }
+        let can_progress =
+            !terminal(&record.branch.state) || continuation && record.branch.state == "running";
+        match kind.as_str() {
+            "delta" if can_progress => {
+                if let Some(text) = data.as_str() {
+                    if record.output.stream_start.is_none() {
+                        record.output.stream_start = Some(record.branch.result.len());
+                        record.output.stream_prefix_truncated = record.branch.result_truncated;
+                    }
+                    append_bounded(
+                        &mut record.branch.result,
+                        text,
+                        &mut record.branch.result_truncated,
+                    );
+                }
+            }
+            "message" if can_progress => {
+                if data.get("role").and_then(Value::as_str) == Some("assistant") {
+                    if let Some(text) = data.get("text").and_then(Value::as_str) {
+                        if let Some(start) = record.output.stream_start.take() {
+                            // Replace just the stream's trailing suffix. Unicode
+                            // byte boundaries come from String::len, never chars.
+                            if record.branch.result.is_char_boundary(start) {
+                                record.branch.result.truncate(start);
+                            }
+                            record.branch.result_truncated = record.output.stream_prefix_truncated;
+                            append_bounded(
+                                &mut record.branch.result,
+                                text,
+                                &mut record.branch.result_truncated,
+                            );
+                        } else {
+                            append_bounded(
+                                &mut record.branch.result,
+                                text,
+                                &mut record.branch.result_truncated,
+                            );
+                        }
+                    }
+                } else {
+                    record.output.stream_start = None;
+                }
+            }
+            "question" if can_progress => {
+                record.questions.insert(
+                    data.get("requestId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("question")
+                        .into(),
+                );
+                record.branch.state = "waiting".into();
+            }
+            "question_settled" if can_progress => {
+                record.questions.remove(
+                    data.get("requestId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("question"),
+                );
+            }
+            "plan_review" if can_progress => {
+                record.plans.insert(
+                    data.get("planId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("plan")
+                        .into(),
+                );
+                record.branch.state = "waiting".into();
+            }
+            "plan_review_settled" if can_progress => {
+                record
+                    .plans
+                    .remove(data.get("planId").and_then(Value::as_str).unwrap_or("plan"));
+            }
+            "permission_denied" if can_progress => {
+                record.branch.error = data
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+            "done" if can_progress => {
+                record.output.stream_start = None;
+                record.branch.state = if record.stopping {
+                    "stopped"
+                } else if !record.questions.is_empty() || !record.plans.is_empty() {
+                    "waiting"
+                } else {
+                    "completed"
+                }
+                .into();
+                lifecycle = true;
+            }
+            "error" if can_progress => {
+                record.output.stream_start = None;
+                record.branch.state = if record.stopping { "stopped" } else { "failed" }.into();
+                record.branch.error = data.as_str().map(str::to_string).or_else(|| {
+                    data.get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+                lifecycle = true;
+            }
+            _ => {}
+        }
+        if matches!(kind.as_str(), "question_settled" | "plan_review_settled")
+            && record.questions.is_empty()
+            && record.plans.is_empty()
+            && record.branch.state == "waiting"
+        {
+            record.branch.state = "running".into();
+        }
+        record.branch.last_activity_at = now;
+        record.branch.updated_at = now;
+        record.branch.expired = now >= record.branch.deadline_at;
+        record.dirty = true;
+        lifecycle |= previous != record.branch.state || kind == "session";
+        if lifecycle {
+            let _ = self.save(record);
+        }
+        drop(inner);
+        if lifecycle {
+            self.emit();
+        }
+    }
+
+    fn finish(&self, run_id: &str) {
+        let mut inner = self.inner.lock();
+        let Some(run) = inner.runs.get_mut(run_id) else {
+            return;
+        };
+        run.retired = true;
+        run.launch_pending = false;
+        let branch_id = run.branch_id.clone();
+        if let Some(id) = branch_id {
+            if let Some(record) = inner.branches.get_mut(&id) {
+                if record.branch.run_id.as_deref() == Some(run_id) && !fenced(&record.branch.state)
+                {
+                    if record.stopping {
+                        record.branch.state = "stopped".into();
+                    } else if matches!(record.branch.state.as_str(), "starting" | "running") {
+                        record.branch.state = "unknown".into();
+                        record.branch.error=Some("Process retired without a terminal result; inspect the chat before continuing".into());
+                    }
+                    record.branch.updated_at = (self.clock)();
+                    record.dirty = true;
+                    let _ = self.save(record);
+                }
+            }
+        }
+        drop(inner);
+        self.emit();
+    }
+}
+
+pub fn finish_run(run_id: &str) {
+    if let Some(manager) = MANAGER.get() {
+        manager.finish(run_id);
+    }
+}
+
+#[tauri::command]
+pub fn leader_snapshot(
+    window: tauri::WebviewWindow,
+    _state: tauri::State<'_, crate::AppState>,
+) -> Result<LeaderSnapshot, String> {
+    require_main(&window)?;
+    manager()?.snapshot()
+}
+
+#[tauri::command]
+pub fn leader_set_mode(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, crate::AppState>,
+    engine: String,
+    session_id: String,
+    workspace_path: String,
+    enabled: bool,
+) -> Result<LeaderSnapshot, String> {
+    require_main(&window)?;
+    let parent = identity(&engine, &session_id, &workspace_path);
+    validate_parent(&state.db, &parent, false)?;
+    let manager = manager()?;
+    let mut inner = manager.inner.lock();
+    if inner
+        .retiring
+        .contains(&(engine.clone(), session_id.clone()))
+    {
+        return Err("This chat is being archived or deleted".into());
+    }
+    if !enabled
+        && inner
+            .branches
+            .values()
+            .any(|r| belongs(&r.branch, &parent) && r.branch.state != "reclaimed")
+    {
+        return Err("Reclaim this chat's child branches before disabling Leader mode".into());
+    }
+    if inner.branches.values().any(|r| {
+        r.branch.engine == engine
+            && r.branch.session_id.as_deref() == Some(&session_id)
+            && fenced(&r.branch.state)
+    }) {
+        return Err("This managed chat is being retired or has been reclaimed".into());
+    }
+    let conn = state.db.0.lock();
+    if enabled {
+        conn.execute(
+            "INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES(?1,?2,?3,1)
+            ON CONFLICT(engine,session_id,workspace_path) DO UPDATE SET enabled=1",
+            params![engine, session_id, workspace_path],
+        )
+        .map_err(|e| e.to_string())?;
+        inner.disabled.remove(&key(&parent));
+        inner.leaders.insert(key(&parent), parent);
+    } else {
+        conn.execute(
+            "INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES(?1,?2,?3,0)
+            ON CONFLICT(engine,session_id,workspace_path) DO UPDATE SET enabled=0",
+            params![engine, session_id, workspace_path],
+        )
+        .map_err(|e| e.to_string())?;
+        inner.leaders.remove(&key(&parent));
+        inner.disabled.insert(key(&parent));
+    }
+    drop(conn);
+    drop(inner);
+    manager.emit();
+    manager.snapshot()
+}
+
+/// History archive/delete must call this before touching files or cache rows.
+pub fn ensure_unmanaged(db: &Db, engine: &str, session_id: &str) -> Result<(), String> {
+    ensure_schema(db)?;
+    let conn = db.0.lock();
+    let managed:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM leader_branches WHERE engine=?1 AND session_id=?2 AND state!='reclaimed')",
+        params![engine,session_id],|r|r.get(0)).map_err(|e|e.to_string())?;
+    if managed {
+        return Err("This is a managed child chat; its direct parent must reclaim it".into());
+    }
+    let children:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM leader_branches WHERE parent_engine=?1 AND parent_session_id=?2 AND state!='reclaimed')",
+        params![engine,session_id],|r|r.get(0)).map_err(|e|e.to_string())?;
+    if children {
+        return Err("Reclaim this chat's children before archiving or deleting it".into());
+    }
+    Ok(())
+}
+
+/// A short memory fence around an ordinary archive/delete. It owns no lock,
+/// is Send, and clears on error, cancellation, or success through RAII.
+pub struct RetirementGuard {
+    manager: Option<Arc<LeaderManager>>,
+    identity: (String, String),
+}
+
+impl Drop for RetirementGuard {
+    fn drop(&mut self) {
+        if let Some(manager) = &self.manager {
+            manager.inner.lock().retiring.remove(&self.identity);
+            manager.changed.notify_waiters();
+        }
+    }
+}
+
+impl LeaderManager {
+    fn begin_retirement(
+        self: &Arc<Self>,
+        engine: &str,
+        session_id: &str,
+    ) -> Result<RetirementGuard, String> {
+        let mut inner = self.inner.lock();
+        let identity = (engine.into(), session_id.into());
+        if inner.retiring.contains(&identity) {
+            return Err("This chat is already being archived or deleted".into());
+        }
+        ensure_unmanaged(&self.db, engine, session_id)?;
+        if inner.runs.iter().any(|(id, run)| {
+            run.engine == engine
+                && run.session_id.as_deref() == Some(session_id)
+                && !run.retired
+                && (run.launch_pending || self.processes.get(id).is_some())
+        }) {
+            return Err(
+                "Stop this chat and wait for its process to retire before archiving or deleting it"
+                    .into(),
+            );
+        }
+        inner.retiring.insert(identity.clone());
+        Ok(RetirementGuard {
+            manager: Some(Arc::clone(self)),
+            identity,
+        })
+    }
+}
+
+pub fn begin_retirement(
+    db: &Db,
+    engine: &str,
+    session_id: &str,
+) -> Result<RetirementGuard, String> {
+    if let Some(manager) = MANAGER
+        .get()
+        .filter(|manager| std::ptr::eq(db, manager.db.as_ref()))
+    {
+        manager.begin_retirement(engine, session_id)
+    } else {
+        ensure_unmanaged(db, engine, session_id)?;
+        Ok(RetirementGuard {
+            manager: None,
+            identity: (engine.into(), session_id.into()),
+        })
+    }
+}
+
+/// Call only after an ordinary session deletion has succeeded.
+pub fn forget_session(db: &Db, engine: &str, session_id: &str) -> Result<(), String> {
+    ensure_unmanaged(db, engine, session_id)?;
+    db.0.lock()
+        .execute(
+            "DELETE FROM leader_roles WHERE engine=?1 AND session_id=?2",
+            params![engine, session_id],
+        )
+        .map_err(|e| e.to_string())?;
+    if let Some(manager) = MANAGER.get() {
+        let mut inner = manager.inner.lock();
+        inner
+            .leaders
+            .retain(|_, p| p.engine != engine || p.session_id != session_id);
+        inner
+            .disabled
+            .retain(|(e, s, _)| e != engine || s != session_id);
+        drop(inner);
+        manager.emit();
+    }
+    Ok(())
+}
+
+impl LeaderManager {
+    fn views(
+        &self,
+        inner: &Inner,
+        parent: &LeaderIdentity,
+        ids: Option<&[String]>,
+    ) -> Result<Vec<Value>, String> {
+        let mut records: Vec<&BranchRecord> = match ids {
+            Some(ids) => ids
+                .iter()
+                .map(|id| self.child(inner, parent, id))
+                .collect::<Result<_, _>>()?,
+            None => inner
+                .branches
+                .values()
+                .filter(|r| belongs(&r.branch, parent) && r.branch.state != "reclaimed")
+                .collect(),
+        };
+        records.sort_by(|a, b| {
+            (a.branch.created_at, &a.branch.id).cmp(&(b.branch.created_at, &b.branch.id))
+        });
+        let budget = (MAX_TOOL_RESPONSE_BYTES - 8192) / records.len().max(1);
+        records
+            .into_iter()
+            .map(|r| {
+                let mut view = tool_branch(&r.branch, budget.saturating_sub(256))?;
+                let alive = self.active(inner, &r.branch);
+                view["processAlive"] = Value::Bool(alive);
+                view["needsAttention"] = Value::Bool(
+                    r.branch.expired
+                        || r.branch.state == "waiting"
+                        || r.branch.state == "unknown"
+                        || r.branch.state == "failed",
+                );
+                view["idleProgressAdvisory"] = Value::Bool(
+                    alive
+                        && r.branch.state != "waiting"
+                        && (self.clock)() - r.branch.last_activity_at >= IDLE_ADVISORY_MS,
+                );
+                Ok(view)
+            })
+            .collect()
+    }
+
+    fn renew(
+        &self,
+        parent: &LeaderIdentity,
+        id: &str,
+        seconds: u64,
+    ) -> Result<LeaderBranch, String> {
+        ttl(seconds)?;
+        let mut inner = self.inner.lock();
+        let record = self.child(&inner, parent, id)?;
+        if fenced(&record.branch.state) || record.stopping {
+            return Err("Child is being stopped or reclaimed".into());
+        }
+        let record = inner.branches.get_mut(id).ok_or("Unknown branch")?;
+        record.branch.deadline_at = (self.clock)() + seconds as i64 * 1000;
+        record.branch.expired = false;
+        record.branch.updated_at = (self.clock)();
+        self.save(record)?;
+        let result = record.branch.clone();
+        drop(inner);
+        self.emit();
+        Ok(result)
+    }
+
+    async fn wait_retired(&self, ids: &[String]) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + RETIRE_TIMEOUT;
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let inner = self.inner.lock();
+                if ids.iter().all(|id| {
+                    inner
+                        .branches
+                        .get(id)
+                        .map(|r| !self.active(&inner, &r.branch))
+                        .unwrap_or(true)
+                }) {
+                    return Ok(());
+                }
+                if inner.shutdown {
+                    return Err("Coordinator shut down before retirement could be verified".into());
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(
+                    "Child process retirement could not be verified; no transcript was deleted"
+                        .into(),
+                );
+            }
+            // The registry's abort backstop may remove an entry without an
+            // event. A coarse 250ms check supplements lifecycle notifications.
+            tokio::select! {_=notified=>{},_=tokio::time::sleep_until(deadline)=>{},_=tokio::time::sleep(Duration::from_millis(250))=>{}}
+        }
+    }
+
+    fn stop_runs(&self, ids: &[String]) {
+        let runs: Vec<_> = {
+            let inner = self.inner.lock();
+            ids.iter()
+                .filter_map(|id| inner.branches.get(id).and_then(|r| r.branch.run_id.clone()))
+                .collect()
+        };
+        for run in runs {
+            self.processes.kill(&run);
+        }
+    }
+
+    async fn stop(&self, parent: &LeaderIdentity, id: &str) -> Result<LeaderBranch, String> {
+        {
+            let mut inner = self.inner.lock();
+            let record = self.child(&inner, parent, id)?;
+            if fenced(&record.branch.state) || record.stopping {
+                return Err("Child is already being stopped or reclaimed".into());
+            }
+            inner.branches.get_mut(id).ok_or("Unknown branch")?.stopping = true;
+        }
+        self.stop_runs(&[id.into()]);
+        if let Err(error) = self.wait_retired(&[id.into()]).await {
+            let mut inner = self.inner.lock();
+            let record = inner.branches.get_mut(id).ok_or("Unknown branch")?;
+            record.branch.state = "unknown".into();
+            record.branch.error = Some(error.clone());
+            record.stopping = false;
+            record.dirty = true;
+            self.save(record)?;
+            drop(inner);
+            self.emit();
+            return Err(error);
+        }
+        let mut inner = self.inner.lock();
+        let record = inner.branches.get_mut(id).ok_or("Unknown branch")?;
+        record.branch.state = "stopped".into();
+        record.branch.updated_at = (self.clock)();
+        record.stopping = false;
+        self.save(record)?;
+        let result = record.branch.clone();
+        drop(inner);
+        self.emit();
+        Ok(result)
+    }
+
+    fn subtree(
+        inner: &Inner,
+        id: &str,
+        visiting: &mut HashSet<String>,
+        out: &mut Vec<String>,
+    ) -> Result<(), String> {
+        // An explicit stack supports deep valid delegation without imposing
+        // an arbitrary product depth limit or risking Rust stack overflow.
+        let mut stack=vec![(id.to_string(),false)];
+        while let Some((id,exit))=stack.pop() {
+            if exit {out.push(id);continue;}
+            if !visiting.insert(id.clone()) {return Err("Ownership ledger contains a cycle; reclamation refused".into());}
+            let branch=&inner.branches.get(&id).ok_or("Unknown subtree branch")?.branch;
+            stack.push((id,true));
+            if let Some(session)=&branch.session_id {
+                let parent=identity(&branch.engine,session,&branch.workspace_path);
+                let mut children:Vec<_>=inner.branches.values().filter(|r|belongs(&r.branch,&parent) && r.branch.state!="reclaimed")
+                    .map(|r|r.branch.id.clone()).collect();
+                children.sort();
+                for child in children.into_iter().rev() {stack.push((child,false));}
+            }
+        }
+        Ok(())
+    }
+
+    fn reclaim_failed(&self, ids: &[String], error: &str) -> Result<(), String> {
+        let mut inner = self.inner.lock();
+        for id in ids {
+            if let Some(record) = inner.branches.get_mut(id) {
+                if record.branch.state != "reclaimed" {
+                    record.branch.state = "unknown".into();
+                    record.branch.error = Some(error.into());
+                    record.stopping = false;
+                    record.branch.updated_at = (self.clock)();
+                    record.dirty = true;
+                }
+            }
+        }
+        let mut persistence_error = None;
+        for id in ids {
+            if let Some(record) = inner.branches.get_mut(id) {
+                if record.dirty {
+                    if let Err(error) = self.save(record) {
+                        persistence_error.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        drop(inner);
+        self.emit();
+        if let Some(error) = persistence_error {
+            Err(format!("{error}; retirement fences were cleared in memory"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn mark_reclaimed(&self, id: &str) -> Result<(), String> {
+        let mut inner = self.inner.lock();
+        let mut record = inner
+            .branches
+            .get(id)
+            .ok_or("Subtree branch is missing")?
+            .clone();
+        record.branch.state = "reclaimed".into();
+        record.branch.updated_at = (self.clock)();
+        record.stopping = false;
+        record.dirty = false;
+        let removed_identity = record.branch.session_id.as_ref().map(|session| {
+            identity(
+                &record.branch.engine,
+                session,
+                &record.branch.workspace_path,
+            )
+        });
+        let mut conn = self.db.0.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        write_branch(&tx, &record)?;
+        if let Some(parent) = &removed_identity {
+            tx.execute(
+                "DELETE FROM leader_roles WHERE engine=?1 AND session_id=?2 AND workspace_path=?3",
+                params![parent.engine, parent.session_id, parent.workspace_path],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        inner.branches.insert(id.into(), record);
+        if let Some(parent) = removed_identity {
+            inner.leaders.remove(&key(&parent));
+            inner.disabled.remove(&key(&parent));
+        }
+        Ok(())
+    }
+
+    async fn reclaim(
+        self: &Arc<Self>,
+        parent: &LeaderIdentity,
+        id: &str,
+    ) -> Result<LeaderBranch, String> {
+        let ids = {
+            let mut inner = self.inner.lock();
+            let record = self.child(&inner, parent, id)?;
+            if record.branch.state == "reclaiming" {
+                return Err("Child reclamation is already in progress".into());
+            }
+            let mut ids = Vec::new();
+            Self::subtree(&inner, id, &mut HashSet::new(), &mut ids)?;
+            if ids.iter().any(|id| {
+                inner
+                    .branches
+                    .get(id)
+                    .is_some_and(|r| r.branch.state == "reclaiming" || r.stopping)
+            }) {
+                return Err("A descendant is already being stopped or reclaimed".into());
+            }
+            let mut staged = Vec::new();
+            for id in &ids {
+                let mut record = inner
+                    .branches
+                    .get(id)
+                    .ok_or("Subtree branch is missing")?
+                    .clone();
+                record.branch.state = "reclaiming".into();
+                record.branch.updated_at = (self.clock)();
+                record.stopping = true;
+                record.dirty = false;
+                staged.push(record);
+            }
+            let mut conn = self.db.0.lock();
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            for record in &staged {
+                write_branch(&tx, record)?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            for record in staged {
+                inner.branches.insert(record.branch.id.clone(), record);
+            }
+            ids
+        };
+        self.emit();
+        self.stop_runs(&ids);
+        if let Err(error) = self.wait_retired(&ids).await {
+            self.reclaim_failed(&ids, &error)?;
+            return Err(error);
+        }
+        for branch_id in &ids {
+            let branch = {
+                self.inner
+                    .lock()
+                    .branches
+                    .get(branch_id)
+                    .ok_or("Subtree branch is missing")?
+                    .branch
+                    .clone()
+            };
+            if let Some(session) = &branch.session_id {
+                let db = Arc::clone(&self.db);
+                let delete = Arc::clone(&self.delete);
+                let engine = branch.engine.clone();
+                let session = session.clone();
+                let result =
+                    tauri::async_runtime::spawn_blocking(move || delete(&db, &engine, &session))
+                        .await
+                        .map_err(|e| format!("Transcript deletion worker failed: {e}"));
+                let outcome = result.and_then(|result| result);
+                if let Err(error) = outcome {
+                    self.reclaim_failed(&ids, &format!("Reclamation failed: {error}"))?;
+                    return Err(error);
+                }
+            }
+            if let Err(error) = self.mark_reclaimed(branch_id) {
+                let message=format!("Reclamation checkpoint failed; the transcript may already have been removed: {error}");
+                self.reclaim_failed(&ids, &message)?;
+                return Err(message);
+            }
+        }
+        self.emit();
+        self.emitter
+            .emit_json(crate::event_sink::SESSIONS_CHANGED_EVENT, "null");
+        self.inner
+            .lock()
+            .branches
+            .get(id)
+            .map(|r| r.branch.clone())
+            .ok_or_else(|| "Reclaimed branch is missing".into())
+    }
+}
+
+#[tauri::command]
+pub async fn leader_branch_action(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, crate::AppState>,
+    parent_engine: String,
+    parent_session_id: String,
+    workspace_path: String,
+    branch_id: String,
+    action: String,
+    ttl_seconds: Option<u64>,
+) -> Result<LeaderBranch, String> {
+    require_main(&window)?;
+    let manager = manager()?;
+    let parent = identity(&parent_engine, &parent_session_id, &workspace_path);
+    let managed = manager.inner.lock().branches.values().any(|r| {
+        r.branch.engine == parent_engine
+            && r.branch.session_id.as_deref() == Some(&parent_session_id)
+            && r.branch.workspace_path == workspace_path
+            && !fenced(&r.branch.state)
+    });
+    validate_parent(&state.db, &parent, managed)?;
+    {
+        let inner = manager.inner.lock();
+        manager.child(&inner, &parent, &branch_id)?;
+    }
+    match action.as_str() {
+        "renew" => manager.renew(&parent, &branch_id, ttl_seconds.unwrap_or(DEFAULT_TTL)),
+        "stop" => manager.stop(&parent, &branch_id).await,
+        "reclaim" => manager.reclaim(&parent, &branch_id).await,
+        _ => Err("Unknown Leader branch action".into()),
+    }
+}
+
+pub async fn dispatch(
+    state: &crate::AppState,
+    caller: Caller,
+    method: &str,
+    arguments: Value,
+) -> Result<Value, String> {
+    let arguments = validate_arguments(method, arguments)?;
+    let manager = manager()?;
+    let (parent, permission) = {
+        let inner = manager.inner.lock();
+        manager.authorize(&inner, &caller)?
+    };
+    let managed = manager
+        .inner
+        .lock()
+        .runs
+        .get(&caller.run_id)
+        .is_some_and(|r| r.branch_id.is_some());
+    validate_parent(&state.db, &parent, managed)?;
+    match method {
+        "leader_spawn" => {
+            let args: SpawnArgs = decode(arguments.clone())?;
+            {
+                let inner = manager.inner.lock();
+                if let Some(response) =
+                    manager.replay(&inner, &parent, &args.request_id, method, &arguments)?
+                {
+                    return Ok(response);
+                }
+            }
+            let available = crate::engine::list_engines()
+                .await?
+                .into_iter()
+                .any(|engine| engine.id == args.engine && engine.available && engine.enabled);
+            if !available {
+                return Err("Target engine is disabled or its local CLI is not installed".into());
+            }
+            let settings = crate::settings::read_settings()?;
+            let model = args.model.clone().or_else(|| {
+                settings
+                    .default_models
+                    .get(&args.engine)
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+            });
+            let effort = args.effort.clone().or_else(|| {
+                settings
+                    .default_efforts
+                    .get(&args.engine)
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+            });
+            // Revalidate after detection's await and atomically recheck the key
+            // with reservation, so concurrent duplicate calls launch once.
+            let (id, run_id) = {
+                let inner = manager.inner.lock();
+                manager.authorize(&inner, &caller)?;
+                if let Some(response) =
+                    manager.replay(&inner, &parent, &args.request_id, method, &arguments)?
+                {
+                    return Ok(response);
+                }
+                drop(inner);
+                match manager.reserve_spawn(
+                    &caller,
+                    &parent,
+                    &permission,
+                    &args,
+                    arguments,
+                    model.clone(),
+                    effort.clone(),
+                )? {
+                    Reservation::Replay(response) => return Ok(response),
+                    Reservation::Start(start) => start,
+                }
+            };
+            manager.emit();
+            let result = crate::engine::send_message_inner(
+                state,
+                args.engine,
+                parent.workspace_path.clone(),
+                None,
+                args.task,
+                None,
+                model,
+                effort,
+                Some(permission),
+                None,
+                Some(run_id.clone()),
+                None,
+            )
+            .await;
+            // `id` stays in the durable ledger even when launch fails.
+            let _ = id;
+            manager.acknowledge(&parent, &args.request_id, &run_id, result)
+        }
+        "leader_send" => {
+            let args: SendArgs = decode(arguments.clone())?;
+            let (branch, run_id) = {
+                let inner = manager.inner.lock();
+                manager.authorize(&inner, &caller)?;
+                if let Some(response) =
+                    manager.replay(&inner, &parent, &args.request_id, method, &arguments)?
+                {
+                    return Ok(response);
+                }
+                drop(inner);
+                match manager.reserve_send(&caller, &parent, &permission, &args, arguments)? {
+                    Reservation::Replay(response) => return Ok(response),
+                    Reservation::Start(start) => start,
+                }
+            };
+            manager.emit();
+            let result = crate::engine::send_message_inner(
+                state,
+                branch.engine,
+                branch.workspace_path,
+                branch.session_id,
+                args.message,
+                None,
+                branch.model,
+                branch.effort,
+                Some(permission),
+                None,
+                Some(run_id.clone()),
+                None,
+            )
+            .await;
+            manager.acknowledge(&parent, &args.request_id, &run_id, result)
+        }
+        "leader_list" => {
+            manager.checkpoint()?;
+            let inner = manager.inner.lock();
+            manager.authorize(&inner, &caller)?;
+            Ok(json!({"branches":manager.views(&inner,&parent,None)?}))
+        }
+        "leader_wait" => {
+            let args: WaitArgs = decode(arguments)?;
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_secs(args.timeout_seconds.unwrap_or(20));
+            loop {
+                let notified = manager.changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                manager.checkpoint()?;
+                let (views, ready) = {
+                    let inner = manager.inner.lock();
+                    manager.authorize(&inner, &caller)?;
+                    let views = manager.views(&inner, &parent, args.branch_ids.as_deref())?;
+                    let ready = views.is_empty()
+                        || views.iter().any(|v| {
+                            v.get("needsAttention") == Some(&Value::Bool(true))
+                                || v.get("state").and_then(Value::as_str).is_some_and(terminal)
+                        });
+                    (views, ready)
+                };
+                if ready || tokio::time::Instant::now() >= deadline {
+                    return Ok(json!({"branches":views,"timedOut":!ready}));
+                }
+                tokio::select! {_=notified=>{},_=tokio::time::sleep_until(deadline)=>{}}
+            }
+        }
+        "leader_renew" => {
+            let args: RenewArgs = decode(arguments)?;
+            tool_branch(
+                &manager.renew(&parent, &args.branch_id, args.ttl_seconds)?,
+                MAX_TOOL_RESPONSE_BYTES - 8192,
+            )
+        }
+        "leader_stop" => {
+            let args: BranchArgs = decode(arguments)?;
+            tool_branch(
+                &manager.stop(&parent, &args.branch_id).await?,
+                MAX_TOOL_RESPONSE_BYTES - 8192,
+            )
+        }
+        "leader_reclaim" => {
+            let args: BranchArgs = decode(arguments)?;
+            tool_branch(
+                &manager.reclaim(&parent, &args.branch_id).await?,
+                MAX_TOOL_RESPONSE_BYTES - 8192,
+            )
+        }
+        _ => Err("Unknown Leader method".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests;

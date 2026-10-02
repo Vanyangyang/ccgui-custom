@@ -1061,6 +1061,7 @@ mod tests {
 
     fn plan_req(permission: Option<&str>) -> SendRequest {
         SendRequest {
+            host_instructions: None,
             session_id: None,
             workspace: std::path::PathBuf::from("/tmp/ccgui-pi-family-test"),
             prompt: "规划一下".to_string(),
@@ -1825,6 +1826,7 @@ mod tests {
     fn build_command_passes_effort_through() {
         let engine = omp();
         let req = SendRequest {
+            host_instructions: None,
             session_id: None,
             prompt: "hi".into(),
             images: vec![],
@@ -1861,6 +1863,7 @@ mod tests {
     fn build_command_injects_set_thinking_level_in_rpc_mode() {
         let engine = omp();
         let req = SendRequest {
+            host_instructions: None,
             session_id: Some("s1".into()),
             prompt: "hi".into(),
             images: vec![],
@@ -1909,6 +1912,7 @@ mod tests {
     fn omp_build_command_includes_bridge_extension() {
         let engine = omp();
         let req = SendRequest {
+            host_instructions: None,
             session_id: None,
             prompt: "hi".into(),
             images: vec![],

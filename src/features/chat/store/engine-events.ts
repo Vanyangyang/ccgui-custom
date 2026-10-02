@@ -45,6 +45,7 @@ import {
 import { mergeUsage, parseUsage, reportedContextWindow, type ParsedUsage } from "../usage";
 import { usageTrackingEnabled } from "@/features/settings/usage-tracking";
 import { migrateSelectedAgent } from "@/features/agents/selected-agent";
+import { claimLeaderAssignment, isReclaimedLeaderSession, leaderEventAllowed, markLeaderSession, rememberLeaderSession } from "@/features/leader/event-state";
 
 /**
  * Engine-event handling: the main loop resolves each event's session key and
@@ -338,6 +339,7 @@ function onSession(
   key: string,
   deps: EngineEventDeps,
 ) {
+  if (event.leader) return; // Managed sessions were adopted before run routing.
   const nativeId = event.data as string;
   // Resolve the workspace from the tab that owns this key — not from the
   // active tab. A first message sent on a background tab must not adopt the
@@ -1280,6 +1282,28 @@ const MAX_SETTLED_RUNS = 256;
 
 /** Resolve an event's session key (run routing, then session-id match) and
  * dispatch to the per-kind handler. */
+function adoptLeaderSession(event: ChatEngineEvent, nativeId: string | null, deps: EngineEventDeps) {
+  if (!event.leader || !nativeId) return;
+  const key = sessionKey(event.engine, nativeId, event.leader.workspacePath);
+  rememberLeaderSession(key);
+  const existing = deps.get().bySession[key];
+  const assignment = event.kind === "session" ? event.leader.assignment : undefined;
+  const addAssignment = !!assignment && claimLeaderAssignment(key);
+  if (!existing) markLeaderSession(key);
+  if (!existing || addAssignment) {
+    deps.set((s) => {
+      const current = s.bySession[key] ?? { ...EMPTY_SESSION, messages: [] };
+      const messages = addAssignment && !current.messages.some((m) => m.role === "user")
+        ? [{ seq: 0, role: "user", text: assignment!, ts: null }, ...current.messages] : current.messages;
+      return { bySession: { ...s.bySession, [key]: { ...current, messages } } };
+    });
+  }
+  if (!deps.get().sessions.some((s) => s.engine === event.engine && s.sessionId === nativeId)) {
+    deps.upsertSessionMeta(optimisticMeta(event.engine, nativeId, event.leader.workspacePath, event.leader.title));
+  }
+  settleOrphanedRuns(deps.set, routeRun(event.runId, key));
+}
+
 export function handleEngineEvents(
   events: ChatEngineEvent[],
   deps: EngineEventDeps,
@@ -1292,6 +1316,11 @@ export function handleEngineEvents(
     appendToolMessages(deps.set, key, tools, stampedModel(deps, event.engine, key));
   };
   for (const event of events) {
+    // These are host-stamped identities, not an engine's requested draft.
+    // They remain independent even when two children start before a snapshot.
+    if (event.leader?.reclaimed || event.leader?.identityRejected) continue;
+    const managedId = event.sessionId ?? (event.kind === "session" && typeof event.data === "string" ? event.data : null);
+    if (event.leader && (!managedId || !leaderEventAllowed(event.leader.branchId, sessionKey(event.engine, managedId, event.leader.workspacePath)))) continue;
     const data = event.kind === "message"
       ? event.data as ToolMessageInput & { role: string }
       : undefined;
@@ -1330,6 +1359,7 @@ export function handleEngineEvents(
       )
     )
       continue;
+    if (!settled) adoptLeaderSession(event, managedId, deps);
     const state = deps.get();
     let key = runRouting.get(event.runId) ?? Object.keys(state.bySession).find(
       (candidate) => state.bySession[candidate]?.settledRunIds?.includes(event.runId),
@@ -1346,6 +1376,7 @@ export function handleEngineEvents(
       }
     }
     if (!key) continue;
+    if (isReclaimedLeaderSession(key)) continue;
     if (event.kind === "done" || event.kind === "error") {
       settledRuns.set(event.runId, event.kind);
       if (settledRuns.size > MAX_SETTLED_RUNS) {

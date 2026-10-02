@@ -23,6 +23,7 @@ import {
 import { SessionSearchPalette } from "@/components/application/ai-chat/session-search-palette";
 import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
+import { flattenLeaderThreads } from "@/features/leader/tree";
 
 export type { AiChatRepo, AiChatRepoSection, AiChatThread, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 
@@ -118,6 +119,7 @@ export function AiChatSidebar({
     const topLevel = sections ? sections.flatMap((section) => section.repos) : repos;
     return topLevel.flatMap((repo) => [repo, ...(repo.worktrees ?? [])]);
   }, [sections, repos]);
+  const searchRepos = useMemo(() => allRepos.map((repo) => ({ ...repo, threads: flattenLeaderThreads(repo.threads) })), [allRepos]);
   const { isRepoExpanded, toggleRepoExpanded } = useExpandedWorkspaces(allRepos, activeThreadId);
   const { workspaceMenu, closeWorkspaceMenu, openWorkspaceMenu, openArchivedMenu } =
     useWorkspaceMenu(onWorkspaceAlias, onSetWorkspaceArchived);
@@ -219,7 +221,7 @@ export function AiChatSidebar({
 
       <SessionSearchPalette
         open={searchOpen}
-        repos={allRepos}
+        repos={searchRepos}
         onClose={closeSearch}
         onThreadSelect={onThreadSelect}
       />

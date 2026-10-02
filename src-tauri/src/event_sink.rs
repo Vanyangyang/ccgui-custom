@@ -141,7 +141,10 @@ impl EventSink {
         })
     }
 
-    pub fn push(self: &Arc<Self>, event: Value) {
+    pub fn push(self: &Arc<Self>, mut event: Value) {
+        if self.name == ENGINE_EVENT_NAME {
+            crate::leader::observe_event(&mut event);
+        }
         let Ok(json) = serde_json::to_string(&event) else {
             return;
         };

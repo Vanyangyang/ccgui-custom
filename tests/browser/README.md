@@ -1,5 +1,13 @@
 # Chat streaming regression
 
+Open `/tests/browser/leader-tree.html` for the real sidebar tree, thread menus
+and parent-bound Leader management dialog with mixed Claude/Codex branches,
+recursive grandchildren, expiry, approval waits, completed results and a
+starting branch without a native ID. Select the grandchild to reveal ancestors;
+renew, stop and reclaim through the direct parent. The checkbox simulates a
+reclaim failure and verifies that the branch stays available for retry.
+This uses mocked native IPC and no real models or transcript deletion.
+
 Open `/tests/browser/quota-status.html` (add `?lang=en` for English) for the real
 composer status bar and Claude quota trigger at 768, 480 and 320 px. Synthetic
 reset times remain visible beside the percentages without opening details. The

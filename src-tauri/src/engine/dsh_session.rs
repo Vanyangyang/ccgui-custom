@@ -1179,6 +1179,7 @@ mod tests {
             db: None,
         };
         let req = SendRequest {
+            host_instructions: None,
             session_id: None,
             workspace: PathBuf::from("/tmp"),
             prompt: "用一句话回答：1+1等于几？".to_string(),
@@ -1265,6 +1266,7 @@ mod tests {
                     db: None,
                 };
                 let req = SendRequest {
+                    host_instructions: None,
                     session_id,
                     workspace: PathBuf::from("/tmp"),
                     prompt,

@@ -262,6 +262,7 @@ mod tests {
 
     fn req(permission: Option<&str>) -> SendRequest {
         SendRequest {
+            host_instructions: None,
             session_id: None,
             workspace: PathBuf::from("/tmp/ws"),
             prompt: "hi".to_string(),
