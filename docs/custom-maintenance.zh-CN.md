@@ -89,3 +89,5 @@ Node.js、pnpm 11.19.0、Rust/MSVC、WebView2 及现有 Strawberry Perl。
 脚本沿用本机已配置的 Perl 路径；迁移机器时更新该路径后再检查。
 保留 `trustPolicy: no-downgrade` 和七天版本成熟期，只有 esbuild 的安装脚本
 被允许。旧 lockfile 保存在忽略目录 `artifacts`；新锁文件随维护提交保存。
+维护回归的 Vitest 最多使用四个并行 worker，避免本机 24 个逻辑处理器同时争用
+延迟加载模块的转换服务，导致设置页现有等待期限超时；测试集合与断言保持一致。
