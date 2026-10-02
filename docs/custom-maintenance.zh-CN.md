@@ -18,6 +18,10 @@
 
 ## 上游升级
 
+定制版的隐私边界必须随升级保留：应用不加载统计脚本或发送统计 beacon；页面脚本和图片只允许打包及本地来源；插件 HTTP 请求不自动跟随重定向。`maint:check` 包含页面策略与原生插件网络回归，防止合并上游时恢复这些入口。正常模型请求仍按 CLI 配置发送上下文；同窗口可执行插件不是安全沙箱，只启用经过核查的插件。
+
+本机隐私清理另外在用户数据中禁用了 `auto-title`，并设置 `paused=true`、`config.enabled=false`。这不是安装包内的全局插件封禁；重新启用或重装该插件前，需要重新决定是否允许额外发送近期聊天给命名模型。本机 Spellcast 桥接只调用已授权的 loopback 服务，继续保留；远程 relay 当前关闭且未配置地址/密钥。
+
 1. 在维护仓库提交并推送当前改动，执行 `pnpm maint:status`。
 2. 执行 `pnpm maint:integrate vX.Y.Z`。工具会经本机代理拉取上游，
    核对固定官方 upstream 与本地备份 origin，在 `G:/VibeProj/ccgui-integrations/`
@@ -28,7 +32,7 @@
    核对上游功能。检查 `.custom/manifest.json` 中的上游基线与补丁修订号，
    更新 `src/version/changelog.ts` 的中英文记录。
 4. 在候选目录运行 `pnpm install --frozen-lockfile`、`pnpm maint:check`。
-   类型、完整 Vitest、原生额度、宿主聊天投递与差异检查全部通过才会记录验证结果。
+   隐私边界、类型、完整 Vitest、原生额度、宿主聊天、插件网络与差异检查全部通过才会记录验证结果。
 5. 运行 `pnpm maint:build`。它只接受已经提交且通过检查的同一版本，
    生成带 `+protected.N` 标识的 Windows 安装包；成功后写入
    `artifacts/custom-build.json`，记录源码 HEAD、版本、可执行文件绝对路径和 SHA256、

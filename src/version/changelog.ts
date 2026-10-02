@@ -29,6 +29,22 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.7",
+    date: "2026-10-02",
+    content: {
+      zh: `隐私加固版
+- **移除后台统计**：删除百度统计的启动代码、远程脚本入口和原生命令。
+- **阻止外部图片自动加载**：收紧页面资源策略，保留本地附件和内嵌图片，禁止远程图片请求携带页面信息。
+- **插件网络权限生效于目标地址**：不再自动跟随 HTTP 重定向，避免把请求正文转发到未授权主机或端口；插件收到原始 3xx 响应。
+- 保留正常模型聊天、本机桥接和订阅额度功能。`,
+      en: `Privacy hardening
+- **Remove background analytics**: delete Baidu analytics startup code, remote script loading and native commands.
+- **Block automatic remote images**: restrict page resources while retaining local attachments and embedded images.
+- **Keep plugin requests within granted destinations**: return HTTP redirects without following them, preventing request bodies from being forwarded to unapproved hosts or ports.
+- Retain normal model conversations, local integrations and subscription usage.`,
+    },
+  },
+  {
     version: "1.1.1+protected.6",
     date: "2026-10-02",
     content: {

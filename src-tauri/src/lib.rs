@@ -1,6 +1,5 @@
 pub mod agent_catalog;
 pub mod agents;
-pub mod baidu_tongji;
 pub mod browser;
 pub mod cc_switch;
 pub mod cli_lifecycle;
@@ -204,7 +203,6 @@ pub fn run() {
                 eprintln!("[host-chat] init failed (chat tools unavailable): {error}");
             }
             app.manage(metrics::MetricsState::load().map_err(std::io::Error::other)?);
-            app.manage(baidu_tongji::BaiduTongjiState::load());
             // Keep the pairing key from lingering: while the switch is on, a
             // fresh code is minted every ten minutes and broadcast.
             {
@@ -567,9 +565,6 @@ pub fn run() {
             cli_lifecycle::cli_version_status,
             cli_lifecycle::cli_update_plan,
             cli_lifecycle::cli_update,
-            // baidu tongji (Linux-native transport; rejected elsewhere)
-            baidu_tongji::load_baidu_tongji_script,
-            baidu_tongji::send_baidu_tongji_beacon,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

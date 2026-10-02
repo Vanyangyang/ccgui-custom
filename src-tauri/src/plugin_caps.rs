@@ -63,6 +63,8 @@ static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .timeout(HTTP_REQUEST_TIMEOUT)
+        // Grants cover the initial URL only; never replay a request elsewhere.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("HTTP client builds from static config")
 });
@@ -935,6 +937,126 @@ mod tests {
         assert!(network_grant_allows(&g, "127.0.0.1", Some(7680)));
         assert!(!network_grant_allows(&g, "127.0.0.1", Some(7681)));
         assert!(!network_grant_allows(&g, "127.0.0.1", None));
+    }
+
+    async fn read_test_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+
+        let mut request = Vec::new();
+        loop {
+            let mut chunk = [0; 1024];
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert!(
+                read > 0,
+                "connection closed before the request body arrived"
+            );
+            request.extend_from_slice(&chunk[..read]);
+            assert!(request.len() <= 8192, "unexpectedly large test request");
+            if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                let headers = std::str::from_utf8(&request[..end]).unwrap();
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if request.len() >= end + 4 + length {
+                    return request;
+                }
+            }
+        }
+    }
+
+    async fn assert_post_redirect_not_followed(status: u16) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        const SENTINEL: &str = "sensitive-plugin-body-must-not-be-replayed";
+        let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source_port = source.local_addr().unwrap().port();
+        let destination_port = destination.local_addr().unwrap().port();
+        let grant = vec![format!("network:127.0.0.1:{source_port}")];
+        assert!(
+            require_network_grant(&grant, "redirect-test", "127.0.0.1", Some(source_port)).is_ok()
+        );
+        assert!(require_network_grant(
+            &grant,
+            "redirect-test",
+            "127.0.0.1",
+            Some(destination_port)
+        )
+        .is_err());
+
+        let destination_requests = Arc::new(AtomicUsize::new(0));
+        let sentinel_replays = Arc::new(AtomicUsize::new(0));
+        let request_count = Arc::clone(&destination_requests);
+        let replay_count = Arc::clone(&sentinel_replays);
+        let destination_task = tokio::spawn(async move {
+            let (mut stream, _) = destination.accept().await.unwrap();
+            request_count.fetch_add(1, Ordering::SeqCst);
+            let request = read_test_http_request(&mut stream).await;
+            if request
+                .windows(SENTINEL.len())
+                .any(|part| part == SENTINEL.as_bytes())
+            {
+                replay_count.fetch_add(1, Ordering::SeqCst);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let source_task = tokio::spawn(async move {
+            let (mut stream, _) = source.accept().await.unwrap();
+            let request = read_test_http_request(&mut stream).await;
+            let response = format!("HTTP/1.1 {status} Redirect\r\nLocation: http://127.0.0.1:{destination_port}/capture\r\nContent-Length: 8\r\nConnection: close\r\n\r\nredirect");
+            stream.write_all(response.as_bytes()).await.unwrap();
+            request
+        });
+
+        // Exercise the actual shared client used after plugin_http_request's grant gate.
+        let response = HTTP_CLIENT
+            .post(format!("http://127.0.0.1:{source_port}/start"))
+            .body(SENTINEL)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+        destination_task.abort();
+        let _ = destination_task.await;
+        let original = tokio::time::timeout(Duration::from_secs(5), source_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(original.starts_with(b"POST /start "));
+        assert!(original.ends_with(SENTINEL.as_bytes()));
+        assert_eq!(
+            destination_requests.load(Ordering::SeqCst),
+            0,
+            "redirect reached an ungranted port"
+        );
+        assert_eq!(
+            sentinel_replays.load(Ordering::SeqCst),
+            0,
+            "redirect replayed the sensitive body"
+        );
+        let response = response.unwrap();
+        assert_eq!(response.status().as_u16(), status);
+        assert_eq!(read_body_capped(response).await.unwrap(), "redirect");
+    }
+
+    #[tokio::test]
+    async fn http_client_does_not_replay_post_on_307() {
+        assert_post_redirect_not_followed(307).await;
+    }
+
+    #[tokio::test]
+    async fn http_client_does_not_replay_post_on_308() {
+        assert_post_redirect_not_followed(308).await;
     }
 
     #[test]

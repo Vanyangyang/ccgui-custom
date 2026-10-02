@@ -74,14 +74,16 @@ async function check() {
   try {
     const env = nativeEnvironment();
     await run('maintenance safety', process.execPath, ['--test', 'scripts/custom-maintain.test.mjs'], ROOT, env, log);
+    await run('privacy boundary', process.execPath, ['--experimental-strip-types', '--test', 'tests/privacy-boundary.test.ts'], ROOT, env, log);
     await run('types', process.execPath, ['node_modules/typescript/bin/tsc', '--noEmit'], ROOT, env, log);
     // Avoid exhausting the transform server with one jsdom worker per logical
     // CPU: lazy UI chunks otherwise exceed their existing test deadlines.
     await run('vitest', process.execPath, ['node_modules/vitest/vitest.mjs', 'run', '--maxWorkers', '4'], ROOT, env, log);
     await run('native Claude and quota', 'cargo', ['test', '--quiet', 'claude', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
     await run('native host chat', 'cargo', ['test', '--quiet', 'host_chat', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
+    await run('native plugin boundaries', 'cargo', ['test', '--quiet', 'plugin_caps', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
     git(['diff', '--check']);
-    fs.writeFileSync(path.join(artifacts, 'custom-verification.json'), JSON.stringify({ head: git(['rev-parse', 'HEAD']), clean: !git(['status', '--porcelain=v1']), checkedAt: new Date().toISOString(), checks: ['types', 'vitest', 'native quota', 'native host chat', 'diff'] }, null, 2) + '\n');
+    fs.writeFileSync(path.join(artifacts, 'custom-verification.json'), JSON.stringify({ head: git(['rev-parse', 'HEAD']), clean: !git(['status', '--porcelain=v1']), checkedAt: new Date().toISOString(), checks: ['maintenance safety', 'privacy boundary', 'types', 'vitest', 'native quota', 'native host chat', 'native plugin boundaries', 'diff'] }, null, 2) + '\n');
     console.log(JSON.stringify({ passed: true, log: filename }));
   } finally { log.end(); }
 }
