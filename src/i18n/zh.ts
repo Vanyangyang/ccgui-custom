@@ -1,4 +1,15 @@
 export const zh = {
+  leader: {
+    desktopOnly: "Leader 管理仅支持桌面应用。", parentOnly: "只有直属父会话可以管理此分支。",
+    badge: "Leader", enable: "启用 Leader", disable: "停用 Leader", manage: "管理分支", goParent: "前往父会话",
+    disableBlocked: "请先回收全部子分支，再停用 Leader。",
+    toggleChildren: "展开或收起 {{count}} 个子分支", managementHint: "此父会话管理直属子分支。到期或空闲表示需要检查；已完成分支保留至回收。等待审批单独显示。",
+    ttlMinutes: "续期时长（分钟）", noChildren: "暂无子分支。", needsCheck: "需要检查", deadline: "检查时间：{{time}}",
+    openChild: "打开会话", renew: "续期", stop: "停止", reclaim: "回收分支", refresh: "刷新分支",
+    reclaimConfirm: "停止并永久移除「{{title}}」及其全部后代会话？此子树的结果与会话记录将被删除。",
+    result: "结果", truncated: "已截断",
+    state: { starting: "启动中", running: "运行中", waiting: "等待审批", completed: "已完成", failed: "失败", stopped: "已停止", unknown: "需要检查", reclaiming: "回收中", reclaimed: "已回收" },
+  },
   diagnostics: {
     title: "性能诊断",
     open: "查看性能诊断",

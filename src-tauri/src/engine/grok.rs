@@ -671,6 +671,7 @@ mod tests {
     #[test]
     fn build_command_passes_effort_flag() {
         let req = SendRequest {
+            host_instructions: None,
             session_id: Some("s1".into()),
             prompt: "hi".into(),
             images: vec![],

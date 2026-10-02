@@ -15,6 +15,12 @@ import {
 import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import type { ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 import { openSessionBeside, sessionFromThreadId } from "@/features/chat/split/store";
+import { useChatStore } from "@/features/chat/store";
+import { useLeaderStore, manageLeader } from "@/features/leader/store";
+import { isDirectChild, sameIdentity } from "@/features/leader/types";
+import { parentOfBranch } from "@/features/leader/tree";
+import { isWeb } from "@/lib/transport";
+import { isManagedLeaderSession } from "@/features/leader/event-state";
 
 export interface ThreadMenuState {
   x: number;
@@ -50,12 +56,14 @@ function buildHostSections({
   t,
   onThreadAction,
   onCopyId,
+  protectedFromDeletion,
 }: {
   threadId: string;
   isDraft: boolean;
   t: TFunction;
   onThreadAction?: (id: string, action: ThreadAction) => void;
   onCopyId?: (id: string) => void;
+  protectedFromDeletion?: boolean;
 }): MenuEntry[][] {
   const actions: MenuEntry[] = [];
   if (onThreadAction && !isDraft) {
@@ -74,7 +82,7 @@ function buildHostSections({
       onSelect: () => onCopyId(threadId),
     });
   }
-  if (onThreadAction && !isDraft) {
+  if (onThreadAction && !isDraft && !protectedFromDeletion) {
     actions.push({
       id: "archive",
       label: t("chat.archiveSession"),
@@ -82,7 +90,7 @@ function buildHostSections({
       onSelect: () => onThreadAction(threadId, "archive"),
     });
   }
-  const danger: MenuEntry[] = onThreadAction
+  const danger: MenuEntry[] = onThreadAction && !protectedFromDeletion
     ? [
         {
           id: "delete",
@@ -155,7 +163,27 @@ export function ThreadContextMenu({
 }) {
   const { t } = useTranslation();
   const pluginDefs = useRegistry(sessionMenuRegistry);
-  const isDraft = menu.threadId.startsWith("new:");
+  const isDraft = menu.threadId.startsWith("new:") || menu.threadId.startsWith("leader-branch:");
+  const snapshot = useLeaderStore((s) => s.snapshot);
+  const busy = useLeaderStore((s) => s.busy);
+  const meta = useChatStore((s) => s.sessions.find((m) => `${m.engine}/${m.sessionId}` === menu.threadId));
+  const branch = snapshot.branches.find((b) => (b.sessionId ? `${b.engine}/${b.sessionId}` : `leader-branch:${b.id}`) === menu.threadId);
+  const target = parseThreadTarget(menu.threadId);
+  const workspacePath = meta?.workspacePath ?? branch?.workspacePath ?? snapshot.branches.find((b) => `${b.parentEngine}/${b.parentSessionId}` === menu.threadId)?.workspacePath;
+  const identity = target && workspacePath != null ? { ...target, workspacePath } : null;
+  const children = identity ? snapshot.branches.filter((b) => isDirectChild(b, identity)) : [];
+  const isLeader = identity ? snapshot.leaders.some((p) => sameIdentity(p, identity)) : false;
+  const leaderEntries: MenuEntry[] = [];
+  if (branch) leaderEntries.push({ id: "leader-parent", icon: null, label: t("leader.goParent"), onSelect: () => {
+    const parent = parentOfBranch(branch);
+    void useChatStore.getState().selectSession(parent.engine, parent.sessionId, parent.workspacePath);
+  } });
+  if (identity && !isWeb && !meta?.remote && !isDraft && ["claude", "codex"].includes(identity.engine)) {
+    if (!branch) leaderEntries.push({ id: "leader-mode", icon: null, label: t(isLeader ? "leader.disable" : "leader.enable"), disabled: busy || (isLeader && children.length > 0),
+      title: isLeader && children.length ? t("leader.disableBlocked") : undefined,
+      onSelect: () => { void useLeaderStore.getState().setMode(identity, !isLeader).catch(() => useLeaderStore.setState({ managing: identity })); } });
+    if (isLeader || children.length || branch) leaderEntries.push({ id: "leader-manage", icon: null, label: t("leader.manage"), onSelect: () => manageLeader(identity) });
+  }
 
   const hostSections = buildHostSections({
     threadId: menu.threadId,
@@ -163,6 +191,7 @@ export function ThreadContextMenu({
     t,
     onThreadAction,
     onCopyId,
+    protectedFromDeletion: !!branch || children.length > 0 || isManagedLeaderSession(menu.threadId),
   });
   const pluginSection =
     pluginDefs.length > 0 && !isDraft
@@ -171,6 +200,7 @@ export function ThreadContextMenu({
   const entries = joinSections([
     buildSplitEntries(menu.threadId, t),
     ...hostSections,
+    leaderEntries,
     pluginSection,
   ]);
 

@@ -22,6 +22,8 @@ import type { AiChatRepo, AiChatThread, ThreadAction } from "@/components/applic
 import { useDragSource } from "@/features/chat/split/drag";
 import { sessionFromThreadId } from "@/features/chat/split/store";
 import { cx } from "@/utils/cx";
+import { threadContains, flattenLeaderThreads } from "@/features/leader/tree";
+import { useLeaderTreeUI } from "@/features/leader/tree-ui";
 
 /** Streaming/unseen status dot on a thread row; renders nothing when the
  *  thread is neither streaming nor waiting to be seen. */
@@ -65,11 +67,13 @@ function ThreadHoverActions({
   id,
   pinned,
   isDraft,
+  protectedFromDeletion,
   onAction,
 }: {
   id: string;
   pinned: boolean;
   isDraft: boolean;
+  protectedFromDeletion?: boolean;
   onAction?: (id: string, action: ThreadAction) => void;
 }) {
   const { t } = useTranslation();
@@ -103,7 +107,7 @@ function ThreadHoverActions({
           <Pencil className="size-3.5" aria-hidden />
         </button>
       )}
-      <button
+      {!protectedFromDeletion && <button
         type="button"
         aria-label={t("chat.deleteSession")}
         onClick={(event) => {
@@ -113,7 +117,7 @@ function ThreadHoverActions({
         className={iconClass}
       >
         <Trash2 className="size-3.5" aria-hidden />
-      </button>
+      </button>}
     </span>
   );
 }
@@ -132,6 +136,11 @@ function ThreadItem({
   retrying = false,
   unseen = false,
   isDraft = false,
+  protectedFromDeletion,
+  selectable = true,
+  isLeader,
+  leaderBranch,
+  disclosure,
   tabIndex,
   onSelect,
   onAction,
@@ -142,7 +151,12 @@ function ThreadItem({
   onAction?: (id: string, action: ThreadAction) => void;
   /** Right-click anywhere on the row: opens the thread context menu. */
   onContextMenu?: (event: ReactMouseEvent<HTMLElement>, id: string) => void;
+  disclosure?: ReactNode;
 }) {
+  const { t } = useTranslation();
+  const branchStatus = leaderBranch
+    ? `${t(`leader.state.${leaderBranch.state}`)}${leaderBranch.expired && leaderBranch.state !== "unknown" ? ` · ${t("leader.needsCheck")}` : ""}`
+    : "";
   // 拖到中心区 = 分屏（边=切分到那一侧，中心=替换/互换）：会话在按下时才查，
   // 免得每一行都订阅整个会话列表。
   const startDrag = useDragSource(
@@ -161,13 +175,15 @@ function ThreadItem({
         isSelected ? "bg-background-secondary-hover" : "hover:bg-background-secondary-hover",
       )}
     >
+      {disclosure}
       {/* The row body is the button; hover actions sit beside it so no
           control nests inside another. */}
       <button
         type="button"
         tabIndex={tabIndex}
         aria-current={isSelected ? "page" : undefined}
-        onPointerDown={startDrag}
+        disabled={!selectable}
+        onPointerDown={selectable ? startDrag : undefined}
         onClick={() => id && onSelect?.(id)}
         className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left"
       >
@@ -193,11 +209,13 @@ function ThreadItem({
             />
           )}
           {label}
+          {isLeader && <span className="ml-1 text-caption-2-medium">{t("leader.badge")}</span>}
         </span>
       </button>
-      {id && (
-        <ThreadHoverActions id={id} pinned={pinned} isDraft={isDraft} onAction={onAction} />
+      {id && selectable && (
+        <ThreadHoverActions id={id} pinned={pinned} isDraft={isDraft} protectedFromDeletion={protectedFromDeletion} onAction={onAction} />
       )}
+      {leaderBranch && <span className="max-w-20 shrink-0 truncate text-caption-2-medium text-text-tertiary" title={leaderBranch.error ?? branchStatus}>{branchStatus}</span>}
       {time ? (
         <span className="inline-flex shrink-0 items-center justify-center rounded-sm bg-background-tertiary-default px-1 py-px text-caption-2-medium whitespace-nowrap text-text-secondary group-hover:hidden">
           {time}
@@ -421,8 +439,9 @@ function WorktreeChildRow({
   // 收起时把线程运行状态聚合到本行（展开时各线程行自己带状态点）：任一
   // 线程流式中即显示呼吸点；全部流式线程都在退避重试时降为静态点，与会
   // 话行 / 页签同一套 `sidebar-thread-status` 视觉语言。
-  const running = repo.threads.some((th) => th.streaming);
-  const retrying = running && repo.threads.every((th) => !th.streaming || th.retrying);
+  const allThreads = flattenLeaderThreads(repo.threads);
+  const running = allThreads.some((th) => th.streaming);
+  const retrying = running && allThreads.every((th) => !th.streaming || th.retrying);
   return (
     <div
       onContextMenu={onContextMenu}
@@ -594,7 +613,7 @@ function WorktreeGroup({
                 <WorktreeChildRow
                   repo={child}
                   expanded={expanded}
-                  active={child.threads.some((th) => th.id === activeThreadId)}
+                  active={!!activeThreadId && child.threads.some((th) => threadContains(th, activeThreadId))}
                   onToggleOpen={() => onToggleRepo(child)}
                   onNewSession={onNewSession}
                   onContextMenu={
@@ -676,6 +695,40 @@ function SidebarDisclosure({
 
 /** The collapsible thread area under a repo row, animated by
  *  `SidebarDisclosure` (height clips shut, no opacity fade). */
+/** Pagination operates on roots; descendants always travel with their parent. */
+function ThreadTreeItem({ thread, activeThreadId, onSelect, onAction, onContextMenu, workspaceKey }: {
+  thread: AiChatThread;
+  activeThreadId?: string;
+  onSelect?: (id: string) => void;
+  onAction?: (id: string, action: ThreadAction) => void;
+  onContextMenu?: (event: ReactMouseEvent<HTMLElement>, id: string) => void;
+  workspaceKey: string;
+}) {
+  const { t } = useTranslation();
+  const identity = `${workspaceKey}/${thread.leaderBranch?.id ?? thread.id ?? thread.label}`;
+  const expanded = useLeaderTreeUI((s) => s.expanded.has(identity));
+  const containsSelectedDescendant = !!activeThreadId && !!thread.children?.some((child) => threadContains(child, activeThreadId));
+  useEffect(() => {
+    if (containsSelectedDescendant) useLeaderTreeUI.getState().reveal(identity);
+  }, [activeThreadId, identity, containsSelectedDescendant]);
+  const count = thread.children?.length ?? 0;
+  return <div>
+    <ThreadItem {...thread} isSelected={thread.id ? thread.id === activeThreadId : thread.isSelected}
+      onSelect={onSelect} onAction={onAction} onContextMenu={onContextMenu}
+      disclosure={count ? <button type="button" aria-expanded={expanded} aria-label={t("leader.toggleChildren", { count })}
+        className="-ml-5 flex shrink-0 items-center gap-0.5 text-foreground-icon-secondary" onClick={() => useLeaderTreeUI.getState().toggle(identity)}>
+        <ChevronRight aria-hidden className={cx("size-3 transition-transform duration-300 motion-reduce:transition-none", expanded && "rotate-90")} />
+        <span className="text-caption-2-medium">{count}</span>
+      </button> : undefined} />
+    {!!count && <SidebarDisclosure expanded={expanded}>
+      <div className="ml-7 border-l border-border-button-default pl-1">
+        {thread.children!.map((child) => <ThreadTreeItem key={child.leaderBranch?.id ?? child.id} thread={child} activeThreadId={activeThreadId}
+          onSelect={onSelect} onAction={onAction} onContextMenu={onContextMenu} workspaceKey={workspaceKey} />)}
+      </div>
+    </SidebarDisclosure>}
+  </div>;
+}
+
 function RepoThreadList({
   expanded,
   threads,
@@ -741,6 +794,12 @@ function PagedThreadList({
   // 调整（React 推荐的 adjust-state-during-render 模式，effect 会先闪一帧旧页）。
   const [page, setPage] = useState(0);
   const [prevExpanded, setPrevExpanded] = useState(expanded);
+  const [revealedChild, setRevealedChild] = useState<string | undefined>();
+  if (activeThreadId && revealedChild !== activeThreadId && threads.some((row) => row.children?.some((child) => threadContains(child, activeThreadId)))) {
+    setRevealedChild(activeThreadId);
+    const rootIndex = threads.findIndex((row) => threadContains(row, activeThreadId));
+    if (rootIndex >= (threadLimit ?? threads.length)) setPage(2);
+  }
   if (prevExpanded !== expanded) {
     setPrevExpanded(expanded);
     if (expanded) setPage(0);
@@ -750,12 +809,13 @@ function PagedThreadList({
     "flex w-full cursor-pointer items-center rounded-2lg py-[5px] pr-2 pl-4 text-caption-1-medium text-text-tertiary transition-colors duration-150 ease hover:bg-background-secondary-hover hover:text-text-secondary";
   return (
     <div className="relative flex w-full flex-col gap-0.5 pt-0.5">
-      <TreeConnector count={visibleThreads.length} />
+      {!visibleThreads.some((thread) => thread.children?.length) && <TreeConnector count={visibleThreads.length} />}
       {visibleThreads.map((thread) => (
-        <ThreadItem
+        <ThreadTreeItem
           key={thread.id ?? thread.label}
-          {...thread}
-          isSelected={thread.id ? thread.id === activeThreadId : thread.isSelected}
+          thread={thread}
+          activeThreadId={activeThreadId}
+          workspaceKey={thread.leaderBranch?.workspacePath ?? threads.find((row) => row.children?.length)?.children?.[0]?.leaderBranch?.workspacePath ?? ""}
           onSelect={onThreadSelect}
           onAction={onThreadAction}
           onContextMenu={onThreadContextMenu}

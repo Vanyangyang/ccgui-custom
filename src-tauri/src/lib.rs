@@ -20,6 +20,7 @@ pub mod git;
 pub mod git_worktree;
 pub mod history;
 pub mod host_chat;
+pub mod leader;
 pub mod mcp;
 pub mod metrics;
 pub mod mission;
@@ -200,6 +201,9 @@ pub fn run() {
             if let Err(error) = cu_overlay::init(app.handle()) {
                 eprintln!("[cu-overlay] init failed (overlay disabled): {error}");
             }
+            if let Err(error) = leader::init(app.handle()) {
+                eprintln!("[leader] init failed (Leader tools unavailable): {error}");
+            }
             if let Err(error) = host_chat::init(app.handle()) {
                 eprintln!("[host-chat] init failed (chat tools unavailable): {error}");
             }
@@ -320,6 +324,7 @@ pub fn run() {
                     return;
                 }
                 host_chat::shutdown();
+                leader::shutdown();
                 if let Some(pet) = window.app_handle().get_webview_window("pet-overlay") {
                     let _ = pet.destroy();
                 }
@@ -344,6 +349,9 @@ pub fn run() {
             host_chat::host_chat_ledger_get,
             host_chat::host_chat_ledger_set,
             host_chat::host_chat_ledger_delete,
+            leader::leader_snapshot,
+            leader::leader_set_mode,
+            leader::leader_branch_action,
             // config
             config::get_cli_config,
             claude_quota::claude_quota_read,

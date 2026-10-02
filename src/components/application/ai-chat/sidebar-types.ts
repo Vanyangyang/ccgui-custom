@@ -16,6 +16,12 @@ export interface AiChatThread {
   unseen?: boolean;
   /** Pending tab: first message not sent, so pin/rename/copy-id do not apply. */
   isDraft?: boolean;
+  children?: AiChatThread[];
+  isLeader?: boolean;
+  leaderBranch?: import("@/features/leader/types").LeaderBranch;
+  protectedFromDeletion?: boolean;
+  selectable?: boolean;
+  leaderParentFallback?: boolean;
 }
 
 export interface AiChatRepo {

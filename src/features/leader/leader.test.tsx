@@ -1,0 +1,214 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AiChatSidebar } from "@/components/application/ai-chat/ai-chat-sidebar";
+import { ThreadContextMenu } from "@/components/application/ai-chat/thread-context-menu";
+import { paginateThreads } from "@/components/application/ai-chat/repo-pagination";
+import { useChatStore } from "@/features/chat/store";
+import { handleEngineEvents, settledRuns, upsertSessionMetaInto, type EngineEventDeps } from "@/features/chat/store/engine-events";
+import { EMPTY_SESSION, runRouting } from "@/features/chat/store/stream";
+import { createSessionActions } from "@/features/chat/store/sessions";
+import type { ChatStore } from "@/features/chat/store/types";
+import type { SessionPage } from "@/lib/ipc";
+import { leaderHistoryLoaded } from "./event-state";
+import { invoke, listen } from "@/lib/transport";
+import { groupLeaderThreads } from "./tree";
+import { useLeaderStore } from "./store";
+import { useLeaderTreeUI } from "./tree-ui";
+import { startLeaderRuntime } from "./runtime";
+import { LeaderManagementHost } from "./LeaderManagementHost";
+import type { LeaderBranch, LeaderSnapshot } from "./types";
+
+vi.mock("@/lib/transport", () => ({ isWeb: false, invoke: vi.fn(), listen: vi.fn(async () => () => {}) }));
+vi.mock("@/lib/ipc", () => ({ ipc: { rescanSessions: vi.fn(async () => {}), usageRecord: vi.fn(async () => {}), computerUseSetActive: vi.fn(async () => {}), remoteControlActive: vi.fn(async () => false), listPlanReviews: vi.fn(async () => []) } }));
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({ t: (key: string) => key }),
+  initReactI18next: { type: "3rdParty", init: () => {} },
+}));
+
+const parent = { engine: "claude", sessionId: "root", workspacePath: "/branches" };
+function branch(id: string, engine = "codex", parentSessionId = "root", parentEngine = "claude"): LeaderBranch {
+  return { id, engine, sessionId: id, parentEngine, parentSessionId, workspacePath: "/branches", title: `task-${id}`, task: `assignment-${id}`,
+    model: null, effort: null, runId: `run-${id}`, state: "running", createdAt: 1, updatedAt: 2, lastActivityAt: 2, deadlineAt: Date.now() + 1800000,
+    expired: false, result: "", resultTruncated: false, error: null };
+}
+function snapshot(): LeaderSnapshot { return { leaders: [parent], branches: [branch("child"), branch("grandchild", "claude", "child", "codex")] }; }
+function rows() { return [{ id: "claude/root", label: "root conversation", engine: "claude", time: "" }, { id: "codex/child", label: "child conversation", time: "" }, { id: "claude/grandchild", label: "grandchild conversation", time: "" }]; }
+let node: HTMLDivElement, root: Root;
+beforeEach(() => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  vi.clearAllMocks(); localStorage.clear(); runRouting.clear(); settledRuns.clear();
+  vi.mocked(invoke).mockReset().mockResolvedValue(snapshot());
+  useLeaderTreeUI.setState({ expanded: new Set() });
+  useLeaderStore.setState({ snapshot: snapshot(), error: null, busy: false, managing: null });
+  useChatStore.setState({ sessions: [], bySession: {}, openTabs: [], active: null, streamingByKey: {}, retryingByKey: {}, archivedSessionKeys: {} });
+  node = document.createElement("div"); document.body.append(node); root = createRoot(node);
+});
+afterEach(async () => { await act(async () => root.unmount()); node.remove(); });
+
+describe("Leader sidebar tree", () => {
+  it("groups recursive mixed-engine children once and paginates whole roots", () => {
+    const grouped = groupLeaderThreads(rows(), snapshot(), "/branches");
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0].children?.[0].children?.[0].id).toBe("claude/grandchild");
+    expect(paginateThreads(grouped, 1, 0).visibleThreads[0].children).toHaveLength(1);
+    const flat = rows(); expect(groupLeaderThreads(flat, snapshot(), "/other")).toBe(flat);
+    expect(paginateThreads(flat, 1, 0).hiddenCount).toBe(2);
+  });
+  it("reconstitutes a missing parent and keeps pending branches unopenable", () => {
+    const pending = { ...branch("pending"), sessionId: null, state: "starting" as const };
+    const grouped = groupLeaderThreads([], { leaders: [parent], branches: [pending] }, "/branches");
+    expect(grouped[0].id).toBe("claude/root");
+    expect(grouped[0].leaderParentFallback).toBe(true);
+    expect(grouped[0].children?.[0].selectable).toBe(false);
+  });
+  it("reveals ancestors and the workspace on child selection, preserves manual collapse and hides delete", async () => {
+    const select = vi.fn(), action = vi.fn();
+    const repos = [{ id: "ws", label: "workspace", threads: groupLeaderThreads(rows(), snapshot(), "/branches") }];
+    await act(async () => root.render(<AiChatSidebar repos={repos} activeThreadId="claude/grandchild" onThreadSelect={select} onThreadAction={action} />));
+    const toggles = [...node.querySelectorAll<HTMLButtonElement>('button[aria-label="leader.toggleChildren"]')];
+    expect(toggles).toHaveLength(2);
+    expect(toggles.every((b) => b.getAttribute("aria-expanded") === "true")).toBe(true);
+    expect(node.textContent).toContain("grandchild conversation");
+    expect(node.querySelector('button[aria-label="chat.deleteSession"]')).toBeNull();
+    const child = [...node.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("grandchild conversation"))!;
+    await act(async () => child.click()); expect(select).toHaveBeenCalledWith("claude/grandchild");
+    await act(async () => toggles[0].click());
+    expect(toggles[0].getAttribute("aria-expanded")).toBe("false");
+    expect(JSON.parse(localStorage.getItem("ccgui.leader.expanded.v1")!)).toHaveLength(1);
+    // Native status refresh recreates child objects; it must not fight a
+    // user who just collapsed the currently selected branch's ancestor.
+    const refreshed = [{ ...repos[0], threads: groupLeaderThreads(rows(), snapshot(), "/branches") }];
+    await act(async () => root.render(<AiChatSidebar repos={refreshed} activeThreadId="claude/grandchild" onThreadSelect={select} onThreadAction={action} />));
+    expect(node.querySelector('button[aria-label="leader.toggleChildren"]')?.getAttribute("aria-expanded")).toBe("false");
+  });
+  it("child menu routes management to its own children and offers no archive/delete", async () => {
+    await act(async () => root.render(<ThreadContextMenu menu={{ x: 0, y: 0, threadId: "codex/child" }} onClose={() => {}} onThreadAction={vi.fn()} />));
+    const menu = document.body.querySelector('[role="menu"]')!;
+    expect(menu.textContent).toContain("leader.goParent"); expect(menu.textContent).toContain("leader.manage");
+    expect(menu.textContent).not.toContain("chat.deleteSession"); expect(menu.textContent).not.toContain("chat.archiveSession");
+    const manage = [...menu.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("leader.manage"))!;
+    await act(async () => manage.click());
+    expect(useLeaderStore.getState().managing).toEqual({ engine: "codex", sessionId: "child", workspacePath: "/branches" });
+  });
+});
+
+function deps(): EngineEventDeps {
+  return { set: useChatStore.setState, get: useChatStore.getState, drainQueue: () => {}, markUnseenIfBackground: () => {}, upsertSessionMeta: (meta) => upsertSessionMetaInto(useChatStore.setState, meta) };
+}
+describe("native-managed background events", () => {
+  it("adopts two same-engine children without taking a foreground draft or opening tabs", () => {
+    const draft = { ...EMPTY_SESSION, messages: [{ seq: 1, role: "user", text: "my unsent task", ts: null }] };
+    const active = { engine: "codex", sessionId: null, workspacePath: "/foreground" };
+    useChatStore.setState({ active, openTabs: [active], bySession: { "new:codex:/foreground": draft } });
+    const events = ["one", "two"].map((id) => ({ engine: "codex", sessionId: id, runId: `background-${id}`, seq: 1, kind: "session" as const, data: id,
+      leader: { branchId: `branch-${id}`, workspacePath: "/branches", title: id, assignment: `任务 ${id} 🚀` } }));
+    handleEngineEvents(events, deps()); handleEngineEvents(events, deps());
+    const state = useChatStore.getState();
+    expect(state.active).toBe(active); expect(state.openTabs).toEqual([active]); expect(state.bySession["new:codex:/foreground"]).toBe(draft);
+    expect(state.bySession["codex/one"].messages.map((m) => m.text)).toEqual(["任务 one 🚀"]);
+    expect(state.bySession["codex/two"].messages.map((m) => m.text)).toEqual(["任务 two 🚀"]);
+    expect(state.sessions.every((m) => m.workspacePath === "/branches")).toBe(true);
+    handleEngineEvents([{ ...events[0], kind: "delta", data: "中文 👨‍👩‍👧‍👦" }, { ...events[0], kind: "done", data: { usage: null } }], deps());
+    expect(useChatStore.getState().bySession["codex/one"].messages.at(-1)?.text).toBe("中文 👨‍👩‍👧‍👦");
+    expect(useChatStore.getState().bySession["codex/one"].streaming).toBe(false);
+  });
+  it("adopts an early delta before the session event and retains it through assignment/error", () => {
+    const event = { engine: "claude", sessionId: "early", runId: "early-run", seq: 1, kind: "delta" as const, data: "partial",
+      leader: { branchId: "early-branch", workspacePath: "/branches", title: "early" } };
+    handleEngineEvents([event, { ...event, kind: "session", data: "early", leader: { ...event.leader, assignment: "task" } }, { ...event, kind: "error", data: "failure" }], deps());
+    expect(useChatStore.getState().bySession["claude/early"].messages.map((m) => m.text)).toContain("partial");
+    expect(useChatStore.getState().bySession["claude/early"].error).toBe("failure");
+  });
+  it("rejects a native reclaimed event before touching a draft", () => {
+    handleEngineEvents([{ engine: "codex", sessionId: "dead", runId: "dead-run", seq: 1, kind: "session", data: "dead", leader: { branchId: "dead", workspacePath: "/branches", title: "dead", reclaimed: true } }], deps());
+    expect(useChatStore.getState().bySession).toEqual({}); expect(useChatStore.getState().sessions).toEqual([]);
+  });
+  it("ignores a native rejected identity without changing an unrelated draft", () => {
+    const draft = { ...EMPTY_SESSION };
+    useChatStore.setState({ bySession: { "new:codex:/foreground": draft } });
+    handleEngineEvents([{ engine: "codex", sessionId: "forged", runId: "forged-run", seq: 1, kind: "session", data: "forged",
+      leader: { branchId: "forged", workspacePath: "/branches", title: "forged", identityRejected: true } }], deps());
+    expect(useChatStore.getState().bySession).toEqual({ "new:codex:/foreground": draft });
+    expect(useChatStore.getState().sessions).toEqual([]);
+  });
+  it("hydrates managed optimistic history after stability without replacing deltas during a history race", async () => {
+    const key = "codex/hydrating";
+    leaderHistoryLoaded(key);
+    handleEngineEvents([{ engine: "codex", sessionId: "hydrating", runId: "hydrating-run", seq: 1, kind: "session", data: "hydrating",
+      leader: { branchId: "hydrating-branch", workspacePath: "/branches", title: "hydrating", assignment: "task" } }], deps());
+    let state = useChatStore.getState();
+    const observers = new Set<() => void>();
+    const set = (patch: Partial<ChatStore> | ((s: ChatStore) => Partial<ChatStore>)) => { state = { ...state, ...(typeof patch === "function" ? patch(state) : patch) }; [...observers].forEach(fn => fn()); };
+    const history: SessionPage = { messages: [{ seq: 1, role: "user", text: "task", ts: null }, { seq: 2, role: "assistant", text: "final", ts: null }], subagentHistory: [], nextBefore: null };
+    const load = vi.fn(async () => history);
+    const teardowns: Array<() => void> = [];
+    const actions = createSessionActions({ get: () => state, set, subscribe: fn => { observers.add(fn); return () => { observers.delete(fn); }; },
+      loadHistoryPage: load, eventTeardowns: teardowns, activateTab: () => {}, removeTab: () => {}, forgetClosedTab: () => {}, drainQueue: () => {}, markUnseenIfBackground: () => {} });
+    try {
+      await actions.selectSession("codex", "hydrating", "/branches", { background: true });
+      expect(load).not.toHaveBeenCalled();
+      expect(state.active).toBeNull();
+      set(s => ({ bySession: { ...s.bySession, [key]: { ...s.bySession[key], streaming: false } } }));
+      await vi.waitFor(() => expect(state.bySession[key].messages).toBe(history.messages));
+      expect(state.bySession[key].messages.filter(m => m.role === "user")).toHaveLength(1);
+    } finally { teardowns.forEach(off => off()); }
+  });
+});
+
+describe("parent management and lifecycle", () => {
+  it("real parent management lists direct children only and renews with that parent", async () => {
+    useLeaderStore.setState({ managing: parent });
+    await act(async () => root.render(<LeaderManagementHost />));
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain("task-child");
+    expect(dialog.textContent).not.toContain("task-grandchild");
+    vi.mocked(invoke).mockResolvedValueOnce(branch("child")).mockResolvedValueOnce(snapshot());
+    const renew = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("leader.renew"))!;
+    await act(async () => renew.click());
+    expect(invoke).toHaveBeenCalledWith("leader_branch_action", { parentEngine: "claude", parentSessionId: "root", workspacePath: "/branches", branchId: "child", action: "renew", ttlSeconds: 1800 });
+  });
+  it("rejects sibling/self branch actions before invoking IPC", async () => {
+    await expect(useLeaderStore.getState().act({ engine: "codex", sessionId: "child", workspacePath: "/branches" }, "child", "reclaim")).rejects.toThrow();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+  it("sends the chosen direct parent identity and configurable renewal", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(branch("child")).mockResolvedValueOnce(snapshot());
+    await useLeaderStore.getState().act(parent, "child", "renew", 2400);
+    expect(invoke).toHaveBeenNthCalledWith(1, "leader_branch_action", { parentEngine: "claude", parentSessionId: "root", workspacePath: "/branches", branchId: "child", action: "renew", ttlSeconds: 2400 });
+  });
+  it("keeps branch outcome and error after failed reclaim for retry", async () => {
+    const before = useLeaderStore.getState().snapshot;
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("transcript deletion failed"));
+    await expect(useLeaderStore.getState().act(parent, "child", "reclaim")).rejects.toThrow("transcript deletion failed");
+    expect(useLeaderStore.getState().snapshot).toBe(before);
+    expect(useLeaderStore.getState().error).toContain("transcript deletion failed");
+    expect(useLeaderStore.getState().busy).toBe(false);
+  });
+  it("retires a successful reclaimed subtree even when its follow-up snapshot fails", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({ ...branch("child"), state: "reclaimed" }).mockRejectedValueOnce(new Error("snapshot unavailable"));
+    await useLeaderStore.getState().act(parent, "child", "reclaim");
+    expect(useLeaderStore.getState().snapshot.branches.some(b => b.id === "grandchild")).toBe(false);
+    expect(useLeaderStore.getState().error).toContain("snapshot unavailable");
+  });
+  it("cleans reclaimed cache/tabs and discards already buffered output plus generic late events", async () => {
+    const dead = branch("retired");
+    useLeaderStore.setState({ snapshot: { leaders: [parent], branches: [dead] } });
+    const tab = { engine: "codex", sessionId: "retired", workspacePath: "/branches" };
+    useChatStore.setState({ active: tab, openTabs: [tab], bySession: { "codex/retired": { ...EMPTY_SESSION } } });
+    vi.mocked(invoke).mockResolvedValue({ leaders: [parent], branches: [dead] });
+    const off = startLeaderRuntime(); await Promise.resolve(); await Promise.resolve();
+    handleEngineEvents([{ engine: "codex", sessionId: "retired", runId: "retired-run", seq: 1, kind: "delta", data: "buffer", leader: { branchId: "retired", workspacePath: "/branches", title: "retired" } }], deps());
+    useLeaderStore.setState({ snapshot: { leaders: [parent], branches: [] } });
+    handleEngineEvents([{ engine: "codex", sessionId: "retired", runId: "retired-run", seq: 2, kind: "delta", data: "late" }], deps());
+    expect(useChatStore.getState().openTabs).toEqual([]); expect(useChatStore.getState().bySession["codex/retired"]).toBeUndefined();
+    expect(runRouting.has("retired-run")).toBe(false); off();
+  });
+  it("removes a listener resolving after StrictMode cleanup", async () => {
+    let resolve!: (off: () => void) => void;
+    const lateOff = vi.fn();
+    vi.mocked(listen).mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
+    const off = startLeaderRuntime(); off(); resolve(lateOff); await Promise.resolve();
+    expect(lateOff).toHaveBeenCalledOnce(); expect(invoke).not.toHaveBeenCalled();
+  });
+});

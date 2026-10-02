@@ -16,6 +16,9 @@ import { focusComposerWhenVisible } from "./focus-composer";
 import { relativeTime } from "./time";
 import { useWorkspaceUIHooks, workspaceLabelSuffix } from "./workspace-ui-bridge";
 import type { ChatPageDialog } from "./ChatPageDialogs";
+import { useLeaderStore, manageLeader } from "@/features/leader/store";
+import { groupLeaderThreads } from "@/features/leader/tree";
+import { isManagedLeaderSession } from "@/features/leader/event-state";
 
 /** Sidebar data and actions: the workspace/thread repo list plus thread
  * selection, pin/rename/delete dispatch, workspace add/remove/reorder, and
@@ -36,6 +39,7 @@ export function useChatSidebar({
   setDialog: (dialog: ChatPageDialog) => void;
 }) {
   const { t, i18n } = useTranslation();
+  const leaderSnapshot = useLeaderStore((s) => s.snapshot);
   const { active, openTabs, workspaces, sessions, threadLimit, workspaceGroups, workspaceAliases, archivedWorkspaces, unseen } = useChatStore(
     useShallow((s) => ({
       active: s.active,
@@ -123,7 +127,7 @@ export function useChatSidebar({
         threadLimit,
         worktree: meta ? { branch: meta.branch, prNumber: meta.prNumber ?? undefined } : undefined,
         worktrees: children?.map((c) => buildRepo(c, false)),
-        threads: [
+        threads: groupLeaderThreads([
           ...openTabs.flatMap((tab) => {
             if (tab.sessionId !== null || tab.workspacePath !== w.path) return [];
             return [
@@ -148,14 +152,15 @@ export function useChatSidebar({
                 streaming: streamingById.get(`${s.engine}/${s.sessionId}`) ?? false,
                 retrying: retryingById.get(`${s.engine}/${s.sessionId}`) ?? false,
                 unseen: unseen[`${s.engine}/${s.sessionId}`] ?? false,
+                protectedFromDeletion: isManagedLeaderSession(`${s.engine}/${s.sessionId}`),
               },
             ];
           }),
-        ],
+        ], leaderSnapshot, w.path),
       };
     };
     return parentWorkspaces.map((w, index) => buildRepo(w, index === 0));
-  }, [parentWorkspaces, childrenByParent, workspaceAliases, sessions, openTabs, threadLimit, threadStreaming, threadRetrying, unseen, i18n.language, uiHooks, t]);
+  }, [parentWorkspaces, childrenByParent, workspaceAliases, sessions, openTabs, threadLimit, threadStreaming, threadRetrying, unseen, i18n.language, uiHooks, t, leaderSnapshot]);
   // 工作区二级分类: bucket repos by their workspace's group assignment.
   // Ungrouped repos come first (no header), then groups in settings order.
   // Empty groups stay in the tree — the sidebar renders them like populated
@@ -230,14 +235,27 @@ export function useChatSidebar({
         focusTab(draft.engine, null, draft.workspacePath);
         collapseSidebarOnMobile();
       }
+      if (!draft && !id.startsWith("leader-branch:")) {
+        const branch = leaderSnapshot.branches.find((b) => `${b.engine}/${b.sessionId}` === id || `${b.parentEngine}/${b.parentSessionId}` === id);
+        if (branch) {
+          const slash = id.indexOf("/");
+          void selectSession(id.slice(0, slash), id.slice(slash + 1), branch.workspacePath);
+          collapseSidebarOnMobile();
+        }
+      }
     },
-    [sessionById, selectSession, focusTab, collapseSidebarOnMobile],
+    [sessionById, selectSession, focusTab, collapseSidebarOnMobile, leaderSnapshot],
   );
 
   const handleThreadAction = useCallback(
     (id: string, action: ThreadAction) => {
       const session = sessionById.get(id);
       if (session) {
+        if ((action === "delete" || action === "archive") && leaderSnapshot.branches.some((b) => b.workspacePath === session.workspacePath &&
+          ((b.engine === session.engine && b.sessionId === session.sessionId) || (b.parentEngine === session.engine && b.parentSessionId === session.sessionId)))) {
+          manageLeader({ engine: session.engine, sessionId: session.sessionId, workspacePath: session.workspacePath });
+          return;
+        }
         if (action === "pin") {
           void pinSession(session.engine, session.sessionId, !session.pinned);
         } else if (action === "rename") {
@@ -254,7 +272,7 @@ export function useChatSidebar({
         closeTab(draft.engine, null, draft.workspacePath);
       }
     },
-    [sessionById, pinSession, archiveSession, setDialog, closeTab],
+    [sessionById, pinSession, archiveSession, setDialog, closeTab, leaderSnapshot],
   );
   // 右键菜单「复制 ID」:写入原生会话 uuid(CLI --resume 可用的那个),与
   // 文件树「复制路径」一致——静默写剪贴板,失败不打扰。

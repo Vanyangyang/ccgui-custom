@@ -1,0 +1,62 @@
+// Real sidebar/menu/management components; the HTML mocks native invoke only.
+// No models are started. Open /tests/browser/leader-tree.html in existing Vite.
+import { useEffect, useMemo, useState } from "react";
+import { createRoot } from "react-dom/client";
+import "../../src/index.css";
+import "../../src/lib/i18n";
+import { AiChatSidebar } from "../../src/components/application/ai-chat/ai-chat-sidebar";
+import { useChatStore } from "../../src/features/chat/store";
+import { optimisticMeta } from "../../src/features/chat/store/engine-events";
+import { groupLeaderThreads } from "../../src/features/leader/tree";
+import { LeaderManagementHost } from "../../src/features/leader/LeaderManagementHost";
+import { useLeaderStore, manageLeader } from "../../src/features/leader/store";
+import { startLeaderRuntime } from "../../src/features/leader/runtime";
+import type { LeaderBranch, LeaderSnapshot } from "../../src/features/leader/types";
+
+declare global { interface Window { __LEADER_FIXTURE__: LeaderSnapshot; __LEADER_FIXTURE_FAIL__: boolean } }
+const parent = { engine: "claude", sessionId: "fixture-leader", workspacePath: "G:/fixture" };
+const makeBranch = (id: string, engine: string, title: string, state: LeaderBranch["state"], overrides: Partial<LeaderBranch> = {}): LeaderBranch => ({
+  id, engine, sessionId: `session-${id}`, parentEngine: parent.engine, parentSessionId: parent.sessionId, workspacePath: parent.workspacePath,
+  title, task: `审查 ${title}，将结果返回父会话。`, model: null, effort: "high", runId: `run-${id}`, state,
+  createdAt: Date.now(), updatedAt: Date.now(), lastActivityAt: Date.now(), deadlineAt: Date.now() + 1800000, expired: false,
+  result: "", resultTruncated: false, error: null, ...overrides,
+});
+const initial: LeaderSnapshot = { leaders: [parent], branches: [
+  makeBranch("analysis", "codex", "分析调用链与并发状态", "running"),
+  makeBranch("approval", "claude", "等待批准的界面修复", "waiting"),
+  makeBranch("result", "codex", "已经完成的回归检查 🚀", "completed", { result: "中文与 emoji 已保留；回归检查通过。\n结果仍保留至父会话回收。" }),
+  makeBranch("expired", "claude", "到期需要检查的分支", "unknown", { expired: true, deadlineAt: Date.now() - 60000 }),
+  makeBranch("grandchild", "claude", "子分支委派的后代任务", "completed", { parentEngine: "codex", parentSessionId: "session-analysis", result: "后代结果交给直属父会话。" }),
+  makeBranch("starting", "codex", "正在创建真实子会话", "starting", { sessionId: null }),
+] };
+window.__LEADER_FIXTURE__ = structuredClone(initial);
+window.__LEADER_FIXTURE_FAIL__ = false;
+useLeaderStore.setState({ snapshot: initial });
+useChatStore.setState({ sessions: [optimisticMeta(parent.engine, parent.sessionId, parent.workspacePath, "Leader：并行处理当前项目"),
+  ...initial.branches.filter(b => b.sessionId).map(b => optimisticMeta(b.engine, b.sessionId!, b.workspacePath, b.title))],
+  active: parent, openTabs: [parent], bySession: {} });
+
+function Fixture() {
+  const snapshot = useLeaderStore(s => s.snapshot);
+  const sessions = useChatStore(s => s.sessions);
+  const [selected, setSelected] = useState(`${parent.engine}/${parent.sessionId}`);
+  const repos = useMemo(() => [{ id: "leader-fixture-ws", path: parent.workspacePath, label: "ccgui-custom", defaultOpen: true,
+    threadLimit: 3, threads: groupLeaderThreads(sessions.map(s => ({ id: `${s.engine}/${s.sessionId}`, engine: s.engine, label: s.title, time: "" })), snapshot, parent.workspacePath),
+    worktrees: [{ id: "fixture-wt", label: "feature/example", worktree: { branch: "feature/example" }, threads: [{ id: "codex/flat-worktree", engine: "codex", label: "普通 Worktree 会话", time: "2m" }] }],
+  }], [sessions, snapshot]);
+  useEffect(() => startLeaderRuntime(), []);
+  return <div className="flex h-screen bg-background-primary-default text-text-primary">
+    <AiChatSidebar repos={repos} width={320} activeThreadId={selected} onThreadSelect={setSelected} onThreadAction={() => {}} />
+    <main className="flex flex-col gap-4 p-8">
+      <h1 className="text-xl font-semibold">Leader 真实组件夹具</h1>
+      <p>包含 Claude / Codex、孙分支、等待审批、到期、已完成及尚无原生 ID 的状态。</p>
+      <p>选中：{selected}</p>
+      <button className="rounded border p-2" onClick={() => setSelected("claude/session-grandchild")}>选中孙分支并展开祖先</button>
+      <button className="rounded border p-2" onClick={() => manageLeader(parent)}>打开直属父会话管理</button>
+      <label><input type="checkbox" onChange={e => { window.__LEADER_FIXTURE_FAIL__ = e.target.checked; }} /> 模拟回收失败（保留分支供重试）</label>
+      <p className="text-text-tertiary">IPC 为本页 mock；不运行真实模型。</p>
+    </main>
+    <LeaderManagementHost />
+  </div>;
+}
+createRoot(document.getElementById("fixture")!).render(<Fixture />);

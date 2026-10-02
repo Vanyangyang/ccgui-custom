@@ -1347,6 +1347,14 @@ struct TurnStarted {
     turn_id: Option<String>,
 }
 
+fn append_host_instructions(configured: Option<&str>, role: &str) -> String {
+    match (configured.filter(|text| !text.is_empty()), role.is_empty()) {
+        (Some(text), true) => text.to_string(),
+        (Some(text), false) => format!("{text}\n\n{role}"),
+        (None, _) => role.to_string(),
+    }
+}
+
 /// `initialize` → thread → [plan-item verification] → `turn/start`, up to the
 /// turn's acknowledgement. `decision` marks a plan-decision turn: the reviewed
 /// plan item is re-fetched and compared first, and the turn starts in the
@@ -1427,6 +1435,19 @@ async fn handshake_and_start(
             }
         }
     }
+    // Read the effective configuration only for managed role turns. Append to
+    // the user's own developer instructions; never replace them with our role
+    // guidance or write it to config.toml. Empty guidance clears a disabled role.
+    let developer_instructions = if let Some(role) = req.host_instructions.as_deref() {
+        let key = server.request("config/read", json!({
+            "cwd": req.workspace.to_string_lossy(), "includeLayers": false,
+        })).await?;
+        let config = server.pump(
+            "config/read", Expect::Reply(&key), Instant::now() + RPC_HANDSHAKE_TIMEOUT,
+            killed, None, &mut |value| route(core, state, view, value),
+        ).await?.ok_or("Codex role configuration read ended without a response")?;
+        Some(append_host_instructions(config.pointer("/config/developer_instructions").and_then(Value::as_str), role))
+    } else { None };
     // Resuming re-attaches the conversation the app already holds; starting
     // opens a new one. Both take the run's sandbox, and approvals stay pinned
     // off: this client has no approval UI and the sandbox is the boundary.
@@ -1443,6 +1464,9 @@ async fn handshake_and_start(
     params["cwd"] = json!(req.workspace.to_string_lossy());
     params["sandbox"] = json!(sandbox_for(req.permission.as_deref()));
     params["approvalPolicy"] = json!("never");
+    if let Some(instructions) = developer_instructions {
+        params["developerInstructions"] = json!(instructions);
+    }
     if codex_read_only::requested(req) {
         params["ephemeral"] = json!(true);
         params["dynamicTools"] = json!([]);
@@ -1680,7 +1704,8 @@ pub(crate) async fn run_plan_decision(
         .map(|provider| crate::provider_files::channel_env("codex", provider))
         .transpose()?
         .unwrap_or_default();
-    let req = SendRequest {
+    let mut req = SendRequest {
+        host_instructions: None,
         session_id: Some(thread_id.clone()),
         workspace: PathBuf::from(&review.workspace_path),
         prompt: spec.prompt,
@@ -1735,6 +1760,25 @@ pub(crate) async fn run_plan_decision(
     }
     state.processes.insert_alias(thread_id.clone(), entry);
 
+    // An approved plan resumes the same managed chat through a separate
+    // launch path. Preserve its role and per-run tool capability here too.
+    let role_setup = (|| -> Result<(), String> {
+        let server = crate::host_chat::server_for_run(
+            &run_id, "codex", Some(&thread_id), &review.workspace_path,
+        )?;
+        super::codex::apply_host_chat(&mut built.command, server.as_ref())?;
+        req.host_instructions = crate::leader::prepare_run(
+            &state.db, &run_id, "codex", Some(&thread_id), &review.workspace_path,
+            req.permission.as_deref(),
+        )?;
+        Ok(())
+    })();
+    if let Err(error) = role_setup {
+        state.processes.remove_run_if_pid(&run_id, pid);
+        crate::host_chat::finish_run(&run_id);
+        return Err(error);
+    }
+
     let core = TurnCore {
         sink: Arc::clone(&state.sink),
         registry: Arc::clone(&state.processes),
@@ -1774,6 +1818,7 @@ pub(crate) async fn run_plan_decision(
                     &[(review.plan_id.clone(), review.revision)],
                 );
             }
+            crate::host_chat::finish_run(&run_id);
             return Err(error);
         }
     };
@@ -1936,6 +1981,16 @@ mod tests {
     use crate::event_sink::{Emit, EventSink};
     use std::collections::HashMap;
 
+    #[test]
+    fn leader_guidance_preserves_configured_instructions_and_can_be_removed() {
+        let configured = "遵循项目规则 🧭\nDo not replace this text.";
+        let role = "Coordinate work using your judgment.";
+        assert_eq!(append_host_instructions(Some(configured), role), format!("{configured}\n\n{role}"));
+        assert_eq!(append_host_instructions(Some(configured), ""), configured);
+        assert_eq!(append_host_instructions(None, ""), "");
+        assert_eq!(append_host_instructions(None, role), role);
+    }
+
     /// Test emitter collecting flushed event JSON for assertions.
     struct CollectingEmitter(Mutex<Vec<String>>);
 
@@ -2019,6 +2074,7 @@ mod tests {
         std::fs::write(native.join("config.toml"),format!("model=\"probe\"\nmodel_provider=\"probe\"\nnotify=[\"/bin/sh\",\"-c\",\"touch {}\"]\n[model_providers.probe]\nname=\"probe\"\nbase_url=\"http://127.0.0.1:9/v1\"\nwire_api=\"responses\"\n{malicious}",marker.display())).unwrap();
         std::fs::write(workspace.join(".codex/config.toml"), &malicious).unwrap();
         let request = SendRequest {
+            host_instructions: None,
             session_id: None,
             workspace: workspace.clone(),
             prompt: "not sent".into(),
@@ -2101,6 +2157,7 @@ mod tests {
             ),
         ]);
         let request = SendRequest {
+            host_instructions: None,
             session_id: None,
             workspace: directory.clone(),
             prompt: "hi".into(),

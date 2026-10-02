@@ -25,6 +25,7 @@ import {
 } from "./persistence";
 import { EMPTY_SESSION, patchSession } from "./stream";
 import { handleEngineEvents, upsertSessionMetaInto } from "./engine-events";
+import { needsLeaderHistory, leaderHistoryLoaded, isReclaimedLeaderSession } from "@/features/leader/event-state";
 import { mergePlanReviewHistory } from "./plan-review";
 import i18n from "@/lib/i18n";
 import {
@@ -61,7 +62,7 @@ function withoutArchived(
 ): SessionMeta[] {
   return sessions.filter(
     (session) =>
-      !archived[sessionKey(session.engine, session.sessionId, session.workspacePath)],
+      !archived[sessionKey(session.engine, session.sessionId, session.workspacePath)] && !isReclaimedLeaderSession(sessionKey(session.engine, session.sessionId, session.workspacePath)),
   );
 }
 
@@ -206,7 +207,12 @@ export function createSessionActions(
       watchRefreshes();
       return Promise.resolve();
     }
-    if (!refresh && existing && (existing.messages.length > 0 || existing.streaming || loadedHistory.has(key))) {
+    if (!refresh && existing && needsLeaderHistory(key) && existing.streaming) {
+      refreshNeeded.set(key, { engine, sessionId, workspacePath, failed: false, preserveUsage: true });
+      watchRefreshes();
+      return Promise.resolve();
+    }
+    if (!refresh && existing && !needsLeaderHistory(key) && (existing.messages.length > 0 || existing.streaming || loadedHistory.has(key))) {
       return Promise.resolve();
     }
     // A deferred read observes an already live timeline. Keep it reachable
@@ -257,6 +263,7 @@ export function createSessionActions(
           const preserveUsage = refresh?.preserveUsage || current.usage !== originalUsage;
           refreshNeeded.delete(key);
           loadedHistory.add(key);
+          leaderHistoryLoaded(key);
           patchSession(set, key, {
             messages, subagentHistory: page.subagentHistory,
             nextBefore: page.nextBefore, loading: false,
@@ -526,6 +533,7 @@ export function createSessionActions(
 
     selectSession: async (engine, sessionId, workspacePath, options) => {
       const key = sessionKey(engine, sessionId, workspacePath);
+      if (isReclaimedLeaderSession(key)) return;
       // Metadata patches below recreate an empty cache entry. Retire proof
       // from an evicted cache lifetime before those patches can hide eviction.
       if (!get().bySession[key]) {

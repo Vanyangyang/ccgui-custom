@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>Leader conversation tree fixture</title></head>
+<body><div id="fixture"></div>
+<script>
+window.__TAURI_INTERNALS__ = {
+  transformCallback() { return 1; }, unregisterCallback() {}, convertFileSrc: p => p,
+  metadata: { currentWebview: { label: "main" }, currentWindow: { label: "main" } },
+  async invoke(command, args) {
+    const snapshot = window.__LEADER_FIXTURE__;
+    if (command === "leader_snapshot") return structuredClone(snapshot);
+    if (command === "leader_set_mode") {
+      const same = p => p.engine === args.engine && p.sessionId === args.sessionId && p.workspacePath === args.workspacePath;
+      if (!args.enabled && snapshot.branches.some(b => b.parentEngine === args.engine && b.parentSessionId === args.sessionId)) throw new Error("Reclaim children first");
+      snapshot.leaders = snapshot.leaders.filter(p => !same(p));
+      if (args.enabled) snapshot.leaders.push({ engine: args.engine, sessionId: args.sessionId, workspacePath: args.workspacePath });
+      return structuredClone(snapshot);
+    }
+    if (command === "leader_branch_action") {
+      const branch = snapshot.branches.find(b => b.id === args.branchId);
+      if (!branch || branch.parentEngine !== args.parentEngine || branch.parentSessionId !== args.parentSessionId || branch.workspacePath !== args.workspacePath) throw new Error("Direct parent required");
+      if (args.action === "renew") { branch.deadlineAt = Date.now() + args.ttlSeconds * 1000; branch.expired = false; }
+      if (args.action === "stop") branch.state = "stopped";
+      if (args.action === "reclaim") {
+        if (window.__LEADER_FIXTURE_FAIL__) throw new Error("Fixture: transcript removal failed; branch retained for retry");
+        const removed = new Set([branch.id]);
+        for (let changed = true; changed;) { changed = false; for (const candidate of snapshot.branches) {
+          if (!removed.has(candidate.id) && snapshot.branches.some(p => removed.has(p.id) && p.engine === candidate.parentEngine && p.sessionId === candidate.parentSessionId)) { removed.add(candidate.id); changed = true; }
+        } }
+        branch.state = "reclaimed";
+        snapshot.branches = snapshot.branches.filter(b => !removed.has(b.id));
+      }
+      return structuredClone(branch);
+    }
+    if (command === "remote_control_active") return false;
+    if (command === "plugin:event|listen") return 1;
+    return null;
+  },
+};
+</script>
+<script type="module" src="./leader-tree.tsx"></script></body></html>

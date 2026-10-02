@@ -362,9 +362,19 @@ impl TurnCore {
 
     /// Adopt a native session id: rekey the registry entry (no overwrite) and
     /// remember it for subsequent event payloads.
-    fn adopt_session_id(&self, state: &mut TurnState, id: &str, announce: bool) {
+    fn adopt_session_id(&self, state: &mut TurnState, id: &str, announce: bool) -> bool {
         if state.native_session_id.as_deref() == Some(id) {
-            return;
+            return true;
+        }
+        let validation = if id.trim().is_empty() {
+            Err("Engine returned an empty native session identity".to_string())
+        } else {
+            crate::leader::validate_session_binding(&self.run_id, &self.engine_id, id)
+        };
+        if let Err(error) = validation {
+            crate::host_chat::revoke_run(&self.run_id);
+            self.dispatch_event(state, EngineEvent::Error(error));
+            return false;
         }
         state.native_session_id = Some(id.to_string());
         self.registry.rekey(&self.run_id, id.to_string());
@@ -379,6 +389,7 @@ impl TurnCore {
                 Value::String(id.to_string()),
             );
         }
+        true
     }
 
     pub(crate) fn dispatch_event(&self, state: &mut TurnState, event: EngineEvent) {
@@ -477,7 +488,7 @@ impl TurnCore {
                 )
             }
             EngineEvent::AttemptEnd { error } => state.attempt_error = error,
-            EngineEvent::SessionId(id) => self.adopt_session_id(state, &id, true),
+            EngineEvent::SessionId(id) => { self.adopt_session_id(state, &id, true); }
             EngineEvent::Usage(usage) => {
                 let gen_ms = state.take_gen_ms();
                 state.push_with_gen_ms(
@@ -777,13 +788,16 @@ impl TurnCore {
                 );
             }
             EngineEvent::Done { session_id, usage } => {
+                // A final result can be the first identity announcement. A
+                // rejected identity must remain an error, never a successful
+                // Done that suppresses its own validation failure.
+                if let Some(id) = session_id {
+                    if !self.adopt_session_id(state, &id, false) { return; }
+                }
                 let gen_ms = state.take_gen_ms();
                 state.saw_done = true;
                 state.done_at = Some(Instant::now());
                 crate::mcp::mark_run_ended(&self.run_id);
-                if let Some(id) = session_id {
-                    self.adopt_session_id(state, &id, false);
-                }
                 // The turn is over: EOF the interactive stdin so the CLI
                 // exits instead of waiting for a next message forever.
                 self.registry.close_stdin(&self.run_id);
@@ -895,6 +909,7 @@ impl Drop for VirtualRunGuard {
     fn drop(&mut self) {
         self.registry
             .remove_run_if_pid(&self.run_id, self.virtual_pid);
+        crate::host_chat::finish_run(&self.run_id);
     }
 }
 
@@ -904,7 +919,7 @@ impl Drop for VirtualRunGuard {
 /// at startup is safe. Only these two known names are touched.
 pub fn sweep_staging_dirs() {
     let home = crate::paths::app_home();
-    for name in ["claude-staging", "grok-staging", "codex-plan-staging"] {
+    for name in ["claude-staging", "grok-staging", "codex-plan-staging", super::host_instructions::STAGING_DIRECTORY] {
         let dir = home.join(name);
         if dir.exists() {
             if let Err(error) = std::fs::remove_dir_all(&dir) {
@@ -1473,6 +1488,30 @@ mod terminal_event_tests {
                 .lock()
                 .unwrap()
                 .extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_final_identity_is_an_error_and_never_a_successful_done() {
+        for engine in ["claude", "codex"] {
+            let collector = Arc::new(Collector::default());
+            let core = TurnCore {
+                sink: event_sink::EventSink::new(collector.clone()),
+                registry: Arc::new(ProcessRegistry::default()),
+                engine_id: engine.into(), run_id: format!("identity-final-{engine}"), db: None,
+            };
+            let mut state = TurnState::new(None);
+            core.dispatch_event(&mut state, EngineEvent::Done {
+                session_id: Some("  ".into()), usage: None,
+            });
+            core.sink.flush();
+            assert!(state.saw_error);
+            assert!(!state.saw_done);
+            assert!(state.native_session_id.is_none());
+            let events = collector.0.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["kind"], "error");
+            assert!(events[0]["sessionId"].is_null());
         }
     }
 

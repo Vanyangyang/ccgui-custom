@@ -1,6 +1,17 @@
 import type { Messages } from "./zh";
 
 export const en: Messages = {
+  leader: {
+    desktopOnly: "Leader management is available in the desktop app only.", parentOnly: "Only the direct parent may manage this branch.",
+    badge: "Leader", enable: "Enable Leader", disable: "Disable Leader", manage: "Manage branches", goParent: "Go to parent conversation",
+    disableBlocked: "Reclaim all child branches before disabling Leader.",
+    toggleChildren: "Toggle {{count}} child branches", managementHint: "This parent manages its direct children. Expired or idle branches need a check; completed branches stay until reclaimed. Approval waits are shown separately.",
+    ttlMinutes: "Renew for (minutes)", noChildren: "No child branches.", needsCheck: "Needs check", deadline: "Check after {{time}}",
+    openChild: "Open conversation", renew: "Renew", stop: "Stop", reclaim: "Reclaim branch", refresh: "Refresh branches",
+    reclaimConfirm: "Stop and permanently remove “{{title}}” and all of its descendant conversations? Results and transcripts in this subtree will be removed.",
+    result: "Result", truncated: "Truncated",
+    state: { starting: "Starting", running: "Running", waiting: "Waiting for approval", completed: "Completed", failed: "Failed", stopped: "Stopped", unknown: "Needs check", reclaiming: "Reclaiming", reclaimed: "Reclaimed" },
+  },
   diagnostics: {
     title: "Performance diagnostics",
     open: "View performance diagnostics",

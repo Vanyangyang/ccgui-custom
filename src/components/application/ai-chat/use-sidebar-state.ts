@@ -10,6 +10,7 @@ import type {
 import type { AiChatRepo } from "./ai-chat-sidebar";
 import type { ThreadAction } from "./sidebar-types";
 import { registerShortcutHandler } from "@/features/shortcuts/runtime";
+import { threadContains } from "@/features/leader/tree";
 
 /**
  * AiChatSidebar state hooks: search palette (⌘L), persisted workspace
@@ -134,7 +135,7 @@ export function useExpandedWorkspaces(allRepos: AiChatRepo[], activeThreadId?: s
   const [revealedDraftId, setRevealedDraftId] = useState<string | null>(null);
   if (activeThreadId && revealedDraftId !== activeThreadId) {
     const repo = allRepos.find((item) =>
-      item.threads.some((thread) => thread.id === activeThreadId && thread.isDraft),
+      item.threads.some((thread) => (thread.id === activeThreadId && thread.isDraft) || (thread.children?.length && threadContains(thread, activeThreadId))),
     );
     if (repo?.id) {
       setRevealedDraftId(activeThreadId);

@@ -33,6 +33,8 @@ export interface EngineEventPayload {
    *  report could not be timed; consumers fall back to report-to-report
    *  timing. Since SDK 0.3.15. */
   genMs?: number;
+  /** Native-owned branch identity; never inferred from foreground UI state. */
+  leader?: { branchId: string; workspacePath: string; title: string; assignment?: string; reclaimed?: boolean; identityRejected?: boolean };
 }
 
 /** Batched engine events arrive as an array under a single event name. */

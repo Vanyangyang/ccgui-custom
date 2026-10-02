@@ -239,6 +239,7 @@ const feedback = useRunningFeedback(store.loading);
 | MCP 连接检测 | `src/features/mcp/McpSection.tsx`、`McpCommandPanel.tsx` | 行内状态徽标（`probe-ui.tsx`，检测中转圈） | 打开页面自动跑（复用 3 分钟内的结果），「检测全部」强制重跑；最多 4 个并行 |
 | 报错态「刷新」 | `src/features/files/FileTreeBody.tsx`、`src/features/files/EditorPane.tsx` | **不加反馈** | 纯文本恢复入口，见 §8 |
 | Worktree 状态采集 | `src/components/application/ai-chat/repo-tree.tsx`（`WorktreeGroup`） | **不加反馈** | 展开「WORKTREES」分组时后台刷一次 git status（复用 git store 30s TTL）与 `git_worktree_list`（locked/prunable），没有用户发起的「刷新」按钮；徽标随状态自然更新 |
+| Leader 分支刷新 | `src/features/leader/LeaderManagementHost.tsx` | `useActionFeedback({ spin: true })` | 重读原生分支快照；读取失败走管理面板行内 `role="alert"`，不显示成功对号 |
 | 更换密钥 | `src/features/settings/WebAuthCard.tsx` | **不加反馈** | 语义是"轮换"不是"刷新" |
 | 接力引擎列表 | `ccgui-plugin/ccgui-plugin-plan-execute-relay/main.js` | 异步动作期间禁用，失败行内告警 | 独立 ESM 插件的文本动作；不导入宿主私有反馈 hook。刷新仅重读可用引擎、渠道名和模型，不触发模型请求 |
 
@@ -262,10 +263,20 @@ Claude 本机原生订阅渠道在输入框下方独立显示紧凑额度入口�
 
 ---
 
+## Leader 会话树
+
+- 本机已有 Claude / Codex 会话右键可启用 Leader；原生能力负责创建真实子会话与汇总结果。网页和远程会话不显示 Leader 写入入口。
+- 侧栏以父会话为分页单位，子分支只出现一次并递归缩进；父行有独立箭头和直属分支数。展开状态按稳定会话/分支标识保存，选中后代时自动展开祖先和工作区。沿用 `SidebarDisclosure` 的 300ms grid 高度过渡、`aria-expanded` 与减弱动态偏好，行内按钮互为兄弟，不能嵌套。
+- 「管理分支」绑定具体父会话，只列直属子分支，显示引擎、状态、检查时间、任务和结果，可打开已取得原生 ID 的会话。启动中无原生 ID 的行不可伪造打开。后台子会话事件不得切换焦点、添加页签或借用用户草稿。
+- 子分支隐藏普通删除/归档与悬停删除入口，右键可前往父会话，也可管理自己的后代。续期、停止、回收仅由直属父会话管理视图发起；有未回收孩子的根会话不可普通删除/归档，也不可停用 Leader。
+- 续期默认 30 分钟，可输入 1–1440 分钟。到期或空闲只是「需要检查」，不自动删除；等待审批独立显示，已完成分支保留到回收。
+- 回收先确认会停止并永久删除整棵子树的会话记录与结果，成功后关闭已回收页签并清理缓存。失败保留分支和错误供重试；原生状态与事件墓碑阻止晚到输出恢复已回收会话。
+
 ## 变更记录
 
 | 版本 | 时间 | 内容 |
 |---|---|---|
+| v0.68 | 2026-10-02 | Leader 原生会话树、直属父会话管理、TTL 检查与递归回收确认；登记分支刷新反馈 |
 | v0.67 | 2026-10-02 | 常驻额度入口增加五小时与七天重置时间，跨日/跨年补日期，本地时区显示；窄状态栏换行且失效时间随额度清理；§7 同步 |
 | v0.66 | 2026-10-02 | 订阅详情按钮改为「更新信息」，加载提示同步为「正在更新信息…」，覆盖账号、计划与额度；§7 同步 |
 | v0.65 | 2026-10-02 | 订阅额度详情添加登录邮箱与计划名称，复用受保护初始化回复；同账号被动更新保留身份，身份/渠道切换一同清理；§7 同步 |

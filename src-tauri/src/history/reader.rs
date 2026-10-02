@@ -153,6 +153,7 @@ pub fn archive_session(
     state: tauri::State<'_, crate::AppState>,
     session: SessionMeta,
 ) -> Result<(), String> {
+    let _retirement = crate::leader::begin_retirement(&state.db, &session.engine, &session.session_id)?;
     archive_session_in(&state.db, &session)?;
     state.sink.emit_sessions_changed();
     Ok(())
@@ -837,7 +838,7 @@ fn delete_opencode_session_disk(path: &Path) -> Result<(), String> {
 }
 
 /// Sync body of `delete_session` (disk + db work off the main thread).
-pub(super) fn delete_session_blocking(
+pub(crate) fn delete_session_blocking(
     db: &crate::db::Db,
     engine: &str,
     session_id: &str,
@@ -884,10 +885,12 @@ pub async fn delete_session(
     engine: String,
     session_id: String,
 ) -> Result<(), String> {
+    let _retirement = crate::leader::begin_retirement(&state.db, &engine, &session_id)?;
     let db = Arc::clone(&state.db);
     let sink = Arc::clone(&state.sink);
     tauri::async_runtime::spawn_blocking(move || {
-        delete_session_blocking(&db, &engine, &session_id)
+        delete_session_blocking(&db, &engine, &session_id)?;
+        crate::leader::forget_session(&db, &engine, &session_id)
     })
     .await
     .map_err(|e| e.to_string())??;

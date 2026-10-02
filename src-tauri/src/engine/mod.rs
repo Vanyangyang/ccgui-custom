@@ -5,6 +5,7 @@ pub mod codex;
 mod codex_app;
 mod codex_provider_env;
 mod codex_read_only;
+mod host_instructions;
 mod codex_usage;
 pub mod dsh;
 mod dsh_images;
@@ -70,6 +71,9 @@ pub(crate) fn hide_console(command: &mut Command) {
 }
 #[derive(Clone)]
 pub struct SendRequest {
+    /// Host-owned, per-turn collaboration guidance. None leaves native
+    /// instructions untouched; an empty value clears a previous Leader role.
+    pub host_instructions: Option<String>,
     pub session_id: Option<String>,
     pub workspace: PathBuf,
     pub prompt: String,
@@ -162,6 +166,19 @@ pub trait Engine: Send + Sync {
             mcp_restore: None,
             preassigned_session_id: None,
         })
+    }
+    /// Mount the same per-run capability for a native host transport. This
+    /// stays separate from plugin/mission launches and never edits CLI config.
+    fn host_command_with_host_chat(
+        &self,
+        req: &SendRequest,
+        bin: &str,
+        host_chat_server: Option<&Value>,
+    ) -> Result<BuiltCommand, String> {
+        if host_chat_server.is_some() {
+            return Err(format!("engine {} cannot mount the host chat bridge", self.id()));
+        }
+        self.host_command(req, bin)
     }
     /// Parse one NDJSON stdout line into zero or more events.
     fn parse_line(&self, line: &str, out: &mut Vec<EngineEvent>);
@@ -538,6 +555,7 @@ fn prepare_launch(
         .or_else(|| settings.default_efforts.get(engine).cloned())
         .filter(|e| !e.trim().is_empty());
     let req = SendRequest {
+        host_instructions: None,
         session_id: session_id.filter(|s| !s.trim().is_empty()),
         workspace: PathBuf::from(workspace_path),
         prompt,
@@ -569,7 +587,7 @@ fn prepare_launch(
     // (channel flags and env land on it below, as for any child), while the
     // session-only engines keep the placeholder their driver never touches.
     let mut built = if engine_impl.transport_for(wsl) == Transport::Own {
-        let mut own = engine_impl.host_command(&req, &bin)?;
+        let mut own = engine_impl.host_command_with_host_chat(&req, &bin, host_chat_server)?;
         // The driver spawns this command with the workspace as its cwd.
         own.command.current_dir(&req.workspace);
         own
@@ -903,11 +921,11 @@ async fn send_reserved(
     let wsl_tp = wsl_transport::transport_for_workspace(&state.db, &workspace_path);
     // This capability belongs to an ordinary local GUI chat, never a plugin
     // agent, mission node, remote CLI, or explicitly tool-constrained run.
-    let host_chat_server = if engine == "claude"
+    let ordinary_local_chat = matches!(engine.as_str(), "claude" | "codex")
         && wsl_tp.is_none()
         && allowed_tools.is_none()
-        && Arc::ptr_eq(&sink, &state.sink)
-    {
+        && Arc::ptr_eq(&sink, &state.sink);
+    let host_chat_server = if ordinary_local_chat {
         crate::host_chat::server_for_run(
             &run_id,
             &engine,
@@ -936,6 +954,31 @@ async fn send_reserved(
         wsl_tp.is_some(),
         host_chat_server.as_ref(),
     )?;
+    if ordinary_local_chat {
+        let instructions = crate::leader::prepare_run(
+            &state.db,
+            &run_id,
+            &engine,
+            launch.req.session_id.as_deref(),
+            &workspace_path,
+            launch.req.permission.as_deref(),
+        ).and_then(|instructions| {
+            if engine == "claude" {
+                if let Some(text) = instructions.as_deref() {
+                    host_instructions::append_claude(&mut launch.built, text)?;
+                }
+            }
+            Ok(instructions)
+        });
+        match instructions {
+            Ok(instructions) => launch.req.host_instructions = instructions,
+            Err(error) => {
+                cleanup_staged_files(&launch.built.cleanup_files);
+                if let Some(restore) = &launch.built.mcp_restore { restore.restore(); }
+                return Err(error);
+            }
+        }
+    }
     // Host-stream engines drive their own transport: no child process — the
     // registry entry only routes interrupts to the transport task. Their
     // drivers spawn locally, so a remote workspace either keeps the CLI
@@ -1761,6 +1804,7 @@ mod permission_tests {
 
     fn req(permission: Option<&str>) -> SendRequest {
         SendRequest {
+            host_instructions: None,
             session_id: None,
             workspace: PathBuf::from("/tmp"),
             prompt: "hi".to_string(),

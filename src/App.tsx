@@ -17,6 +17,8 @@ import { ShortcutsGuideModal } from "@/features/shortcuts/ShortcutsGuideModal";
 import PetOverlayApp from "@/features/pet/PetOverlayApp";
 import { PetRuntime } from "@/features/pet/PetRuntime";
 import { startCrossSessionRuntime } from "@/features/chat/cross-session";
+import { startLeaderRuntime } from "@/features/leader/runtime";
+import { LeaderManagementHost } from "@/features/leader/LeaderManagementHost";
 
 // Settings is a rare route; load it on demand so startup ships less JS.
 // Warm the chunk shortly after startup so the first click has no fetch gap.
@@ -51,6 +53,7 @@ function MainApp() {
   // plugin activation. Failures are logged, never fatal to the host UI.
   useEffect(() => startPluginSystem(), []);
   useEffect(() => startCrossSessionRuntime(), []);
+  useEffect(() => startLeaderRuntime(), []);
   // Intercept the window close button so quitting needs a confirmation.
   useEffect(() => installCloseConfirm(), []);
   // Global keyboard-shortcut runtime: one dispatcher handler binding the
@@ -97,6 +100,7 @@ function MainApp() {
       <GrantAccessDialogHost />
       <CloseConfirmDialogHost />
       <ShortcutsGuideModal />
+      <LeaderManagementHost />
       <PetRuntime />
     </LazyMotion>
   );

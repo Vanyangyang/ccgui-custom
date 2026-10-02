@@ -157,6 +157,17 @@ impl Engine for ClaudeEngine {
         let mut mcp_servers = serde_json::Map::new();
         if let Some(server) = host_chat_server {
             mcp_servers.insert(crate::host_chat::MCP_SERVER_NAME.to_string(), server.clone());
+            // These exact tools enforce human-enabled Leader scope and direct
+            // parent ownership in the host. A headless permission denial would
+            // otherwise prevent the authorized delegation from running. Do not
+            // approve the whole server: ordinary cross-chat sends still require
+            // their existing authorization path.
+            preapproved.extend([
+                "mcp__ccgui__leader_spawn", "mcp__ccgui__leader_list",
+                "mcp__ccgui__leader_wait", "mcp__ccgui__leader_send",
+                "mcp__ccgui__leader_renew", "mcp__ccgui__leader_stop",
+                "mcp__ccgui__leader_reclaim",
+            ]);
         }
         if req.computer_use == Some(true) {
             // Computer use: expose this app's screenshot/input driver as an
@@ -1664,6 +1675,7 @@ mod tests {
     fn build_command_passes_effort_flag() {
         let engine = ClaudeEngine::new();
         let mut request = SendRequest {
+            host_instructions: None,
             session_id: None,
             prompt: "hi".into(),
             images: vec![],
@@ -1713,6 +1725,7 @@ mod tests {
         let engine = ClaudeEngine::new();
         assert!(engine.supports_tool_constraints());
         let request = SendRequest {
+            host_instructions: None,
             session_id: None,
             prompt: "hi".into(),
             images: vec![],
@@ -1755,6 +1768,7 @@ mod tests {
     fn host_chat_shares_one_mcp_config_without_preapproving_cross_chat_messages() {
         let engine = ClaudeEngine::new();
         let mut request = SendRequest {
+            host_instructions: None,
             session_id: Some("11111111-2222-4333-8444-555555555555".into()),
             prompt: "continue".into(),
             images: vec![],
@@ -1779,6 +1793,9 @@ mod tests {
         assert_eq!(configs.len(), 1, "one config must preserve both built-in servers");
         let config: Value = serde_json::from_str(&configs[0][1]).unwrap();
         assert_eq!(config["mcpServers"][crate::host_chat::MCP_SERVER_NAME], server);
+        assert!(args.iter().any(|arg| arg == "mcp__ccgui__leader_spawn"));
+        assert!(args.iter().any(|arg| arg == "mcp__ccgui__leader_reclaim"));
+        assert!(!args.iter().any(|arg| arg == "mcp__ccgui__send_message"));
         assert!(config["mcpServers"]["ccgui-computer"].is_object());
         assert!(args.windows(2).any(|w| w == ["--permission-mode", "default"]));
         assert!(args.windows(2).any(|w| w == ["--resume", "11111111-2222-4333-8444-555555555555"]));
