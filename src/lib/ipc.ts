@@ -7,6 +7,8 @@ import { withGrantRetry } from "./grant";
 
 export interface ClaudeQuotaSnapshot {
   status: "ready" | "unavailable" | "stale";
+  /** CLI-reported subscription identity. Omitted for unverified/custom auth. */
+  account?: { email?: string; plan: string };
   windows: {
     fiveHour?: { usedPercentage: number; resetsAt?: number };
     sevenDay?: { usedPercentage: number; resetsAt?: number };

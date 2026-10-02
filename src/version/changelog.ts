@@ -29,6 +29,20 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.4",
+    date: "2026-10-02",
+    content: {
+      zh: `定制维护版
+- **额度面板显示账号与计划**：详情顶部显示当前 Claude Code 登录邮箱和官方返回的订阅计划名称；缺失信息显示「未提供」，不猜测个人昵称或套餐档位。
+- 复用「更新用量」的受保护初始化回复，不增加账号查询请求；正常对话更新额度时保留同账号信息，切换身份或渠道后隐藏原信息。
+- 保留 750K 自动压缩设置、代理保护和原有五小时／七天额度。`,
+      en: `Maintained custom build
+- **Account and plan in usage details**: show the current Claude Code login email and CLI-reported subscription label above usage. Missing fields remain unavailable; do not infer a nickname or plan tier.
+- Reuse the protected initialization reply from Refresh usage without an extra identity request. Conversation reports retain same-account labels; account or channel changes hide prior identity.
+- Preserve the 750K auto-compaction setting, proxy protection and five-hour/seven-day usage.`,
+    },
+  },
+  {
     version: "1.1.1+protected.3",
     date: "2026-10-02",
     content: {

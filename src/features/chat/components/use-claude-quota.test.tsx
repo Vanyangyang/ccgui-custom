@@ -13,7 +13,7 @@ function Probe({ provider, path = "C:/project", engine = "claude" }: { provider?
   return <span>{controls.snapshot?.windows.fiveHour?.usedPercentage ?? "unknown"} {controls.snapshot?.status}</span>;
 }
 const NOW = 1_900_000_000;
-const quota = (usedPercentage = 20): ClaudeQuotaSnapshot => ({ status: "ready", collectedAt: NOW, windows: { fiveHour: { usedPercentage } } });
+const quota = (usedPercentage = 20): ClaudeQuotaSnapshot => ({ status: "ready", collectedAt: NOW, account: { email: "reader@example.com", plan: "Claude Team" }, windows: { fiveHour: { usedPercentage } } });
 function deferred<T>() { let resolve!: (value: T) => void; let reject!: (reason: Error) => void; const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
 describe("Claude quota route isolation", () => {
   let container: HTMLDivElement;
@@ -119,10 +119,12 @@ describe("Claude quota route isolation", () => {
   });
   it("drops previous percentages when IPC cannot revalidate the account", async () => {
     await render(); expect(container.textContent).toBe("20 ready");
+    expect(controls.snapshot?.account?.email).toBe("reader@example.com");
     vi.mocked(ipc.claudeQuotaRead).mockRejectedValueOnce(new Error("transport unavailable"));
     await act(async () => controls.refresh());
     expect(container.textContent).toBe("unknown unavailable");
     expect(controls.snapshot?.collectedAt).toBeUndefined();
+    expect(controls.snapshot?.account).toBeUndefined();
   });
   it("does not postpone a reset when the streaming parent rerenders", async () => {
     vi.mocked(ipc.claudeQuotaRead).mockResolvedValueOnce({ ...quota(), windows: { fiveHour: { usedPercentage: 20, resetsAt: NOW + 5 } } });

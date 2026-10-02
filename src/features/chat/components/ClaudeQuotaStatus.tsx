@@ -47,7 +47,19 @@ export function ClaudeQuotaStatus({ snapshot, loading, refresh, now = Date.now()
     <Popover ref={popoverRef} isNonModal placement="top end" offset={8}
       className="w-72 max-w-[calc(100vw-2rem)] origin-bottom-right rounded-xl border border-border-button-default bg-background-primary-default p-3 shadow-dropdown outline-none transition duration-150 ease-out data-[entering]:scale-95 data-[entering]:opacity-0 data-[exiting]:scale-95 data-[exiting]:opacity-0 motion-reduce:transition-none">
       <Dialog aria-label={t("chat.quotaDetails")} className="flex flex-col gap-3 outline-none">
-        <h3 className="text-body-2-medium text-text-secondary">{t("chat.quotaPlan")}</h3>
+        <div className="flex flex-col gap-2">
+          <h3 className="text-body-2-medium text-text-secondary">{t("chat.quotaPlan")}</h3>
+          <dl className="flex flex-col gap-1 text-caption-1-regular">
+            <div className="flex items-start justify-between gap-3">
+              <dt className="shrink-0 text-text-tertiary">{t("chat.quotaAccount")}</dt>
+              <dd className="min-w-0 break-all text-right text-text-secondary">{quota?.account?.email ?? t("chat.quotaIdentityUnknown")}</dd>
+            </div>
+            <div className="flex items-start justify-between gap-3">
+              <dt className="shrink-0 text-text-tertiary">{t("chat.quotaSubscriptionPlan")}</dt>
+              <dd className="min-w-0 break-words text-right text-text-secondary">{quota?.account?.plan ?? t("chat.quotaIdentityUnknown")}</dd>
+            </div>
+          </dl>
+        </div>
         <dl className="flex flex-col gap-3">
           {(["fiveHour", "sevenDay"] as const).map(name => {
             const window = quota?.windows[name];

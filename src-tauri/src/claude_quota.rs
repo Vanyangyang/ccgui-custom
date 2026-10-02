@@ -1,5 +1,5 @@
 //! Experimental CLI control-protocol quota bridge. Never reads credential contents,
-//! issues model prompts, or forwards CLI output through logs/IPC.
+//! issues model prompts, or forwards raw CLI output through logs/IPC.
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -58,9 +58,22 @@ pub struct QuotaWindows {
 }
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct QuotaAccount {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    pub plan: String,
+}
+struct QuotaQueryResult {
+    account: Option<QuotaAccount>,
+    windows: Result<QuotaWindows, &'static str>,
+}
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct ClaudeQuotaSnapshot {
     pub status: &'static str,
     pub windows: QuotaWindows,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<QuotaAccount>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collected_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -73,6 +86,7 @@ impl ClaudeQuotaSnapshot {
         Self {
             status: "unavailable",
             windows: QuotaWindows::default(),
+            account: None,
             collected_at: None,
             source: None,
             error_code: Some(code),
@@ -326,6 +340,36 @@ fn parse_control(data: &Value, now: u64) -> Result<QuotaWindows, &'static str> {
         seven_day: limits.get("seven_day").and_then(|v| window(v, false, now)),
     })
 }
+// initialize.account is the same cached metadata exposed by SDK accountInfo().
+// It supplies an email and a subscription display label, not a personal nickname.
+// Copy only these display fields; never forward auth-source details or raw data.
+fn parse_account(data: &Value) -> Option<QuotaAccount> {
+    let account = data.get("account")?;
+    if account.get("apiProvider").and_then(Value::as_str) != Some("firstParty") {
+        return None;
+    }
+    for key in ["tokenSource", "apiKeySource"] {
+        if !matches!(account.get(key), None | Some(Value::Null))
+            && account.get(key).and_then(Value::as_str) != Some("")
+        {
+            return None;
+        }
+    }
+    let display_field = |key: &str, max: usize| {
+        let text = account.get(key)?.as_str()?.trim();
+        (!text.is_empty() && text.len() <= max && !text.chars().any(char::is_control))
+            .then(|| text.to_owned())
+    };
+    let plan = display_field("subscriptionType", 128)?;
+    // The CLI uses this fallback for an unknown/API subscription. It is not a plan.
+    if plan == "Claude API" {
+        return None;
+    }
+    Some(QuotaAccount {
+        email: display_field("email", 320),
+        plan,
+    })
+}
 // Strict RFC3339 calendar/time parser (UTC or explicit offset), no dependency or
 // locale conversion. Reject impossible dates instead of normalizing silently.
 fn parse_iso8601(input: &str) -> Option<u64> {
@@ -495,7 +539,7 @@ async fn run_guard(command: Command) -> Result<(), &'static str> {
     result
 }
 #[cfg(windows)]
-async fn protected_query() -> Result<QuotaWindows, &'static str> {
+async fn protected_query() -> Result<QuotaQueryResult, &'static str> {
     let home = std::env::var_os("USERPROFILE")
         .map(std::path::PathBuf::from)
         .ok_or("protection_unavailable")?;
@@ -568,6 +612,7 @@ async fn protected_query() -> Result<QuotaWindows, &'static str> {
         let stdout = worker.child.stdout.take().ok_or("unsupported_response")?;
         let mut reader = BufReader::new(stdout);
         let mut budget = MAX_OUTPUT;
+        let mut account = None;
         for (id, request) in [
             ("quota-init", serde_json::json!({"subtype":"initialize"})),
             (
@@ -582,11 +627,15 @@ async fn protected_query() -> Result<QuotaWindows, &'static str> {
                 .await
                 .map_err(|_| "unsupported_response")?;
             stdin.flush().await.map_err(|_| "unsupported_response")?;
-            let data = matching_response(&mut reader, id, &mut budget).await?;
+            let data = matching_response(&mut reader, id, &mut budget).await;
             if id == "quota-read" {
                 drop(stdin);
-                return parse_control(&data, now_seconds());
+                return Ok(QuotaQueryResult {
+                    account,
+                    windows: data.and_then(|data| parse_control(&data, now_seconds())),
+                });
             }
+            account = parse_account(&data?);
         }
         Err("unsupported_response")
     }
@@ -595,7 +644,7 @@ async fn protected_query() -> Result<QuotaWindows, &'static str> {
     result
 }
 #[cfg(not(windows))]
-async fn protected_query() -> Result<QuotaWindows, &'static str> {
+async fn protected_query() -> Result<QuotaQueryResult, &'static str> {
     Err("protection_unavailable")
 }
 
@@ -663,14 +712,17 @@ impl ClaudeQuotaState {
         {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             cache.bind(stamp);
+            let account = cache.snapshot.as_ref().and_then(|s| s.account.clone());
             cache.snapshot = Some(ClaudeQuotaSnapshot {
                 status: "ready",
                 windows,
+                account,
                 collected_at: Some(now_seconds()),
                 source: Some("native_stream"),
                 error_code: None,
             });
-            cache.last_attempt = Some(Instant::now());
+            // Passive usage must not postpone a manual identity read. Only
+            // active query attempts consume the shared 120-second cooldown.
             cache.revision = cache.revision.wrapping_add(1);
         }
         self.notify_changed();
@@ -722,7 +774,7 @@ impl ClaudeQuotaState {
     async fn read_bound(
         &self,
         stamp: &str,
-        query: impl std::future::Future<Output = Result<QuotaWindows, &'static str>>,
+        query: impl std::future::Future<Output = Result<QuotaQueryResult, &'static str>>,
         channel_unchanged: impl Fn() -> bool,
     ) -> ClaudeQuotaSnapshot {
         let _query = self.query.lock().await;
@@ -761,10 +813,29 @@ impl ClaudeQuotaState {
                 .snapshot
                 .clone()
                 .unwrap_or_else(|| ClaudeQuotaSnapshot::unavailable("not_loaded"));
+            // Conversation reports do not carry account labels. A validated
+            // initialize reply can fill those without replacing newer usage.
+            if let Ok(query) = result {
+                let changed = latest.account != query.account;
+                latest.account = query.account;
+                cache.snapshot = Some(latest.clone());
+                if changed {
+                    cache.revision = cache.revision.wrapping_add(1);
+                    drop(cache);
+                    self.notify_changed();
+                }
+            }
             latest.expire(now_seconds());
             return latest;
         }
-        let snapshot = match result {
+        let (result, account) = match result {
+            Ok(query) => (query.windows, query.account),
+            Err(code) => (
+                Err(code),
+                cache.snapshot.as_ref().and_then(|s| s.account.clone()),
+            ),
+        };
+        let mut snapshot = match result {
             Ok(windows) if windows == QuotaWindows::default() => {
                 cache.failure("quota_not_available", now_seconds())
             }
@@ -772,16 +843,18 @@ impl ClaudeQuotaState {
                 let mut result = ClaudeQuotaSnapshot {
                     status: "ready",
                     windows,
+                    account: None,
                     collected_at: Some(now_seconds()),
                     source: Some("native_control"),
                     error_code: None,
                 };
                 result.expire(now_seconds());
-                cache.snapshot = Some(result.clone());
                 result
             }
             Err(code) => cache.failure(code, now_seconds()),
         };
+        snapshot.account = account;
+        cache.snapshot = Some(snapshot.clone());
         cache.revision = cache.revision.wrapping_add(1);
         drop(cache);
         self.notify_changed();
@@ -801,6 +874,55 @@ mod tests {
             }),
             seven_day: None,
         }
+    }
+    fn known_account() -> QuotaAccount {
+        QuotaAccount {
+            email: Some("reader@example.com".to_owned()),
+            plan: "Claude Team".to_owned(),
+        }
+    }
+    fn known_query() -> QuotaQueryResult {
+        QuotaQueryResult {
+            account: Some(known_account()),
+            windows: Ok(known_window()),
+        }
+    }
+    #[test]
+    fn initialize_copies_only_native_subscription_display_fields() {
+        let account = json!({
+            "apiProvider": "firstParty", "email": "  reader@example.com  ",
+            "subscriptionType": "Claude Team", "organization": "Workspace",
+            "accessToken": "must-not-cross-ipc", "accountUuid": "private-id"
+        });
+        let parsed = parse_account(&json!({"account": account})).unwrap();
+        assert_eq!(parsed, known_account());
+        assert_eq!(serde_json::to_value(parsed).unwrap(), json!({
+            "email": "reader@example.com", "plan": "Claude Team"
+        }));
+        for (field, value) in [
+            ("apiProvider", json!("bedrock")),
+            ("tokenSource", json!("none")),
+            ("tokenSource", json!("CLAUDE_CODE_OAUTH_TOKEN")),
+            ("apiKeySource", json!("/login managed key")),
+            ("apiKeySource", json!(false)),
+            ("subscriptionType", json!("Claude API")),
+            ("subscriptionType", Value::Null),
+            ("subscriptionType", json!(" ")),
+            ("subscriptionType", json!("Claude Team\nspoof")),
+            ("subscriptionType", json!("x".repeat(129))),
+        ] {
+            let mut altered = account.clone();
+            altered[field] = value;
+            assert!(parse_account(&json!({"account": altered})).is_none(), "{field}");
+        }
+        for email in [Value::Null, json!(""), json!("x".repeat(321)), json!("a\nb")] {
+            let mut altered = account.clone();
+            altered["email"] = email;
+            let parsed = parse_account(&json!({"account": altered})).unwrap();
+            assert_eq!(parsed.email, None);
+            assert_eq!(parsed.plan, "Claude Team");
+        }
+        assert!(parse_account(&json!({})).is_none());
     }
     #[test]
     fn passive_updates_notify_and_cache_reads_never_wait_for_active_query() {
@@ -878,7 +1000,8 @@ mod tests {
     }
     #[tokio::test]
     async fn older_manual_success_or_failure_cannot_overwrite_new_conversation_quota() {
-        for query_result in [Ok(known_window()), Err("query_timeout")] {
+        for query_result in [Ok(known_query()), Err("query_timeout")] {
+            let expected_account = query_result.as_ref().ok().and_then(|query| query.account.clone());
             let state = ClaudeQuotaState::default();
             let fresh = QuotaWindows {
                 five_hour: Some(QuotaWindow {
@@ -897,7 +1020,64 @@ mod tests {
             assert_eq!(reply.status, "ready");
             assert_eq!(reply.source, Some("native_stream"));
             assert_eq!(reply.error_code, None);
+            assert_eq!(reply.account, expected_account);
+            assert_eq!(state.cached_bound("account-a", || true).account, expected_account);
         }
+    }
+    #[tokio::test]
+    async fn passive_reports_retain_account_and_allow_the_first_manual_identity_read() {
+        let state = ClaudeQuotaState::default();
+        state.ingest_bound("account-a", known_window());
+        assert_eq!(state.cached_bound("account-a", || true).account, None);
+        let loaded = state.read_bound("account-a", async { Ok(known_query()) }, || true).await;
+        assert_eq!(loaded.account, Some(known_account()));
+        state.ingest_bound("account-a", known_window());
+        assert_eq!(state.cached_bound("account-a", || true).account, Some(known_account()));
+        let cached = state.read_bound("account-a", async { panic!("active queries still obey cooldown") }, || true).await;
+        assert_eq!(cached.account, Some(known_account()));
+        assert_eq!(state.cached_bound("account-b", || true).account, None);
+        state.ingest_bound("account-b", known_window());
+        assert_eq!(state.cached_bound("account-b", || true).account, None);
+    }
+    #[tokio::test]
+    async fn missing_identity_notifies_after_a_concurrent_usage_update_without_reverting_usage() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let state = ClaudeQuotaState::default();
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&notifications);
+        state.set_notifier(move || { count.fetch_add(1, Ordering::SeqCst); });
+        state.read_bound("account-a", async { Ok(known_query()) }, || true).await;
+        state.cache.lock().unwrap().last_attempt = None;
+        let fresh = QuotaWindows {
+            five_hour: Some(QuotaWindow { used_percentage: 0.0, resets_at: None }),
+            seven_day: None,
+        };
+        let latest = state.read_bound("account-a", async {
+            state.ingest_bound("account-a", fresh.clone());
+            Ok(QuotaQueryResult { account: None, windows: Ok(known_window()) })
+        }, || true).await;
+        assert_eq!(latest.windows, fresh);
+        assert_eq!(latest.source, Some("native_stream"));
+        assert_eq!(latest.account, None);
+        assert_eq!(state.cached_bound("account-a", || true).account, None);
+        assert_eq!(notifications.load(Ordering::SeqCst), 3);
+    }
+    #[tokio::test]
+    async fn identity_and_usage_fail_independently_without_inventing_either() {
+        let state = ClaudeQuotaState::default();
+        let known = state.read_bound("account-a", async {
+            Ok(QuotaQueryResult { account: Some(known_account()), windows: Err("quota_not_available") })
+        }, || true).await;
+        assert_eq!(known.status, "unavailable");
+        assert_eq!(known.windows, QuotaWindows::default());
+        assert_eq!(known.account, Some(known_account()));
+        state.cache.lock().unwrap().last_attempt = None;
+        let missing = state.read_bound("account-a", async {
+            Ok(QuotaQueryResult { account: None, windows: Ok(known_window()) })
+        }, || true).await;
+        assert_eq!(missing.status, "ready");
+        assert_eq!(missing.account, None);
+        assert!(missing.windows.five_hour.is_some());
     }
     #[tokio::test]
     async fn auth_change_during_manual_query_discards_all_quota_data() {
@@ -909,13 +1089,14 @@ mod tests {
                 "account-a",
                 async {
                     allowed.store(false, Ordering::SeqCst);
-                    Ok(known_window())
+                    Ok(known_query())
                 },
                 || allowed.load(Ordering::SeqCst),
             )
             .await;
         assert_eq!(reply.error_code, Some("auth_changed"));
         assert_eq!(reply.windows, QuotaWindows::default());
+        assert_eq!(reply.account, None);
     }
     #[tokio::test]
     async fn manual_cache_change_notifies_other_composers_once() {
@@ -927,7 +1108,7 @@ mod tests {
             count.fetch_add(1, Ordering::SeqCst);
         });
         state
-            .read_bound("account-a", async { Ok(known_window()) }, || true)
+            .read_bound("account-a", async { Ok(known_query()) }, || true)
             .await;
         assert_eq!(notifications.load(Ordering::SeqCst), 1);
         state
@@ -1109,6 +1290,7 @@ mod tests {
             cache.last_attempt = Some(Instant::now());
             cache.snapshot = Some(ClaudeQuotaSnapshot {
                 status: "ready",
+                account: Some(known_account()),
                 windows: QuotaWindows {
                     five_hour: Some(QuotaWindow {
                         used_percentage: 20.0,
@@ -1134,6 +1316,7 @@ mod tests {
         assert_eq!(reply.status, "unavailable");
         assert_eq!(reply.error_code, Some("auth_changed"));
         assert_eq!(reply.windows, QuotaWindows::default());
+        assert_eq!(reply.account, None);
     }
     #[tokio::test]
     async fn matching_frame_eof_errors_and_output_cap() {
@@ -1166,7 +1349,7 @@ mod tests {
         let query = || async {
             calls.fetch_add(1, Ordering::SeqCst);
             tokio::task::yield_now().await;
-            Ok(known_window())
+            Ok(known_query())
         };
         let (one, two) = tokio::join!(
             state.read_bound("account-a", query(), || true),
@@ -1182,6 +1365,7 @@ mod tests {
             .await;
         assert_eq!(failed.status, "stale");
         assert_eq!(failed.windows, one.windows);
+        assert_eq!(failed.account, one.account);
         let cooldown = state
             .read_bound(
                 "account-a",
@@ -1196,6 +1380,7 @@ mod tests {
         assert_eq!(other.status, "unavailable");
         assert_eq!(other.windows, QuotaWindows::default());
         assert_eq!(other.collected_at, None);
+        assert_eq!(other.account, None);
         let changed = state
             .read_bound(
                 "account-c",
@@ -1209,11 +1394,11 @@ mod tests {
     async fn null_query_preserves_fresh_stream_and_drops_expired_windows() {
         let state = ClaudeQuotaState::default();
         let known = state
-            .read_bound("a", async { Ok(known_window()) }, || true)
+            .read_bound("a", async { Ok(known_query()) }, || true)
             .await;
         state.cache.lock().unwrap().last_attempt = None;
         let missing = state
-            .read_bound("a", async { Ok(QuotaWindows::default()) }, || true)
+            .read_bound("a", async { Ok(QuotaQueryResult { account: Some(known_account()), windows: Ok(QuotaWindows::default()) }) }, || true)
             .await;
         assert_eq!(missing.status, "stale");
         assert_eq!(missing.windows, known.windows);
@@ -1230,7 +1415,7 @@ mod tests {
     async fn query_deadline_returns_error_and_preserves_known_snapshot() {
         let state = ClaudeQuotaState::default();
         let known = state
-            .read_bound("a", async { Ok(known_window()) }, || true)
+            .read_bound("a", async { Ok(known_query()) }, || true)
             .await;
         state.cache.lock().unwrap().last_attempt = None;
         let result = state.read_bound("a", std::future::pending(), || true).await;
