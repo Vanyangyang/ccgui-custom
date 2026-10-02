@@ -25,7 +25,9 @@ describe("Claude account quota display", () => {
     expect(validClaudeQuotaSnapshot(data, now).windows.fiveHour?.usedPercentage).toBe(0.8);
     expect(validClaudeQuotaSnapshot(data, now + 119).status).toBe("ready");
     expect(validClaudeQuotaSnapshot(data, now + 120).status).toBe("stale");
-    expect(validClaudeQuotaSnapshot(data, now + 600).windows).toEqual({});
+    expect(validClaudeQuotaSnapshot(data, now + 601)).toMatchObject({ status: "stale", windows: { fiveHour: { usedPercentage: 0.8 } } });
+    expect(validClaudeQuotaSnapshot(data, now + 3599).windows.fiveHour?.usedPercentage).toBe(0.8);
+    expect(validClaudeQuotaSnapshot(data, now + 3600)).toMatchObject({ status: "unavailable", windows: {}, errorCode: "quota_expired" });
     expect(validClaudeQuotaSnapshot({ ...data, status: "unavailable" }, now).windows).toEqual({});
     for (const collectedAt of [undefined, NaN, Infinity, 0, now + 1]) {
       expect(validClaudeQuotaSnapshot({ ...data, collectedAt }, now).windows).toEqual({});

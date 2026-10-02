@@ -56,8 +56,12 @@ describe("composer subscription quota status", () => {
     const details = await openDetails();
     expect(details.textContent).toContain("Last known usage");
     expect(details.textContent).not.toContain("Infinity");
-    await render({ status: "ready", collectedAt: NOW - 600, windows: { fiveHour: { usedPercentage: 35 } } });
+    await render({ status: "ready", collectedAt: NOW - 601, windows: { fiveHour: { usedPercentage: 35 } } });
+    expect(container.textContent).toContain("5h 35%");
+    expect(details.textContent).toContain("Last usage received");
+    await render({ status: "ready", collectedAt: NOW - 3600, windows: { fiveHour: { usedPercentage: 35 } } });
     expect(container.textContent).toBe("5h — · 7d —");
+    expect(details.textContent).toContain("over an hour old");
   });
   it("supports keyboard opening and Escape closing, and prevents refresh while busy", async () => {
     await render({ status: "ready", collectedAt: NOW, windows: {} }, true);

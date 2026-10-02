@@ -1,7 +1,7 @@
 import type { ClaudeQuotaSnapshot } from "@/lib/ipc";
 
 export const CLAUDE_QUOTA_STALE_AGE = 120;
-export const CLAUDE_QUOTA_MAX_AGE = 600;
+export const CLAUDE_QUOTA_MAX_AGE = 3600;
 
 export function isClaudeNativeProvider(providerId?: string): boolean {
   return !providerId || providerId === "__local_settings_json__" || providerId === "__local_config_toml__";
@@ -11,7 +11,10 @@ export function isClaudeNativeProvider(providerId?: string): boolean {
 export function validClaudeQuotaSnapshot(snapshot: ClaudeQuotaSnapshot, now = Date.now() / 1000): ClaudeQuotaSnapshot {
   const collectedAt = snapshot.collectedAt;
   const validTime = collectedAt !== undefined && Number.isFinite(collectedAt) && collectedAt > 0 && collectedAt <= now;
-  if (snapshot.status === "unavailable" || !validTime || now - collectedAt >= CLAUDE_QUOTA_MAX_AGE) {
+  if (validTime && now - collectedAt >= CLAUDE_QUOTA_MAX_AGE) {
+    return { ...snapshot, status: "unavailable", windows: {}, errorCode: snapshot.errorCode ?? "quota_expired" };
+  }
+  if (snapshot.status === "unavailable" || !validTime) {
     return { ...snapshot, status: "unavailable", windows: {}, errorCode: snapshot.errorCode ?? "quota_not_available" };
   }
   const windows: ClaudeQuotaSnapshot["windows"] = {};

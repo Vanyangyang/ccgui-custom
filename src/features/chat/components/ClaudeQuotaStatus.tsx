@@ -30,7 +30,8 @@ export function ClaudeQuotaStatus({ snapshot, loading, refresh, now = Date.now()
   const error = quota?.errorCode;
   const errorKey = error && /proxy|guard|firewall|protection/.test(error)
     ? "chat.quotaProtectionUnavailable"
-    : error && /auth|provider/.test(error) ? "chat.quotaAuthUnavailable" : "chat.quotaUnavailable";
+    : error && /auth|provider/.test(error) ? "chat.quotaAuthUnavailable"
+    : error === "quota_expired" ? "chat.quotaExpired" : "chat.quotaUnavailable";
   const collectedAt = quota?.collectedAt;
   const validCollectedAt = collectedAt !== undefined && Number.isFinite(collectedAt) && collectedAt > 0 && collectedAt <= now && Number.isFinite(new Date(collectedAt * 1000).getTime());
 

@@ -29,6 +29,20 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.3",
+    date: "2026-10-02",
+    content: {
+      zh: `定制维护版
+- **修复额度查询空值**：独立额度进程允许显式查询，继续关闭遥测、错误上报及自动更新，并用安全模式停用自定义脚本与插件；全局隐私配置、原账户和代理/防火墙保护保留。
+- 旧额度超过两分钟标注「旧数据」，最长保留一小时；重置、账号或渠道变化时仍立即清空。
+- 按钮改为「更新用量」，时间明确表示最近收到额度的时间。保留 750K 自动压缩设置。`,
+      en: `Maintained custom build
+- **Fix empty usage queries**: allow explicit reads in an isolated quota worker while disabling telemetry, error reporting and updates, with safe mode disabling custom scripts and plugins. Preserve global privacy settings, native authentication and proxy/firewall protection.
+- Mark usage stale after two minutes and retain it for at most one hour. Reset windows and account/provider changes still clear it immediately.
+- Clarify that the timestamp is when usage was last received. Preserve the 750K auto-compaction setting.`,
+    },
+  },
+  {
     version: "1.1.1+protected.2",
     date: "2026-10-02",
     content: {

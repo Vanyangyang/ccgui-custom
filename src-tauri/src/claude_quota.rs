@@ -9,9 +9,37 @@ use tokio::process::Command;
 
 const MAX_OUTPUT: usize = 256 * 1024;
 const COOLDOWN: Duration = Duration::from_secs(120);
-const MAX_CACHE_AGE: u64 = 600;
+const MAX_CACHE_AGE: u64 = 3600;
 const PROXY: &str = "http://127.0.0.1:7897";
 const NO_PROXY: &str = "localhost,127.0.0.1,::1";
+
+// CLI 2.1.286 classifies get_usage as nonessential traffic. Permit the explicit
+// quota read only in its isolated worker; keep telemetry/reporting/updates off.
+// That CLI checks this switch for string truthiness, so "0" still blocks usage.
+const QUOTA_WORKER_ENV: &[(&str, &str)] = &[
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", ""),
+    ("DISABLE_TELEMETRY", "1"),
+    ("DISABLE_ERROR_REPORTING", "1"),
+    ("DISABLE_AUTOUPDATER", "1"),
+    ("CLAUDE_CODE_ENABLE_TELEMETRY", ""),
+    ("OTEL_SDK_DISABLED", "true"),
+];
+
+fn configure_quota_worker(command: &mut Command) {
+    // CLI settings take precedence over the inherited user settings.env. The
+    // override lives in argv/environment, never in the user's settings file.
+    let env: std::collections::HashMap<_, _> = QUOTA_WORKER_ENV.iter().copied().collect();
+    command
+        .envs(QUOTA_WORKER_ENV.iter().copied())
+        .args([
+            "--safe-mode",
+            "--disable-slash-commands",
+            "--tools",
+            "",
+            "--settings",
+        ])
+        .arg(serde_json::json!({"env": env}).to_string());
+}
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -62,9 +90,10 @@ impl ClaudeQuotaSnapshot {
         }
         if self
             .collected_at
-            .is_some_and(|at| now.saturating_sub(at) > MAX_CACHE_AGE)
+            .is_some_and(|at| now.saturating_sub(at) >= MAX_CACHE_AGE)
         {
             self.windows = QuotaWindows::default();
+            self.error_code.get_or_insert("quota_expired");
         }
         if self.windows == QuotaWindows::default() {
             self.status = "unavailable";
@@ -532,6 +561,7 @@ async fn protected_query() -> Result<QuotaWindows, &'static str> {
         "--mcp-config",
         "{\"mcpServers\":{}}",
     ]);
+    configure_quota_worker(&mut command);
     let mut worker = OwnedWorker::spawn(command)?;
     let result = async {
         let mut stdin = worker.child.stdin.take().ok_or("unsupported_response")?;
@@ -810,9 +840,41 @@ mod tests {
         aged.expire(at + COOLDOWN.as_secs() + 1);
         assert_eq!(aged.status, "stale");
         assert!(aged.windows.five_hour.is_some());
-        aged.expire(at + MAX_CACHE_AGE + 1);
+        aged.expire(at + 601);
+        assert_eq!(aged.status, "stale");
+        assert!(aged.windows.five_hour.is_some());
+        aged.expire(at + MAX_CACHE_AGE);
         assert_eq!(aged.status, "unavailable");
         assert_eq!(aged.windows, QuotaWindows::default());
+        assert_eq!(aged.error_code, Some("quota_expired"));
+    }
+
+    #[test]
+    fn explicit_quota_worker_does_not_inherit_the_essential_only_gate_or_enable_customizations() {
+        let mut command = Command::new("not-executed");
+        command.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+        configure_quota_worker(&mut command);
+        fixed_environment(&mut command);
+        let env: std::collections::HashMap<_, _> = command.as_std().get_envs().collect();
+        let lookup = |key: &str| {
+            env.iter().find(|(name, _)| name.to_string_lossy().eq_ignore_ascii_case(key))
+                .and_then(|(_, value)| *value).map(|value| value.to_string_lossy())
+        };
+        assert_eq!(lookup("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC").as_deref(), Some(""));
+        for key in ["DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING", "DISABLE_AUTOUPDATER"] {
+            assert_eq!(lookup(key).as_deref(), Some("1"));
+        }
+        assert_eq!(lookup("HTTPS_PROXY").as_deref(), Some(PROXY));
+        assert_eq!(lookup("NO_PROXY").as_deref(), Some(NO_PROXY));
+        let args: Vec<_> = command.as_std().get_args().map(|value| value.to_string_lossy()).collect();
+        assert!(args.iter().any(|arg| arg == "--safe-mode"));
+        assert!(args.iter().any(|arg| arg == "--disable-slash-commands"));
+        assert!(args.windows(2).any(|pair| pair[0] == "--tools" && pair[1].is_empty()));
+        let settings = args.windows(2).find(|pair| pair[0] == "--settings").unwrap();
+        let settings: Value = serde_json::from_str(&settings[1]).unwrap();
+        assert_eq!(settings["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "");
+        assert_eq!(settings["env"]["DISABLE_TELEMETRY"], "1");
+        assert!(settings["env"].as_object().unwrap().keys().all(|key| !AUTH_OVERRIDES.contains(&key.as_str())));
     }
     #[tokio::test]
     async fn older_manual_success_or_failure_cannot_overwrite_new_conversation_quota() {

@@ -146,4 +146,15 @@ describe("Claude quota route isolation", () => {
     expect(container.textContent).toBe("unknown unavailable");
     expect(vi.mocked(ipc.claudeQuotaRead).mock.calls.filter(([options]) => options?.cacheOnly === false)).toHaveLength(1);
   });
+  it("keeps idle usage visibly stale beyond ten minutes and clears it at one hour without active queries", async () => {
+    await render();
+    await act(async () => vi.advanceTimersByTimeAsync(601_000));
+    expect(container.textContent).toBe("20 stale");
+    await act(async () => vi.advanceTimersByTimeAsync(2_998_000));
+    expect(container.textContent).toBe("20 stale");
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+    expect(container.textContent).toBe("unknown unavailable");
+    expect(controls.snapshot?.errorCode).toBe("quota_expired");
+    expect(vi.mocked(ipc.claudeQuotaRead).mock.calls.every(([options]) => options?.cacheOnly === true)).toBe(true);
+  });
 });
