@@ -29,7 +29,7 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
-    version: "1.1.1+protected.7",
+    version: "1.1.1+protected.8",
     date: "2026-10-02",
     content: {
       zh: `隐私加固版
@@ -42,6 +42,22 @@ export const CHANGELOG_DATA: ChangelogEntry[] = [
 - **Block automatic remote images**: restrict page resources while retaining local attachments and embedded images.
 - **Keep plugin requests within granted destinations**: return HTTP redirects without following them, preventing request bodies from being forwarded to unapproved hosts or ports.
 - Retain normal model conversations, local integrations and subscription usage.`,
+    },
+  },
+  {
+    version: "1.1.1+protected.7",
+    date: "2026-10-02",
+    content: {
+      zh: `定制维护版
+- **Leader 会话树**：本地已有 Claude / Codex 会话可启用 Leader，创建混合引擎子会话、读取结果，并在侧栏展开父子分支。
+- **父会话管理**：由直属父会话续期、停止或回收子分支；回收前确认后代范围，子会话不能自行销毁。完成后的分支保留至回收。
+- **期限检查**：区分运行、等待审批、完成与需要检查；到期不会自动删除或重派，失败后保留状态供检查与重试。
+- **保留自主判断**：角色指引说明职责与权限，模型可根据任务选择协作方式，并保留用户原有配置指令。首版支持本地会话。`,
+      en: `Maintained custom build
+- **Leader conversation trees**: enable Leader on an existing local Claude or Codex chat, delegate to mixed-engine child chats, read their results, and expand the parent/child tree in the sidebar.
+- **Parent-owned controls**: only a direct parent can renew, stop or reclaim its child branch. Reclamation confirms the descendant scope; children cannot destroy themselves. Completed branches remain until reclaimed.
+- **Deadline checks**: distinguish running, waiting for approval, completed and attention states. Expiry never automatically deletes or replays work; failures remain available for inspection and retry.
+- **Room for judgment**: role guidance describes responsibilities and permissions while leaving collaboration strategy to the model and preserving configured user instructions. This first version supports local chats.`,
     },
   },
   {

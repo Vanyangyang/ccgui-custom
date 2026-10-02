@@ -6,3 +6,6 @@ src-tauri/resources/agent-catalogs/** text eol=lf
 
 # This generated reference is checked byte-for-byte against the LF generator.
 src-tauri/resources/skills/ccgui-plugin-creator/references/sdk-api.md text eol=lf
+
+# Tauri rewrites this manifest with LF during packaging; keep clean builds stable.
+src-tauri/Cargo.toml text eol=lf
