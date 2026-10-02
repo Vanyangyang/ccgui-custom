@@ -115,6 +115,7 @@ export interface ChatStore {
     engine: string,
     sessionId: string,
     workspacePath: string,
+    options?: { background?: boolean; meta?: SessionMeta },
   ) => Promise<void>;
   closeTab: (
     engine: string,

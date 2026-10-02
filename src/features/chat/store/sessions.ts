@@ -38,7 +38,7 @@ import {
   visibleSessions,
 } from "./session-utils";
 import type { ChatStore } from "./types";
-import type { LoadHistoryPage, StoreGet, StoreSet } from "./context";
+import type { LoadHistoryPage, StoreGet, StoreSet, StoreSubscribe } from "./context";
 
 function omitKey(rec: Record<string, boolean>, key: string) {
   const next = { ...rec };
@@ -74,6 +74,9 @@ export interface SessionDeps {
   set: StoreSet;
   get: StoreGet;
   loadHistoryPage: LoadHistoryPage;
+  subscribe?: StoreSubscribe;
+  nativeProcessRunning?: (sessionId: string) => Promise<boolean>;
+  subscribeProcessRetired?: (callback: () => void) => Promise<() => void>;
   /** Module-scope unlisteners (store.ts) init pushes into; HMR dispose runs them. */
   eventTeardowns: Array<() => void>;
   activateTab: (tab: ActiveSession | null) => void;
@@ -112,6 +115,182 @@ export function createSessionActions(
     drainQueue,
     markUnseenIfBackground,
   } = deps;
+
+  // Foreground selection and host background preparation share one history
+  // load. A second caller must never replay history over a newly started turn.
+  const historyLoads = new Map<string, Promise<void>>();
+  const loadedHistory = new Set<string>();
+  interface RefreshNeeded {
+    engine: string; sessionId: string; workspacePath: string;
+    failed: boolean; preserveUsage: boolean; error?: string; nativeBusy?: boolean;
+  }
+  const refreshNeeded = new Map<string, RefreshNeeded>();
+  const activeReadOffs = new Set<() => void>();
+  let refreshOff: (() => void) | undefined;
+  let refreshScheduled = false;
+  let disposed = false;
+  let retirementGeneration = 0;
+  let retirementReady: Promise<void> | undefined;
+  let retirementOff: (() => void) | undefined;
+  function observeRetirement() {
+    if (!retirementReady && deps.subscribeProcessRetired) {
+      retirementReady = deps.subscribeProcessRetired(() => {
+        if (disposed) return;
+        retirementGeneration++;
+        for (const target of refreshNeeded.values()) target.nativeBusy = false;
+        scheduleRefresh();
+      }).then((off) => { if (disposed) off(); else retirementOff = off; }).catch((error) => {
+        // A transient event-transport failure must not poison explicit retries.
+        retirementReady = undefined;
+        throw error;
+      });
+    }
+    return retirementReady;
+  }
+  const isOpen = (target: RefreshNeeded) => get().openTabs.some((t) => sameTab(t, target.engine, target.sessionId, target.workspacePath));
+  const isStable = (key: string) => {
+    const session = get().bySession[key];
+    const refresh = refreshNeeded.get(key);
+    // Failed optimistic prompts may never have reached the native file.
+    // Keep them available to resend; only our own history-read error is retryable here.
+    return session && !session.loading && !session.streaming && !session.queue.length &&
+      (!session.error || session.error === refresh?.error) && !session.messages.some((m) =>
+      m.question?.status === "pending" || m.grant?.status === "pending" ||
+      ["awaiting_review", "deferred", "submitting"].includes(m.planReview?.status ?? ""));
+  };
+
+  // Observe only outstanding open refreshes. Closed stale timelines retain
+  // their marker so reopening cannot mistake their live rows for full history.
+  function watchRefreshes() {
+    let watch = false;
+    for (const [key, target] of refreshNeeded) {
+      if (get().archivedSessionKeys[key] || !get().bySession[key]) {
+        refreshNeeded.delete(key);
+        loadedHistory.delete(key);
+      } else if (!target.failed && isOpen(target)) watch = true;
+    }
+    if (!watch || disposed) { refreshOff?.(); refreshOff = undefined; return; }
+    if (!refreshOff && deps.subscribe) refreshOff = deps.subscribe(() => { watchRefreshes(); scheduleRefresh(); });
+  }
+  function scheduleRefresh() {
+    if (disposed || refreshScheduled) return;
+    refreshScheduled = true;
+    queueMicrotask(() => {
+      refreshScheduled = false;
+      if (disposed) return;
+      watchRefreshes();
+      for (const [key, target] of refreshNeeded) {
+        if (!target.failed && !target.nativeBusy && isOpen(target) && isStable(key) && !historyLoads.has(key)) {
+          void loadSession(target.engine, target.sessionId, target.workspacePath).catch(() => {});
+        }
+      }
+    });
+  }
+  eventTeardowns.push(() => {
+    disposed = true; refreshOff?.(); refreshOff = undefined;
+    retirementOff?.(); retirementOff = undefined;
+    for (const off of [...activeReadOffs]) off();
+  });
+
+  function loadSession(engine: string, sessionId: string, workspacePath: string, explicit = false) {
+    const key = sessionKey(engine, sessionId, workspacePath);
+    const pending = historyLoads.get(key);
+    if (pending) return pending;
+    const existing = get().bySession[key];
+    // Closed-tab cache eviction can happen after its observer was detached.
+    // Reopening that key needs a fresh cold load rather than waiting on absent state.
+    if (!existing) { refreshNeeded.delete(key); loadedHistory.delete(key); }
+    const refresh = refreshNeeded.get(key);
+    if (refresh && explicit) refresh.failed = false;
+    if (refresh && (!isStable(key) || !isOpen(refresh))) {
+      watchRefreshes();
+      return Promise.resolve();
+    }
+    if (!refresh && existing && (existing.messages.length > 0 || existing.streaming || loadedHistory.has(key))) {
+      return Promise.resolve();
+    }
+    // A deferred read observes an already live timeline. Keep it reachable
+    // to normal sends; a new turn invalidates this read instead of blocking it.
+    if (!refresh) patchSession(set, key, { loading: true });
+    const originalMessages = get().bySession[key].messages;
+    const originalUsage = get().bySession[key].usage;
+    let sawActivity = false;
+    let readOff: (() => void) | undefined;
+    const stopReadObserver = () => { readOff?.(); readOff = undefined; activeReadOffs.delete(stopReadObserver); };
+    if (deps.subscribe) {
+      readOff = deps.subscribe(() => {
+        const current = get().bySession[key];
+        if (!current || current.messages !== originalMessages || current.streaming) sawActivity = true;
+        if (!current || get().archivedSessionKeys[key] || !get().openTabs.some((t) => sameTab(t, engine, sessionId, workspacePath))) {
+          sawActivity = true; stopReadObserver();
+        }
+      });
+      activeReadOffs.add(stopReadObserver);
+    }
+    const plansPromise = ipc.listPlanReviews(engine, sessionId).catch(() => null);
+    const load = (async () => {
+      try {
+        if (refresh && engine === "claude" && deps.nativeProcessRunning) {
+          // Done may arrive before Claude flushes its transcript and exits.
+          // Subscribe before probing so retirement during the await is not lost.
+          await observeRetirement();
+          while (!disposed) {
+            const generation = retirementGeneration;
+            const running = await deps.nativeProcessRunning(sessionId);
+            if (generation !== retirementGeneration) continue;
+            if (running) { refresh.nativeBusy = true; return; }
+            refresh.nativeBusy = false;
+            break;
+          }
+          if (disposed) return;
+        }
+        const page = await loadHistoryPage(engine, sessionId, workspacePath, 100);
+        const plans = await plansPromise;
+        if (disposed) return;
+        const current = get().bySession[key];
+        if (!current || get().archivedSessionKeys[key]) throw new Error("Session became unavailable during history load");
+        const interactive = current.messages.some((m) => m.question?.status === "pending" || m.grant?.status === "pending" ||
+          ["awaiting_review", "deferred", "submitting"].includes(m.planReview?.status ?? ""));
+        const failedPrompt = !!current.error && current.error !== refresh?.error;
+        if (!sawActivity && (!refresh || isOpen(refresh)) && current.messages === originalMessages && !current.streaming && !current.queue.length && !interactive && !failedPrompt) {
+          const messages = plans?.length ? mergePlanReviewHistory(page.messages, plans) ?? page.messages : page.messages;
+          const preserveUsage = refresh?.preserveUsage || current.usage !== originalUsage;
+          refreshNeeded.delete(key);
+          loadedHistory.add(key);
+          patchSession(set, key, {
+            messages, subagentHistory: page.subagentHistory,
+            nextBefore: page.nextBefore, loading: false,
+            usage: preserveUsage && current.usage != null ? current.usage : [...page.messages].reverse().find((m) => m.usage)?.usage ?? null,
+            error: refresh?.error === current.error ? null : current.error,
+          });
+        } else {
+          // Never infer overlap from seq values. Keep live row/approval
+          // identities and re-read the latest authoritative native page later.
+          refreshNeeded.set(key, { engine, sessionId, workspacePath, failed: false, preserveUsage: true, error: refresh?.error });
+          loadedHistory.delete(key);
+          patchSession(set, key, { loading: false, subagentHistory: page.subagentHistory, nextBefore: page.nextBefore });
+        }
+        watchRefreshes();
+      } catch (error) {
+        if (disposed) throw error;
+        refreshNeeded.set(key, { engine, sessionId, workspacePath, failed: true, preserveUsage: !!refresh?.preserveUsage || get().bySession[key]?.usage !== originalUsage, error: String(error) });
+        loadedHistory.delete(key);
+        watchRefreshes();
+        if (get().bySession[key] && !get().archivedSessionKeys[key]) {
+          patchSession(set, key, { loading: false, error: String(error) });
+        }
+        throw error;
+      }
+    })();
+    historyLoads.set(key, load);
+    void load.finally(() => {
+      stopReadObserver();
+      if (historyLoads.get(key) === load) historyLoads.delete(key);
+      watchRefreshes();
+      scheduleRefresh();
+    }).catch(() => {});
+    return load;
+  }
 
   /** Migrate the engine pref off a CLI that is gone or disabled in
    * settings. All CLIs disabled: leave the pref alone — the composer shows
@@ -345,34 +524,38 @@ export function createSessionActions(
       ensureUsableEngine(engines);
     },
 
-    selectSession: async (engine, sessionId, workspacePath) => {
+    selectSession: async (engine, sessionId, workspacePath, options) => {
       const key = sessionKey(engine, sessionId, workspacePath);
+      // Metadata patches below recreate an empty cache entry. Retire proof
+      // from an evicted cache lifetime before those patches can hide eviction.
+      if (!get().bySession[key]) {
+        loadedHistory.delete(key);
+        refreshNeeded.delete(key);
+      }
+      const meta = options?.meta ?? get().sessions.find(
+        (x) => x.engine === engine && x.sessionId === sessionId && x.workspacePath === workspacePath,
+      );
       // The session remembers the model it ran, and our own record is the
       // only place that carries the provider ("agentrouter qunyou/x", while
       // the engine transcript keeps the bare "x"). Without it a session
       // reopened here — after a restart, or in another window — showed the
       // engine default and sent that instead.
-      const remembered = get().sessions.find(
-        (x) => x.engine === engine && x.sessionId === sessionId,
-      )?.model;
+      const remembered = meta?.model;
       if (remembered && !get().bySession[key]?.activeModel) {
         patchSession(set, key, { activeModel: remembered });
       }
       // Same for the reasoning level: the picker and the next send follow the
       // session, so an unset level adopts the one this session last ran.
-      const rememberedEffort = get().sessions.find(
-        (x) => x.engine === engine && x.sessionId === sessionId,
-      )?.effort;
+      const rememberedEffort = meta?.effort;
       if (rememberedEffort && !get().bySession[key]?.activeEffort) {
         patchSession(set, key, { activeEffort: rememberedEffort });
       }
-      const rememberedProvider = get().sessions.find(
-        (x) => x.engine === engine && x.sessionId === sessionId,
-      )?.provider;
+      const rememberedProvider = meta?.provider;
       if (rememberedProvider && !get().bySession[key]?.activeProvider) {
         patchSession(set, key, { activeProvider: rememberedProvider });
       }
-      const syncEngine = engine !== get().activeEngine;
+      const background = options?.background === true;
+      const syncEngine = !background && engine !== get().activeEngine;
       if (syncEngine) writeStored(ENGINE_PREF_KEY, engine);
       set((s) => {
         // Native sessions read effort from SessionState/database. Strip the
@@ -386,46 +569,15 @@ export function createSessionActions(
         const openTabs = stored
           ? s.openTabs.map((t) => (t === stored ? tab : t))
           : [...s.openTabs, tab];
-        persistTabs(openTabs, tab);
-        const unseen = key in s.unseen ? omitKey(s.unseen, key) : s.unseen;
-        return { openTabs, active: tab, unseen, activeEngine: engine };
+        persistTabs(openTabs, background ? s.active : tab);
+        const unseen = !background && key in s.unseen ? omitKey(s.unseen, key) : s.unseen;
+        return background ? { openTabs } : { openTabs, active: tab, unseen, activeEngine: engine };
       });
-      emitSessionActivated(engine, sessionId);
-      const existing = get().bySession[key];
-      if (existing && existing.messages.length > 0) return;
-      patchSession(set, key, { loading: true });
-      // 并行取计划审批历史:失败静默降级为无历史计划,绝不阻塞会话加载。
-      const plansPromise = ipc
-        .listPlanReviews(engine, sessionId)
-        .catch(() => null);
+      if (!background) emitSessionActivated(engine, sessionId);
       try {
-        const page = await loadHistoryPage(engine, sessionId, workspacePath, 100);
-        patchSession(set, key, {
-          messages: page.messages,
-          subagentHistory: page.subagentHistory,
-          nextBefore: page.nextBefore,
-          loading: false,
-          // Live "usage" events only cover fresh turns; a resumed session
-          // adopts the newest usage snapshot carried by its history.
-          usage:
-            [...page.messages].reverse().find((m) => m.usage)?.usage ?? null,
-        });
-        // 历史页应用后再并入计划卡片(按 planId+revision 去重;活跃等待点
-        // 可否恢复由后端状态保证,前端只按 record.status 渲染)。
-        const plans = await plansPromise;
-        if (plans && plans.length > 0) {
-          set((s) => {
-            const cur = s.bySession[key];
-            if (!cur) return {};
-            const messages = mergePlanReviewHistory(cur.messages, plans);
-            if (!messages) return {};
-            return {
-              bySession: { ...s.bySession, [key]: { ...cur, messages } },
-            };
-          });
-        }
+        await loadSession(engine, sessionId, workspacePath, true);
       } catch (error) {
-        patchSession(set, key, { loading: false, error: String(error) });
+        if (background) throw error;
       }
     },
 
@@ -442,6 +594,10 @@ export function createSessionActions(
         (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === targetKey,
       );
       if (!tab?.sessionId) return;
+      if (refreshNeeded.has(targetKey)) {
+        try { await loadSession(tab.engine, tab.sessionId, tab.workspacePath, true); } catch { /* Banner already carries the failure. */ }
+        return;
+      }
       const state = bySession[targetKey];
       if (!state?.nextBefore || state.loading) return;
       patchSession(set, targetKey, { loading: true });

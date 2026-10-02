@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { ipc, type SessionMeta, type SessionPage } from "@/lib/ipc";
+import { invoke, isWeb, listen } from "@/lib/transport";
 import {
   ENGINE_PREF_KEY,
   persistTabs,
@@ -88,6 +89,11 @@ export const useChatStore = create<ChatStore>((set, get) => {
     set,
     get,
     loadHistoryPage,
+    ...(!isWeb ? {
+      nativeProcessRunning: (sessionId: string) => invoke<boolean>("host_chat_is_running", { sessionId }),
+      subscribeProcessRetired: (listener: () => void) => listen("host-chat://process-retired", listener),
+    } : {}),
+    subscribe: (listener) => useChatStore.subscribe(listener),
     eventTeardowns,
     activateTab,
     removeTab,

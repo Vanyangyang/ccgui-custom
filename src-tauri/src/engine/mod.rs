@@ -131,6 +131,19 @@ pub enum Transport {
 pub trait Engine: Send + Sync {
     fn id(&self) -> &'static str;
     fn build_command(&self, req: &SendRequest, bin: &str) -> Result<BuiltCommand, String>;
+    /// Only managed desktop chat runs receive the host's per-run chat bridge.
+    /// Other engines and constrained/plugin runs keep their existing surface.
+    fn build_command_with_host_chat(
+        &self,
+        req: &SendRequest,
+        bin: &str,
+        host_chat_server: Option<&Value>,
+    ) -> Result<BuiltCommand, String> {
+        if host_chat_server.is_some() {
+            return Err(format!("engine {} cannot mount the host chat bridge", self.id()));
+        }
+        self.build_command(req, bin)
+    }
     /// Account-scoped local diagnostics must be disabled for remote transports.
     fn disable_account_metrics(&self) {}
     /// The command a host-transport driver spawns, for engines whose `Own`
@@ -476,6 +489,7 @@ fn prepare_launch(
     computer_use: Option<bool>,
     allowed_tools: Option<Vec<String>>,
     wsl: bool,
+    host_chat_server: Option<&Value>,
 ) -> Result<Launch, String> {
     let engine_impl = engine_by_id(engine).ok_or_else(|| format!("unknown engine: {engine}"))?;
     // 停用 still gates sending. Channel settings apply to this child below;
@@ -566,9 +580,9 @@ fn prepare_launch(
         // changing the public request or re-reading a mutable current channel.
         let mut build_req = req.clone();
         build_req.provider_id = Some(crate::config::LOCAL_PROVIDER_ID.to_owned());
-        engine_impl.build_command(&build_req, &bin)?
+        engine_impl.build_command_with_host_chat(&build_req, &bin, host_chat_server)?
     } else {
-        engine_impl.build_command(&req, &bin)?
+        engine_impl.build_command_with_host_chat(&req, &bin, host_chat_server)?
     };
     if wsl { engine_impl.disable_account_metrics(); }
     for (key, value) in &channel_env {
@@ -857,6 +871,7 @@ async fn send_message_inner_with_sink(
     )
     .await;
     if result.is_err() {
+        crate::host_chat::finish_run(&reserved);
         state.processes.remove_reservation(&reserved);
     }
     result
@@ -886,6 +901,22 @@ async fn send_reserved(
 ) -> Result<SendResult, String> {
     // WSL 远程工作区:引擎进程经 ssh 在发行版内执行(见 wsl_transport)。
     let wsl_tp = wsl_transport::transport_for_workspace(&state.db, &workspace_path);
+    // This capability belongs to an ordinary local GUI chat, never a plugin
+    // agent, mission node, remote CLI, or explicitly tool-constrained run.
+    let host_chat_server = if engine == "claude"
+        && wsl_tp.is_none()
+        && allowed_tools.is_none()
+        && Arc::ptr_eq(&sink, &state.sink)
+    {
+        crate::host_chat::server_for_run(
+            &run_id,
+            &engine,
+            session_id.as_deref(),
+            &workspace_path,
+        )?
+    } else {
+        None
+    };
     let mut launch = prepare_launch(
         &engine,
         &workspace_path,
@@ -903,6 +934,7 @@ async fn send_reserved(
         computer_use,
         allowed_tools,
         wsl_tp.is_some(),
+        host_chat_server.as_ref(),
     )?;
     // Host-stream engines drive their own transport: no child process — the
     // registry entry only routes interrupts to the transport task. Their

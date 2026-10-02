@@ -19,6 +19,7 @@ pub mod fonts;
 pub mod git;
 pub mod git_worktree;
 pub mod history;
+pub mod host_chat;
 pub mod mcp;
 pub mod metrics;
 pub mod mission;
@@ -70,6 +71,15 @@ pub struct AppState {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // The CLI's per-run chat MCP child only relays to its owning desktop.
+    // It must not initialize another GUI, scan history, or emit stdout logs.
+    if std::env::args().any(|arg| arg == "--host-chat-mcp") {
+        if let Err(error) = host_chat::serve_stdio() {
+            eprintln!("[host-chat] MCP server exited: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     paths::ensure_dirs().expect("failed to create app home");
     // MCP server mode: engine CLIs spawn this binary as a computer-use MCP
     // child process (`--mcp-config`). stdout is the protocol channel, so no
@@ -190,6 +200,9 @@ pub fn run() {
             if let Err(error) = cu_overlay::init(app.handle()) {
                 eprintln!("[cu-overlay] init failed (overlay disabled): {error}");
             }
+            if let Err(error) = host_chat::init(app.handle()) {
+                eprintln!("[host-chat] init failed (chat tools unavailable): {error}");
+            }
             app.manage(metrics::MetricsState::load().map_err(std::io::Error::other)?);
             app.manage(baidu_tongji::BaiduTongjiState::load());
             // Keep the pairing key from lingering: while the switch is on, a
@@ -306,6 +319,7 @@ pub fn run() {
                 if window.label() != "main" {
                     return;
                 }
+                host_chat::shutdown();
                 if let Some(pet) = window.app_handle().get_webview_window("pet-overlay") {
                     let _ = pet.destroy();
                 }
@@ -323,6 +337,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             // 窗口
             settings::restart_app,
+            // Private desktop chat relay; only the main webview may answer.
+            host_chat::host_chat_ready,
+            host_chat::host_chat_respond,
+            host_chat::host_chat_is_running,
+            host_chat::host_chat_ledger_get,
+            host_chat::host_chat_ledger_set,
+            host_chat::host_chat_ledger_delete,
             // config
             config::get_cli_config,
             claude_quota::claude_quota_read,

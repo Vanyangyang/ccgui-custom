@@ -71,6 +71,18 @@ impl Engine for ClaudeEngine {
     }
 
     fn build_command(&self, req: &SendRequest, bin: &str) -> Result<BuiltCommand, String> {
+        self.build_command_with_host_chat(req, bin, None)
+    }
+
+    fn build_command_with_host_chat(
+        &self,
+        req: &SendRequest,
+        bin: &str,
+        host_chat_server: Option<&Value>,
+    ) -> Result<BuiltCommand, String> {
+        if host_chat_server.is_some() && req.allowed_tools.is_some() {
+            return Err("tool-constrained runs cannot mount the host chat bridge".into());
+        }
         // prepare_launch owns the resolved provider snapshot. An omitted id
         // cannot be classified here without racing a current-channel switch.
         // Explicit official ids always route natively; custom ids never do.
@@ -142,6 +154,10 @@ impl Engine for ClaudeEngine {
                 }
             }
         }
+        let mut mcp_servers = serde_json::Map::new();
+        if let Some(server) = host_chat_server {
+            mcp_servers.insert(crate::host_chat::MCP_SERVER_NAME.to_string(), server.clone());
+        }
         if req.computer_use == Some(true) {
             // Computer use: expose this app's screenshot/input driver as an
             // MCP child process (see computer_use.rs) and pre-approve its
@@ -165,14 +181,12 @@ impl Engine for ClaudeEngine {
                     "CCGUI_CU_TOKEN": token,
                 });
             }
-            let config = serde_json::json!({
-                "mcpServers": {
-                    "ccgui-computer": server,
-                }
-            });
-            cmd.arg("--mcp-config");
-            cmd.arg(config.to_string());
+            mcp_servers.insert("ccgui-computer".to_string(), server);
             preapproved.push("mcp__ccgui-computer");
+        }
+        if !mcp_servers.is_empty() {
+            cmd.arg("--mcp-config");
+            cmd.arg(serde_json::json!({ "mcpServers": mcp_servers }).to_string());
         }
         if !preapproved.is_empty() {
             cmd.arg("--allowedTools");
@@ -1735,5 +1749,48 @@ mod tests {
         assert!(!args
             .windows(2)
             .any(|w| w == ["--permission-mode", "acceptEdits"]));
+    }
+
+    #[test]
+    fn host_chat_shares_one_mcp_config_without_preapproving_cross_chat_messages() {
+        let engine = ClaudeEngine::new();
+        let mut request = SendRequest {
+            session_id: Some("11111111-2222-4333-8444-555555555555".into()),
+            prompt: "continue".into(),
+            images: vec![],
+            workspace: std::path::PathBuf::from("/tmp"),
+            model: Some("opus".into()),
+            effort: Some("xhigh".into()),
+            service_tier: None,
+            permission: Some("manual".into()),
+            additional_dirs: vec![],
+            provider_id: None,
+            computer_use: Some(true),
+            allowed_tools: None,
+        };
+        let server = serde_json::json!({
+            "command": "fixture-host.exe", "args": ["--host-chat-mcp"],
+            "env": {"CCGUI_HOST_CHAT_TOKEN": "fixture-only"}
+        });
+        let built = engine.build_command_with_host_chat(&request, "claude", Some(&server)).unwrap();
+        let args: Vec<_> = built.command.as_std().get_args()
+            .map(|a| a.to_string_lossy().to_string()).collect();
+        let configs: Vec<_> = args.windows(2).filter(|w| w[0] == "--mcp-config").collect();
+        assert_eq!(configs.len(), 1, "one config must preserve both built-in servers");
+        let config: Value = serde_json::from_str(&configs[0][1]).unwrap();
+        assert_eq!(config["mcpServers"][crate::host_chat::MCP_SERVER_NAME], server);
+        assert!(config["mcpServers"]["ccgui-computer"].is_object());
+        assert!(args.windows(2).any(|w| w == ["--permission-mode", "default"]));
+        assert!(args.windows(2).any(|w| w == ["--resume", "11111111-2222-4333-8444-555555555555"]));
+        assert!(args.windows(2).any(|w| w == ["--effort", "xhigh"]));
+        assert!(!args.iter().any(|a| a == "--dangerously-skip-permissions" || a == "mcp__ccgui"));
+
+        request.computer_use = None;
+        let ordinary = engine.build_command(&request, "claude").unwrap();
+        assert!(!ordinary.command.as_std().get_args().any(|a| a == "--mcp-config"));
+
+        request.allowed_tools = Some(vec!["Read".into()]);
+        assert!(engine.build_command_with_host_chat(&request, "claude", Some(&server)).is_err(),
+            "a constrained run must not gain cross-chat side effects");
     }
 }

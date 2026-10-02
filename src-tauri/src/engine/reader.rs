@@ -368,6 +368,7 @@ impl TurnCore {
         }
         state.native_session_id = Some(id.to_string());
         self.registry.rekey(&self.run_id, id.to_string());
+        crate::host_chat::adopt_session(&self.run_id, id);
         if announce {
             let run_id = self.current_run_id(state);
             state.push(
@@ -859,6 +860,9 @@ impl Drop for RunContext {
         self.core
             .registry
             .remove_run_if_pid(&self.core.run_id, self.pid);
+        // Wake queued host messages only after the process alias is removed.
+        // A Done can precede a background continuation and is not retirement.
+        crate::host_chat::finish_run(&self.core.run_id);
     }
 }
 impl RunContext {
