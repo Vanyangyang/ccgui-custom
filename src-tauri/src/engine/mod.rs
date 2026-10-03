@@ -69,6 +69,22 @@ pub(crate) fn hide_console(command: &mut Command) {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     command.creation_flags(CREATE_NO_WINDOW);
 }
+
+/// Set on a managed child chat's CLI and inherited by everything it starts
+/// (Claude hooks, Codex notify), so local integrations such as Spellcast's
+/// completion notices can leave the child's turns to its parent.
+pub(crate) const LEADER_CHILD_ENV: &str = "CCGUI_LEADER_CHILD";
+
+/// Call once `prepare_run` admitted the run. Every other launch drops the
+/// marker, even when the app itself inherited one.
+pub(crate) fn mark_leader_child(command: &mut Command, run_id: &str) {
+    if crate::leader::is_managed_child(run_id) {
+        command.env(LEADER_CHILD_ENV, "1");
+    } else {
+        command.env_remove(LEADER_CHILD_ENV);
+    }
+}
+
 #[derive(Clone)]
 pub struct SendRequest {
     /// Host-owned, per-turn collaboration guidance. None leaves native
@@ -1053,6 +1069,7 @@ async fn send_reserved(
             }
         }
     }
+    mark_leader_child(&mut launch.built.command, &run_id);
     // Host-stream engines drive their own transport: no child process — the
     // registry entry only routes interrupts to the transport task. Their
     // drivers spawn locally, so a remote workspace either keeps the CLI
@@ -2436,6 +2453,24 @@ mod permission_tests {
         ] {
             assert!(argv(&e, &req(mode)).contains(&"--always-approve".to_string()));
         }
+    }
+}
+#[cfg(test)]
+mod leader_child_marker_tests {
+    use super::*;
+
+    /// The managed-child case runs against the real coordinator in
+    /// tests/send_path.rs; here only the removal for every other launch.
+    #[test]
+    fn launches_outside_managed_children_drop_an_inherited_marker() {
+        let mut command = Command::new("fixture-cli");
+        mark_leader_child(&mut command, "unmanaged-run");
+        let marker: Vec<_> = command
+            .as_std()
+            .get_envs()
+            .filter(|(key, _)| *key == LEADER_CHILD_ENV)
+            .collect();
+        assert_eq!(marker, [(std::ffi::OsStr::new(LEADER_CHILD_ENV), None)]);
     }
 }
 #[cfg(test)]

@@ -1761,7 +1761,8 @@ pub(crate) async fn run_plan_decision(
     state.processes.insert_alias(thread_id.clone(), entry);
 
     // An approved plan resumes the same managed chat through a separate
-    // launch path. Preserve its role and per-run tool capability here too.
+    // launch path. Preserve its role, per-run tool capability and child
+    // marker here too.
     let role_setup = (|| -> Result<(), String> {
         let server = crate::host_chat::server_for_run(
             &run_id, "codex", Some(&thread_id), &review.workspace_path,
@@ -1771,6 +1772,7 @@ pub(crate) async fn run_plan_decision(
             &state.db, &run_id, "codex", Some(&thread_id), &review.workspace_path,
             req.permission.as_deref(),
         )?;
+        super::mark_leader_child(&mut built.command, &run_id);
         Ok(())
     })();
     if let Err(error) = role_setup {

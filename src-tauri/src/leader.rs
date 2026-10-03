@@ -1349,6 +1349,20 @@ pub fn prepare_run(
     manager.prepare(run_id, engine, session_id, workspace_path, permission)
 }
 
+/// Whether an admitted run belongs to a managed child chat, launched by its
+/// parent or sent from the child's own tab. A run's branch never changes
+/// after `prepare_run`.
+pub fn is_managed_child(run_id: &str) -> bool {
+    MANAGER.get().is_some_and(|manager| {
+        manager
+            .inner
+            .lock()
+            .runs
+            .get(run_id)
+            .is_some_and(|run| run.branch_id.is_some())
+    })
+}
+
 /// Independent sinks and constrained/remote sends own no Leader capability,
 /// but their launch must share the coordinator's retirement and identity fence.
 pub fn prepare_isolated_run(

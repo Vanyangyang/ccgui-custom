@@ -27,6 +27,28 @@ impl Emit for FixtureEmitter {
     }
 }
 
+fn leader_marks_path(fixture: &TestHarness) -> std::path::PathBuf {
+    fixture.root().join("leader-marks.txt")
+}
+
+/// Script line that appends `<cli>:[<CCGUI_LEADER_CHILD>]` for each launch.
+fn record_leader_mark(marks: &std::path::Path, name: &str) -> String {
+    let marks = marks.to_string_lossy();
+    if cfg!(windows) {
+        format!("[IO.File]::AppendAllText('{marks}', '{name}:[' + $env:CCGUI_LEADER_CHILD + ']' + [Environment]::NewLine)\r\n")
+    } else {
+        format!("printf '%s:[%s]\\n' '{name}' \"$CCGUI_LEADER_CHILD\" >> '{marks}'\n")
+    }
+}
+
+fn leader_marks(fixture: &TestHarness) -> Vec<String> {
+    std::fs::read_to_string(leader_marks_path(fixture))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
 fn write_fake_cli(fixture: &TestHarness, name: &str, hang: bool) -> std::path::PathBuf {
     let lines: Vec<Value> = if name == "omp" {
         vec![
@@ -43,11 +65,13 @@ fn write_fake_cli(fixture: &TestHarness, name: &str, hang: bool) -> std::path::P
             serde_json::json!({"type":"result","subtype":"success","session_id":"fake-session-123","usage":{"input_tokens":10,"output_tokens":5}}),
         ]
     };
+    let marks = leader_marks_path(fixture);
     #[cfg(windows)]
     let (path, script) = {
         let path = fixture.root().join("bin").join(format!("{name}.ps1"));
         let mut script = format!(
-            "[IO.File]::WriteAllText('fixture-started.txt', '{name}')\r\n[IO.File]::WriteAllText('fixture-home.txt', $env:HOME)\r\n"
+            "[IO.File]::WriteAllText('fixture-started.txt', '{name}')\r\n[IO.File]::WriteAllText('fixture-home.txt', $env:HOME)\r\n{}",
+            record_leader_mark(&marks, name)
         );
         if name == "omp" {
             script.push_str("[IO.File]::WriteAllLines('omp-args.txt', [string[]]$args)\r\n");
@@ -67,7 +91,8 @@ fn write_fake_cli(fixture: &TestHarness, name: &str, hang: bool) -> std::path::P
     let (path, script) = {
         let path = fixture.root().join("bin").join(name);
         let mut script = format!(
-            "#!/bin/sh\nprintf '%s' '{name}' > fixture-started.txt\nprintf '%s' \"$HOME\" > fixture-home.txt\n"
+            "#!/bin/sh\nprintf '%s' '{name}' > fixture-started.txt\nprintf '%s' \"$HOME\" > fixture-home.txt\n{}",
+            record_leader_mark(&marks, name)
         );
         if name == "omp" {
             script.push_str("printf '%s\\n' \"$@\" > omp-args.txt\n");
@@ -93,24 +118,29 @@ fn write_fake_cli(fixture: &TestHarness, name: &str, hang: bool) -> std::path::P
 }
 
 fn write_fake_codex_app_server(fixture: &TestHarness) {
+    // Replies carry REPLY_ID, swapped for the request's own id: a managed role
+    // turn reads `config/read` before `thread/start`, shifting the sequence.
+    const REPLY_ID: u64 = 900_001;
     let responses = [
-        ("initialize", vec![serde_json::json!({"id":1,"result":{}})]),
-        ("thread/start", vec![serde_json::json!({"id":2,"result":{"thread":{"id":"fake-codex-thread"}}})]),
+        ("initialize", vec![serde_json::json!({"id":REPLY_ID,"result":{}})]),
+        ("config/read", vec![serde_json::json!({"id":REPLY_ID,"result":{"config":{}}})]),
+        ("thread/start", vec![serde_json::json!({"id":REPLY_ID,"result":{"thread":{"id":"fake-codex-thread"}}})]),
         ("turn/start", vec![
-            serde_json::json!({"id":3,"result":{"turn":{"id":"fake-codex-turn"}}}),
+            serde_json::json!({"id":REPLY_ID,"result":{"turn":{"id":"fake-codex-turn"}}}),
             serde_json::json!({"method":"item/agentMessage/delta","params":{"delta":"isolated codex"}}),
             serde_json::json!({"method":"turn/completed","params":{"turn":{"id":"fake-codex-turn","status":"completed"}}}),
         ]),
     ];
+    let mark = record_leader_mark(&leader_marks_path(fixture), "codex");
     #[cfg(windows)]
     let (path, mut script) = (
         fixture.root().join("bin/codex.ps1"),
-        "while ($null -ne ($line = [Console]::In.ReadLine())) {\r\n$frame = $line | ConvertFrom-Json\r\nswitch ($frame.method) {\r\n".to_string(),
+        format!("{mark}while ($null -ne ($line = [Console]::In.ReadLine())) {{\r\n$frame = $line | ConvertFrom-Json\r\nswitch ($frame.method) {{\r\n"),
     );
     #[cfg(unix)]
     let (path, mut script) = (
         fixture.root().join("bin/codex"),
-        "#!/bin/sh\nwhile IFS= read -r line; do\ncase \"$line\" in\n".to_string(),
+        format!("#!/bin/sh\n{mark}while IFS= read -r line; do\nid=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\ncase \"$line\" in\n"),
     );
     for (method, frames) in responses {
         #[cfg(windows)]
@@ -119,9 +149,13 @@ fn write_fake_codex_app_server(fixture: &TestHarness) {
         script.push_str(&format!("*'\"method\":\"{method}\"'*)\n"));
         for frame in frames {
             #[cfg(windows)]
-            script.push_str(&format!("[Console]::Out.WriteLine('{frame}')\r\n"));
+            script.push_str(&format!(
+                "[Console]::Out.WriteLine('{frame}'.Replace('\"id\":{REPLY_ID}', '\"id\":' + $frame.id))\r\n"
+            ));
             #[cfg(unix)]
-            script.push_str(&format!("printf '%s\\n' '{frame}'\n"));
+            script.push_str(&format!(
+                "printf '%s\\n' '{frame}' | sed \"s/\\\"id\\\":{REPLY_ID}/\\\"id\\\":$id/\"\n"
+            ));
         }
         #[cfg(windows)]
         script.push_str("[Console]::Out.Flush()\r\n}\r\n");
@@ -647,6 +681,66 @@ async fn coordinator_managed_child_never_claims_a_colliding_session() {
         ).await else { panic!("{phase}: isolated agent resumed the managed child") };
         assert!(error.contains("managed"), "{phase}: {error}");
     }
+}
+
+/// Only a managed child's processes carry `CCGUI_LEADER_CHILD`: Claude and
+/// Codex children the parent launches, and a turn sent from the child's own
+/// tab. The Leader root stays unmarked, so local integrations such as
+/// completion notices keep reporting the chat the user drives.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn coordinator_marks_only_managed_child_processes() {
+    if !in_coordinator_child("coordinator_marks_only_managed_child_processes") {
+        return;
+    }
+    let fixture = TestHarness::new().unwrap();
+    write_fake_cli(&fixture, "claude", false);
+    write_fake_codex_app_server(&fixture);
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, _chat_events) = build_app(&fixture);
+    let state = app.state::<AppState>();
+    ccgui_next_lib::leader::prepare_run(&state.db, "schema-only", "pi", None, &workspace, None).unwrap();
+    {
+        let conn = state.db.0.lock();
+        conn.execute("INSERT INTO workspaces(id,path,name) VALUES('fixture-ws',?1,'ws')", [&workspace]).unwrap();
+        conn.execute(
+            "INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms)
+             VALUES('claude','managed-root',?1,'fixture',0,0)",
+            [&workspace],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES('claude','managed-root',?1,1)",
+            [&workspace],
+        ).unwrap();
+    }
+    install_recording_coordinator(state.inner());
+    let caller = ccgui_next_lib::leader::Caller {
+        run_id: "parent-run".into(),
+        engine: "claude".into(),
+        session_id: "managed-root".into(),
+        workspace_path: workspace.clone(),
+    };
+    ccgui_next_lib::leader::prepare_run(&state.db, &caller.run_id, "claude", Some("managed-root"), &workspace, Some("auto")).unwrap();
+    state.processes.0.lock().unwrap().insert(caller.run_id.clone(), routed_entry(&caller.run_id, 4100));
+
+    for engine in ["claude", "codex"] {
+        let spawned = ccgui_next_lib::leader::dispatch(state.inner(), caller.clone(), "leader_spawn", serde_json::json!({
+            "request_id": format!("mark-{engine}"), "engine": engine, "title": "fixture child", "task": "fixture task",
+        })).await.unwrap();
+        let run = spawned["branch"]["runId"].as_str().unwrap().to_string();
+        wait_until(&format!("{engine} child retirement"), || retired(&run) == Some(true)).await;
+    }
+    assert_eq!(leader_marks(&fixture), ["claude:[1]", "codex:[1]"]);
+
+    // The user writes in the child's own tab, then in the Leader root.
+    for (session, run) in [("fake-session-123", "child-tab-run"), ("managed-root", "root-run")] {
+        engine::send_message_inner(
+            state.inner(), "claude".into(), workspace.clone(), Some(session.into()), "fixture turn".into(),
+            None, None, None, Some("auto".into()), None, Some(run.into()), None,
+        ).await.unwrap();
+        wait_until(run, || retired(run) == Some(true)).await;
+    }
+    assert_eq!(leader_marks(&fixture), ["claude:[1]", "codex:[1]", "claude:[1]", "claude:[]"]);
 }
 
 #[tokio::test]
