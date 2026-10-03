@@ -17,6 +17,7 @@ export interface EngineEventPayload {
     | "warn"
     | "retry"
     | "compaction"
+    | "handoff"
     | "permission_denied"
     | "question"
     | "question_settled"

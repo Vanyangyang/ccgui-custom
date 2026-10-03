@@ -26,6 +26,7 @@ import { useComposerActions } from "./use-composer-actions";
 import { filterEngineOptions, orderEngineOptions } from "./engine-options";
 import { useCliNavOrder } from "@/lib/cli-nav-order";
 import { ErrorBanner } from "./ErrorBanner";
+import { localizeRunError } from "../run-error";
 import { useBranchSwitcher } from "./use-branch-switcher";
 import { useComposerImages } from "./use-composer-images";
 import { useEngineModels } from "./use-engine-models";
@@ -94,7 +95,11 @@ function ConversationBody({
   return (
     <>
       {sessionError && (
-        <ErrorBanner className="mx-4 mt-3" message={sessionError} onDismiss={onDismissError} />
+        <ErrorBanner
+          className="mx-4 mt-3"
+          message={localizeRunError(sessionError, t)}
+          onDismiss={onDismissError}
+        />
       )}
       <SessionTimeline
         sessionKey={key}

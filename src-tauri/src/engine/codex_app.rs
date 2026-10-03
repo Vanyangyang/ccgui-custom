@@ -54,6 +54,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as TokioMutex;
 use tokio::time::{timeout, Instant};
 
+use super::codex_desktop;
 use super::codex_read_only;
 use super::images;
 use super::qoder_session::{
@@ -126,6 +127,9 @@ struct TurnView {
     /// Workspace snapshot for the review record (the turn handlers have no
     /// access to the request, so the driver seeds it here).
     workspace: String,
+    /// An ordinary chat send: if Codex Desktop holds the thread, the turn is
+    /// handed to it instead of failing (see `codex_desktop`).
+    desktop_handoff: bool,
 }
 
 /// A turn's JSON-RPC channel to one `codex app-server` child.
@@ -1161,18 +1165,21 @@ fn spawn_app_server(command: &mut Command, workspace: &Path) -> Result<SpawnedCo
 
 /// Run one app-server turn and settle it exactly like the sibling drivers: a
 /// question left parked by an interrupted run is resolved first, then the turn
-/// reports either the engine's error or its own Done.
+/// reports either the engine's error or its own Done. `chat` marks a send from
+/// an ordinary chat tab, the only kind that may continue in Codex Desktop.
 pub(super) async fn run_app_server_turn(
     core: TurnCore,
     req: SendRequest,
     built: BuiltCommand,
     killed: Arc<AtomicBool>,
     virtual_pid: u32,
+    chat: bool,
 ) {
     let mut state = TurnState::new(req.session_id.clone());
     let mut view = TurnView::default();
     view.plan_mode = req.permission.as_deref() == Some("plan");
     view.workspace = req.workspace.to_string_lossy().into_owned();
+    view.desktop_handoff = chat;
     let preassigned_session_id = req.session_id.clone();
     // Abort-safe backstop: the by-name removals below only run when the task
     // finishes normally. An abort or a panic would otherwise leave this run's
@@ -1308,7 +1315,221 @@ async fn drive(
     view.exit_unconfirmed = !matches!(spawned.child.try_wait(), Ok(Some(_)));
     match result {
         Ok(()) => Ok(()),
+        // The resume failed before any turn existed, so nothing ran here.
+        Err(error)
+            if view.desktop_handoff
+                && decision.is_none()
+                && req
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|thread| codex_desktop::held_elsewhere(&error, thread)) =>
+        {
+            continue_in_desktop(core, state, view, req, killed).await
+        }
         Err(error) => Err(terminal_message(error, &spawned.stderr_buf)),
+    }
+}
+
+// ==================== Codex Desktop hand-off ====================
+
+/// How often a followed Desktop turn is read.
+const DESKTOP_POLL: Duration = Duration::from_millis(1500);
+/// A delivered message Desktop has not started on by then is reported
+/// instead of waited on.
+const DESKTOP_START_TIMEOUT: Duration = Duration::from_secs(120);
+/// Unreadable this long after delivery: the result is Desktop's to show.
+const DESKTOP_LOST_AFTER: Duration = Duration::from_secs(30);
+
+/// Codex Desktop holds this thread, so it runs the turn: hand it the prompt
+/// and follow its turn until it settles. Desktop keeps its own model, effort
+/// and permissions; this run reports status and projects the turn's items
+/// through the same handler as a streamed turn.
+async fn continue_in_desktop(
+    core: &TurnCore,
+    state: &mut TurnState,
+    view: &mut TurnView,
+    req: &SendRequest,
+    killed: &AtomicBool,
+) -> Result<(), String> {
+    use codex_desktop::{banner, code, Desktop, Follow, Settled, Stage, Step, Unreachable};
+    let thread_id = req
+        .session_id
+        .as_deref()
+        .ok_or("codex hand-off needs the thread id")?;
+    if let Some(reason) = codex_desktop::unsupported(req) {
+        return Err(banner(reason, None));
+    }
+    let rollout = core.db.as_deref().and_then(|db| {
+        crate::history::reader::find_session_file_path(db, "codex", thread_id)
+            .ok()
+            .flatten()
+    });
+    let (model, effort) = match rollout {
+        Some(path) => {
+            let read = tokio::task::spawn_blocking(move || codex_desktop::recorded_settings(&path));
+            // A stop before delivery leaves nothing behind in Desktop.
+            let Some(read) = unless_killed(read, killed).await else {
+                return Ok(());
+            };
+            read.unwrap_or_default()
+        }
+        None => (None, None),
+    };
+    let report = |state: &mut TurnState, stage: Stage| {
+        core.dispatch_event(
+            state,
+            EngineEvent::Handoff {
+                stage: stage.as_str(),
+                model: model.clone(),
+                effort: effort.clone(),
+            },
+        );
+    };
+    report(state, Stage::Delivering);
+    let Some(found) = unless_killed(Desktop::find(thread_id), killed).await else {
+        return Ok(());
+    };
+    let (mut desktop, at_delivery) = match found {
+        Ok(found) => found,
+        Err(Unreachable::UnknownThread) => return Err(banner(code::ELSEWHERE, None)),
+        Err(Unreachable::NoDesktop(detail)) => {
+            return Err(banner(code::UNAVAILABLE, detail.as_deref()))
+        }
+    };
+    // Loaded in Desktop means Desktop is the writer; otherwise another
+    // client holds the thread and Desktop could not run it either.
+    if at_delivery.status == "notLoaded" {
+        return Err(banner(code::ELSEWHERE, None));
+    }
+    if !codex_desktop::same_folder(&at_delivery.cwd, &req.workspace) {
+        return Err(banner(code::WORKSPACE, None));
+    }
+    core.dispatch_event(state, EngineEvent::SessionId(thread_id.to_string()));
+    if killed.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    // Recorded before the send, so the delivery can never reach the
+    // transcript ahead of the record that lets history show it as the
+    // user's own row. A failed record only costs that row.
+    if let Some(db) = core.db.as_deref() {
+        let digest = crate::history::desktop_prompt_digest(&req.prompt);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as i64);
+        if let Err(error) = db.remember_codex_desktop_prompt(thread_id, &digest, now) {
+            eprintln!("[codex-desktop] could not record the hand-off: {error}");
+        }
+    }
+    let outcome = async {
+        // Not raced against a stop: once written, its outcome must be known.
+        match desktop.send(&req.prompt).await {
+            Ok(()) => {}
+            Err(error) if error.uncertain => return Err(banner(code::UNKNOWN, None)),
+            Err(error) => return Err(banner(code::REJECTED, Some(&error.message))),
+        }
+        let mut follow = Follow::new(&at_delivery);
+        let mut stage = Stage::Waiting;
+        report(state, stage);
+        let delivered = Instant::now();
+        // Desktop busy with earlier work keeps the message waiting; only an
+        // idle Desktop that never takes it counts toward the start timeout.
+        let mut idle_since = delivered;
+        let mut unreadable_since: Option<Instant> = None;
+        loop {
+            // A stop cannot reach Desktop's turn: it only ends the following.
+            if pause_unless_killed(DESKTOP_POLL, killed).await {
+                return Err(banner(code::STOPPED, None));
+            }
+            if delivered.elapsed() >= PROMPT_TIMEOUT {
+                return Err(banner(code::TIMEOUT, None));
+            }
+            let Some(read) = unless_killed(desktop.read(), killed).await else {
+                return Err(banner(code::STOPPED, None));
+            };
+            let snapshot = match read {
+                Ok(snapshot) => {
+                    unreadable_since = None;
+                    snapshot
+                }
+                Err(_) => {
+                    let since = *unreadable_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= DESKTOP_LOST_AFTER {
+                        return Err(banner(code::LOST, None));
+                    }
+                    // Desktop may have restarted its channel under a new name.
+                    if let Some(Ok((found, _))) =
+                        unless_killed(Desktop::find(thread_id), killed).await
+                    {
+                        desktop = found;
+                    }
+                    continue;
+                }
+            };
+            let (steps, next, settled) = follow.advance(&snapshot);
+            for step in steps {
+                match step {
+                    Step::Open(item) => handle_item(core, state, view, &item, false, Some(thread_id)),
+                    Step::Close(item) => handle_item(core, state, view, &item, true, Some(thread_id)),
+                }
+            }
+            if next != stage {
+                stage = next;
+                report(state, stage);
+            }
+            match settled {
+                Some(Settled::Completed) => return Ok(()),
+                Some(Settled::Failed(detail)) => {
+                    return Err(banner(code::FAILED, detail.as_deref()))
+                }
+                Some(Settled::Interrupted) => return Err(banner(code::INTERRUPTED, None)),
+                None => {}
+            }
+            if snapshot.status == "active" {
+                idle_since = Instant::now();
+            }
+            if !follow.started() && idle_since.elapsed() >= DESKTOP_START_TIMEOUT {
+                return Err(banner(code::NOT_STARTED, None));
+            }
+        }
+    }
+    .await;
+    // Settle drops a stopped run's error. Once Desktop has, or may have, the
+    // message, how this run ended still has to reach the user.
+    match outcome {
+        Err(notice) if killed.load(Ordering::SeqCst) => {
+            core.dispatch_event(state, EngineEvent::Error(notice));
+            Ok(())
+        }
+        outcome => outcome,
+    }
+}
+
+/// Sleep `total` in kill-poll slices; true once the run was stopped.
+async fn pause_unless_killed(total: Duration, killed: &AtomicBool) -> bool {
+    let until = Instant::now() + total;
+    while !killed.load(Ordering::SeqCst) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        tokio::time::sleep(left.min(KILL_POLL)).await;
+    }
+    true
+}
+
+/// `work`'s output, or None once the run is stopped first.
+async fn unless_killed<T>(
+    work: impl std::future::Future<Output = T>,
+    killed: &AtomicBool,
+) -> Option<T> {
+    tokio::pin!(work);
+    loop {
+        if killed.load(Ordering::SeqCst) {
+            return None;
+        }
+        if let Ok(value) = timeout(KILL_POLL, &mut work).await {
+            return Some(value);
+        }
     }
 }
 

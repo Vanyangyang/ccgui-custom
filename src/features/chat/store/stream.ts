@@ -16,6 +16,15 @@ export interface QueuedMessage {
   computerUse?: boolean;
 }
 
+/** Where a turn handed to Codex Desktop stands (see the backend's
+ *  `codex_desktop`): delivering → waiting → running, or waiting on the
+ *  user's approval / input inside Desktop. */
+export interface HandoffState {
+  stage: "delivering" | "waiting" | "running" | "approval" | "input";
+  model: string | null;
+  effort: string | null;
+}
+
 /** One step of queue reorder. Directions are relative to the queue card,
  *  which paints newest-first: "up" moves the row toward the top (= later in
  *  send order), "down" toward the composer (= sooner). */
@@ -56,6 +65,11 @@ export interface SessionState {
    *  (manual) or by the engine's compaction events (automatic, omp rpc-ui).
    *  Cleared when the compact turn settles or the engine reports the end. */
   compaction: { automatic: boolean; startedAt: number } | null;
+  /** The running turn was handed to Codex Desktop, which holds the thread:
+   *  the tail shows `stage`, and rows carry Desktop's own model and effort
+   *  (null when unknown) instead of this tab's pick. Cleared when the turn
+   *  settles. */
+  handoff?: HandoffState | null;
   /** Messages typed while a turn streams; sent FIFO when the turn ends. */
   queue: QueuedMessage[];
   /** Set by interrupt(): the next "done" settles the turn but must not

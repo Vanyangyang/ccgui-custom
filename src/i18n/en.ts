@@ -282,6 +282,37 @@ export const en: Messages = {
     thinking: "Responding",
     retrying: "Retrying {{attempt}}/{{max}}",
     retryingNoMax: "Retrying {{attempt}}",
+    // Codex Desktop holds the thread, so it runs the turn; this only shows progress.
+    handoff: {
+      delivering: "Handing off to Codex Desktop",
+      waiting: "Handed to Codex Desktop, waiting to start",
+      running: "Running in Codex Desktop",
+      approval: "Codex Desktop is waiting for approval",
+      input: "Codex Desktop is waiting for your reply",
+      attention: "Handle it in Codex Desktop",
+    },
+    codexDesktop: {
+      images:
+        "This thread is open in Codex Desktop, which can't take messages with images from here. Send it in Codex Desktop.",
+      settings:
+        "This thread is open in Codex Desktop. Plan mode, Manual permission, Leader roles, computer use and tool limits only apply when CC GUI runs the thread itself, so the message was not handed over.",
+      unavailable:
+        "Another Codex client is using this thread, and no running Codex Desktop could take the message. Continue in that client, or close the thread there and retry.",
+      elsewhere:
+        "This thread is open in another Codex client, not Codex Desktop. Continue there, or close the thread there and retry.",
+      workspace:
+        "Codex Desktop has this thread in a different folder from this chat, so the message was not handed over.",
+      rejected: "Codex Desktop did not accept the message.",
+      unknown:
+        "CC GUI can't confirm that Codex Desktop received the message. It was not resent, so it won't run twice; check the thread in Codex Desktop.",
+      failed: "The turn failed in Codex Desktop.",
+      interrupted: "The turn was stopped in Codex Desktop.",
+      stopped:
+        "Stopped following in CC GUI. The turn keeps running in Codex Desktop; stop it there if needed.",
+      timeout: "Codex Desktop is still working, and CC GUI stopped following. See the result in Codex Desktop.",
+      not_started: "Codex Desktop received the message but hasn't started on it. Check the thread in Codex Desktop.",
+      lost: "Lost the connection to Codex Desktop after it received the message. See the result in Codex Desktop.",
+    },
     thinkingProcess: "Thinking process",
     thinkingCount: "Thinking ×{{count}}",
     processSummary: "Thinking ×{{thinking}} · {{tools}} tool calls",

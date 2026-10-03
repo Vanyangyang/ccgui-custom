@@ -106,6 +106,14 @@ pub enum EngineEvent {
         active: bool,
         reason: Option<String>,
     },
+    /// The turn runs in Codex Desktop, which holds the thread (see
+    /// `codex_desktop`). Not terminal: the UI swaps its status label to the
+    /// stage and labels the rows with Desktop's own model and effort.
+    Handoff {
+        stage: &'static str,
+        model: Option<String>,
+        effort: Option<String>,
+    },
     /// pi rpc 模式的完全落定信号(omp 用 isTerminal agent_end;pi 的
     /// agent_end 没有 isTerminal,结果在 print 模式里本来到 EOF 才定论,而
     /// rpc 长驻进程没有 EOF)。语义等价 EOF 收尾:有未恢复的尝试错误按

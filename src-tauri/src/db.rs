@@ -231,6 +231,41 @@ impl Db {
         Ok(())
     }
 
+    /// Remember that this app handed a prompt (by digest) to Codex Desktop.
+    pub fn remember_codex_desktop_prompt(
+        &self,
+        thread_id: &str,
+        prompt_sha256: &str,
+        now: i64,
+    ) -> Result<(), String> {
+        let conn = self.0.lock();
+        conn.execute(
+            "INSERT INTO codex_desktop_prompts(thread_id, prompt_sha256, handed_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(thread_id, prompt_sha256) DO UPDATE SET handed_at=excluded.handed_at",
+            rusqlite::params![thread_id, prompt_sha256, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Digests of the prompts this app handed to Codex Desktop for a thread.
+    pub fn codex_desktop_prompts(
+        &self,
+        thread_id: &str,
+    ) -> Result<std::collections::HashSet<String>, String> {
+        let conn = self.0.lock();
+        let mut statement = conn
+            .prepare("SELECT prompt_sha256 FROM codex_desktop_prompts WHERE thread_id=?1")
+            .map_err(|e| e.to_string())?;
+        let digests = statement
+            .query_map([thread_id], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(digests)
+    }
+
     /// Approve (or re-approve) a device. Unknown ids are ignored: the row is
     /// created by the device's own request, never by the UI.
     pub fn web_device_approve(&self, id: &str, now: i64) -> Result<bool, String> {
@@ -620,6 +655,16 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             provider_id TEXT NOT NULL,
             updated_at INTEGER NOT NULL,
             PRIMARY KEY(engine, session_id)
+        );
+        -- Prompts this app handed to Codex Desktop for a thread it holds
+        -- (engine::codex_desktop), as SHA-256 only. Desktop records them as a
+        -- tool output, as it does other tools' deliveries; only these read
+        -- back as the user's own rows.
+        CREATE TABLE IF NOT EXISTS codex_desktop_prompts(
+            thread_id TEXT NOT NULL,
+            prompt_sha256 TEXT NOT NULL,
+            handed_at INTEGER NOT NULL,
+            PRIMARY KEY(thread_id, prompt_sha256)
         );
         -- Message bodies for full-text search. The transcript files stay
         -- the source of truth; this table is a derived index rebuilt by

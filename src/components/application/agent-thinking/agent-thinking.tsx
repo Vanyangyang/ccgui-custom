@@ -54,6 +54,10 @@ export interface AgentThinkingProps {
   /** The provider's own reason for the retry ("HTTP 502", "stream
    *  disconnected"), revealed on hover. */
   retryDetail?: string | null;
+  /** Pre-localized note that the work waits on the user somewhere else
+   *  (e.g. an approval inside Codex Desktop). Warning-colored like `retry`,
+   *  and the indicator stops moving: nothing advances until the user acts. */
+  attention?: string | null;
 }
 
 const TONE_COLORS: Record<AgentThinkingTone, string> = {
@@ -339,6 +343,7 @@ type MetaRowProps = Pick<
   | "effort"
   | "retry"
   | "retryDetail"
+  | "attention"
 >;
 
 function MetaRow({
@@ -350,8 +355,9 @@ function MetaRow({
   effort,
   retry,
   retryDetail,
+  attention,
 }: MetaRowProps) {
-  if (!(showTimer || model || effort || usage || retry)) {
+  if (!(showTimer || model || effort || usage || retry || attention)) {
     return null;
   }
   return (
@@ -375,6 +381,11 @@ function MetaRow({
           </span>
         </MetaItem>
       )}
+      {attention && (
+        <MetaItem>
+          <span className="text-text-warning-primary">{attention}</span>
+        </MetaItem>
+      )}
     </div>
   );
 }
@@ -393,16 +404,17 @@ export function AgentThinking({
   usage,
   retry,
   retryDetail,
+  attention,
 }: AgentThinkingProps) {
   const color = TONE_COLORS[tone ?? VARIANT_TONE[variant]];
-  const animated = !retry;
+  const animated = !retry && !attention;
 
   return (
     <div
       role="status"
       className={cx(
         "flex items-center gap-2.5",
-        retry && "bui-agent-thinking-static",
+        !animated && "bui-agent-thinking-static",
         className,
       )}
       style={{ color, "--bui-agent-thinking-tone": color } as CSSProperties}
@@ -423,6 +435,7 @@ export function AgentThinking({
         usage={usage}
         retry={retry}
         retryDetail={retryDetail}
+        attention={attention}
       />
     </div>
   );

@@ -30,6 +30,7 @@ import {
   touchRun,
   untrackRun,
   updatePendingStreamModel,
+  type HandoffState,
   type ToolMessageInput,
 } from "./stream";
 import type { ChatStore } from "../store";
@@ -139,12 +140,21 @@ function stampedModel(
   key: string,
 ): string | null {
   const s = deps.get();
+  // Codex Desktop ran this turn with its own settings, not this tab's pick.
+  const handoff = s.bySession[key]?.handoff;
+  if (handoff) return handoff.model;
   const tab = s.openTabs.find(
     (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   );
   return (
     resolveSessionModel(tab, s.bySession[key], s.models[engine]) || null
   );
+}
+
+/** Model for flushed chunks that carried none: the engine default, except
+ *  while Codex Desktop runs the turn, when this tab's pick would be wrong. */
+function flushModel(deps: EngineEventDeps, engine: string, key: string): string | null {
+  return deps.get().bySession[key]?.handoff ? null : deps.get().models[engine] || null;
 }
 
 /** Effective reasoning effort for event-stamped rows. Native-session state
@@ -155,6 +165,8 @@ function stampedEffort(
   key: string,
 ): string | null {
   const s = deps.get();
+  const handoff = s.bySession[key]?.handoff;
+  if (handoff) return handoff.effort;
   const tab = s.openTabs.find(
     (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   );
@@ -531,7 +543,7 @@ export function settleOrphanedRuns(
       const cur = bySession[key];
       if (cur?.streaming || cur?.retry) {
         if (bySession === s.bySession) bySession = { ...s.bySession };
-        bySession[key] = { ...cur, streaming: false, turnStartedAt: null, retry: null, compaction: null };
+        bySession[key] = { ...cur, streaming: false, turnStartedAt: null, retry: null, compaction: null, handoff: null };
       }
     }
     return { bySession, streamingByKey, retryingByKey };
@@ -646,7 +658,7 @@ function onError(
         ? applyStreamParts(
             cur.messages,
             pending.parts,
-            pending.model ?? (deps.get().models[event.engine] || null),
+            pending.model ?? flushModel(deps, event.engine, key),
             pending.effort ?? stampedEffort(deps, event.engine, key),
           )
         : cur.messages,
@@ -676,6 +688,7 @@ function onError(
           streaming: false,
           turnStartedAt: null,
           turnUsage: null,
+          handoff: null,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
@@ -788,7 +801,7 @@ function onPermissionDenied(
       ? applyStreamParts(
           cur.messages,
           pending.parts,
-          pending.model ?? (deps.get().models[event.engine] || null),
+          pending.model ?? flushModel(deps, event.engine, key),
         )
       : cur.messages;
     const messages = settleLiveRows(base);
@@ -904,7 +917,7 @@ function onQuestion(
       ? applyStreamParts(
           cur.messages,
           pending.parts,
-          pending.model ?? (deps.get().models[event.engine] || null),
+          pending.model ?? flushModel(deps, event.engine, key),
         )
       : cur.messages;
     const messages = settleLiveRows(base);
@@ -966,7 +979,7 @@ function updatePlanMessages(
       ? applyStreamParts(
           cur.messages,
           pending.parts,
-          pending.model ?? (deps.get().models[event.engine] || null),
+          pending.model ?? flushModel(deps, event.engine, key),
         )
       : cur.messages;
     const next = transform(settleLiveRows(base));
@@ -1127,6 +1140,24 @@ function onCompaction(event: ChatEngineEvent, key: string, deps: EngineEventDeps
   }
 }
 
+const HANDOFF_STAGES = new Set<HandoffState["stage"]>(["delivering", "waiting", "running", "approval", "input"]);
+
+/** The turn runs in Codex Desktop, which holds the thread: the tail shows
+ *  the stage and rows carry Desktop's settings until the turn settles. */
+function onHandoff(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+  const data = (event.data ?? {}) as { stage?: unknown; model?: unknown; effort?: unknown };
+  const stage = HANDOFF_STAGES.has(data.stage as HandoffState["stage"])
+    ? (data.stage as HandoffState["stage"])
+    : "running";
+  patchSession(deps.set, key, {
+    handoff: {
+      stage,
+      model: typeof data.model === "string" && data.model ? data.model : null,
+      effort: typeof data.effort === "string" && data.effort ? data.effort : null,
+    },
+  });
+}
+
 function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   clearRetry(key, deps);
   askLoops.delete(key);
@@ -1157,7 +1188,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
       ? applyStreamParts(
           cur.messages,
           pending.parts,
-          pending.model ?? (deps.get().models[event.engine] || null),
+          pending.model ?? flushModel(deps, event.engine, key),
           pending.effort ?? stampedEffort(deps, event.engine, key),
         )
       : cur.messages;
@@ -1195,6 +1226,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
           usage: settledUsage,
           turnUsage: null,
           interrupted: false,
+          handoff: null,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
@@ -1450,6 +1482,9 @@ export function handleEngineEvents(
         break;
       case "compaction":
         onCompaction(event, key, deps);
+        break;
+      case "handoff":
+        onHandoff(event, key, deps);
         break;
       case "permission_denied":
         onPermissionDenied(event, key, deps);

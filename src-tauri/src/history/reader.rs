@@ -1,8 +1,8 @@
-use super::{parse_session_file, Message, ParsedSession, SessionMeta};
+use super::{parse_session_file_with_handoffs, Message, ParsedSession, SessionMeta};
 use base64::Engine as _;
 use rusqlite::OptionalExtension;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -277,7 +277,7 @@ fn session_file_path(
         .ok_or_else(|| format!("session not found: {engine}/{session_id}"))
 }
 
-fn find_session_file_path(
+pub(crate) fn find_session_file_path(
     db: &crate::db::Db,
     engine: &str,
     session_id: &str,
@@ -357,10 +357,17 @@ fn parsed_footprint(parsed: &ParsedSession) -> usize {
     parsed.messages.iter().map(message_footprint).sum()
 }
 
-fn cached_session(engine: &str, path: &Path) -> Result<Arc<CachedSession>, String> {
+/// `handed`: digests of the prompts this app handed to Codex Desktop for the
+/// session. They are recorded before the send, so any parse that sees such a
+/// delivery in the file already has its digest, and the stat key stays valid.
+fn cached_session(
+    engine: &str,
+    path: &Path,
+    handed: HashSet<String>,
+) -> Result<Arc<CachedSession>, String> {
     let Some((size, mtime_ms)) = super::stat_signature(path) else {
         // Unstattable file: let the parse produce the real error.
-        let parsed = parse_session_file(engine, path)?;
+        let parsed = parse_session_file_with_handoffs(engine, path, handed)?;
         let fold = subagent_fold(&parsed.messages);
         return Ok(Arc::new(CachedSession { parsed, fold }));
     };
@@ -368,7 +375,7 @@ fn cached_session(engine: &str, path: &Path) -> Result<Arc<CachedSession>, Strin
     if let Some(hit) = PARSED_CACHE.lock().map_err(|e| e.to_string())?.get(&key) {
         return Ok(Arc::clone(hit));
     }
-    let parsed = parse_session_file(engine, path)?;
+    let parsed = parse_session_file_with_handoffs(engine, path, handed)?;
     let fold = subagent_fold(&parsed.messages);
     // The fold's cloned delegation rows count toward the budget too.
     let footprint = parsed_footprint(&parsed)
@@ -574,7 +581,12 @@ fn load_session_page_blocking(
     before_seq: Option<i64>,
 ) -> Result<SessionPage, String> {
     let path = session_file_path(db, engine, session_id)?;
-    let cached = cached_session(engine, &path)?;
+    let handed = if engine == "codex" {
+        db.codex_desktop_prompts(session_id)?
+    } else {
+        HashSet::new()
+    };
+    let cached = cached_session(engine, &path, handed)?;
     Ok(page_from_cached(&cached, limit, before_seq))
 }
 
@@ -676,7 +688,7 @@ pub async fn load_remote_session_page(
 
     let engine_for_parse = engine.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let cached = cached_session(&engine_for_parse, &cache_path)?;
+        let cached = cached_session(&engine_for_parse, &cache_path, HashSet::new())?;
         Ok(page_from_cached(&cached, limit, before_seq))
     })
     .await

@@ -560,6 +560,23 @@ impl TurnCore {
                     serde_json::json!({ "active": active, "reason": reason }),
                 );
             }
+            EngineEvent::Handoff { stage, model, effort } => {
+                // Not terminal: Codex Desktop runs the turn; the UI shows the
+                // stage until the turn settles.
+                state.gen_end();
+                state.push(
+                    &self.sink,
+                    &run_id,
+                    &self.engine_id,
+                    "handoff",
+                    serde_json::json!({
+                        "host": "codex-desktop",
+                        "stage": stage,
+                        "model": model,
+                        "effort": effort,
+                    }),
+                );
+            }
             EngineEvent::Warn(error) => {
                 // Not terminal: no saw_error — EOF settle still decides the
                 // turn's fate if the CLI gives up after this notice.

@@ -117,6 +117,37 @@ describe("timeline search within bounded process history", () => {
     expect(container.textContent).toContain("工具 499 目标🙂");
   });
 
+  it("shows a Codex Desktop turn's stage and Desktop's own model in the tail", async () => {
+    const messages: Message[] = [{ seq: 1, role: "user", text: "好的", ts: null }];
+    const render = async (stage: "running" | "approval") => {
+      await act(async () => {
+        root.render(
+          <MessageTimeline
+            session={{
+              ...EMPTY_SESSION,
+              messages,
+              streaming: true,
+              activeModel: "gpt-tab-pick",
+              handoff: { stage, model: "gpt-6.1-sol", effort: null },
+            }}
+            streaming
+            onLoadEarlier={() => {}}
+            workspacePath="/ws"
+          />,
+        );
+      });
+    };
+    await render("running");
+    const status = () => container.querySelector('[role="status"]')!;
+    expect(status().textContent).toContain(i18n.t("chat.handoff.running"));
+    expect(status().textContent).toContain("gpt-6.1-sol");
+    expect(status().textContent).not.toContain("gpt-tab-pick");
+    expect(status().textContent).not.toContain(i18n.t("chat.handoff.attention"));
+    await render("approval");
+    expect(status().textContent).toContain(i18n.t("chat.handoff.approval"));
+    expect(status().textContent).toContain(i18n.t("chat.handoff.attention"));
+  });
+
   it("maps occurrences rather than item counts after matches in an earlier row", async () => {
     await renderTimeline(true);
     await search("目标🙂");

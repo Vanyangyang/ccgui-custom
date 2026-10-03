@@ -493,13 +493,9 @@ export function createMessagingActions(
     });
   }
 
-  /** 按会话 key 中断：公共 `interrupt(target)` 与队列「立即发送」共用。
-   *  key 而不是会话对象，是因为后台会话的排队项只有 key。 */
-  async function interruptByKey(key: string) {
-    // Settle locally FIRST: the killed run's done event can arrive while
-    // the kill IPCs below are still in flight, and onDone drains the queue
-    // whenever interrupted is still false — that would fire the next
-    // queued message right after the user pressed stop.
+  /** End a stopped session's busy state: fold unflushed chunks into settled
+   *  rows and park the queue (`interrupted`). */
+  function settleStopped(key: string) {
     const pending = drainPending(key);
     set((s) => {
       const cur = s.bySession[key] ?? EMPTY_SESSION;
@@ -518,12 +514,25 @@ export function createMessagingActions(
             interrupted: true,
             turnStartedAt: null,
             retry: null,
+            // A stop ends following a Codex Desktop turn here, even before
+            // its terminal event lands.
+            handoff: null,
           },
         },
         streamingByKey: setStreamingFlag(s.streamingByKey, key, false),
         retryingByKey: setRetryingFlag(s.retryingByKey, key, false),
       };
     });
+  }
+
+  /** 按会话 key 中断：公共 `interrupt(target)` 与队列「立即发送」共用。
+   *  key 而不是会话对象，是因为后台会话的排队项只有 key。 */
+  async function interruptByKey(key: string) {
+    // Settle locally FIRST: the killed run's done event can arrive while
+    // the kill IPCs below are still in flight, and onDone drains the queue
+    // whenever interrupted is still false — that would fire the next
+    // queued message right after the user pressed stop.
+    settleStopped(key);
     // Registry is keyed by native session id once known; before that the
     // run id routes. Try both.
     const sessionId = key.includes("/") ? key.slice(key.indexOf("/") + 1) : "";
@@ -546,6 +555,14 @@ export function createMessagingActions(
       runRouting.delete(runId);
       untrackRun(runId);
       dropRunUsage(runId);
+    }
+    // A late event from a stopped run can adopt it again while the kills
+    // were in flight, and its terminal event is now filtered as settled.
+    // Unless a new run took this session over, settle it again so the tab
+    // cannot stay busy for good (a Codex Desktop hand-off reports every
+    // poll, which makes that window easy to hit).
+    if (![...runRouting.values()].includes(key) && get().bySession[key]?.streaming) {
+      settleStopped(key);
     }
     // Refresh without holding Stop: the read can take three loads with
     // backoff, and Stop must complete immediately (every other caller

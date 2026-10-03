@@ -547,21 +547,26 @@ export const MessageTimeline = memo(function MessageTimeline({
     onLoadEarlier,
   });
 
+  // A turn handed to Codex Desktop runs with Desktop's own settings.
+  const handoff = session.handoff ?? null;
+
   const activeModel = useMemo(() => {
+    if (handoff) return handoff.model;
     if (session.activeModel) return session.activeModel;
     for (let i = items.length - 1; i >= 0; i--) {
       if (items[i].model) return items[i].model;
     }
     return null;
-  }, [session.activeModel, items]);
+  }, [handoff, session.activeModel, items]);
 
   const activeEffort = useMemo(() => {
+    if (handoff) return handoff.effort;
     if (session.activeEffort) return session.activeEffort;
     for (let i = items.length - 1; i >= 0; i--) {
       if (items[i].effort) return items[i].effort;
     }
     return null;
-  }, [session.activeEffort, items]);
+  }, [handoff, session.activeEffort, items]);
 
   const activeModelFormatted = useMemo(() => {
     return activeModel
@@ -654,7 +659,18 @@ export const MessageTimeline = memo(function MessageTimeline({
                 {isTail ? (
                   <AgentThinking
                     variant="wave"
-                    label={session.compaction ? t("chat.compactingContext") : t("chat.thinking")}
+                    label={
+                      handoff
+                        ? t(`chat.handoff.${handoff.stage}`)
+                        : session.compaction
+                          ? t("chat.compactingContext")
+                          : t("chat.thinking")
+                    }
+                    attention={
+                      handoff?.stage === "approval" || handoff?.stage === "input"
+                        ? t("chat.handoff.attention")
+                        : null
+                    }
                     className="py-2"
                     startedAt={session.turnStartedAt ?? undefined}
                     durationFormatter={(d) => t("chat.metaDuration", { duration: d })}

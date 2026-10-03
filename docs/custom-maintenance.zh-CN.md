@@ -20,6 +20,7 @@
   - 原生会话 ID 先在 Leader 预留，reader 抢到进程登记表里的会话别名后才提交；别名已属于另一个活进程时，预留释放、运行报错，不宣布也不记入分支，回收不会删除别人的会话。回收开始后才到达的首个 ID 只记入分支供删除转录，不采用、不宣布。
   - 已结束的独立运行可以用同一 run ID 重试，但必须等旧运行真正退场；被拒绝的重试不会提前退休旧运行，旧运行晚到的结束也不会退休新运行。
   - 子聊天的 CLI 进程带 `CCGUI_LEADER_CHILD=1`（父级派出的运行和在子聊天页签里发的消息都算），CLI 启动的钩子与 Codex notify 会继承；本机 Spellcast 据此不为子聊天弹完成气泡，结果由父级汇报。根会话和其他运行不带，应用自身继承到的同名变量也会去掉。
+- 普通聊天续写的 Codex 线程被 Codex Desktop 占用时（`already has an active writer`），这次发送交给 Desktop 执行，CC GUI 只显示进度和 Desktop 产生的内容（`engine/codex_desktop.rs`）。通道是 Desktop 给自己代理用的本机 app-tools 命名管道 `\\.\pipe\codex-browser-use-<uuid>`，未公开、随 Desktop 版本可能变化：靠 `tools/list` 识别，用 `send_message_to_thread` 投递、`read_thread` 跟进，每次调用单独连接。Desktop 用该任务自己的模型、推理强度和权限；带图片、计划、「手动」权限、Leader 角色、电脑操控或工具限制的消息不交出。Desktop 把交接记成 `<codex_delegation>` 工具输出，模型看到的是转交而非手打的消息；Spellcast 的投递也是同一形式，所以交出前把消息的 SHA-256 记进 `codex_desktop_prompts`（不存原文），聊天记录只把摘要对得上的交接显示为用户消息。目前只支持 Windows；插件 agent、任务节点不走这条路。
 
 ## 上游升级
 

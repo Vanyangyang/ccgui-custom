@@ -122,6 +122,29 @@ describe("AgentThinking", () => {
     }
   });
 
+  it("holds still and shows the note while the work waits on the user elsewhere", () => {
+    const setIntervalSpy = vi.spyOn(window, "setInterval");
+    try {
+      act(() => {
+        root.render(
+          <AgentThinking
+            label="Codex Desktop 等待权限确认"
+            attention="请在 Codex Desktop 中处理"
+            showTimer={false}
+          />,
+        );
+      });
+
+      expect(container.querySelector(".bui-agent-thinking-label")).toBeNull();
+      expect(container.querySelector(".bui-agent-thinking-static")).not.toBeNull();
+      expect(setIntervalSpy).not.toHaveBeenCalledWith(expect.any(Function), 80);
+      const note = [...container.querySelectorAll("span")].find((span) => span.textContent === "请在 Codex Desktop 中处理");
+      expect(note?.className).toContain("text-text-warning-primary");
+    } finally {
+      setIntervalSpy.mockRestore();
+    }
+  });
+
   it("keeps the stars indicator visible while waiting for a retry", () => {
     act(() => {
       root.render(

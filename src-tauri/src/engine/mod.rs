@@ -3,6 +3,7 @@ pub mod claude;
 mod claude_channel;
 pub mod codex;
 mod codex_app;
+mod codex_desktop;
 mod codex_provider_env;
 mod codex_read_only;
 mod host_instructions;
@@ -1336,6 +1337,8 @@ async fn send_host_stream(
         state.processes.insert_alias(session_id.to_string(), entry);
     }
 
+    // Plugin agents and mission nodes stream on their own sinks.
+    let chat = Arc::ptr_eq(&sink, &state.sink);
     let core = TurnCore {
         sink,
         registry: Arc::clone(&state.processes),
@@ -1376,6 +1379,7 @@ async fn send_host_stream(
             launch.built,
             killed,
             pid,
+            chat,
         )),
         "omp" => tokio::spawn(pi_family::omp_acp::run_acp_turn(
             core,

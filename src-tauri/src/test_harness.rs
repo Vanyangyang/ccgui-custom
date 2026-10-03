@@ -20,6 +20,8 @@ static CONTEXT: Mutex<Option<Context>> = Mutex::new(None);
 struct Context {
     root: PathBuf,
     binaries: HashMap<String, PathBuf>,
+    /// The only Codex Desktop channels a fixture may reach; never discovered.
+    desktop_pipes: Vec<String>,
     search_path: OsString,
     #[cfg(windows)]
     wrappers: HashMap<String, PathBuf>,
@@ -157,6 +159,7 @@ impl TestHarness {
         *CONTEXT.lock().unwrap_or_else(|error| error.into_inner()) = Some(Context {
             root: guard.root.clone(),
             binaries: HashMap::new(),
+            desktop_pipes: Vec::new(),
             search_path,
             #[cfg(windows)]
             wrappers,
@@ -233,6 +236,18 @@ impl TestHarness {
         context.binaries.insert(name.to_string(), canonical);
         Ok(())
     }
+
+    /// A fake Codex Desktop channel served by the test itself. Its name can
+    /// never match a real Desktop pipe, and discovery is off for fixtures.
+    pub fn register_codex_desktop_pipe(&self, path: &str) -> Result<(), String> {
+        if !path.starts_with(r"\\.\pipe\ccgui-fixture-") {
+            return Err("fixture Codex Desktop pipes must be named ccgui-fixture-*".into());
+        }
+        let mut context = CONTEXT.lock().unwrap_or_else(|error| error.into_inner());
+        let context = context.as_mut().ok_or("fixture context is inactive")?;
+        context.desktop_pipes.push(path.to_string());
+        Ok(())
+    }
 }
 
 impl Drop for TestHarness {
@@ -300,6 +315,10 @@ fn context() -> Option<Context> {
 
 pub(crate) fn home_dir() -> Option<PathBuf> {
     context().map(|context| context.root)
+}
+/// Outer None means ordinary runtime; inside a fixture only registered fakes.
+pub(crate) fn codex_desktop_pipes() -> Option<Vec<String>> {
+    context().map(|context| context.desktop_pipes)
 }
 pub(crate) fn cli_search_path() -> Option<OsString> {
     context().map(|context| context.search_path)

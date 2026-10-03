@@ -20,7 +20,30 @@ pub fn parse_session_file(engine: &str, path: &Path) -> Result<ParsedSession, St
     let reader = open_line_reader(engine, path)?;
     Ok(collect_session(
         reader,
-        &extractor_for(engine, ImageMode::Collect),
+        &extractor_for(engine, ImageMode::Collect, None),
+    ))
+}
+
+/// The message view of a Codex rollout, where the prompts this app handed to
+/// Codex Desktop (`digests`, see `desktop_prompt_digest`) read back as the
+/// user rows they were typed as. Titles, previews and search keep reading
+/// the transcript as Codex wrote it.
+pub fn parse_session_file_with_handoffs(
+    engine: &str,
+    path: &Path,
+    digests: std::collections::HashSet<String>,
+) -> Result<ParsedSession, String> {
+    let handed = (engine == "codex" && !digests.is_empty())
+        .then(|| codex_rollout_thread(path))
+        .flatten()
+        .map(|thread| HandedPrompts { thread, digests });
+    if handed.is_none() {
+        return parse_session_file(engine, path);
+    }
+    let reader = open_line_reader(engine, path)?;
+    Ok(collect_session(
+        reader,
+        &extractor_for(engine, ImageMode::Collect, handed),
     ))
 }
 
@@ -50,7 +73,7 @@ pub fn scan_summary_file(engine: &str, path: &Path) -> Result<ScanSummary, Strin
     let mut acc = ScanAcc::default();
     walk_lines(
         reader,
-        &extractor_for(engine, ImageMode::SkipDataUrls),
+        &extractor_for(engine, ImageMode::SkipDataUrls, None),
         |row| {
             acc.accept(row);
         },
@@ -79,9 +102,25 @@ enum ImageMode {
 
 type LineExtractor<'a> = Box<dyn Fn(&Value) -> LineRows + 'a>;
 
-fn extractor_for(engine: &str, images: ImageMode) -> LineExtractor<'static> {
+/// Prompts this app handed to Codex Desktop for the rollout's own thread.
+struct HandedPrompts {
+    thread: String,
+    digests: std::collections::HashSet<String>,
+}
+
+fn extractor_for(
+    engine: &str,
+    images: ImageMode,
+    handed: Option<HandedPrompts>,
+) -> LineExtractor<'static> {
     if engine == "dsh" {
         Box::new(extract_dsh_line)
+    } else if let Some(handed) = handed {
+        Box::new(move |value| {
+            let mut rows = extract_codex_line(value, images);
+            rows.extend(codex_handed_prompt(value, &handed));
+            rows
+        })
     } else {
         let engine = engine.to_string();
         Box::new(move |value| extract_line_messages(&engine, value, images))
@@ -555,6 +594,59 @@ fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
         }
         _ => Vec::new(),
     }
+}
+
+/// The thread a rollout belongs to: `rollout-<timestamp>-<thread id>.jsonl`.
+fn codex_rollout_thread(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    let id = stem.get(stem.len().checked_sub(36)?..)?;
+    uuid::Uuid::parse_str(id).ok().map(|_| id.to_string())
+}
+
+/// A prompt this app handed to Codex Desktop for a thread it holds. Desktop
+/// records it as a `send_message_to_thread` tool output wrapping the prompt
+/// in `<codex_delegation>`, sent by the thread to itself, not as a user
+/// message. Other tools (Spellcast) deliver in the same shape with generated
+/// text, so only prompts whose digest this app recorded read back as the
+/// user row they were typed as; everything else stays hidden, as before.
+fn codex_handed_prompt(value: &Value, handed: &HandedPrompts) -> Option<LineRow> {
+    if type_str(value) != "response_item" {
+        return None;
+    }
+    let payload = value.get("payload")?;
+    if type_str(payload) != "function_call_output"
+        || payload.get("name").and_then(Value::as_str) != Some("send_message_to_thread")
+        || payload.get("namespace").and_then(Value::as_str) != Some("codex_app")
+    {
+        return None;
+    }
+    let body = payload
+        .get("output")?
+        .as_str()?
+        .trim()
+        .strip_prefix("<codex_delegation>")?
+        .strip_suffix("</codex_delegation>")?;
+    let source = body
+        .split_once("<source_thread_id>")?
+        .1
+        .split_once("</source_thread_id>")?
+        .0;
+    if !source.trim().eq_ignore_ascii_case(&handed.thread) {
+        return None;
+    }
+    // XML-escaped, so the closing tag cannot occur inside the prompt.
+    let start = body.find("<input>")? + "<input>".len();
+    let text = body.get(start..body.rfind("</input>")?)?;
+    let text = text
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    if !handed.digests.contains(&super::desktop_prompt_digest(&text)) {
+        return None;
+    }
+    Some(LineRow::new("user", text, ts_string(value, &["timestamp"])))
 }
 
 /// Flush buffered assistant text ahead of a toolCall/thinking part so the
@@ -1630,6 +1722,55 @@ mod tests {
             "payload": {"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "hidden"}]}
         });
         assert!(extract_codex_line(&encrypted, ImageMode::Collect).is_empty());
+    }
+    #[test]
+    fn prompts_handed_to_codex_desktop_read_back_as_user_rows() {
+        const THREAD: &str = "01a100bc-fdfa-7dd1-b02a-cf2a51383059";
+        let delegation = |source: &str, input: &str| {
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": "2026-10-03T08:01:02.000Z",
+                "payload": {
+                    "type": "function_call_output",
+                    "name": "send_message_to_thread",
+                    "namespace": "codex_app",
+                    "output": format!("<codex_delegation>\n  <source_thread_id>{source}</source_thread_id>\n  <input>{input}</input>\n</codex_delegation>"),
+                }
+            })
+        };
+        let dir = std::env::temp_dir().join(format!("ccgui-extract-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let rollout = dir.join(format!("rollout-2026-10-03T15-49-08-{THREAD}.jsonl"));
+        let answer = serde_json::json!({"type": "response_item", "timestamp": "2026-10-03T08:01:09.000Z",
+            "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}});
+        let lines = [
+            delegation(THREAD, "好的 &lt;b&gt; &amp;amp; 🧭\n"),
+            // Another tool's delivery to the thread itself, another thread's
+            // delivery and a malformed wrapper all stay hidden.
+            delegation(THREAD, "The user sent a request from Spellcast Canvas. Source: &quot;x&quot;."),
+            delegation("01a100af-7c19-7ed0-89db-7751484da4db", "好的 &lt;b&gt; &amp;amp; 🧭"),
+            serde_json::json!({"type": "response_item", "payload": {"type": "function_call_output",
+                "name": "send_message_to_thread", "namespace": "codex_app", "output": "<input>loose</input>"}}),
+            answer,
+        ];
+        std::fs::write(&rollout, lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        let handed = std::collections::HashSet::from([crate::history::desktop_prompt_digest("好的 <b> &amp; 🧭")]);
+        let rows = |parsed: ParsedSession| {
+            parsed.messages.iter().map(|m| (m.role.clone(), m.text.clone())).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows(parse_session_file_with_handoffs("codex", &rollout, handed.clone()).unwrap()),
+            [("user".to_string(), "好的 <b> &amp; 🧭".to_string()), ("assistant".into(), "done".into())]
+        );
+        // Titles, previews and search read the transcript as Codex wrote it.
+        assert!(rows(parse_session_file("codex", &rollout).unwrap()).iter().all(|(role, _)| role != "user"));
+        assert_eq!(scan_summary_file("codex", &rollout).unwrap().message_count, 1);
+        // Without the rollout's own thread id nothing claims to be the user.
+        let renamed = dir.join("copied.jsonl");
+        std::fs::copy(&rollout, &renamed).unwrap();
+        let parsed = parse_session_file_with_handoffs("codex", &renamed, handed).unwrap();
+        assert!(rows(parsed).iter().all(|(role, _)| role != "user"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn kimi_prompt_row_recovers_image_paths() {

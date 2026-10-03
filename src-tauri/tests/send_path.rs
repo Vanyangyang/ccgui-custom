@@ -117,11 +117,29 @@ fn write_fake_cli(fixture: &TestHarness, name: &str, hang: bool) -> std::path::P
     path
 }
 
+// Fake app-server replies carry REPLY_ID, swapped for the request's own id: a
+// managed role turn reads `config/read` before `thread/start`, shifting the
+// sequence.
+const REPLY_ID: u64 = 900_001;
+
 fn write_fake_codex_app_server(fixture: &TestHarness) {
-    // Replies carry REPLY_ID, swapped for the request's own id: a managed role
-    // turn reads `config/read` before `thread/start`, shifting the sequence.
-    const REPLY_ID: u64 = 900_001;
-    let responses = [
+    write_fake_codex_responses(fixture, Vec::new());
+}
+
+/// Resuming fails the way Codex does while another process holds the thread.
+fn write_fake_codex_held_elsewhere(fixture: &TestHarness, thread: &str) {
+    write_fake_codex_responses(
+        fixture,
+        vec![(
+            "thread/resume",
+            vec![serde_json::json!({"id":REPLY_ID,"error":{"code":-32600,
+                "message":format!("thread {thread} already has an active writer")}})],
+        )],
+    );
+}
+
+fn write_fake_codex_responses(fixture: &TestHarness, extra: Vec<(&str, Vec<Value>)>) {
+    let mut responses = vec![
         ("initialize", vec![serde_json::json!({"id":REPLY_ID,"result":{}})]),
         ("config/read", vec![serde_json::json!({"id":REPLY_ID,"result":{"config":{}}})]),
         ("thread/start", vec![serde_json::json!({"id":REPLY_ID,"result":{"thread":{"id":"fake-codex-thread"}}})]),
@@ -131,6 +149,7 @@ fn write_fake_codex_app_server(fixture: &TestHarness) {
             serde_json::json!({"method":"turn/completed","params":{"turn":{"id":"fake-codex-turn","status":"completed"}}}),
         ]),
     ];
+    responses.extend(extra);
     let mark = record_leader_mark(&leader_marks_path(fixture), "codex");
     #[cfg(windows)]
     let (path, mut script) = (
@@ -1106,4 +1125,236 @@ async fn missing_fake_cli_never_falls_back_to_installed_or_external_binaries() {
     drop(app);
     drop(fixture);
     assert!(!home.exists(), "owned scratch root must be cleaned");
+}
+
+/// A stand-in for Codex Desktop's app-tools pipe, served by this test under a
+/// fixture-only name. It records sends and scripts the thread's readings: the
+/// `before` reading until something was sent, then each reading takes the
+/// next scripted snapshot, the last one repeating.
+#[cfg(windows)]
+struct FakeDesktop {
+    sends: Arc<Mutex<Vec<Value>>>,
+}
+
+#[cfg(windows)]
+impl FakeDesktop {
+    fn serve(fixture: &TestHarness, thread: &str, status: &str, after: Vec<Value>) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let name = format!(
+            r"\\.\pipe\ccgui-fixture-desktop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        );
+        fixture.register_codex_desktop_pipe(&name).unwrap();
+        let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+        let before = serde_json::json!({
+            "schemaVersion": 1,
+            "thread": {"id": thread, "status": {"type": status}, "cwd": workspace},
+            "turns": [{"id": "desktop-turn-0", "status": "completed", "items": [
+                {"type": "userMessage", "id": "u0"},
+                {"type": "agentMessage", "id": "a0", "text": "earlier answer"}]}],
+        });
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let readings = Arc::new(Mutex::new((before, after, 0usize)));
+        let mut server = ServerOptions::new().first_pipe_instance(true).create(&name).unwrap();
+        let recorded = Arc::clone(&sends);
+        tokio::spawn(async move {
+            loop {
+                if server.connect().await.is_err() {
+                    return;
+                }
+                let mut connection = server;
+                server = match ServerOptions::new().create(&name) {
+                    Ok(next) => next,
+                    Err(_) => return,
+                };
+                let (recorded, readings) = (Arc::clone(&recorded), Arc::clone(&readings));
+                tokio::spawn(async move {
+                    while let Ok(length) = connection.read_u32_le().await {
+                        let mut body = vec![0; length as usize];
+                        if connection.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        let request: Value = serde_json::from_slice(&body).unwrap();
+                        let params = &request["params"];
+                        let result = match (request["method"].as_str(), params["tool"].as_str()) {
+                            (Some("tools/list"), _) => serde_json::json!({"tools": [
+                                {"namespace": "codex_app", "name": "read_thread"},
+                                {"namespace": "codex_app", "name": "send_message_to_thread"}]}),
+                            (Some("tools/call"), Some(tool)) => {
+                                let text = if tool == "send_message_to_thread" {
+                                    recorded.lock().unwrap().push(params.clone());
+                                    serde_json::json!({"threadId": params["arguments"]["threadId"]})
+                                } else {
+                                    let sent = !recorded.lock().unwrap().is_empty();
+                                    let mut readings = readings.lock().unwrap();
+                                    let (before, after, next) = &mut *readings;
+                                    if !sent || after.is_empty() {
+                                        before.clone()
+                                    } else {
+                                        let reading = after[(*next).min(after.len() - 1)].clone();
+                                        *next += 1;
+                                        reading
+                                    }
+                                };
+                                serde_json::json!({"success": true, "contentItems": [
+                                    {"type": "inputText", "text": text.to_string()}]})
+                            }
+                            _ => serde_json::json!({}),
+                        };
+                        let reply = serde_json::to_vec(&serde_json::json!({
+                            "jsonrpc": "2.0", "id": request["id"], "result": result})).unwrap();
+                        if connection.write_u32_le(reply.len() as u32).await.is_err()
+                            || connection.write_all(&reply).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        FakeDesktop { sends }
+    }
+}
+
+#[cfg(windows)]
+fn desktop_reading(thread: &str, workspace: &str, thread_status: &str, turn_status: &str, items: Value) -> Value {
+    serde_json::json!({
+        "schemaVersion": 1,
+        "thread": {"id": thread, "status": {"type": thread_status}, "cwd": workspace},
+        "turns": [{"id": "desktop-turn-1", "status": turn_status, "items": items},
+            {"id": "desktop-turn-0", "status": "completed", "items": []}],
+    })
+}
+
+#[cfg(windows)]
+async fn wait_for_terminal(events: &Arc<Mutex<Vec<Value>>>, run: &str) -> Value {
+    let mut terminal = None;
+    wait_until("the hand-off run to settle", || {
+        terminal = events
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|event| event["runId"] == run && matches!(event["kind"].as_str(), Some("done" | "error")))
+            .cloned();
+        terminal.is_some()
+    })
+    .await;
+    terminal.unwrap()
+}
+
+/// Codex Desktop holds the thread, so the fake app-server cannot resume it:
+/// the send goes to Desktop and the run follows Desktop's turn to its end. A
+/// request Desktop cannot honor and a stop during the turn each end with
+/// their own banner and never resend.
+#[cfg(windows)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_thread_held_by_codex_desktop_continues_there() {
+    const THREAD: &str = "01a100bc-fdfa-7dd1-b02a-cf2a51383059";
+    let fixture = TestHarness::new().unwrap();
+    write_fake_codex_held_elsewhere(&fixture, THREAD);
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, events) = build_app(&fixture);
+    let running = desktop_reading(THREAD, &workspace, "active", "inProgress", serde_json::json!([
+        {"type": "functionCallOutput", "id": "f1", "name": "send_message_to_thread", "namespace": "codex_app"},
+        {"type": "agentMessage", "id": "a1", "text": "looking at it", "phase": "commentary"},
+        {"type": "commandExecution", "id": "c1", "command": "git status", "cwd": workspace, "status": "inProgress"}]));
+    let finished = desktop_reading(THREAD, &workspace, "idle", "completed", serde_json::json!([
+        {"type": "functionCallOutput", "id": "f1", "name": "send_message_to_thread", "namespace": "codex_app"},
+        {"type": "agentMessage", "id": "a1", "text": "looking at it", "phase": "commentary"},
+        {"type": "commandExecution", "id": "c1", "command": "git status", "cwd": workspace,
+            "status": "completed", "exitCode": 0},
+        {"type": "agentMessage", "id": "a2", "text": "done from desktop", "phase": "final_answer"}]));
+    let desktop = FakeDesktop::serve(&fixture, THREAD, "idle", vec![running.clone(), finished]);
+    let send = |run: &str, images: Option<Vec<String>>| {
+        engine::send_message(
+            app.state::<AppState>(), "codex".into(), workspace.clone(), Some(THREAD.into()),
+            "好的 🧭".into(), images, None, None, Some("bypass".into()), None, Some(run.into()), None,
+        )
+    };
+
+    send("desktop-handoff", None).await.unwrap();
+    let terminal = wait_for_terminal(&events, "desktop-handoff").await;
+    assert_eq!(terminal["kind"], "done", "unexpected end: {terminal}");
+    let collected: Vec<Value> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| event["runId"] == "desktop-handoff")
+        .cloned()
+        .collect();
+    let stages: Vec<&str> = collected
+        .iter()
+        .filter(|event| event["kind"] == "handoff")
+        .filter_map(|event| event["data"]["stage"].as_str())
+        .collect();
+    assert_eq!(stages, ["delivering", "waiting", "running"]);
+    let answers: Vec<&str> = collected
+        .iter()
+        .filter(|event| event["kind"] == "message" && event["data"]["role"] == "assistant")
+        .filter_map(|event| event["data"]["text"].as_str())
+        .collect();
+    assert_eq!(answers, ["looking at it", "done from desktop"], "each item once, earlier turns never");
+    assert!(collected.iter().any(|event| event["kind"] == "message" && event["data"]["role"] == "tool"));
+    let sends = desktop.sends.lock().unwrap().clone();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(
+        sends[0]["arguments"],
+        serde_json::json!({"threadId": THREAD, "hostId": "local", "prompt": "好的 🧭"})
+    );
+    assert_eq!(sends[0]["threadId"], THREAD);
+    // Remembered as a digest only, so history can show this delivery, and no
+    // other tool's, as the user's own row.
+    use sha2::Digest as _;
+    assert_eq!(
+        app.state::<AppState>().db.codex_desktop_prompts(THREAD).unwrap(),
+        std::collections::HashSet::from([format!("{:x}", sha2::Sha256::digest("好的 🧭".as_bytes()))])
+    );
+
+    // Images cannot travel to Desktop: refused before anything is sent.
+    send("desktop-images", Some(vec!["shot.png".into()])).await.unwrap();
+    let terminal = wait_for_terminal(&events, "desktop-images").await;
+    assert!(terminal["data"].as_str().unwrap().starts_with("[codex-desktop:images]"), "{terminal}");
+    assert_eq!(desktop.sends.lock().unwrap().len(), 1);
+
+    // A stop after delivery ends this run and says Desktop's turn goes on.
+    // The fake now repeats the finished turn, which predates this delivery,
+    // so the run is still waiting on Desktop when the stop arrives.
+    send("desktop-stop", None).await.unwrap();
+    wait_until("the second delivery", || desktop.sends.lock().unwrap().len() == 2).await;
+    assert!(app.state::<AppState>().processes.kill("desktop-stop"));
+    let terminal = wait_for_terminal(&events, "desktop-stop").await;
+    assert!(
+        terminal["data"].as_str().unwrap_or_default().starts_with("[codex-desktop:stopped]"),
+        "{terminal}"
+    );
+    wait_until("the stopped run to drain", || {
+        app.state::<AppState>().processes.0.lock().unwrap().is_empty()
+    })
+    .await;
+}
+
+/// Desktop answers but has not loaded the thread: another client holds it,
+/// so the message is not handed over.
+#[cfg(windows)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_thread_held_by_another_client_is_not_handed_to_desktop() {
+    const THREAD: &str = "01a100af-7c19-7ed0-89db-7751484da4db";
+    let fixture = TestHarness::new().unwrap();
+    write_fake_codex_held_elsewhere(&fixture, THREAD);
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, events) = build_app(&fixture);
+    let desktop = FakeDesktop::serve(&fixture, THREAD, "notLoaded", Vec::new());
+    engine::send_message(
+        app.state::<AppState>(), "codex".into(), workspace, Some(THREAD.into()), "继续".into(),
+        None, None, None, Some("bypass".into()), None, Some("held-elsewhere".into()), None,
+    )
+    .await
+    .unwrap();
+    let terminal = wait_for_terminal(&events, "held-elsewhere").await;
+    assert!(terminal["data"].as_str().unwrap().starts_with("[codex-desktop:elsewhere]"), "{terminal}");
+    assert!(desktop.sends.lock().unwrap().is_empty());
 }

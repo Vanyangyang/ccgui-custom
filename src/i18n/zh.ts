@@ -267,6 +267,35 @@ export const zh = {
     thinking: "响应中",
     retrying: "重试中 {{attempt}}/{{max}}",
     retryingNoMax: "重试中 {{attempt}}",
+    // Codex Desktop 占用线程时，这一轮交给它执行；此处只显示进度。
+    handoff: {
+      delivering: "正在交给 Codex Desktop",
+      waiting: "已交给 Codex Desktop，等待开始",
+      running: "Codex Desktop 执行中",
+      approval: "Codex Desktop 等待权限确认",
+      input: "Codex Desktop 等待你回复",
+      attention: "请在 Codex Desktop 中处理",
+    },
+    codexDesktop: {
+      images: "这个任务正在 Codex Desktop 中打开，带图片的消息不能交给它。请在 Codex Desktop 中发送。",
+      settings:
+        "这个任务正在 Codex Desktop 中打开。计划模式、「手动」权限、Leader 角色、电脑操控和工具限制只在 CC GUI 自己运行时生效，这条消息没有交出。",
+      unavailable:
+        "这个任务正被另一个 Codex 客户端使用，也没有找到能接手的 Codex Desktop。请在那个客户端里继续，或在那里关闭后重试。",
+      elsewhere:
+        "这个任务正被另一个 Codex 客户端使用（不是 Codex Desktop）。请在那里继续，或在那里关闭后重试。",
+      workspace: "Codex Desktop 里这个任务的工作目录和当前聊天不同，消息没有交出。",
+      rejected: "Codex Desktop 没有接收这条消息。",
+      unknown:
+        "无法确认 Codex Desktop 是否收到了这条消息。为避免重复执行，CC GUI 没有重发，请在 Codex Desktop 中查看。",
+      failed: "这一轮在 Codex Desktop 中失败了。",
+      interrupted: "这一轮已在 Codex Desktop 中停止。",
+      stopped:
+        "已停止在 CC GUI 中跟进。Codex Desktop 中这一轮仍在继续，需要停止请在 Codex Desktop 中操作。",
+      timeout: "Codex Desktop 仍在执行，CC GUI 已停止跟进。结果请在 Codex Desktop 中查看。",
+      not_started: "Codex Desktop 收到了消息，但还没有开始执行。请在 Codex Desktop 中查看。",
+      lost: "消息送达后，与 Codex Desktop 的连接断开了。结果请在 Codex Desktop 中查看。",
+    },
     thinkingProcess: "思考过程",
     thinkingCount: "思考 {{count}} 次",
     processSummary: "思考 {{thinking}} 次 工具调用 {{tools}} 次",

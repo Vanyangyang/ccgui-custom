@@ -6,7 +6,10 @@ pub mod reader;
 pub mod scanner;
 pub mod search;
 
-pub use extract::{parse_session_file, scan_summary_file, ParsedSession, ScanSummary};
+pub use extract::{
+    parse_session_file, parse_session_file_with_handoffs, scan_summary_file, ParsedSession,
+    ScanSummary,
+};
 
 use crate::engine::TodosPayload;
 use serde::{Deserialize, Serialize};
@@ -226,6 +229,14 @@ pub fn truncate_chars(text: &str, max: usize) -> String {
         return trimmed.to_string();
     }
     trimmed.chars().take(max).collect()
+}
+
+/// Digest under which a prompt handed to Codex Desktop is remembered when sent
+/// (`engine::codex_desktop`) and recognized in the thread's rollout. Outer
+/// whitespace is left out in case Desktop trims what it records.
+pub(crate) fn desktop_prompt_digest(prompt: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(prompt.trim().as_bytes()))
 }
 
 /// Injected runtime-context turns, not typed input. Shared across engines so
