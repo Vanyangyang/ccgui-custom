@@ -1,7 +1,8 @@
 //! Experimental CLI control-protocol quota bridge. Never reads credential contents,
 //! issues model prompts, or forwards raw CLI output through logs/IPC.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -10,6 +11,8 @@ use tokio::process::Command;
 const MAX_OUTPUT: usize = 256 * 1024;
 const COOLDOWN: Duration = Duration::from_secs(120);
 const MAX_CACHE_AGE: u64 = 3600;
+const MAX_PERSISTED_BYTES: usize = 16 * 1024;
+const CACHE_SCHEMA_VERSION: u32 = 1;
 const PROXY: &str = "http://127.0.0.1:7897";
 const NO_PROXY: &str = "localhost,127.0.0.1,::1";
 
@@ -62,6 +65,158 @@ pub struct QuotaAccount {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
     pub plan: String,
+}
+// A separate disk schema deliberately excludes status/errors, auth metadata,
+// credential contents and raw protocol output. Unknown fields fail closed.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PersistedQuota {
+    version: u32,
+    account_fingerprint: String,
+    account: Option<PersistedAccount>,
+    windows: PersistedWindows,
+    collected_at: Option<u64>,
+    source: Option<PersistedSource>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PersistedAccount {
+    email: Option<String>,
+    plan: String,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PersistedWindows {
+    five_hour: Option<PersistedWindow>,
+    seven_day: Option<PersistedWindow>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PersistedWindow {
+    used_percentage: f64,
+    resets_at: Option<u64>,
+}
+#[derive(Clone, Copy, Deserialize, Serialize)]
+enum PersistedSource {
+    #[serde(rename = "native_control")]
+    Control,
+    #[serde(rename = "native_stream")]
+    Stream,
+}
+fn account_fingerprint(stamp: &str) -> String {
+    format!("{:x}", Sha256::digest(stamp.as_bytes()))
+}
+impl PersistedQuota {
+    fn from_snapshot(stamp: &str, snapshot: &ClaudeQuotaSnapshot) -> Option<Self> {
+        let window = |w: &QuotaWindow| PersistedWindow {
+            used_percentage: w.used_percentage,
+            resets_at: w.resets_at,
+        };
+        Some(Self {
+            version: CACHE_SCHEMA_VERSION,
+            account_fingerprint: account_fingerprint(stamp),
+            account: snapshot.account.as_ref().map(|a| PersistedAccount {
+                email: a.email.clone(),
+                plan: a.plan.clone(),
+            }),
+            windows: PersistedWindows {
+                five_hour: snapshot.windows.five_hour.as_ref().map(window),
+                seven_day: snapshot.windows.seven_day.as_ref().map(window),
+            },
+            collected_at: snapshot.collected_at,
+            source: match snapshot.source {
+                Some("native_control") => Some(PersistedSource::Control),
+                Some("native_stream") => Some(PersistedSource::Stream),
+                None => None,
+                _ => return None,
+            },
+        })
+    }
+    fn snapshot(&self, stamp: &str, now: u64) -> Option<ClaudeQuotaSnapshot> {
+        if self.version != CACHE_SCHEMA_VERSION
+            || self.account_fingerprint != account_fingerprint(stamp)
+            || self.collected_at.is_some_and(|at| at > now)
+        {
+            return None;
+        }
+        let valid_display = |text: &str, max| {
+            !text.trim().is_empty() && text.len() <= max && !text.chars().any(char::is_control)
+        };
+        if self.account.as_ref().is_some_and(|account| {
+            !valid_display(&account.plan, 128)
+                || account.plan == "Claude API"
+                || account.email.as_ref().is_some_and(|email| !valid_display(email, 320))
+        }) {
+            return None;
+        }
+        let mut windows = QuotaWindows::default();
+        for (stored, target) in [
+            (&self.windows.five_hour, &mut windows.five_hour),
+            (&self.windows.seven_day, &mut windows.seven_day),
+        ] {
+            if let Some(w) = stored {
+                if !w.used_percentage.is_finite()
+                    || !(0.0..=100.0).contains(&w.used_percentage)
+                    || w.resets_at.is_some_and(|at| at > 253_402_300_799)
+                    || self.collected_at.is_none()
+                    || self.source.is_none()
+                {
+                    return None;
+                }
+                *target = Some(QuotaWindow {
+                    used_percentage: w.used_percentage,
+                    resets_at: w.resets_at,
+                });
+            }
+        }
+        let mut snapshot = ClaudeQuotaSnapshot {
+            status: "ready",
+            windows,
+            account: self.account.as_ref().map(|a| QuotaAccount {
+                email: a.email.clone(),
+                plan: a.plan.clone(),
+            }),
+            collected_at: self.collected_at,
+            source: self.source.map(|source| match source {
+                PersistedSource::Control => "native_control",
+                PersistedSource::Stream => "native_stream",
+            }),
+            error_code: None,
+        };
+        snapshot.expire(now);
+        Some(snapshot)
+    }
+}
+fn read_persisted(path: &std::path::Path) -> Option<PersistedQuota> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take((MAX_PERSISTED_BYTES + 1) as u64).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > MAX_PERSISTED_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+fn write_persisted(path: &std::path::Path, content: &str) -> Result<(), ()> {
+    use std::io::Write;
+    let parent = path.parent().ok_or(())?;
+    std::fs::create_dir_all(parent).map_err(|_| ())?;
+    // Unlike settings' shared .tmp path, independent app processes must each
+    // own their temporary file. Rename publishes a complete record atomically.
+    let temporary = parent.join(format!(".claude-quota-{}.tmp", uuid::Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary).map_err(|_| ())?;
+    let result = file.write_all(content.as_bytes()).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| std::fs::rename(&temporary, path));
+    if result.is_err() { let _ = std::fs::remove_file(&temporary); }
+    result.map_err(|_| ())
 }
 struct QuotaQueryResult {
     account: Option<QuotaAccount>,
@@ -127,6 +282,7 @@ struct Cache {
     snapshot: Option<ClaudeQuotaSnapshot>,
     last_attempt: Option<Instant>,
     revision: u64,
+    persistence_loaded: bool,
 }
 impl Cache {
     fn bind(&mut self, stamp: &str) {
@@ -157,9 +313,18 @@ pub struct ClaudeQuotaState {
     cache: Mutex<Cache>,
     query: tokio::sync::Mutex<()>,
     changed: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    persistence_path: Option<std::path::PathBuf>,
+    persistence_warned: std::sync::atomic::AtomicBool,
 }
 pub static STATE: LazyLock<Arc<ClaudeQuotaState>> =
-    LazyLock::new(|| Arc::new(ClaudeQuotaState::default()));
+    LazyLock::new(|| Arc::new(ClaudeQuotaState {
+        persistence_path: if cfg!(any(test, feature = "test-harness")) {
+            None
+        } else {
+            dirs::home_dir().map(|home| home.join(".ccgui-next/claude-quota-cache.json"))
+        },
+        ..ClaudeQuotaState::default()
+    }));
 
 /// Never emit quota values or account metadata on the global event channel.
 /// Every consumer re-reads through the account/project-validated cache command.
@@ -288,7 +453,7 @@ pub(crate) fn ingest_stream(stamp: &str, value: &Value) {
     if windows == QuotaWindows::default() {
         return;
     }
-    STATE.ingest_bound(stamp, windows);
+    STATE.ingest_bound_checked(stamp, windows, || account_stamp().as_deref() == Some(stamp));
 }
 fn window(value: &Value, fraction: bool, now: u64) -> Option<QuotaWindow> {
     let utilization = value.get("utilization")?.as_f64()?;
@@ -692,6 +857,51 @@ async fn matching_response<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 impl ClaudeQuotaState {
+    // Called with the cache mutex held: restore/write cannot race a newer update
+    // in this process. Binding changes reset both cooldown and lazy-load state.
+    fn bind_cache(&self, cache: &mut Cache, stamp: &str) {
+        cache.bind(stamp);
+        if !cache.persistence_loaded {
+            cache.persistence_loaded = true;
+            if cache.snapshot.is_none() {
+                cache.snapshot = self.persistence_path.as_deref()
+                    .and_then(read_persisted)
+                    .and_then(|record| record.snapshot(stamp, now_seconds()));
+            }
+        }
+    }
+    fn persist_cache(&self, cache: &Cache, identity_validated: bool) -> Result<(), ()> {
+        let Some(path) = self.persistence_path.as_deref() else { return Ok(()); };
+        let (Some(stamp), Some(snapshot)) = (cache.stamp.as_deref(), cache.snapshot.as_ref()) else {
+            return Ok(());
+        };
+        let mut record = PersistedQuota::from_snapshot(stamp, snapshot).ok_or(())?;
+        let now = now_seconds();
+        record.snapshot(stamp, now).ok_or(())?;
+        // Best effort across independent processes: do not replace an already
+        // newer observation for this account. Equal-second writers can still
+        // race; the cache mutex guarantees ordering within this process only.
+        if let Some(mut disk) = read_persisted(path).filter(|disk| disk.snapshot(stamp, now).is_some()) {
+            if disk.collected_at > record.collected_at {
+                if !identity_validated { return Ok(()); }
+                // Usage and initialize identity are independently validated.
+                // Keep another process's newer usage while applying this
+                // initialize reply, including an intentional missing identity.
+                disk.account = record.account;
+                record = disk;
+            }
+        }
+        let content = serde_json::to_string(&record).map_err(|_| ())?;
+        if content.len() > MAX_PERSISTED_BYTES { return Err(()); }
+        write_persisted(path, &content)
+    }
+    fn persist_or_warn(&self, cache: &Cache, identity_validated: bool) {
+        if self.persist_cache(cache, identity_validated).is_err()
+            && !self.persistence_warned.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            eprintln!("[claude-quota] cache persistence failed; using in-memory cache");
+        }
+    }
     fn set_notifier(&self, notifier: impl Fn() + Send + Sync + 'static) {
         *self.changed.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(notifier));
     }
@@ -705,14 +915,29 @@ impl ClaudeQuotaState {
             notify();
         }
     }
+    #[cfg(test)]
     fn ingest_bound(&self, stamp: &str, windows: QuotaWindows) {
+        self.ingest_bound_checked(stamp, windows, || true);
+    }
+    fn ingest_bound_checked(&self, stamp: &str, windows: QuotaWindows, channel_unchanged: impl Fn() -> bool) {
         if windows == QuotaWindows::default() {
             return;
         }
+        if !channel_unchanged() { return; }
         {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            cache.bind(stamp);
-            let account = cache.snapshot.as_ref().and_then(|s| s.account.clone());
+            self.bind_cache(&mut cache, stamp);
+            if !channel_unchanged() { return; }
+            // Another app process may have independently initialized identity
+            // since our first (empty) binding. Passive packets contain no
+            // identity fields and must not erase that matching disk identity.
+            // Active initialize replies still explicitly replace/clear it.
+            let account = cache.snapshot.as_ref().and_then(|s| s.account.clone()).or_else(|| {
+                self.persistence_path.as_deref().and_then(read_persisted)
+                    .and_then(|record| record.snapshot(stamp, now_seconds()))
+                    .and_then(|snapshot| snapshot.account)
+            });
+            if !channel_unchanged() { return; }
             cache.snapshot = Some(ClaudeQuotaSnapshot {
                 status: "ready",
                 windows,
@@ -724,6 +949,9 @@ impl ClaudeQuotaState {
             // Passive usage must not postpone a manual identity read. Only
             // active query attempts consume the shared 120-second cooldown.
             cache.revision = cache.revision.wrapping_add(1);
+            // A disk failure must not discard a valid live observation. The
+            // IPC result makes no durability claim; never log account data.
+            self.persist_or_warn(&cache, false);
         }
         self.notify_changed();
     }
@@ -736,7 +964,7 @@ impl ClaudeQuotaState {
             return ClaudeQuotaSnapshot::unavailable("auth_changed");
         }
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        cache.bind(stamp);
+        self.bind_cache(&mut cache, stamp);
         let mut result = cache
             .snapshot
             .clone()
@@ -783,7 +1011,7 @@ impl ClaudeQuotaState {
         }
         let query_revision = {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            cache.bind(stamp);
+            self.bind_cache(&mut cache, stamp);
             if cache.last_attempt.is_some_and(|at| at.elapsed() < COOLDOWN) {
                 let mut result = cache
                     .snapshot
@@ -805,7 +1033,7 @@ impl ClaudeQuotaState {
         if !channel_unchanged() {
             return ClaudeQuotaSnapshot::unavailable("auth_changed");
         }
-        cache.bind(stamp);
+        self.bind_cache(&mut cache, stamp);
         // A normal response can arrive during a manual query. It is newer than
         // that query's initial state and must not be overwritten or made stale.
         if cache.revision != query_revision {
@@ -815,19 +1043,24 @@ impl ClaudeQuotaState {
                 .unwrap_or_else(|| ClaudeQuotaSnapshot::unavailable("not_loaded"));
             // Conversation reports do not carry account labels. A validated
             // initialize reply can fill those without replacing newer usage.
+            let mut identity_changed = false;
             if let Ok(query) = result {
                 let changed = latest.account != query.account;
                 latest.account = query.account;
                 cache.snapshot = Some(latest.clone());
                 if changed {
                     cache.revision = cache.revision.wrapping_add(1);
-                    drop(cache);
-                    self.notify_changed();
+                    identity_changed = true;
                 }
+                self.persist_or_warn(&cache, true);
             }
+            drop(cache);
+            if identity_changed { self.notify_changed(); }
             latest.expire(now_seconds());
+            if !channel_unchanged() { return ClaudeQuotaSnapshot::unavailable("auth_changed"); }
             return latest;
         }
+        let identity_validated = result.is_ok();
         let (result, account) = match result {
             Ok(query) => (query.windows, query.account),
             Err(code) => (
@@ -856,8 +1089,10 @@ impl ClaudeQuotaState {
         snapshot.account = account;
         cache.snapshot = Some(snapshot.clone());
         cache.revision = cache.revision.wrapping_add(1);
+        self.persist_or_warn(&cache, identity_validated);
         drop(cache);
         self.notify_changed();
+        if !channel_unchanged() { return ClaudeQuotaSnapshot::unavailable("auth_changed"); }
         snapshot
     }
 }
@@ -886,6 +1121,318 @@ mod tests {
             account: Some(known_account()),
             windows: Ok(known_window()),
         }
+    }
+    struct QuotaScratch(std::path::PathBuf);
+    impl QuotaScratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("ccgui-quota-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn path(&self) -> std::path::PathBuf { self.0.join("claude-quota-cache.json") }
+        fn state(&self) -> ClaudeQuotaState {
+            ClaudeQuotaState {
+                persistence_path: Some(self.path()),
+                ..ClaudeQuotaState::default()
+            }
+        }
+        fn write(&self, record: &Value) {
+            std::fs::write(self.path(), serde_json::to_vec(record).unwrap()).unwrap();
+        }
+    }
+    impl Drop for QuotaScratch {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    fn persisted_fixture() -> Value {
+        serde_json::to_value(PersistedQuota::from_snapshot("account-a", &ClaudeQuotaSnapshot {
+            status: "ready",
+            windows: known_window(),
+            account: Some(known_account()),
+            collected_at: Some(now_seconds()),
+            source: Some("native_control"),
+            error_code: None,
+        }).unwrap()).unwrap()
+    }
+    #[tokio::test]
+    async fn restart_restores_validated_account_and_quota_without_query_or_cooldown() {
+        let scratch = QuotaScratch::new();
+        let state = scratch.state();
+        let original = state.read_bound("account-a", async { Ok(known_query()) }, || true).await;
+        let record: Value = serde_json::from_slice(&std::fs::read(scratch.path()).unwrap()).unwrap();
+        assert_eq!(record["accountFingerprint"], account_fingerprint("account-a"));
+        assert!(!record.to_string().contains("account-a"));
+        assert_eq!(record.as_object().unwrap().len(), 6);
+        assert!(record.get("status").is_none());
+        assert!(record.get("errorCode").is_none());
+        let restarted = scratch.state();
+        let _query_lock = restarted.query.try_lock().unwrap();
+        assert_eq!(restarted.cached_bound("account-a", || true), original);
+        assert_eq!(restarted.cache.lock().unwrap().last_attempt, None);
+        assert!(ClaudeQuotaState::default().persistence_path.is_none());
+        assert!(STATE.persistence_path.is_none());
+    }
+    #[test]
+    fn restart_expires_numbers_but_keeps_identity_and_original_collection_time() {
+        let scratch = QuotaScratch::new();
+        let mut record = persisted_fixture();
+        let old = now_seconds() - MAX_CACHE_AGE;
+        record["collectedAt"] = json!(old);
+        scratch.write(&record);
+        let reply = scratch.state().cached_bound("account-a", || true);
+        assert_eq!(reply.status, "unavailable");
+        assert_eq!(reply.account, Some(known_account()));
+        assert_eq!(reply.windows, QuotaWindows::default());
+        assert_eq!(reply.collected_at, Some(old));
+        assert_eq!(reply.error_code, Some("quota_expired"));
+        record["collectedAt"] = json!(now_seconds() - COOLDOWN.as_secs() - 1);
+        scratch.write(&record);
+        let stale = scratch.state().cached_bound("account-a", || true);
+        assert_eq!(stale.status, "stale");
+        assert!(stale.windows.five_hour.is_some());
+        record["windows"]["fiveHour"]["resetsAt"] = json!(now_seconds());
+        scratch.write(&record);
+        let reset = scratch.state().cached_bound("account-a", || true);
+        assert_eq!(reset.windows, QuotaWindows::default());
+        assert_eq!(reset.account, Some(known_account()));
+    }
+    #[test]
+    fn persistence_restore_rechecks_auth_and_loads_only_once_per_binding() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let scratch = QuotaScratch::new();
+        let state = scratch.state();
+        assert_eq!(state.cached_bound("account-a", || true).error_code, Some("not_loaded"));
+        scratch.write(&persisted_fixture());
+        assert_eq!(state.cached_bound("account-a", || true).account, None);
+        assert_eq!(state.cached_bound("account-b", || true).account, None);
+        assert_eq!(state.cached_bound("account-a", || true).account, Some(known_account()));
+        let checks = AtomicUsize::new(0);
+        let denied = scratch.state().cached_bound("account-a", || checks.fetch_add(1, Ordering::SeqCst) == 0);
+        assert_eq!(denied.error_code, Some("auth_changed"));
+        assert_eq!(denied.account, None);
+        assert_eq!(denied.windows, QuotaWindows::default());
+        let rejected = scratch.state();
+        assert_eq!(rejected.cached_bound("account-a", || false).account, None);
+        assert!(!rejected.cache.lock().unwrap().persistence_loaded);
+    }
+    #[test]
+    fn persisted_schema_rejects_invalid_future_and_oversized_records() {
+        let scratch = QuotaScratch::new();
+        let valid = persisted_fixture();
+        let mut invalid = Vec::new();
+        for (key, value) in [
+            ("version", json!(2)),
+            ("collectedAt", json!(now_seconds() + 3600)),
+            ("collectedAt", json!("123")),
+            ("collectedAt", Value::Null),
+            ("source", json!("unknown")),
+            ("source", Value::Null),
+            ("accountFingerprint", account_fingerprint("account-b").into()),
+            ("credentials", json!("forbidden")),
+        ] {
+            let mut altered = valid.clone();
+            altered[key] = value;
+            invalid.push(altered);
+        }
+        for value in [json!(-1), json!(101), json!("80"), Value::Null] {
+            let mut altered = valid.clone();
+            altered["windows"]["fiveHour"]["usedPercentage"] = value;
+            invalid.push(altered);
+        }
+        for (field, value) in [("resetsAt", json!(u64::MAX)), ("resetsAt", json!(-1)), ("raw", json!(true))] {
+            let mut altered = valid.clone();
+            altered["windows"]["fiveHour"][field] = value;
+            invalid.push(altered);
+        }
+        for (field, value) in [("plan", json!("Claude API")), ("plan", json!("x".repeat(129))), ("email", json!("a\nb")), ("token", json!("forbidden"))] {
+            let mut altered = valid.clone();
+            altered["account"][field] = value;
+            invalid.push(altered);
+        }
+        for record in invalid {
+            scratch.write(&record);
+            let reply = scratch.state().cached_bound("account-a", || true);
+            assert_eq!(reply.account, None, "{record}");
+            assert_eq!(reply.windows, QuotaWindows::default(), "{record}");
+        }
+        for bytes in [b"{malformed".to_vec(), vec![b' '; MAX_PERSISTED_BYTES + 1]] {
+            std::fs::write(scratch.path(), bytes).unwrap();
+            assert_eq!(scratch.state().cached_bound("account-a", || true).account, None);
+        }
+        let mut zero = valid;
+        zero["windows"]["fiveHour"]["usedPercentage"] = json!(0);
+        scratch.write(&zero);
+        assert_eq!(scratch.state().cached_bound("account-a", || true).windows.five_hour.unwrap().used_percentage, 0.0);
+    }
+    #[tokio::test]
+    async fn identity_only_initialization_survives_restart_and_passive_usage() {
+        let scratch = QuotaScratch::new();
+        let state = scratch.state();
+        state.read_bound("account-a", async {
+            Ok(QuotaQueryResult { account: Some(known_account()), windows: Err("quota_not_available") })
+        }, || true).await;
+        let restarted = scratch.state();
+        let account = restarted.cached_bound("account-a", || true);
+        assert_eq!(account.account, Some(known_account()));
+        assert_eq!(account.windows, QuotaWindows::default());
+        assert_eq!(account.collected_at, None);
+        restarted.ingest_bound("account-a", known_window());
+        assert_eq!(scratch.state().cached_bound("account-a", || true).account, Some(known_account()));
+    }
+    #[tokio::test]
+    async fn independent_passive_process_keeps_identity_initialized_after_its_empty_binding() {
+        let scratch = QuotaScratch::new();
+        let identity_process = scratch.state();
+        let passive_process = scratch.state();
+        assert_eq!(identity_process.cached_bound("account-a", || true).account, None);
+        assert_eq!(passive_process.cached_bound("account-a", || true).account, None);
+        identity_process.read_bound("account-a", async { Ok(known_query()) }, || true).await;
+        let fresh = QuotaWindows {
+            five_hour: Some(QuotaWindow { used_percentage: 0.0, resets_at: None }),
+            seven_day: None,
+        };
+        passive_process.ingest_bound("account-a", fresh.clone());
+        let restored = scratch.state().cached_bound("account-a", || true);
+        assert_eq!(restored.account, Some(known_account()));
+        assert_eq!(restored.windows, fresh);
+        assert_eq!(restored.source, Some("native_stream"));
+    }
+    #[tokio::test]
+    async fn identity_only_query_merges_with_newer_usage_from_another_process() {
+        let scratch = QuotaScratch::new();
+        let identity_process = scratch.state();
+        let passive_process = scratch.state();
+        identity_process.cached_bound("account-a", || true);
+        let fresh = QuotaWindows {
+            five_hour: Some(QuotaWindow { used_percentage: 0.0, resets_at: None }),
+            seven_day: None,
+        };
+        let reply = identity_process.read_bound("account-a", async {
+            passive_process.ingest_bound("account-a", fresh.clone());
+            Ok(QuotaQueryResult { account: Some(known_account()), windows: Err("quota_not_available") })
+        }, || true).await;
+        assert_eq!(reply.account, Some(known_account()));
+        assert_eq!(reply.collected_at, None);
+        let restored = scratch.state().cached_bound("account-a", || true);
+        assert_eq!(restored.account, Some(known_account()));
+        assert_eq!(restored.windows, fresh);
+        assert_eq!(restored.source, Some("native_stream"));
+    }
+    #[tokio::test]
+    async fn validated_identity_change_merges_with_another_process_newer_usage() {
+        let mut changed_account = known_account();
+        changed_account.plan = "Claude Enterprise".to_owned();
+        for account in [None, Some(changed_account)] {
+            let scratch = QuotaScratch::new();
+            let mut old = persisted_fixture();
+            old["collectedAt"] = json!(now_seconds() - 1);
+            scratch.write(&old);
+            let identity_process = scratch.state();
+            assert_eq!(identity_process.cached_bound("account-a", || true).account, Some(known_account()));
+            let fresh = QuotaWindows {
+                five_hour: Some(QuotaWindow { used_percentage: 0.0, resets_at: None }),
+                seven_day: None,
+            };
+            scratch.state().ingest_bound("account-a", fresh.clone());
+            identity_process.read_bound("account-a", async {
+                Ok(QuotaQueryResult { account: account.clone(), windows: Err("quota_not_available") })
+            }, || true).await;
+            let restored = scratch.state().cached_bound("account-a", || true);
+            assert_eq!(restored.account, account);
+            assert_eq!(restored.windows, fresh);
+            assert_eq!(restored.source, Some("native_stream"));
+            assert_ne!(restored.collected_at, old["collectedAt"].as_u64());
+        }
+    }
+    #[tokio::test]
+    async fn validated_missing_identity_clears_disk_identity_after_concurrent_passive_update() {
+        let scratch = QuotaScratch::new();
+        let state = scratch.state();
+        state.read_bound("account-a", async { Ok(known_query()) }, || true).await;
+        state.cache.lock().unwrap().last_attempt = None;
+        let fresh = QuotaWindows {
+            five_hour: Some(QuotaWindow { used_percentage: 0.0, resets_at: None }),
+            seven_day: None,
+        };
+        state.read_bound("account-a", async {
+            state.ingest_bound("account-a", fresh.clone());
+            Ok(QuotaQueryResult { account: None, windows: Ok(known_window()) })
+        }, || true).await;
+        let restarted = scratch.state();
+        assert_eq!(restarted.cached_bound("account-a", || true).account, None);
+        restarted.ingest_bound("account-a", fresh.clone());
+        let restored = scratch.state().cached_bound("account-a", || true);
+        assert_eq!(restored.account, None);
+        assert_eq!(restored.windows, fresh);
+    }
+    #[tokio::test]
+    async fn auth_changes_cannot_overwrite_or_expose_persisted_identity() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let scratch = QuotaScratch::new();
+        let original = persisted_fixture();
+        scratch.write(&original);
+        let state = scratch.state();
+        let allowed = AtomicBool::new(true);
+        let reply = state.read_bound("account-a", async {
+            allowed.store(false, Ordering::SeqCst);
+            Ok(known_query())
+        }, || allowed.load(Ordering::SeqCst)).await;
+        assert_eq!(reply.error_code, Some("auth_changed"));
+        assert_eq!(reply.account, None);
+        let checks = AtomicUsize::new(0);
+        state.ingest_bound_checked("account-a", known_window(), || checks.fetch_add(1, Ordering::SeqCst) < 2);
+        let unchanged: Value = serde_json::from_slice(&std::fs::read(scratch.path()).unwrap()).unwrap();
+        assert_eq!(unchanged, original);
+    }
+    #[tokio::test]
+    async fn persistence_preserves_new_passive_usage_when_manual_query_finishes_late() {
+        for query_result in [Ok(known_query()), Err("query_timeout")] {
+            let scratch = QuotaScratch::new();
+            let state = scratch.state();
+            let fresh = QuotaWindows {
+                five_hour: Some(QuotaWindow { used_percentage: 0.0, resets_at: None }),
+                seven_day: None,
+            };
+            let expected_account = query_result.as_ref().ok().and_then(|q| q.account.clone());
+            state.read_bound("account-a", async {
+                tokio::task::yield_now().await;
+                state.ingest_bound("account-a", fresh.clone());
+                query_result
+            }, || true).await;
+            let persisted = scratch.state().cached_bound("account-a", || true);
+            assert_eq!(persisted.windows, fresh);
+            assert_eq!(persisted.source, Some("native_stream"));
+            assert_eq!(persisted.account, expected_account);
+        }
+    }
+    #[tokio::test]
+    async fn failed_persistence_keeps_live_account_and_usage_and_cleans_temporary_files() {
+        let scratch = QuotaScratch::new();
+        std::fs::create_dir(scratch.path()).unwrap(); // Rename over a directory must fail.
+        let state = scratch.state();
+        let loaded = state.read_bound("account-a", async { Ok(known_query()) }, || true).await;
+        assert_eq!(loaded.account, Some(known_account()));
+        assert_eq!(loaded.status, "ready");
+        assert_eq!(state.cached_bound("account-a", || true), loaded);
+        assert!(state.persist_cache(&state.cache.lock().unwrap(), false).is_err());
+        assert_eq!(std::fs::read_dir(&scratch.0).unwrap().count(), 1);
+        state.ingest_bound("account-a", known_window());
+        assert_eq!(state.cached_bound("account-a", || true).account, loaded.account);
+        assert_eq!(state.cached_bound("account-a", || true).source, Some("native_stream"));
+    }
+    #[test]
+    fn older_live_observation_does_not_reverse_newer_persisted_observation() {
+        let scratch = QuotaScratch::new();
+        let latest = persisted_fixture();
+        scratch.write(&latest);
+        let state = scratch.state();
+        let mut cache = state.cache.lock().unwrap();
+        state.bind_cache(&mut cache, "account-a");
+        let snapshot = cache.snapshot.as_mut().unwrap();
+        snapshot.collected_at = Some(now_seconds() - 1);
+        snapshot.windows.five_hour.as_mut().unwrap().used_percentage = 10.0;
+        assert!(state.persist_cache(&cache, false).is_ok());
+        let unchanged: Value = serde_json::from_slice(&std::fs::read(scratch.path()).unwrap()).unwrap();
+        assert_eq!(unchanged, latest);
     }
     #[test]
     fn initialize_copies_only_native_subscription_display_fields() {

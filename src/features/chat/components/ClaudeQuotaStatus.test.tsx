@@ -114,6 +114,19 @@ describe("composer subscription quota status", () => {
     expect(details.textContent).toContain("<img src=x onerror=alert(1)>");
     expect(details.querySelector("img")).toBeNull();
   });
+  it("retains restored account details after usage expiry without presenting a fresh timestamp or zero", async () => {
+    const collectedAt = NOW - 7200;
+    await render({ status: "unavailable", collectedAt, errorCode: "quota_expired",
+      account: { email: "reader@example.com", plan: "Claude Team" }, windows: {} });
+    expect(container.textContent).toBe("5h — · 7d —");
+    const details = await openDetails();
+    expect(details.textContent).toContain("reader@example.com");
+    expect(details.textContent).toContain("Claude Team");
+    expect(details.textContent).toContain("over an hour old");
+    expect(details.textContent).toContain(new Date(collectedAt * 1000).toLocaleString("en"));
+    expect(details.textContent).not.toContain("0%");
+    expect(refresh).not.toHaveBeenCalled();
+  });
   it("supports keyboard opening and Escape closing, and prevents refresh while busy", async () => {
     await render({ status: "ready", collectedAt: NOW, windows: {} }, true);
     const trigger = container.querySelector("button")!;

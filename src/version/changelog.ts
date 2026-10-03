@@ -29,6 +29,20 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.10",
+    date: "2026-10-03",
+    content: {
+      zh: `定制维护版
+- **重开保留订阅信息**：本机保存经过校验的账号、套餐和额度快照，下次启动恢复同账号资料，无需每次重新手动查询。
+- **保留真实更新时间**：恢复不刷新采集时间；旧额度继续标旧，超过一小时或窗口重置后显示未知，账号与套餐可继续显示。认证配置变化时隐藏旧账号信息。
+- 缓存不保存凭据，启动恢复不增加 CLI/API 查询；写入失败不影响当前显示。`,
+      en: `Maintained custom build
+- **Retain subscription information across restarts**: store validated account, plan and quota snapshots locally, restoring the same account without another manual query on every launch.
+- **Keep the original collection time**: restored usage remains stale when appropriate; usage older than one hour or past its reset becomes unknown, while account and plan may remain. Authentication configuration changes hide the previous account.
+- The cache contains no credentials, restoration adds no CLI/API queries, and write failures leave current live information intact.`,
+    },
+  },
+  {
     version: "1.1.1+protected.9",
     date: "2026-10-02",
     content: {
