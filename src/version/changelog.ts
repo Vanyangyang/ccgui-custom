@@ -29,6 +29,24 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.12",
+    date: "2026-10-04",
+    content: {
+      zh: `定制维护版
+- **Claude 后台任务不再随回复结束而丢失**：原生 CLI 的后台命令、子代理和通知触发的自动续答在回复结束后继续运行；输入框上方「任务」胶囊列出任务名称、类型与真实状态（运行中 / 已完成 / 失败 / 已停止 / 未知）。
+- **后台任务运行时可继续对话**：CLI 空闲而任务仍在时，新消息直接发给运行中的会话，与原生 CLI 一致；回复生成中发送的消息仍排队，到下一个空闲边界发出。
+- **停止只打断当前回复**：回复生成中且有后台任务在运行时，停止不再结束整个运行，后台任务继续；其他状态的停止仍终止运行及其后台任务。
+- **Codex 线程被 Codex Desktop 占用时交给 Desktop 续写**：聊天标签发送不再因「已有活动写入方」失败。
+- 限制：启动后更换模型 / 权限 / 渠道 / effort 或批准新目录授权后，消息仍排队到本次运行结束；被打断的回复不统计用量。`,
+      en: `Maintained custom build
+- **Claude background tasks survive the end of a reply**: the native CLI's background commands, subagents and notification-driven follow-up replies keep running after the reply ends; the Tasks pill above the composer lists each task's name, kind and real status (running / completed / failed / stopped / unknown).
+- **Keep chatting while background tasks run**: with the CLI idle and tasks still alive, a new message goes straight to the running session like the native CLI; messages typed during a reply still queue and are sent at the next idle boundary.
+- **Stop interrupts only the current reply**: while a reply is generating and background tasks are running, Stop no longer ends the whole run and the tasks keep going; Stop in every other state still ends the run and its tasks.
+- **Codex threads held by Codex Desktop continue there**: sending from a chat tab no longer fails with "already has an active writer".
+- Limits: after changing model / permission / provider / effort or approving a new directory grant, messages still queue until the run ends; an interrupted reply reports no usage.`,
+    },
+  },
+  {
     version: "1.1.1+protected.11",
     date: "2026-10-03",
     content: {
