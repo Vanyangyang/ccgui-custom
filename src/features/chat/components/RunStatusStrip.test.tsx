@@ -8,6 +8,8 @@ import { RunStatusStrip } from "./RunStatusStrip";
 import { deriveTodoList } from "./agent-task-steps";
 import { ipc } from "@/lib/ipc";
 import type { Message, TodosPayload } from "@/lib/ipc";
+import type { NativeTask } from "@/lib/events";
+import { EMPTY_SESSION } from "../store/stream";
 
 // React's act() environment flag — a well-known global the runtime can't
 // validate, so a named cast with no narrowing is the right boundary.
@@ -88,6 +90,264 @@ function pill(label: string): Element {
 }
 
 describe("RunStatusStrip", () => {
+  it("shows paused and ambient tasks while excluding both from the running pill count", async () => {
+    const tasks: NativeTask[] = [
+      { id: "active", kind: "local_bash", description: "Foreground build", status: "running" },
+      { id: "watcher", kind: "local_monitor", description: "Ambient watcher", status: "running", ambient: true },
+      { id: "paused", kind: "local_agent", description: "Paused review", status: "paused" },
+      { id: "done", kind: "local_bash", description: "Completed lint", status: "completed" },
+    ];
+    useChatStore.setState({ bySession: { [KEY]: { ...EMPTY_SESSION, nativeTasks: tasks, nativeTaskRunId: "ambient-run" } } });
+    await act(async () => root.render(<RunStatusStrip sessionKey={KEY} engine="claude" workspacePath={WS} />));
+    expect(pill("任务").textContent).toContain("1 运行中 · 1/4");
+    await click(pill("任务"));
+    const rows = () => [...container.querySelectorAll<HTMLButtonElement>("[data-agent-step-key]")];
+    expect(rows()).toHaveLength(4);
+    expect(rows()[1].textContent).toContain("Ambient watcher");
+    expect(rows()[1].textContent).toContain("运行中");
+    expect(rows()[1].querySelector(".animate-ping")).toBeNull();
+    expect(rows()[2].textContent).toContain("暂停");
+    expect(rows()[2].textContent).not.toContain("已完成");
+    await click(rows()[2]);
+    expect(container.querySelector("[data-testid='subagent-detail-overlay']")?.textContent).toContain("暂停");
+    await act(async () => useChatStore.setState((s) => ({ bySession: { ...s.bySession, [KEY]: { ...s.bySession[KEY], nativeTasks: [{ ...tasks[0], status: "completed" }, ...tasks.slice(1)] } } })));
+    expect(pill("任务").textContent).toContain("2/4");
+    expect(pill("任务").textContent).not.toContain("运行中");
+    expect(pill("任务").querySelector(".animate-ping")).toBeNull();
+  });
+
+  it("shows a restored async Claude launch as unknown when no native catalog survives reopening", async () => {
+    seed([
+      { ...msg(1, "tool", "Agent"), args: { description: "Historical review" }, result: { backgroundTaskId: "old-review", isAsync: true } },
+      msg(2, "assistant", "Started review"),
+    ], false);
+    await act(async () => root.render(<RunStatusStrip sessionKey={KEY} engine="claude" workspacePath={WS} />));
+    await click(pill("子代理"));
+    expect(container.textContent).toContain("Historical review");
+    expect(container.textContent).toContain("未知");
+    expect(container.textContent).not.toContain("已完成");
+    expect(container.querySelector(".animate-ping")).toBeNull();
+  });
+
+  it("shows native command and subagent statuses after the main reply ends, with live detail updates", async () => {
+    const nativeTasks: NativeTask[] = [
+      { id: "bash", kind: "local_bash", description: "Build frontend", status: "running", summary: "Compiling", progress: "20%" },
+      { id: "agent", kind: "local_agent", description: "Review changes", status: "failed", summary: "Review failed" },
+      { id: "workflow", kind: "local_workflow", description: "Workflow", status: "stopped" },
+      { id: "monitor", kind: "local_monitor", description: "Monitor", status: "unknown" },
+    ];
+    const seedNative = (tasks: NativeTask[]) => useChatStore.setState({ bySession: {
+      [KEY]: { ...EMPTY_SESSION, nativeTasks: tasks, nativeTaskRunId: "native", streaming: false,
+        messages: [msg(1, "user", "build"), { ...msg(2, "tool", "Agent"), args: { description: "Duplicate heuristic agent" } }, msg(3, "assistant", "Started background work")] },
+    } });
+    seedNative(nativeTasks);
+    await act(async () => root.render(<RunStatusStrip sessionKey={KEY} engine="claude" workspacePath={WS} />));
+    expect(container.querySelector(".animate-ping")).not.toBeNull();
+    expect(container.textContent).not.toContain("子代理");
+    expect(pill("任务").textContent).toContain("1 运行中 · 0/4");
+    await click(pill("任务"));
+    const rows = () => [...container.querySelectorAll<HTMLButtonElement>("[data-agent-step-key]")];
+    expect(rows()).toHaveLength(4);
+    expect(rows()[0].textContent).toContain("后台命令");
+    expect(rows()[0].textContent).toContain("运行中");
+    expect(rows()[1].textContent).toContain("子代理");
+    expect(rows()[1].textContent).toContain("失败");
+    expect(rows()[2].textContent).toContain("已停止");
+    expect(rows()[3].textContent).toContain("未知");
+    expect(container.textContent).not.toContain("Duplicate heuristic agent");
+    await click(rows()[0]);
+    expect(container.textContent).toContain("Compiling");
+    expect(container.textContent).toContain("20%");
+    await act(async () => seedNative([{ ...nativeTasks[0], status: "completed", summary: "Build passed", progress: "100%" }, ...nativeTasks.slice(1)]));
+    expect(container.textContent).toContain("Build passed");
+    expect(container.textContent).toContain("100%");
+    expect(container.textContent).toContain("已完成");
+    expect(pill("任务").textContent).toContain("1/4");
+    expect(pill("任务").textContent).not.toContain("运行中");
+    expect(container.querySelector(".animate-ping")).toBeNull();
+  });
+
+  it("keeps native catalogs scoped to their session when switching the strip", async () => {
+    useChatStore.setState({ bySession: {
+      [KEY]: { ...EMPTY_SESSION, nativeTaskRunId: "first", nativeTasks: [{ id: "same", kind: "local_bash", description: "First build", status: "completed" }] },
+      other: { ...EMPTY_SESSION, nativeTaskRunId: "second", nativeTasks: [{ id: "same", kind: "local_agent", description: "Second review", status: "failed" }] },
+    } });
+    const render = async (key: string) => act(async () => root.render(<RunStatusStrip sessionKey={key} engine="claude" workspacePath={WS} />));
+    await render(KEY);
+    await click(pill("任务"));
+    expect(container.textContent).toContain("First build");
+    await render("other");
+    expect(container.textContent).toContain("Second review");
+    expect(container.textContent).toContain("失败");
+    expect(container.textContent).not.toContain("First build");
+    await render(KEY);
+    expect(container.textContent).toContain("First build");
+    expect(container.textContent).not.toContain("Second review");
+  });
+
+  it("uses distinct checklist and native task pills, suppresses empty-native heuristic rows and preserves other engines", async () => {
+    const messages = [{ ...msg(1, "tool", "Agent"), args: { description: "Legacy agent" } }, todoMsg(2, { replace: true, items: [{ content: "Follow up", status: "pending" }] })];
+    useChatStore.setState({ bySession: { [KEY]: { ...EMPTY_SESSION, messages, nativeTasks: [{ id: "bash", kind: "local_bash", description: "Native command", status: "running" }] } } });
+    await act(async () => root.render(<RunStatusStrip sessionKey={KEY} engine="claude" workspacePath={WS} />));
+    expect(pill("待办清单")).toBeTruthy();
+    expect(pill("任务")).toBeTruthy();
+    await click(pill("任务"));
+    expect(container.textContent).toContain("Native command");
+    await act(async () => useChatStore.setState((s) => ({ bySession: { ...s.bySession, [KEY]: { ...s.bySession[KEY], nativeTasks: [] } } })));
+    expect(container.querySelector("[data-testid='run-status-subagents']")).toBeNull();
+    expect(container.textContent).not.toContain("子代理");
+    await renderStrip(); // pi still reads its own legacy delegation data
+    await click(pill("子代理"));
+    expect(container.textContent).toContain("Legacy agent");
+    expect(container.textContent).not.toContain("Native command");
+  });
+
+  it("gives a running ambient task a neutral hollow ring, never the completed-green dot or the ping", async () => {
+    const tasks: NativeTask[] = [
+      { id: "watcher", kind: "local_monitor", description: "Ambient watcher", status: "running", ambient: true },
+      { id: "done", kind: "local_bash", description: "Completed lint", status: "completed" },
+      { id: "live", kind: "local_bash", description: "Foreground build", status: "running" },
+    ];
+    useChatStore.setState({ bySession: { [KEY]: { ...EMPTY_SESSION, nativeTasks: tasks, nativeTaskRunId: "ring" } } });
+    await act(async () => root.render(<RunStatusStrip sessionKey={KEY} engine="claude" workspacePath={WS} />));
+    await click(pill("任务"));
+    const rows = [...container.querySelectorAll<HTMLButtonElement>("[data-agent-step-key]")];
+    const green = "[class*='bg-[var(--color-status-unseen)]']";
+    const ring = "[data-testid='task-glyph-ambient']";
+    // Ambient running: ring only.
+    expect(rows[0].querySelector(ring)).not.toBeNull();
+    expect(rows[0].querySelector(green)).toBeNull();
+    expect(rows[0].querySelector(".animate-ping")).toBeNull();
+    expect(rows[0].querySelector(ring)?.getAttribute("aria-hidden")).toBe("true");
+    // Completed keeps the green dot; foreground running keeps the pinging dot.
+    expect(rows[1].querySelector(green)).not.toBeNull();
+    expect(rows[1].querySelector(ring)).toBeNull();
+    expect(rows[2].querySelector(".animate-ping")).not.toBeNull();
+    expect(rows[2].querySelector(ring)).toBeNull();
+    // Once the ambient task completes it reads as completed, not as a ring.
+    await act(async () => useChatStore.setState((s) => ({ bySession: { ...s.bySession, [KEY]: { ...s.bySession[KEY], nativeTasks: [{ ...tasks[0], status: "completed" }, ...tasks.slice(1)] } } })));
+    const after = container.querySelector<HTMLButtonElement>("[data-agent-step-key]")!;
+    expect(after.querySelector(ring)).toBeNull();
+    expect(after.querySelector(green)).not.toBeNull();
+  });
+
+  it("localizes every known native task kind and falls back to one generic label, never a raw identifier", async () => {
+    const kinds: Array<[string, string]> = [
+      ["local_bash", "后台命令"],
+      ["local_agent", "子代理"],
+      ["local_workflow", "工作流"],
+      ["remote_agent", "云端会话"],
+      ["in_process_teammate", "队友"],
+      ["monitor_mcp", "监控"],
+      ["local_monitor", "监控"],
+      ["mcp_task", "MCP 任务"],
+      ["task", "原生任务"],
+      ["unknown", "原生任务"],
+      ["future_kind-name", "原生任务"],
+      ["", "原生任务"],
+    ];
+    const tasks: NativeTask[] = kinds.map(([kind], i) => ({ id: `k${i}`, kind, description: `Row ${i}`, status: "completed" }));
+    useChatStore.setState({ bySession: { [KEY]: { ...EMPTY_SESSION, nativeTasks: tasks, nativeTaskRunId: "kinds" } } });
+    await act(async () => root.render(<RunStatusStrip sessionKey={KEY} engine="claude" workspacePath={WS} />));
+    await click(pill("任务"));
+    const rows = [...container.querySelectorAll<HTMLButtonElement>("[data-agent-step-key]")];
+    expect(rows).toHaveLength(kinds.length);
+    // Row layout: glyph cell, [type chip + name], status; the chip leads the name.
+    const chipOf = (row: Element) => row.children[1].firstElementChild as HTMLElement;
+    kinds.forEach(([, label], i) => expect(chipOf(rows[i]).textContent, `row ${i}`).toBe(label));
+    for (const raw of ["local_workflow", "local workflow", "remote agent", "in process teammate", "monitor mcp", "future kind name", "future_kind"]) {
+      expect(container.textContent).not.toContain(raw);
+    }
+    // The chip is width-bounded so a long label cannot squeeze the task name.
+    const chip = chipOf(rows[0]);
+    expect(chip.className).toMatch(/\bmax-w-/);
+    expect(chip.className).toMatch(/\btruncate\b/);
+  });
+
+  it("uses native wording in the task and checklist detail views and keeps the legacy wording elsewhere", async () => {
+    const messages = [todoMsg(1, { replace: true, items: [{ content: "Follow up", status: "pending" }] })];
+    useChatStore.setState({ bySession: { [KEY]: { ...EMPTY_SESSION, messages, nativeTasks: [{ id: "bash", kind: "local_bash", description: "Native command", status: "running" }], nativeTaskRunId: "wording" } } });
+    await act(async () => root.render(<RunStatusStrip sessionKey={KEY} engine="claude" workspacePath={WS} />));
+    // Task detail: back reads "tasks", not "subagents", and never the checklist label.
+    await click(pill("任务"));
+    await click(container.querySelector("[data-agent-step-key]")!);
+    expect(container.querySelector("[aria-label='返回子代理列表']")).toBeNull();
+    const taskBack = container.querySelector<HTMLButtonElement>("[aria-label='返回任务列表']");
+    expect(taskBack).not.toBeNull();
+    expect(taskBack?.title).toBe("返回任务列表");
+    await click(taskBack!);
+    // Checklist detail: field label and back button follow the 待办清单 pill.
+    await click(pill("待办清单"));
+    await click(container.querySelector("[data-todo-item-key]")!);
+    const overlay = container.querySelector("[data-testid='todo-detail-overlay']")!;
+    expect(overlay.textContent).toContain("待办清单: Follow up");
+    expect(overlay.textContent).not.toContain("任务:");
+    expect(container.querySelector("[aria-label='返回任务列表']")).toBeNull();
+    expect(container.querySelector("[aria-label='返回待办清单']")).not.toBeNull();
+    // Legacy engines are unchanged.
+    await click(container.querySelector("[aria-label='返回待办清单']")!);
+    await click(pill("待办清单")); // close the panel so the pi render starts collapsed
+    await renderStrip();
+    await click(pill("任务"));
+    await click(container.querySelector("[data-todo-item-key]")!);
+    expect(container.querySelector("[data-testid='todo-detail-overlay']")?.textContent).toContain("任务: Follow up");
+    expect(container.querySelector("[aria-label='返回任务列表']")).not.toBeNull();
+  });
+
+  it.each([
+    ["an array of text blocks", [{ type: "text", text: "Async agent launched successfully. (internal)\nagentId: a1b2c3 ... You will be notified automatically when it completes." }]],
+    ["a plain string", "Async agent launched successfully. (internal)\nagentId: a1b2c3"],
+  ])("shows a reopened real-history async Agent launch (%s) as unknown, not completed", async (_shape, result) => {
+    seed([
+      msg(1, "user", "review in background"),
+      { ...msg(2, "tool", "Agent"), args: { description: "Historical review" }, result },
+      msg(3, "assistant", "Started review"),
+    ], false);
+    await act(async () => root.render(<RunStatusStrip sessionKey={KEY} engine="claude" workspacePath={WS} />));
+    await click(pill("子代理"));
+    expect(container.textContent).toContain("Historical review");
+    expect(container.textContent).toContain("未知");
+    expect(container.textContent).not.toContain("已完成");
+    expect(container.querySelector(".animate-ping")).toBeNull();
+  });
+
+  // Turn 2 in the same tab (or a reopened one) has no current-run native
+  // catalog, so the strip falls back to history. An old async launch of unknown
+  // status is settled history: it must not read as running work.
+  it("does not pulse the legacy Tasks pill for an old async launch of unknown status while a later turn streams", async () => {
+    seed([
+      msg(1, "user", "review in background"),
+      { ...msg(2, "tool", "Agent"), args: { description: "Historical review" }, result: [{ type: "text", text: "Async agent launched successfully. (internal)\nagentId: a1b2c3" }] },
+      msg(3, "assistant", "Started review"),
+      msg(4, "user", "now something unrelated"),
+    ], true);
+    await act(async () => root.render(<RunStatusStrip sessionKey={KEY} engine="claude" workspacePath={WS} />));
+    // done/total keeps its meaning: the unknown launch is not counted as done.
+    expect(pill("子代理").textContent).toContain("0/1");
+    expect(pill("子代理").querySelector(".animate-ping")).toBeNull();
+    expect(container.querySelector(".animate-ping")).toBeNull();
+  });
+
+  it("still pulses the legacy Tasks pill for a genuinely running subagent next to an old unknown launch", async () => {
+    seed([
+      msg(1, "user", "review in background"),
+      { ...msg(2, "tool", "Agent"), args: { description: "Historical review" }, result: { backgroundTaskId: "old-review", isAsync: true } },
+      msg(3, "assistant", "Started review"),
+      msg(4, "user", "review the diff"),
+      { ...msg(5, "tool", "Agent"), args: { description: "Live review" } },
+    ], true);
+    await act(async () => root.render(<RunStatusStrip sessionKey={KEY} engine="claude" workspacePath={WS} />));
+    expect(pill("子代理").textContent).toContain("0/2");
+    expect(pill("子代理").querySelector(".animate-ping")).not.toBeNull();
+    // The same live row once the turn settles: no more pulse.
+    await act(async () => seed([
+      msg(1, "user", "review the diff"),
+      { ...msg(2, "tool", "Agent"), args: { description: "Live review" } },
+      msg(3, "assistant", "Done"),
+    ], false));
+    expect(pill("子代理").querySelector(".animate-ping")).toBeNull();
+  });
+
   it("does not reread a completed edit payload when assistant text grows", async () => {
     const readContent = vi.fn(() => "one\ntwo");
     const tool: Message = {

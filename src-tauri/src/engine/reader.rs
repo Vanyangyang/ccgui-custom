@@ -2,7 +2,7 @@
 //! event dispatch core, and settle/cleanup path for engine process runs.
 
 use super::codex_usage;
-use super::events::EngineEvent;
+use super::events::{EngineEvent, NativeTask};
 #[cfg(test)]
 use super::grok;
 #[cfg(windows)]
@@ -165,6 +165,13 @@ pub(crate) struct TurnState {
     continuations: u32,
     /// When the current turn reported Done; arms the linger check.
     done_at: Option<Instant>,
+    tasks: Vec<NativeTask>,
+    expects_native_settle: bool,
+    /// The run has reported native session-state activity at least once.
+    /// Sticky (unlike `expects_native_settle`, which Done clears): it tells the
+    /// linger check that this process follows the native lifecycle, whose
+    /// final Done already guarantees idle with no background work.
+    native_lifecycle_seen: bool,
 }
 impl TurnState {
     pub(crate) fn new(preassigned: Option<String>) -> Self {
@@ -183,6 +190,9 @@ impl TurnState {
             continuation: None,
             continuations: 0,
             done_at: None,
+            tasks: Vec::new(),
+            expects_native_settle: false,
+            native_lifecycle_seen: false,
         }
     }
 
@@ -326,6 +336,20 @@ pub(crate) fn expire_parked_plans(core: &TurnCore, state: &mut TurnState, key: &
 }
 
 impl TurnCore {
+    fn settle_tasks(&self, state: &mut TurnState, status: &str) {
+        let mut changed = false;
+        for task in &mut state.tasks {
+            if matches!(task.status.as_str(), "running" | "paused") {
+                task.status = status.to_string();
+                changed = true;
+            }
+        }
+        if changed {
+            let run_id = self.current_run_id(state);
+            let tasks = serde_json::json!({ "tasks": state.tasks });
+            state.push(&self.sink, &run_id, &self.engine_id, "tasks", tasks);
+        }
+    }
     /// The claude CLI can outlive its turn's Done: with a background subagent
     /// running it stays alive and reports the result in a new turn of the
     /// same process.
@@ -418,7 +442,7 @@ impl TurnCore {
         // revive a settled run. The one exception is SessionId — a done that
         // raced the CLI's session announcement must still rekey/announce, or
         // the conversation strands under its provisional key.
-        if (state.saw_done || state.saw_error) && !matches!(event, EngineEvent::SessionId(_)) {
+        if (state.saw_done || state.saw_error) && !matches!(event, EngineEvent::SessionId(_) | EngineEvent::Tasks(_)) {
             // The exception is a claude process that starts another turn by
             // itself (a background subagent finished): that output is a new
             // turn, published under its own run id, never a revival.
@@ -521,6 +545,7 @@ impl TurnCore {
                 )
             }
             EngineEvent::Error(error) => {
+                self.settle_tasks(state, "unknown");
                 state.gen_end();
                 state.saw_error = true;
                 crate::mcp::mark_run_ended(&self.run_id);
@@ -824,6 +849,20 @@ impl TurnCore {
                     tools,
                 );
             }
+            EngineEvent::Tasks(tasks) => {
+                state.tasks = tasks;
+                let data = serde_json::json!({ "tasks": state.tasks });
+                state.push(&self.sink, &run_id, &self.engine_id, "tasks", data);
+            }
+            EngineEvent::Activity(activity) => {
+                state.expects_native_settle = true;
+                state.native_lifecycle_seen = true;
+                state.push(&self.sink, &run_id, &self.engine_id, "activity", serde_json::json!({ "state": activity }));
+            }
+            EngineEvent::TurnComplete { usage } => {
+                let gen_ms = state.take_gen_ms();
+                state.push_with_gen_ms(&self.sink, &run_id, &self.engine_id, "turn_complete", serde_json::json!({ "usage": usage }), gen_ms);
+            }
             EngineEvent::Done { session_id, usage } => {
                 // A final result can be the first identity announcement. A
                 // rejected identity must remain an error, never a successful
@@ -831,6 +870,12 @@ impl TurnCore {
                 if let Some(id) = session_id {
                     if !self.adopt_session_id(state, &id, false) { return; }
                 }
+                self.settle_tasks(state, "unknown");
+                // Done is the native run's settle: only an Activity seen after
+                // it can make a later exit unsettled. Left set, a CLI that
+                // outlives LINGER_GRACE (continuation resets saw_done) would
+                // turn a fully successful run into a false error at EOF.
+                state.expects_native_settle = false;
                 let gen_ms = state.take_gen_ms();
                 state.saw_done = true;
                 state.done_at = Some(Instant::now());
@@ -1096,12 +1141,22 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
         let read = tokio::select! {
             line = read_line_capped(&mut reader, &mut line_buf) => line,
             _ = tokio::time::sleep_until(linger_deadline),
-                if continues && state.done_at.is_some() && !state.saw_error && !child_exited => {
+                if continues
+                    && !state.native_lifecycle_seen
+                    && state.done_at.is_some()
+                    && !state.saw_error
+                    && !child_exited => {
                 // Done arrived, yet the CLI outlived a normal exit: it is
                 // finishing background work and will report in a new turn.
                 // Show that turn as running now, so the UI queues the next
                 // message instead of resuming this session in a second
                 // process, and Stop reaches this one.
+                // Legacy runs only: a native run's final Done already means
+                // idle with no background work and stdin is closed, so a
+                // process still alive here is just shutting down. Guessing a
+                // continuation would make the UI adopt a phantom `-c1` run
+                // (clearing the task catalog); a response the CLI really
+                // starts later still opens one via dispatch_event.
                 ctx.core.begin_continuation(&mut state);
                 continue;
             }
@@ -1252,6 +1307,9 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
         .map(|g| redact_secrets(g.trim()))
         .unwrap_or_default();
     let failed = status.map(|s| !s.success()).unwrap_or(true);
+    let killed = ctx.killed.load(std::sync::atomic::Ordering::SeqCst);
+    let unfinished_tasks = state.tasks.iter().any(|task| matches!(task.status.as_str(), "running" | "paused") && task.ambient != Some(true));
+    ctx.core.settle_tasks(&mut state, if killed { "stopped" } else { "unknown" });
     let run_id = ctx.core.current_run_id(&state);
     if failed && !state.saw_error && !stderr_tail.is_empty() {
         state.push(
@@ -1275,15 +1333,27 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
                 "done",
                 serde_json::json!({ "usage": null }),
             );
-        } else if failed || !state.saw_any_output || state.attempt_error.is_some() {
+        } else if failed || !state.saw_any_output || state.attempt_error.is_some() || unfinished_tasks || state.expects_native_settle {
             let mut message = state.attempt_error.take().unwrap_or_else(|| {
-                format!(
-                    "{} exited with status {}",
-                    ctx.core.engine_id,
-                    status
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| "unknown".to_string())
-                )
+                let status_text = status
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                // A failed exit must keep its status even when the native
+                // lifecycle explains what was left unfinished; a clean exit
+                // has none worth reporting.
+                let with_status = if failed {
+                    format!(" with status {status_text}")
+                } else {
+                    String::new()
+                };
+                if unfinished_tasks {
+                    format!("{} exited{with_status} before its native tasks settled", ctx.core.engine_id)
+                } else if state.expects_native_settle {
+                    format!("{} exited{with_status} before its native run settled", ctx.core.engine_id)
+                } else { format!(
+                    "{} exited with status {status_text}",
+                    ctx.core.engine_id
+                ) }
             });
             if !stderr_tail.is_empty() {
                 message.push_str(&format!(": {stderr_tail}"));

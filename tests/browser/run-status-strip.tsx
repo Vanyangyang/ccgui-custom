@@ -41,9 +41,21 @@ const TURN: Message[] = [
   msg(6, "tool", "edit_file", "/ws/src/lib/rate-limiter.ts"),
 ];
 
-function seed(streaming: boolean) {
+function seed(streaming: boolean, native = false) {
   useChatStore.setState({
-    bySession: { [KEY]: { messages: TURN, streaming } as never },
+    bySession: { [KEY]: { messages: TURN, streaming,
+      ...(native ? { nativeTaskRunId: "native-fixture", nativeActivity: "waiting", nativeTasks: [
+        { id: "check", kind: "local_bash", description: "维护检查：完整测试、中文与 emoji 🧪 回归", status: streaming ? "running" : "completed", background: true, summary: streaming ? undefined : "17 项检查通过" },
+        { id: "review", kind: "local_agent", description: "审查原生 Claude 后台任务生命周期", status: "completed", summary: "审查完成，输入管道和后台续答已核对" },
+        { id: "failed", kind: "local_bash", description: "失败命令的结果仍然可见", status: "failed", summary: "原生命令以退出码 7 结束" },
+        { id: "stopped", kind: "local_agent", description: "已停止的独立子任务", status: "stopped" },
+        { id: "unknown", kind: "local_workflow", description: "进程退出，尚未收到最终状态", status: "unknown" },
+        // Running ambient observer: neutral hollow ring, not the completed-green dot.
+        { id: "watcher", kind: "local_monitor", description: "常驻观察任务（不计入运行数）", status: "running", ambient: true },
+        // Unmapped kind: one generic localized chip, never the raw identifier.
+        { id: "future", kind: "future_kind", description: "未收录的原生任务类型", status: "completed" },
+      ] } : {}),
+    } as never },
   });
 }
 
@@ -67,11 +79,13 @@ seed(true);
 
 function Fixture() {
   const [streaming, setStreaming] = useState(true);
+  const [native, setNative] = useState(false);
   return (
     <div style={{ maxWidth: 768, margin: "40px auto", padding: "0 16px", fontFamily: "sans-serif" }}>
       <div style={{ marginBottom: 16, display: "flex", gap: 8 }}>
-        <button onClick={() => { seed(true); setStreaming(true); }}>▶ 进行中</button>
-        <button onClick={() => { seed(false); setStreaming(false); }}>✓ 回合结束</button>
+        <button onClick={() => { seed(true, native); setStreaming(true); }}>▶ 进行中</button>
+        <button onClick={() => { seed(false, native); setStreaming(false); }}>✓ 回合结束</button>
+        <button onClick={() => { setNative(true); seed(true, true); setStreaming(true); }}>原生 Claude 后台任务</button>
         <span style={{ color: "#a1a1aa", fontSize: 12, alignSelf: "center" }}>
           点击 pill 展开面板；Esc 收起；右侧方块收起整条（localStorage 持久化）
         </span>
@@ -80,7 +94,7 @@ function Fixture() {
         <div style={{ height: 240, color: "#a1a1aa", fontSize: 13 }}>
           消息区（面板浮在其上方，不会把它顶下去）…
         </div>
-        <RunStatusStrip sessionKey={KEY} engine="pi" workspacePath={WS} />
+        <RunStatusStrip sessionKey={KEY} engine={native ? "claude" : "pi"} workspacePath={WS} />
         <div style={{ border: "1px solid #d4d4d8", borderRadius: 12, padding: "10px 12px", color: "#a1a1aa", fontSize: 13 }}>
           发消息给 Agent…
         </div>

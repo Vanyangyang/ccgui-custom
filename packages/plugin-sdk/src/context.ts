@@ -331,8 +331,22 @@ export interface PluginContext {
    *  进程——渠道注入、进程注册与聊天发送同构。事件走独立的
    *  `agent://<pluginId>` 总线话题（ctx.events.on 订阅；payload 为引擎
    *  事件信封 { runId, sessionId, engine, seq, kind, data, ts }，kind ∈
-   *  delta | tool | usage | done | error …）。桌面专属（isWeb 下不可用的
-   *  插件要自呈现）。 */
+   *  delta | tool | usage | done | error …；流为原样透传，消费方必须忽略
+   *  不认识的 kind）。Claude 的用量：CLI 已报告会话状态事件、或响应结束时
+   *  仍有后台任务（旧版 CLI 的 task_started is_backgrounded=true 也算）时，
+   *  每次响应的用量在 `turn_complete` 事件的 `data.usage` 上出现且只出现
+   *  一次，不会在 `done` 重复；终态 `done.data.usage` 可为 null，也可能带
+   *  一个尚未在 turn_complete 上报过的响应用量。累计用量请合计所有
+   *  turn_complete.data.usage 与非 null 的 done.data.usage。只有既不报告
+   *  会话状态、响应结束时也没有后台任务的旧版 CLI 保持一次性：只在 done 上报
+   *  用量、没有 turn_complete。`done` / `error` 才是整个运行（含后台任务与
+   *  自动续答）的终态，turn_complete 只是一次响应结束。
+   *  另有仅供展示的 `tasks`（data { tasks: [{ id, kind, description,
+   *  status: running|paused|completed|failed|stopped|unknown, toolUseId?,
+   *  summary?, progress?, background?, ambient? }] }，完整原生任务目录，
+   *  每次事件都是全量快照）与 `activity`（data { state: running |
+   *  requires_action | waiting }，原生执行阶段，永不是终态）。桌面专属
+   *  （isWeb 下不可用的插件要自呈现）。 */
   agent: {
     catalog(workspacePath: string): Promise<PluginAgentCatalogEntry[]>;
     /** 启动一个 agent 轮次；返回的 runId 用于事件过滤与 interrupt。 */

@@ -1,5 +1,8 @@
 pub mod agy;
 pub mod claude;
+mod claude_lifecycle;
+#[cfg(test)]
+mod claude_lifecycle_tests;
 mod claude_channel;
 pub mod codex;
 mod codex_app;
@@ -2045,6 +2048,34 @@ mod permission_tests {
         assert!(!off.contains(&"mcp__ccgui-computer".to_string()));
     }
 
+    /// Without this variable the CLI never emits session_state_changed and the
+    /// reader silently reverts to closing stdin at the first `result`, losing
+    /// background work. Fresh and resumed launches must both carry it.
+    #[test]
+    fn claude_launch_opts_into_native_session_state_on_fresh_and_resumed_sessions() {
+        for session_id in [None, Some("existing-session".to_string())] {
+            let mut request = req(None);
+            request.session_id = session_id.clone();
+            let built = claude::ClaudeEngine::new()
+                .build_command(&request, "fake-bin")
+                .unwrap();
+            let env: Vec<_> = built
+                .command
+                .as_std()
+                .get_envs()
+                .filter(|(key, _)| *key == "CLAUDE_CODE_SDK_READS_SESSION_STATE")
+                .collect();
+            assert_eq!(
+                env,
+                [(
+                    std::ffi::OsStr::new("CLAUDE_CODE_SDK_READS_SESSION_STATE"),
+                    Some(std::ffi::OsStr::new("1"))
+                )],
+                "session {session_id:?}"
+            );
+        }
+    }
+
     #[test]
     fn engine_info_exposes_computer_use_support_under_its_camel_case_key() {
         // The composer's /ccgui-cua gate reads `supportsComputerUse` off
@@ -2908,6 +2939,51 @@ mod retry_lifecycle_tests {
         assert!(registry.get("run-1-c1").is_none());
     }
 
+    /// A native task's real terminal status can arrive after the final Done
+    /// (an ambient watcher stopping). It must reach the UI under the same run,
+    /// without being mistaken for a new turn.
+    #[tokio::test]
+    async fn native_task_catalog_is_published_after_done_under_the_same_run() {
+        let emitter = Arc::new(CollectingEmitter::default());
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(emitter.clone()),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "claude".to_string(),
+            run_id: "run-1".to_string(),
+            db: None,
+        };
+        let mut state = TurnState::new(Some("sess-1".to_string()));
+        for event in [
+            EngineEvent::Delta("first".into()),
+            EngineEvent::Done { session_id: None, usage: None },
+            EngineEvent::Tasks(vec![events::NativeTask {
+                id: "watcher".into(),
+                kind: "local_monitor".into(),
+                description: "watch".into(),
+                status: "completed".into(),
+                tool_use_id: None,
+                summary: None,
+                progress: None,
+                background: None,
+                ambient: Some(true),
+            }]),
+        ] {
+            core.dispatch_event(&mut state, event);
+        }
+        core.sink.flush();
+        let events = std::mem::take(&mut *emitter.0.lock().unwrap());
+        let seen: Vec<_> = events
+            .iter()
+            .map(|e| (e["kind"].as_str().unwrap(), e["runId"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            seen,
+            [("delta", "run-1"), ("done", "run-1"), ("tasks", "run-1")],
+            "{events:#?}"
+        );
+        assert_eq!(events[2]["data"]["tasks"][0]["status"], "completed");
+    }
+
     #[tokio::test]
     async fn a_lingering_claude_process_shows_its_continuation_running_until_it_reports() {
         let dir = std::env::temp_dir().join(format!("ccgui-linger-{}", uuid::Uuid::new_v4()));
@@ -2982,6 +3058,176 @@ mod retry_lifecycle_tests {
             "{events:#?}"
         );
         assert_eq!(registry.0.lock().unwrap().len(), 0, "the run and its continuation alias drain");
+    }
+
+    fn claude_state_line(state: &str) -> Value {
+        serde_json::json!({"type":"system","subtype":"session_state_changed","state":state})
+    }
+
+    fn claude_delta_line(text: &str) -> Value {
+        serde_json::json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,
+            "delta":{"type":"text_delta","text":text}}})
+    }
+
+    fn claude_result_line(output_tokens: u64) -> Value {
+        serde_json::json!({"type":"result","subtype":"success","is_error":false,
+            "session_id":"sess-native","usage":{"input_tokens":1,"output_tokens":output_tokens}})
+    }
+
+    /// Native claude (session-state protocol) writes `first`, then stays alive
+    /// past LINGER_GRACE, writes `second`, and exits 0. Returns the published
+    /// events, minus usage reports, as `kind@runId` plus the raw events.
+    async fn replay_native_claude_past_linger(
+        first: &[Value],
+        second: &[Value],
+    ) -> (Vec<String>, Vec<Value>) {
+        let dir = std::env::temp_dir().join(format!("ccgui-native-linger-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, lines: &[Value]| {
+            let path = dir.join(name);
+            let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let first = write("first.jsonl", first);
+        let second = write("second.jsonl", second);
+        let wait_ms = reader::LINGER_GRACE.as_millis() as u64 + 1500;
+        let mut command = staged_output(&first, wait_ms, &second);
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = command.spawn().unwrap();
+        let pid = child.id().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let child = Arc::new(TokioMutex::new(child));
+        let emitter = Arc::new(CollectingEmitter::default());
+        let registry = Arc::new(ProcessRegistry::default());
+        registry.insert("run-native".to_string(), live_entry(&child, pid, "run-native"));
+        let ctx = RunContext {
+            core: TurnCore {
+                sink: event_sink::EventSink::new(emitter.clone()),
+                registry: Arc::clone(&registry),
+                engine_id: "claude".to_string(),
+                run_id: "run-native".to_string(),
+                db: None,
+            },
+            engine_impl: Box::new(claude::ClaudeEngine::new()),
+            pid,
+            preassigned_session_id: Some("sess-native".to_string()),
+            initial_model: None,
+            initial_effort: None,
+            child,
+            killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cleanup_files: Vec::new(),
+            mcp_restore: None,
+            stderr_buf: Arc::new(Mutex::new(String::new())),
+            stdout_plain_buf: Arc::new(Mutex::new(String::new())),
+            #[cfg(windows)]
+            _tree_guard: None,
+        };
+        let started = std::time::Instant::now();
+        tokio::time::timeout(std::time::Duration::from_secs(30), run_reader(stdout, ctx))
+            .await
+            .expect("reader settles once the lingering process exits");
+        // The scenario only means something if the process really outlived the
+        // linger window; otherwise a missing continuation proves nothing.
+        assert!(
+            started.elapsed() >= reader::LINGER_GRACE,
+            "the replayed process must outlive LINGER_GRACE"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(registry.0.lock().unwrap().len(), 0, "the run and its continuation alias drain");
+        let events = std::mem::take(&mut *emitter.0.lock().unwrap());
+        let seen = events
+            .iter()
+            .filter(|e| e["kind"] != "usage")
+            .map(|e| format!("{}@{}", e["kind"].as_str().unwrap(), e["runId"].as_str().unwrap()))
+            .collect();
+        (seen, events)
+    }
+
+    /// The native run settled (idle after the result, final Done published),
+    /// but the CLI needed longer than LINGER_GRACE to exit. That slow exit is
+    /// not a failure: the earlier Activity(running) must not turn the clean
+    /// EOF into "exited before its native run settled". Nor is it a
+    /// continuation: the final Done already means idle with no background
+    /// work, so a process still alive 4s later is only tearing down (hooks,
+    /// MCP) and must not publish a `-c1` run the UI would adopt as a new one.
+    #[tokio::test]
+    async fn a_native_claude_run_that_settled_does_not_fail_when_the_process_exits_slowly() {
+        let (seen, events) = replay_native_claude_past_linger(
+            &[
+                claude_state_line("running"),
+                claude_delta_line("all done"),
+                claude_result_line(3),
+                claude_state_line("idle"),
+            ],
+            &[],
+        )
+        .await;
+        assert!(
+            !events.iter().any(|e| e["kind"] == "error"),
+            "a settled run must not report an error: {events:#?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["runId"].as_str().is_some_and(|id| id.ends_with("-c1"))),
+            "a slow exit after the native final Done must not open a continuation run: {events:#?}"
+        );
+        assert_eq!(
+            seen,
+            [
+                "activity@run-native",
+                "delta@run-native",
+                "turn_complete@run-native",
+                "done@run-native",
+            ],
+            "{events:#?}"
+        );
+    }
+
+    /// After the final Done claude starts and answers another turn on its own
+    /// (stdin already closed): that response must settle as a Done under the
+    /// continuation run id and keep its usage, not vanish into a false error.
+    #[tokio::test]
+    async fn a_native_claude_response_after_the_final_done_settles_with_its_usage() {
+        let (seen, events) = replay_native_claude_past_linger(
+            &[
+                claude_state_line("running"),
+                claude_delta_line("first"),
+                claude_result_line(3),
+                claude_state_line("idle"),
+            ],
+            &[
+                claude_state_line("running"),
+                claude_delta_line("late reply"),
+                claude_result_line(7),
+                claude_state_line("idle"),
+            ],
+        )
+        .await;
+        assert!(
+            !events.iter().any(|e| e["kind"] == "error"),
+            "a late response must not report an error: {events:#?}"
+        );
+        assert_eq!(
+            seen,
+            [
+                "activity@run-native",
+                "delta@run-native",
+                "turn_complete@run-native",
+                "done@run-native",
+                "session@run-native-c1",
+                "delta@run-native-c1",
+                "done@run-native-c1",
+            ],
+            "{events:#?}"
+        );
+        let late = events.last().unwrap();
+        assert_eq!(late["kind"], "done");
+        assert_eq!(late["data"]["usage"]["output_tokens"], 7, "{late}");
     }
 
     #[tokio::test]

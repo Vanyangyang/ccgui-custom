@@ -7,6 +7,8 @@ import {
   SESSION_ACTIVATED_TOPIC,
   USAGE_UPDATED_TOPIC,
   bridgeHostChatFocusEvents,
+  forwardUsageEvent,
+  USAGE_DONE_TOPIC,
 } from "./events";
 import type { HostChatSession } from "@ccgui/plugin-sdk";
 
@@ -67,6 +69,21 @@ describe("pluginBus retained topics", () => {
     dispose();
     emitSessionActivated("claude", "s-2");
     expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves each native response's usage without prematurely ending background work", () => {
+    const updates = vi.fn(); const done = vi.fn();
+    pluginBus.on(USAGE_UPDATED_TOPIC, updates);
+    pluginBus.on(USAGE_DONE_TOPIC, done);
+    const base = { engine: "claude", runId: "native", sessionId: "s", seq: 1, ts: 123, genMs: 20 };
+    forwardUsageEvent({ ...base, kind: "turn_complete", data: { usage: { output_tokens: 7 } } });
+    forwardUsageEvent({ ...base, seq: 2, kind: "turn_complete", data: { usage: { output_tokens: 11 } } });
+    expect(done).not.toHaveBeenCalled();
+    expect(updates.mock.calls.map(([event]) => event.data.output_tokens)).toEqual([7, 11]);
+    expect(updates.mock.calls[0][0]).toEqual({ ...base, kind: "usage", data: { output_tokens: 7 } });
+    forwardUsageEvent({ ...base, seq: 3, kind: "done", data: { usage: null } });
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(updates).toHaveBeenCalledTimes(2);
   });
 
   it("isolates a throwing retained listener", () => {

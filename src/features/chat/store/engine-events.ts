@@ -26,6 +26,7 @@ import {
   scheduleDeltaFlush,
   setRetryingFlag,
   setStreamingFlag,
+  setNativeBackgroundActive,
   settleLiveRows,
   touchRun,
   untrackRun,
@@ -47,6 +48,7 @@ import { mergeUsage, parseUsage, reportedContextWindow, type ParsedUsage } from 
 import { usageTrackingEnabled } from "@/features/settings/usage-tracking";
 import { migrateSelectedAgent } from "@/features/agents/selected-agent";
 import { claimLeaderAssignment, isReclaimedLeaderSession, leaderEventAllowed, markLeaderSession, rememberLeaderSession } from "@/features/leader/event-state";
+import { beginNativeRun, readNativeTasks } from "./native-tasks";
 
 /**
  * Engine-event handling: the main loop resolves each event's session key and
@@ -238,6 +240,7 @@ function onDelta(
   key: string,
   deps: EngineEventDeps,
 ) {
+  responseCompletedRuns.delete(event.runId);
   // Content resumed: a re-issued request succeeded, so the retry chip goes.
   if (retryingKeys.has(key)) clearRetry(key, deps);
   bufferStreamPart(
@@ -255,6 +258,7 @@ function onThinking(
   key: string,
   deps: EngineEventDeps,
 ) {
+  responseCompletedRuns.delete(event.runId);
   // Content resumed: a re-issued request succeeded, so the retry chip goes.
   if (retryingKeys.has(key)) clearRetry(key, deps);
   bufferStreamPart(
@@ -279,6 +283,7 @@ function onMessage(
     text: string;
   };
   if (data.role !== "assistant") return;
+  responseCompletedRuns.delete(event.runId);
   // Full-snapshot assistant lines (kimi/codex non-delta) append as settled
   // messages; any live row above is finished growing.
   deps.set((s) => {
@@ -438,6 +443,10 @@ function onSession(
         ...prev,
         messages,
         usage: cur?.usage ?? prev.usage,
+        nativeTasks: cur?.nativeTasks ?? prev.nativeTasks,
+        nativeTaskRunId: cur?.nativeTaskRunId ?? prev.nativeTaskRunId,
+        nativeTaskSeq: cur?.nativeTaskSeq ?? prev.nativeTaskSeq,
+        nativeActivity: cur?.nativeActivity ?? prev.nativeActivity,
         turnUsage: cur?.turnUsage ?? prev.turnUsage,
         settledRunIds: [
           ...new Set([
@@ -517,10 +526,51 @@ const liveLedgerRuns = new Set<string>();
  *  the tail indicator and the settled row show this total: what the reply has
  *  spent so far. Claude reports nothing until the end, so it never appears. */
 const turnUsageTotals = new Map<string, ParsedUsage>();
+/** A result seals a response, while native background work still owns the run. */
+const responseCompletedRuns = new Set<string>();
+const responseCompleteSeqs = new Map<string, number>();
+const responseAssistantSeqs = new Map<string, number>();
+/** Claude flushes a turn's final usage into the transcript a moment after its
+ *  result line, so the occupancy re-read waits this long. */
+const USAGE_REREAD_DELAY_MS = 400;
+/** The pending post-result transcript re-read, one per run: repeated results
+ *  coalesce and every settle path cancels it through `dropRunUsage`. */
+const usageRereadTimers = new Map<string, ReturnType<typeof setTimeout>>();
 /** Drop a run's usage bookkeeping (settled, interrupted, or swept). */
 export function dropRunUsage(runId: string) {
   turnUsageTotals.delete(runId);
   liveLedgerRuns.delete(runId);
+  responseCompletedRuns.delete(runId);
+  responseCompleteSeqs.delete(runId);
+  responseAssistantSeqs.delete(runId);
+  const reread = usageRereadTimers.get(runId);
+  if (reread !== undefined) {
+    clearTimeout(reread);
+    usageRereadTimers.delete(runId);
+  }
+}
+
+/** A native result's usage is the response's summed billing, not the context
+ *  size, and with background work the final done can trail it by hours: re-read
+ *  the transcript's per-message snapshot after each result so the meter does
+ *  not sit on the inflated sum until then. Skipped when the run is no longer
+ *  the session's live one by the time the delay elapses. */
+function scheduleUsageReread(deps: EngineEventDeps, runId: string, key: string) {
+  if (!deps.refreshSessionUsage) return;
+  const pending = usageRereadTimers.get(runId);
+  if (pending !== undefined) clearTimeout(pending);
+  usageRereadTimers.set(runId, setTimeout(() => {
+    usageRereadTimers.delete(runId);
+    const session = deps.get().bySession[key];
+    if (
+      !session ||
+      session.interrupted ||
+      session.nativeTaskRunId !== runId ||
+      session.settledRunIds?.includes(runId) ||
+      runRouting.get(runId) !== key
+    ) return;
+    deps.refreshSessionUsage?.(key)?.catch(() => {});
+  }, USAGE_REREAD_DELAY_MS));
 }
 
 /** Drop every trace of runs the orphan sweep reaped: their usage maps here
@@ -666,7 +716,7 @@ function onError(
     const durationMs = cur.turnStartedAt
       ? Math.max(0, Date.now() - cur.turnStartedAt)
       : null;
-    if (durationMs != null) {
+    if (durationMs != null && !responseCompletedRuns.has(event.runId)) {
       for (let i = messages.length - 1; i >= 0; i--) {
         if (messages[i].role === "assistant") {
           messages = [
@@ -689,6 +739,7 @@ function onError(
           turnStartedAt: null,
           turnUsage: null,
           handoff: null,
+          nativeActivity: null,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
@@ -1158,9 +1209,22 @@ function onHandoff(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   });
 }
 
-function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+function onTasks(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+  const current = deps.get().bySession[key];
+  if (current?.nativeTaskRunId !== event.runId || event.seq <= (current.nativeTaskSeq ?? -1)) return;
+  const tasks = readNativeTasks(event.data);
+  if (tasks) {
+    setNativeBackgroundActive(event.runId, current.nativeActivity === "requires_action" || tasks.some((task) => task.status === "running" && !task.ambient));
+    patchSession(deps.set, key, { nativeTasks: tasks, nativeTaskSeq: event.seq });
+  }
+}
+
+function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, responseOnly = false) {
+  if (responseOnly && event.seq <= (responseCompleteSeqs.get(event.runId) ?? -1)) return;
+  const responseAlreadyComplete = !responseOnly && responseCompletedRuns.has(event.runId);
+  const lastResponseAssistant = responseAssistantSeqs.get(event.runId);
   clearRetry(key, deps);
-  askLoops.delete(key);
+  if (!responseOnly) askLoops.delete(key);
   if (deps.get().bySession[key]?.compaction) patchSession(deps.set, key, { compaction: null });
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
   const data = event.data as { usage: unknown };
@@ -1182,6 +1246,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   // in the same frame as done), then settle every live row: the streamed
   // text the user watched arrive *is* the final message.
   const pending = drainPending(key);
+  let stampedAssistantSeq: number | undefined;
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
     let messages = pending
@@ -1198,8 +1263,12 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
     const model = stampedModel(deps, event.engine, key);
     const effort = stampedEffort(deps, event.engine, key);
     // Stamp usage, durationMs, effort, and model onto the turn's last assistant message.
-    for (let i = messages.length - 1; i >= 0; i--) {
+    for (let i = responseAlreadyComplete ? -1 : messages.length - 1; i >= 0; i--) {
       if (messages[i].role === "assistant") {
+        // A background result can have usage without new assistant text.
+        // Its metadata must not rewrite the already sealed parent response.
+        if (lastResponseAssistant !== undefined && messages[i].seq <= lastResponseAssistant) break;
+        stampedAssistantSeq = messages[i].seq;
         messages = [
           ...messages.slice(0, i),
           {
@@ -1221,26 +1290,39 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
           ...cur,
           messages,
           error: null,
-          streaming: false,
-          turnStartedAt: null,
+          streaming: responseOnly ? cur.streaming : false,
+          turnStartedAt: responseOnly ? cur.turnStartedAt : null,
           usage: settledUsage,
           turnUsage: null,
-          interrupted: false,
-          handoff: null,
-          settledRunIds: rememberSettledRun(cur, event.runId),
+          interrupted: responseOnly ? cur.interrupted : false,
+          handoff: responseOnly ? cur.handoff : null,
+          nativeActivity: responseOnly ? cur.nativeActivity : null,
+          settledRunIds: responseOnly ? cur.settledRunIds : rememberSettledRun(cur, event.runId),
         },
       },
-      streamingByKey: setStreamingFlag(s.streamingByKey, key, false),
-      retryingByKey: setRetryingFlag(s.retryingByKey, key, false),
+      streamingByKey: responseOnly ? s.streamingByKey : setStreamingFlag(s.streamingByKey, key, false),
+      retryingByKey: responseOnly ? s.retryingByKey : setRetryingFlag(s.retryingByKey, key, false),
     };
   });
+  if (responseOnly) {
+    if (data.usage != null) recordTurnUsage(deps, event, key, finalUsage);
+    responseCompletedRuns.add(event.runId);
+    responseCompleteSeqs.set(event.runId, event.seq);
+    if (stampedAssistantSeq !== undefined) responseAssistantSeqs.set(event.runId, stampedAssistantSeq);
+    // The final done can be far away (background wait, auto-continuations), so
+    // the meter's occupancy correction cannot wait for it. A stopped session
+    // is re-read by the stop path itself.
+    if (event.engine === "claude" && !prev.interrupted) scheduleUsageReread(deps, event.runId, key);
+    return;
+  }
   // The run is over: drop its routing entry so the map cannot grow forever.
   runRouting.delete(event.runId);
   untrackRun(event.runId);
   // Ledger the turn's tokens now that it is settled: the same report that
   // stamps the row above, so the usage page counts real engine numbers. The
   // feature's own switch gates it (localStorage-backed, see usage-tracking.ts).
-  recordTurnUsage(deps, event, key, finalUsage);
+  if (!responseAlreadyComplete) recordTurnUsage(deps, event, key, finalUsage);
+  dropRunUsage(event.runId);
   // Native file changed; refresh list cache in background.
   void ipc.rescanSessions().catch(() => {});
   deps.markUnseenIfBackground(key);
@@ -1257,7 +1339,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
     if (event.engine === "claude" || compactTurn) {
       setTimeout(() => {
         deps.refreshSessionUsage?.(key)?.catch(() => {});
-      }, 400);
+      }, USAGE_REREAD_DELAY_MS);
     }
   }
 }
@@ -1287,10 +1369,20 @@ function adoptObservedRun(
   key: string,
   deps: EngineEventDeps,
 ) {
+  const cur = deps.get().bySession[key];
+  if (event.engine === "claude" && cur?.nativeTaskRunId !== event.runId) {
+    if (cur?.nativeTaskRunId) {
+      // The superseded run must not remain an orphan whose later sweep could
+      // clear the newer run's streaming flag under the same session key.
+      runRouting.delete(cur.nativeTaskRunId);
+      untrackRun(cur.nativeTaskRunId);
+      dropRunUsage(cur.nativeTaskRunId);
+    }
+    patchSession(deps.set, key, beginNativeRun(cur ?? EMPTY_SESSION, event.runId));
+  }
   if (!runRouting.has(event.runId)) {
     settleOrphanedRuns(deps.set, routeRun(event.runId, key));
   }
-  const cur = deps.get().bySession[key];
   if (!cur?.streaming) {
     patchSession(deps.set, key, {
       streaming: true,
@@ -1379,6 +1471,7 @@ export function handleEngineEvents(
     if (
       settled &&
       !(
+        event.kind === "tasks" ||
         event.kind === "usage" ||
         event.kind === "plan_review_settled" ||
         (settled === "done" &&
@@ -1409,6 +1502,26 @@ export function handleEngineEvents(
     }
     if (!key) continue;
     if (isReclaimedLeaderSession(key)) continue;
+    const session = state.bySession[key];
+    const retiredRun = event.engine === "claude" && !!session?.retiredNativeRunIds?.includes(event.runId);
+    const stoppedRun = event.engine === "claude" && !!session?.interrupted && session.nativeTaskRunId === event.runId;
+    // Card bookkeeping outlives its run: the reader teardown settles parked
+    // questions/plans under the killed run's id (before its terminal done), so
+    // these must still reach their cards after a Stop or a takeover by a newer
+    // run. They are cleanup, not activity: never adopt the dead run again.
+    const outlivesRun = isPlanEvent || event.kind === "question_settled";
+    const runEnded = retiredRun || stoppedRun || !!session?.settledRunIds?.includes(event.runId);
+    // Native catalogs keep their owning run identity after routing is dropped.
+    // A delayed snapshot from a retired run cannot replace a newer catalog.
+    if (!outlivesRun && retiredRun) continue;
+    if (event.kind === "tasks" && (settled || state.bySession[key]?.settledRunIds?.includes(event.runId))) {
+      onTasks(event, key, deps);
+      continue;
+    }
+    if (stoppedRun && !outlivesRun && event.kind !== "done" && event.kind !== "error") {
+      if (event.kind === "tasks") onTasks(event, key, deps);
+      continue;
+    }
     if (event.kind === "done" || event.kind === "error") {
       settledRuns.set(event.runId, event.kind);
       if (settledRuns.size > MAX_SETTLED_RUNS) {
@@ -1419,7 +1532,7 @@ export function handleEngineEvents(
       // is per computer-use send (messaging.ts); the call is idempotent.
       void ipc.computerUseSetActive?.(false)?.catch(() => {});
     }
-    if (!isPlanEvent &&
+    if (!outlivesRun &&
       state.bySession[key]?.settledRunIds?.includes(event.runId)) {
       // A usage report trailing the terminal event carries the turn's final
       // occupancy. Re-read it from the transcript instead of patching the
@@ -1443,8 +1556,11 @@ export function handleEngineEvents(
     // desktop's turn) would never see one. The events are the shared truth:
     // adopt any run still talking, let done/error settle it below. A denial
     // is excluded on purpose: the CLI has stopped to ask, and the grant
-    // card's resend has to stay available while it waits.
-    if (!settled && event.kind !== "done" && event.kind !== "error" && event.kind !== "permission_denied") {
+    // card's resend has to stay available while it waits. Cleanup of an ended
+    // run is no sign of life (see outlivesRun): adopting it would re-arm a
+    // stopped tab or take the session back from the newer run.
+    if (!settled && !(outlivesRun && runEnded) &&
+      event.kind !== "done" && event.kind !== "error" && event.kind !== "permission_denied") {
       adoptObservedRun(event, key, deps);
     }
 
@@ -1469,6 +1585,20 @@ export function handleEngineEvents(
         break;
       case "usage":
         onUsage(event, key, deps);
+        break;
+      case "tasks":
+        onTasks(event, key, deps);
+        break;
+      case "activity": {
+        const activity = (event.data as { state?: unknown } | null)?.state;
+        if (activity === "running" || activity === "waiting" || activity === "requires_action") {
+          patchSession(deps.set, key, { nativeActivity: activity });
+          setNativeBackgroundActive(event.runId, activity === "requires_action" || Boolean(deps.get().bySession[key]?.nativeTasks?.some((task) => task.status === "running" && !task.ambient)));
+        }
+        break;
+      }
+      case "turn_complete":
+        onDone(event, key, deps, true);
         break;
       case "error":
         if (settled === "done") onWarn(event, key, deps);

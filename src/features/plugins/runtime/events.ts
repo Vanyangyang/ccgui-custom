@@ -14,9 +14,13 @@ type Listener = (data: unknown) => void;
 export const USAGE_UPDATED_TOPIC = "usage://updated";
 
 /** Engine `done` events (SDK 0.3.8): `data.usage` carries the turn's final
- *  usage, the only usage channel for engines like claude/grok that never
- *  emit a standalone usage event, and the precise turn-end signal for all
- *  others. */
+ *  usage, the only usage channel for engines like grok that never emit a
+ *  standalone usage event, and the precise turn-end signal for all others.
+ *  Native Claude (session-state lifecycle) reports each response's usage on
+ *  usage://updated instead (see forwardUsageEvent) and its final done may
+ *  carry null; only a legacy Claude CLI that reports no session state and
+ *  has no background task at the end of its reply still reports usage solely
+ *  here. */
 export const USAGE_DONE_TOPIC = "usage://done";
 
 /** Active-session switches (SDK 0.3.8): `{ engine, sessionId }`; a pending
@@ -117,7 +121,9 @@ export function pluginIdFromAgentRunId(runId: string): string | null {
 /**
  * 把插件 agent 轮次的独立事件流（plugin-agent://event）按 run id 前缀
  * 路由回属主插件的总线话题。与聊天引擎流隔离：插件 run 不会进 chat
- * store，chat store 也不会收养这些事件。
+ * store，chat store 也不会收养这些事件。事件原样透传：Claude 原生生命周期的
+ * turn_complete / tasks / activity 也在其中，不像 usage://updated 那样
+ * 合成 usage（契约见 SDK ctx.agent 注释，消费方须忽略不认识的 kind）。
  */
 export function bridgePluginAgentEvents(): void {
   if (agentBridged) return;
@@ -141,11 +147,19 @@ export function bridgeUsageEvents(): void {
     console.warn("[plugins] native host chat focus listener unavailable");
   });
   void listenEngineEvents((batch) => {
-    for (const event of batch) {
-      if (event.kind === "usage") pluginBus.emit(USAGE_UPDATED_TOPIC, event);
-      else if (event.kind === "done") pluginBus.emit(USAGE_DONE_TOPIC, event);
-    }
+    for (const event of batch) forwardUsageEvent(event);
   });
+}
+
+/** A native response may finish while the run still owns background work.
+ * Preserve its usage on the existing nonterminal channel; only actual run
+ * settlement belongs on usage://done. */
+export function forwardUsageEvent(event: EngineEventPayload): void {
+  if (event.kind === "usage") pluginBus.emit(USAGE_UPDATED_TOPIC, event);
+  else if (event.kind === "turn_complete") {
+    const usage = (event.data as { usage?: unknown } | null)?.usage;
+    if (usage != null) pluginBus.emit(USAGE_UPDATED_TOPIC, { ...event, kind: "usage", data: usage });
+  } else if (event.kind === "done") pluginBus.emit(USAGE_DONE_TOPIC, event);
 }
 
 /** Emit an active-session switch onto the plugin bus (chat store calls this

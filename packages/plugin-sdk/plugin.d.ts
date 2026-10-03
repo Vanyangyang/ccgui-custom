@@ -301,10 +301,13 @@ export interface PluginContext {
   events: {
     /** 事件总线（权限 events）。宿主话题：`usage://updated`（引擎 usage
      *  事件透传，payload 为完整 EngineEventPayload `{ runId, sessionId,
-     *  engine, seq, kind, data, ts?, genMs? }`，data 是引擎原始 usage JSON）；
+     *  engine, seq, kind, data, ts?, genMs? }`，data 是引擎原始 usage JSON；
+     *  Claude 原生运行中每次响应结束的用量也经此话题以 kind=usage 发送，
+     *  不代表后台任务或整个运行已结束）；
      *  `usage://done`（0.3.8 起，引擎 done 事件透传，data.usage 携带
      *  该轮最终用量——claude/grok 等只经 Done 上报用量的引擎由此对插件
-     *  可见）；`session://activated`（0.3.8 起，活动会话切换，payload
+     *  可见；Claude 的最终 done 可在上述响应用量之后携带 null，不重复累计）；
+     *  `session://activated`（0.3.8 起，活动会话切换，payload
      *  `{ engine, sessionId }`，pending 标签 sessionId 为 null，无活动
      *  标签时两者皆 null）；`composer://draft`（payload { text }，草稿
      *  变化/清空/会话切换均发射）。
@@ -380,7 +383,19 @@ export interface PluginContext {
   };
   /** Agent 轮次（权限 `agent`，0.3.13 起）：经宿主引擎管线拉起 agent
    *  进程——渠道注入、进程注册与聊天发送同构。事件经 `agent://<pluginId>`
-   *  总线话题推送（ctx.events.on 订阅）。桌面专属。 */
+   *  总线话题推送（ctx.events.on 订阅；原样透传的引擎事件信封，
+   *  kind ∈ delta | tool | usage | done | error …，消费方必须忽略不认识的
+   *  kind）。Claude 的用量：CLI 已报告会话状态事件、或响应结束时仍有后台
+   *  任务（旧版 CLI 的 task_started is_backgrounded=true 也算）时，每次响应
+   *  的用量在 `turn_complete` 的 `data.usage` 上出现一次且不在 `done` 重复，
+   *  终态 `done.data.usage` 可为 null，也可能带一个尚未上报过的响应用量
+   *  （累计请合计所有 turn_complete 与非 null 的 done）；只有既不报告会话
+   *  状态、响应结束时也没有后台任务的旧版 CLI 保持一次性——只经 done 上报、
+   *  没有 turn_complete。`done` / `error` 才是整个运行（含后台任务与
+   *  自动续答）的终态。另有仅供展示的 `tasks`（data { tasks: [{ id, kind,
+   *  description, status, toolUseId?, summary?, progress?, background?,
+   *  ambient? }] }，全量原生任务目录快照）与 `activity`（data { state:
+   *  running | requires_action | waiting }，永不是终态）。桌面专属。 */
   agent: {
     catalog(workspacePath: string): Promise<PluginAgentCatalogEntry[]>;
     start(def: {

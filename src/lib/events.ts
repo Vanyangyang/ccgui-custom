@@ -2,6 +2,21 @@ import { listen } from "./transport";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { performanceRecorder } from "./performance-diagnostics";
 
+export interface NativeTask {
+  id: string;
+  kind: string;
+  description: string;
+  status: "running" | "paused" | "completed" | "failed" | "stopped" | "unknown";
+  toolUseId?: string;
+  summary?: string;
+  progress?: string;
+  background?: boolean;
+  /** Housekeeping/watchers are visible tasks, but do not keep a run busy. */
+  ambient?: boolean;
+}
+
+export type NativeActivity = "running" | "waiting" | "requires_action";
+
 export interface EngineEventPayload {
   runId: string;
   sessionId: string | null;
@@ -13,6 +28,9 @@ export interface EngineEventPayload {
     | "message"
     | "session"
     | "usage"
+    | "tasks"
+    | "activity"
+    | "turn_complete"
     | "error"
     | "warn"
     | "retry"

@@ -1,5 +1,26 @@
 # @ccgui/plugin-sdk changelog
 
+## 0.3.16 — 2026-10-03
+- **Claude 原生生命周期的用量语义（契约澄清，API 形状不变）**：宿主不再在 Claude
+  回复结束时立刻收尾——后台任务与自动续答期间进程保持存活，每次响应结束产生一个
+  引擎 `turn_complete`（CLI 已报告会话状态事件，或响应结束时仍有后台任务；
+  两者都没有的旧版 CLI 见下），只有真正空闲且无后台任务时才发终态 `done`。
+  - `usage://updated`：每次响应的用量由宿主从 `turn_complete.data.usage` 合成
+    `kind: "usage"` 发出（沿用该事件的 `ts` / `genMs`），此时运行可能仍在继续。
+  - `usage://done`：终态 `done.data.usage` 可为 `null`，响应用量已在 `usage://updated`
+    上报、不会重复；累计请合计 `usage://updated` 与非 null 的 `usage://done`。
+    既不发会话状态事件、响应结束时也没有后台任务的旧版 Claude CLI 行为不变（一次性
+    `done`，仍只经它上报，没有 `turn_complete`）；不发会话状态事件但响应结束时
+    仍有后台任务（`task_started` 的 `is_backgrounded=true`）的旧版 CLI 同样先发
+    `turn_complete`（经 `usage://updated` 上报），其后的终态 `done` 携带自己的
+    `usage`，合计规则不变。
+  - `ctx.agent`（`agent://<pluginId>` 流）为原样透传，Claude 的用量在
+    `turn_complete`（`data.usage`，每次响应一次；上述一次性旧版 CLI 例外，仍只在
+    `done`）上，不做 `usage` 合成；新增仅供展示
+    的 `tasks`（`data.tasks` 全量原生任务目录快照）与 `activity`
+    （`data.state` ∈ `running | requires_action | waiting`）两种 kind。消费方须忽略
+    不认识的 kind；`done` / `error` 才是整个运行的终态。
+
 ## 0.3.15 — 2026-09-23
 - **payload 增强**：引擎事件 wire payload 新增 `genMs`（宿主实测生成窗口毫秒数）——只出现在 `usage` / `done` 事件上，计量该报告对应的模型
   真实生成时间：从响应流打开（引擎 message_start，或首个文本/思考 delta）

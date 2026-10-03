@@ -664,7 +664,11 @@ export const MessageTimeline = memo(function MessageTimeline({
                         ? t(`chat.handoff.${handoff.stage}`)
                         : session.compaction
                           ? t("chat.compactingContext")
-                          : t("chat.thinking")
+                          : session.nativeActivity === "waiting"
+                            ? t("chat.nativeWaiting")
+                            : session.nativeActivity === "requires_action"
+                              ? t("chat.nativeRequiresAction")
+                              : t("chat.thinking")
                     }
                     attention={
                       handoff?.stage === "approval" || handoff?.stage === "input"

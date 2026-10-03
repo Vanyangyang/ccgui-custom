@@ -21,6 +21,107 @@ const WAIT_BY_ID = tool(4, "hub · Waiting for CoreInvokeFilterParse", { i: "…
 const WAIT_EXTRA = tool(5, "hub · Waiting on the queue", { i: "…", ids: ["bg_4"], op: "wait" });
 
 describe("subagent counting", () => {
+  it.each([
+    { backgroundTaskId: "background-1" },
+    { isAsync: true },
+    { status: "async_launched" },
+    JSON.stringify({ backgroundTaskId: "background-1" }),
+    { details: { status: "async_launched" } },
+  ])("does not infer success for a persisted Claude async launch receipt %j", (receipt) => {
+    const messages: Message[] = [
+      tool(1, "Agent", { description: "Background review" }, receipt),
+      { seq: 2, role: "assistant", text: "Review started", ts: null },
+    ];
+    expect(deriveAgentTaskSteps(messages, false, "claude")[0].nativeStatus).toBe("unknown");
+    expect(deriveAgentTaskSteps(messages, true, "claude")[0].nativeStatus).toBe("unknown");
+    expect(deriveAgentTaskSteps(messages, false, "omp")[0].nativeStatus).toBeUndefined();
+  });
+
+  // The history loader keeps only the tool_result content for Claude
+  // transcripts (the structured toolUseResult sibling is dropped), so a
+  // reopened tab sees the receipt text, never the structured fields.
+  const RECEIPT =
+    "Async agent launched successfully. (This tool result is internal metadata — never quote or paste any part of it, including the agentId below, into a user-facing reply.)\n" +
+    "agentId: a7e517f7a4430465b (internal ID - do not mention to user.)\n" +
+    "The agent is working in the background. You will be notified automatically when it completes.";
+
+  it.each([
+    ["an array of text blocks", [{ type: "text", text: RECEIPT }]],
+    ["a plain string", RECEIPT],
+    ["a JSON-encoded array of text blocks", JSON.stringify([{ type: "text", text: RECEIPT }])],
+  ])("does not infer success from the async launch receipt text in history (%s)", (_shape, receipt) => {
+    const messages: Message[] = [
+      tool(1, "Agent", { description: "Background review" }, receipt),
+      { seq: 2, role: "assistant", text: "Review started", ts: null },
+    ];
+    for (const streaming of [false, true]) {
+      const steps = deriveAgentTaskSteps(messages, streaming, "claude");
+      expect(steps).toHaveLength(1);
+      expect(steps[0].nativeStatus).toBe("unknown");
+      expect(steps[0].state).toBe("complete");
+    }
+    expect(deriveAgentTaskSteps(messages, false, "omp")[0].nativeStatus).toBeUndefined();
+  });
+
+  // Real transcript shape: the Workflow tool_result content is a plain string
+  // that leads with the launch sentence, then "Task ID" and a summary.
+  const WORKFLOW_RECEIPT =
+    "Workflow launched in background. Task ID: wb8uelvyk\n" +
+    "Summary: Independent multi-lens review of the uncommitted diff\n" +
+    "Transcript dir: C:\\Users\\me\\.claude\\projects\\x\\subagents\\workflows\\wf_1";
+  const workflowTurn = (result: unknown): Message[] => [
+    tool(1, "Workflow", { script: "export const meta = { name: 'review' }" }, result),
+    { seq: 2, role: "assistant", text: "Workflow started", ts: null },
+  ];
+
+  it.each([
+    ["a plain string", WORKFLOW_RECEIPT],
+    ["a plain string with leading whitespace", `\n  ${WORKFLOW_RECEIPT}`],
+    ["an array of text blocks", [{ type: "text", text: WORKFLOW_RECEIPT }]],
+    ["a JSON-encoded array of text blocks", JSON.stringify([{ type: "text", text: WORKFLOW_RECEIPT }])],
+  ])("does not infer success from a background Workflow launch receipt in history (%s)", (_shape, receipt) => {
+    for (const streaming of [false, true]) {
+      const steps = deriveAgentTaskSteps(workflowTurn(receipt), streaming, "claude");
+      expect(steps).toHaveLength(1);
+      expect(steps[0].nativeStatus).toBe("unknown");
+      expect(steps[0].state).toBe("complete");
+    }
+    expect(deriveAgentTaskSteps(workflowTurn(receipt), false, "omp")[0].nativeStatus).toBeUndefined();
+  });
+
+  it("does not mistake a Workflow result that merely quotes the launch phrase for a launch", () => {
+    for (const result of [
+      "The run printed: Workflow launched in background. Task ID: abc",
+      [{ type: "text", text: "Summary: Workflow launched in background earlier, now finished." }],
+      "Workflow finished: 4 agents completed.",
+    ]) {
+      expect(deriveAgentTaskSteps(workflowTurn(result), false, "claude")[0].nativeStatus).toBeUndefined();
+    }
+  });
+
+  it("still completes an ordinary Claude agent whose result is a text-block array", () => {
+    const steps = deriveAgentTaskSteps([
+      tool(1, "Agent", { description: "Review" }, [{ type: "text", text: "Found 3 issues in the diff." }]),
+      { seq: 2, role: "assistant", text: "Done", ts: null },
+    ], false, "claude");
+    expect(steps[0].state).toBe("complete");
+    expect(steps[0].nativeStatus).toBeUndefined();
+  });
+
+  it("does not mistake a synchronous result that merely quotes the receipt phrase for a launch", () => {
+    const steps = deriveAgentTaskSteps([
+      tool(1, "Agent", { description: "Docs" }, [{ type: "text", text: "The tool printed: Async agent launched successfully." }]),
+      { seq: 2, role: "assistant", text: "Done", ts: null },
+    ], false, "claude");
+    expect(steps[0].nativeStatus).toBeUndefined();
+  });
+
+  it("keeps synchronous Claude agents using the legacy completion evidence", () => {
+    const steps = deriveAgentTaskSteps([tool(1, "Agent", { description: "Review" }, { isAsync: false, status: "completed" })], false, "claude");
+    expect(steps[0].state).toBe("complete");
+    expect(steps[0].nativeStatus).toBeUndefined();
+  });
+
   it("counts the agents a call names, not the call", () => {
     const steps = deriveAgentTaskSteps([DISPATCH], true, "omp");
     expect(steps.map((s) => s.label)).toEqual([

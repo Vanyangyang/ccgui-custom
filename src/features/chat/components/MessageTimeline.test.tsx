@@ -148,6 +148,17 @@ describe("timeline search within bounded process history", () => {
     expect(status().textContent).toContain(i18n.t("chat.handoff.attention"));
   });
 
+  it.each(["waiting", "requires_action"] as const)("shows native %s activity after the response seals", async (nativeActivity) => {
+    await act(async () => root.render(<MessageTimeline
+      session={{ ...EMPTY_SESSION, streaming: true, nativeActivity, messages: [
+        { seq: 1, role: "user", text: "Build", ts: null },
+        { seq: 2, role: "assistant", text: "Background work started", ts: null, live: false },
+      ] }} streaming onLoadEarlier={() => {}} workspacePath="/ws"
+    />));
+    expect(container.querySelector('[role="status"]')?.textContent).toContain(i18n.t(nativeActivity === "waiting" ? "chat.nativeWaiting" : "chat.nativeRequiresAction"));
+    expect(container.textContent).toContain("Background work started");
+  });
+
   it("maps occurrences rather than item counts after matches in an earlier row", async () => {
     await renderTimeline(true);
     await search("目标🙂");

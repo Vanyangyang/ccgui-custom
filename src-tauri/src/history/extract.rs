@@ -185,15 +185,19 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             continue;
         }
         // Tool result marker: fold onto its named call when the transcript
-        // carries toolCallId, else retain the legacy latest-unresolved
-        // fallback used by Claude transcripts.
+        // carries a call id, else retain the legacy latest-unresolved fallback.
         if row.role == "__tool_result__" {
             if let Some(res) = row.result {
-                let index = match row.tool_call_id.as_deref() {
-                    Some(id) => call_rows
-                        .get(id)
-                        .copied()
-                        .filter(|index| messages[*index].result.is_none()),
+                let named = row
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|id| call_rows.get(id).copied());
+                let index = match named {
+                    // A replayed result must not consume another call.
+                    Some(index) => messages[index].result.is_none().then_some(index),
+                    // An id naming no known call: strict engines (pi) drop it,
+                    // while claude keeps the result on the latest open call.
+                    None if row.tool_call_id.is_some() && !row.id_fallback => None,
                     None => messages
                         .iter()
                         .rposition(|m| m.role == "tool" && m.result.is_none()),
@@ -461,6 +465,9 @@ struct LineRow {
     path: Option<String>,
     args: Option<Value>,
     tool_call_id: Option<String>,
+    /// Result rows only: when `tool_call_id` names no known call, attach to the
+    /// latest unresolved one instead of dropping the result.
+    id_fallback: bool,
     result: Option<Value>,
     todos: Option<crate::engine::TodosPayload>,
     usage: Option<Value>,
@@ -480,6 +487,7 @@ impl LineRow {
             path: None,
             args: None,
             tool_call_id: None,
+            id_fallback: false,
             result: None,
             todos: None,
             usage: None,
@@ -818,6 +826,15 @@ fn claude_flush_text(
     }
 }
 
+/// The tool_use id a `tool_result` block answers (qoder also spells it camelCase).
+fn tool_result_call_id(block: &Value) -> Option<String> {
+    block
+        .get("tool_use_id")
+        .or_else(|| block.get("toolUseId"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
 /// One claude content block; text accumulates, thinking/tool_use flush it.
 fn claude_block_rows(
     block: &Value,
@@ -849,6 +866,9 @@ fn claude_block_rows(
             out.push(LineRow {
                 path: input.and_then(crate::engine::tool_path_arg),
                 args: input.and_then(crate::engine::parse_tool_args_value),
+                // Claude writes tool_result lines in completion order, so the
+                // call id is the only reliable key for pairing parallel calls.
+                tool_call_id: block.get("id").and_then(Value::as_str).map(str::to_string),
                 todos: input.and_then(crate::engine::parse_todo_args),
                 ..LineRow::new("tool", name, ts.clone())
             });
@@ -856,6 +876,10 @@ fn claude_block_rows(
         Some("tool_result") => {
             let res = block.get("content").cloned();
             out.push(LineRow {
+                tool_call_id: tool_result_call_id(block),
+                // Truncated or compacted transcripts can lack the matching
+                // tool_use; keep the result on the latest open call as before.
+                id_fallback: true,
                 result: res,
                 ..LineRow::new("__tool_result__", String::new(), ts.clone())
             });
@@ -1146,11 +1170,7 @@ fn qoder_tool_result_rows(value: &Value, ts: &Option<String>) -> LineRows {
             continue;
         }
         out.push(LineRow {
-            tool_call_id: block
-                .get("tool_use_id")
-                .or_else(|| block.get("toolUseId"))
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            tool_call_id: tool_result_call_id(block),
             result: block.get("content").cloned(),
             ..LineRow::new("__tool_result__", String::new(), ts.clone())
         });
@@ -1170,25 +1190,9 @@ fn extract_qoder_line(value: &Value, images: ImageMode) -> LineRows {
     if line_type == "user" && value.get("toolUseResult").is_some() {
         return qoder_tool_result_rows(value, &ts);
     }
-    let mut rows = extract_claude_line(value, images);
-    if line_type == "assistant" {
-        // Stamp tool rows with their tool_use block ids (emitted in block
-        // order by the claude walk) so qoder's id-keyed toolUseResult
-        // envelopes pair by id, not arrival order.
-        let mut call_ids = value
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
-            .filter_map(|b| b.get("id").and_then(Value::as_str));
-        for row in rows.iter_mut() {
-            if row.role == "tool" {
-                row.tool_call_id = call_ids.next().map(str::to_string);
-            }
-        }
-    }
+    // The claude walk already stamps tool rows with their tool_use block ids,
+    // so qoder's id-keyed toolUseResult envelopes pair by id, not arrival order.
+    let rows = extract_claude_line(value, images);
     if !rows.is_empty() || line_type != "user" {
         return rows;
     }
@@ -2075,6 +2079,118 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].role, "user");
         assert_eq!(rows[0].text, "typed body");
+    }
+
+    fn parse_claude_lines(lines: &[Value]) -> ParsedSession {
+        let input = lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let extractor: LineExtractor<'_> =
+            Box::new(|value: &Value| extract_claude_line(value, ImageMode::Collect));
+        collect_session(std::io::Cursor::new(input), &extractor)
+    }
+
+    fn claude_tool_use_line(blocks: Vec<Value>) -> Value {
+        serde_json::json!({
+            "type": "assistant", "timestamp": "2026-10-01T00:00:00Z",
+            "message": {"role": "assistant", "content": blocks}
+        })
+    }
+
+    fn claude_tool_result_line(blocks: Vec<Value>) -> Value {
+        serde_json::json!({
+            "type": "user", "timestamp": "2026-10-01T00:00:05Z",
+            "message": {"role": "user", "content": blocks}
+        })
+    }
+
+    /// Claude writes tool_result lines in completion order: a background Agent's
+    /// launch receipt lands immediately while a synchronous sibling's report
+    /// arrives later. Pairing on "latest unresolved" swaps them, so the real
+    /// async launch looks finished; the tool_use id must name the owner.
+    #[test]
+    fn claude_parallel_agent_results_pair_by_tool_use_id() {
+        let calls = claude_tool_use_line(vec![
+            serde_json::json!({"type": "tool_use", "id": "toolu_A", "name": "Agent",
+                "input": {"description": "background", "prompt": "p", "run_in_background": true}}),
+            serde_json::json!({"type": "tool_use", "id": "toolu_B", "name": "Agent",
+                "input": {"description": "sync", "prompt": "p"}}),
+        ]);
+        let receipt = serde_json::json!(
+            "Async agent launched successfully. The agent is working in the background."
+        );
+        let report = serde_json::json!("Final report from the synchronous agent.");
+        let result = |id: &str, body: &Value| {
+            claude_tool_result_line(vec![
+                serde_json::json!({"type": "tool_result", "tool_use_id": id, "content": body}),
+            ])
+        };
+
+        // A's receipt is written first, B's report later (the real-world order).
+        let parsed = parse_claude_lines(&[
+            calls.clone(),
+            result("toolu_A", &receipt),
+            result("toolu_B", &report),
+        ]);
+        assert_eq!(parsed.messages.len(), 2);
+        assert_eq!(
+            parsed.messages[0].args.as_ref().unwrap()["run_in_background"],
+            true
+        );
+        assert_eq!(parsed.messages[0].result.as_ref(), Some(&receipt));
+        assert_eq!(parsed.messages[1].result.as_ref(), Some(&report));
+
+        // Opposite completion order pairs the same way.
+        let parsed = parse_claude_lines(&[
+            calls,
+            result("toolu_B", &report),
+            result("toolu_A", &receipt),
+        ]);
+        assert_eq!(parsed.messages[0].result.as_ref(), Some(&receipt));
+        assert_eq!(parsed.messages[1].result.as_ref(), Some(&report));
+    }
+
+    /// Results whose id is missing or names no known call must still land
+    /// (latest unresolved, as before), while a replayed result for an already
+    /// answered call must not steal another call's slot.
+    #[test]
+    fn claude_unmatched_tool_results_fall_back_to_latest_unresolved() {
+        let calls = claude_tool_use_line(vec![
+            serde_json::json!({"type": "tool_use", "id": "toolu_A", "name": "Bash",
+                "input": {"command": "a"}}),
+            serde_json::json!({"type": "tool_use", "id": "toolu_B", "name": "Bash",
+                "input": {"command": "b"}}),
+            // A tool_use without an id can only ever be reached by the fallback.
+            serde_json::json!({"type": "tool_use", "name": "Bash", "input": {"command": "c"}}),
+        ]);
+        let result = |id: Option<&str>, body: &str| {
+            let mut block = serde_json::json!({"type": "tool_result", "content": body});
+            if let Some(id) = id {
+                block["tool_use_id"] = serde_json::json!(id);
+            }
+            claude_tool_result_line(vec![block])
+        };
+        let parsed = parse_claude_lines(&[
+            calls,
+            result(Some("toolu_B"), "body b"),
+            // Replay of an answered call: ignored, not moved onto A or C.
+            result(Some("toolu_B"), "replayed b"),
+            // Unknown id: falls back to the latest unresolved call (the id-less one).
+            result(Some("toolu_ghost"), "ghost body"),
+            // No id at all: falls back to the remaining unresolved call.
+            result(None, "anonymous body"),
+        ]);
+        let results: Vec<_> = parsed.messages.iter().map(|m| m.result.clone()).collect();
+        assert_eq!(
+            results,
+            [
+                Some(serde_json::json!("anonymous body")),
+                Some(serde_json::json!("body b")),
+                Some(serde_json::json!("ghost body")),
+            ]
+        );
     }
 
     /// qoder's toolUseResult envelope pairs with its tool_use call by id —

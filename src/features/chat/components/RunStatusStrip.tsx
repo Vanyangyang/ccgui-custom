@@ -7,6 +7,7 @@ import type { GitStatus, Message, TodoItem } from "@/lib/ipc";
 import { useChatStore } from "../store";
 import {
   deriveAgentTaskSteps,
+  deriveNativeTaskSteps,
   deriveEditedFiles,
   deriveTodoList,
   type AgentTaskStep,
@@ -317,16 +318,18 @@ function TodoDetailFields({
   item,
   statusLabel,
   statusTone,
+  native,
 }: {
   item: TodoItem;
   statusLabel: string;
   statusTone: string;
+  native: boolean;
 }) {
   const { t } = useTranslation();
   return (
     <div className="flex flex-col gap-1.5 rounded bg-background-secondary-default p-2 text-caption-1-medium text-text-secondary">
       <div>
-        <span className="text-text-tertiary">{t("chat.todoPill")}: </span>
+        <span className="text-text-tertiary">{t(native ? "chat.nativeTodoPill" : "chat.todoPill")}: </span>
         <span className="text-text-primary select-text font-medium">{item.content}</span>
       </div>
       {item.phase && (
@@ -357,13 +360,18 @@ function TodoDetailFields({
 function TodoDetail({
   item,
   live,
+  native,
   onBack,
 }: {
   item: TodoItem;
   live: boolean;
+  native: boolean;
   onBack: () => void;
 }) {
   const { t } = useTranslation();
+  // Native mode renames the pill to 待办清单 and gives 任务 to the native task
+  // list, so this back button must not also read "back to tasks".
+  const backLabel = t(native ? "chat.nativeTodoDetailBack" : "chat.todoDetailBack");
   const backRef = useRef<HTMLButtonElement>(null);
   useEffect(() => backRef.current?.focus(), []);
 
@@ -378,8 +386,8 @@ function TodoDetail({
           ref={backRef}
           type="button"
           onClick={onBack}
-          aria-label={t("chat.todoDetailBack")}
-          title={t("chat.todoDetailBack")}
+          aria-label={backLabel}
+          title={backLabel}
           className="grid size-6 shrink-0 cursor-pointer place-items-center rounded text-foreground-icon-tertiary hover:bg-background-tertiary-hover hover:text-foreground-icon-primary"
         >
           <BackIcon />
@@ -404,12 +412,12 @@ function TodoDetail({
         </span>
       </div>
 
-      <TodoDetailFields item={item} statusLabel={statusLabel} statusTone={statusTone} />
+      <TodoDetailFields item={item} statusLabel={statusLabel} statusTone={statusTone} native={native} />
     </div>
   );
 }
 
-function TodoRows({ items, live }: { items: TodoItem[]; live: boolean }) {
+function TodoRows({ items, live, native }: { items: TodoItem[]; live: boolean; native: boolean }) {
   const { t } = useTranslation();
   const [openKey, setOpenKey] = useState<string | null>(null);
   const restoreKey = useRef<string | null>(null);
@@ -434,7 +442,7 @@ function TodoRows({ items, live }: { items: TodoItem[]; live: boolean }) {
   if (openItem) {
     return (
       <div data-testid="run-status-todos">
-        <TodoDetail item={openItem} live={live} onBack={() => setOpenKey(null)} />
+        <TodoDetail item={openItem} live={live} native={native} onBack={() => setOpenKey(null)} />
       </div>
     );
   }
@@ -494,9 +502,61 @@ function TodoRows({ items, live }: { items: TodoItem[]; live: boolean }) {
 
 /** One agent's full assignment, overlaid on the list inside the same panel:
  *  task briefs run long, and leaving the strip to read one loses the panel. */
-function SubagentDetail({ step, onBack }: { step: AgentTaskStep; onBack: () => void }) {
+function taskStatusLabel(t: TFunction, step: AgentTaskStep): string {
+  if (step.nativeStatus) return t(`chat.nativeTaskStatus.${step.nativeStatus}`);
+  return t(step.state === "complete" ? "chat.agentStatusDone" : "chat.agentStatusRunning");
+}
+
+function taskStatusTone(step: AgentTaskStep): string {
+  if (step.nativeStatus === "failed") return "text-text-error-primary";
+  if (step.nativeStatus === "unknown" || step.nativeStatus === "stopped" || step.nativeStatus === "paused") return "text-text-secondary";
+  return step.state === "complete" ? "text-[var(--color-status-unseen)]" : "font-medium text-blue-500";
+}
+
+/** Native `task_type` values (the CLI's own set, plus the aliases earlier
+ * builds emitted) -> i18n key. A Map, so a kind named like an Object.prototype
+ * member can never resolve to something that is not a label. */
+const NATIVE_TASK_KIND_KEYS = new Map<string, string>([
+  ...["bash", "command", "local_bash", "background_command"].map((k) => [k, "chat.nativeTaskCommand"] as const),
+  ...["agent", "subagent", "local_agent", "background_agent"].map((k) => [k, "chat.nativeTaskAgent"] as const),
+  ...["workflow", "local_workflow"].map((k) => [k, "chat.nativeTaskWorkflow"] as const),
+  ...["monitor", "monitor_mcp", "monitor_ws", "local_monitor"].map((k) => [k, "chat.nativeTaskMonitor"] as const),
+  ["in_process_teammate", "chat.nativeTaskTeammate"],
+  ["remote_agent", "chat.nativeTaskCloudSession"],
+  ["mcp_task", "chat.nativeTaskMcp"],
+]);
+
+function taskTypeLabel(t: TFunction, step: AgentTaskStep): string | undefined {
+  if (step.nativeKind === undefined) return step.subagentType;
+  const kind = step.nativeKind.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  // Default ("task") and not-yet-mapped kinds share one label: a raw protocol
+  // identifier is never shown, and no kind needs a code change to render.
+  return t(NATIVE_TASK_KIND_KEYS.get(kind) ?? "chat.nativeTaskUnknownKind");
+}
+
+function TaskStatusGlyph({ step }: { step: AgentTaskStep }) {
+  if (step.nativeStatus === "paused") return <span aria-hidden className="text-caption-1-medium text-text-secondary">Ⅱ</span>;
+  if (step.nativeStatus === "failed" || step.nativeStatus === "stopped" || step.nativeStatus === "unknown") {
+    return <span aria-hidden className={cx("text-caption-1-medium", taskStatusTone(step))}>
+      {step.nativeStatus === "failed" ? "!" : step.nativeStatus === "stopped" ? "■" : "?"}
+    </span>;
+  }
+  // A running ambient observer is neither "in progress" (no ping) nor done
+  // (the static dot is the completed green): a neutral hollow ring.
+  if (step.state === "active" && step.nativeAmbient) {
+    return (
+      <span aria-hidden="true" data-testid="task-glyph-ambient" className="inline-flex size-2.5 shrink-0 items-center justify-center">
+        <span className="size-1.5 rounded-full border border-text-secondary" />
+      </span>
+    );
+  }
+  return <BreathingDot active={step.state === "active"} />;
+}
+
+function SubagentDetail({ step, native, onBack }: { step: AgentTaskStep; native: boolean; onBack: () => void }) {
   const { t } = useTranslation();
-  const complete = step.state === "complete";
+  const backLabel = t(native ? "chat.nativeTaskDetailBack" : "chat.agentDetailBack");
+  const typeLabel = taskTypeLabel(t, step);
   // The row that opened this overlay unmounted with the list; move focus
   // into the overlay instead of dropping it on document.body.
   const backRef = useRef<HTMLButtonElement>(null);
@@ -508,16 +568,16 @@ function SubagentDetail({ step, onBack }: { step: AgentTaskStep; onBack: () => v
           ref={backRef}
           type="button"
           onClick={onBack}
-          aria-label={t("chat.agentDetailBack")}
-          title={t("chat.agentDetailBack")}
+          aria-label={backLabel}
+          title={backLabel}
           className="grid size-6 shrink-0 cursor-pointer place-items-center rounded text-foreground-icon-tertiary hover:bg-background-tertiary-hover hover:text-foreground-icon-primary"
         >
           <BackIcon />
         </button>
         <div className="flex min-w-0 items-center gap-1.5">
-          {step.subagentType && (
-            <span className="shrink-0 rounded border border-border-button-default bg-background-tertiary-default px-1.5 py-0.5 text-[11px] font-medium text-text-secondary">
-              {step.subagentType}
+          {typeLabel && (
+            <span title={typeLabel} className="max-w-[40%] shrink-0 truncate rounded border border-border-button-default bg-background-tertiary-default px-1.5 py-0.5 text-[11px] font-medium text-text-secondary">
+              {typeLabel}
             </span>
           )}
           <span className="truncate text-caption-1-medium text-text-primary">{step.label}</span>
@@ -525,10 +585,10 @@ function SubagentDetail({ step, onBack }: { step: AgentTaskStep; onBack: () => v
         <span
           className={cx(
             "ml-auto shrink-0 text-caption-2-medium",
-            complete ? "text-[var(--color-status-unseen)]" : "font-medium text-blue-500",
+            taskStatusTone(step),
           )}
         >
-          {complete ? t("chat.agentStatusDone") : t("chat.agentStatusRunning")}
+          {taskStatusLabel(t, step)}
         </span>
       </div>
       <pre className="max-h-52 overflow-y-auto rounded bg-background-secondary-default px-2 py-1.5 text-caption-1-medium break-words whitespace-pre-wrap text-text-secondary">
@@ -538,7 +598,7 @@ function SubagentDetail({ step, onBack }: { step: AgentTaskStep; onBack: () => v
   );
 }
 
-function SubagentRows({ steps }: { steps: AgentTaskStep[] }) {
+function SubagentRows({ steps, native }: { steps: AgentTaskStep[]; native: boolean }) {
   const { t } = useTranslation();
   // Open detail lives here, not in the strip: closing the panel unmounts this
   // component, so reopening always starts on the list.
@@ -564,7 +624,7 @@ function SubagentRows({ steps }: { steps: AgentTaskStep[] }) {
   const open = openKey ? steps.find((step) => step.key === openKey) : undefined;
   if (open) return (
     <div data-testid="run-status-subagents">
-      <SubagentDetail step={open} onBack={() => setOpenKey(null)} />
+      <SubagentDetail step={open} native={native} onBack={() => setOpenKey(null)} />
     </div>
   );
   return (
@@ -572,6 +632,7 @@ function SubagentRows({ steps }: { steps: AgentTaskStep[] }) {
       <ul className="flex flex-col gap-0.5 p-1">
         {steps.map((step) => {
           const complete = step.state === "complete";
+          const typeLabel = taskTypeLabel(t, step);
           return (
             <li key={step.key}>
               <button
@@ -582,12 +643,12 @@ function SubagentRows({ steps }: { steps: AgentTaskStep[] }) {
                 className="grid w-full cursor-pointer grid-cols-[14px_minmax(0,1fr)_auto] items-center gap-2 rounded px-2 py-1.5 text-left transition-colors hover:bg-background-tertiary-default/50"
               >
                 <div className="flex items-center justify-center">
-                  <BreathingDot active={!complete} />
+                  <TaskStatusGlyph step={step} />
                 </div>
                 <div className="flex min-w-0 items-center gap-1.5">
-                  {step.subagentType && (
-                    <span className="shrink-0 rounded border border-border-button-default bg-background-tertiary-default px-1.5 py-0.5 text-[11px] font-medium text-text-secondary">
-                      {step.subagentType}
+                  {typeLabel && (
+                    <span title={typeLabel} className="max-w-[40%] shrink-0 truncate rounded border border-border-button-default bg-background-tertiary-default px-1.5 py-0.5 text-[11px] font-medium text-text-secondary">
+                      {typeLabel}
                     </span>
                   )}
                   <span
@@ -602,12 +663,10 @@ function SubagentRows({ steps }: { steps: AgentTaskStep[] }) {
                 <span
                   className={cx(
                     "text-caption-2-medium flex shrink-0 items-center gap-1",
-                    complete
-                      ? "text-[var(--color-status-unseen)]"
-                      : "font-medium text-blue-500",
+                    taskStatusTone(step),
                   )}
                 >
-                  {complete ? t("chat.agentStatusDone") : t("chat.agentStatusRunning")}
+                  {taskStatusLabel(t, step)}
                 </span>
               </button>
             </li>
@@ -669,6 +728,7 @@ function RunStatusPanel({
   perFile,
   total,
   live,
+  native,
 }: {
   section: SectionId | null;
   steps: AgentTaskStep[];
@@ -677,6 +737,7 @@ function RunStatusPanel({
   perFile: Map<string, FileStat>;
   total: FileStat | null;
   live: boolean;
+  native: boolean;
 }) {
   return (
     <div
@@ -690,8 +751,8 @@ function RunStatusPanel({
           role="tabpanel"
           className="mb-1.5 max-h-[min(40vh,280px)] overflow-y-auto rounded-md border border-dashed border-border-button-default bg-background-primary-default shadow-[0_8px_24px_rgba(0,0,0,0.08)]"
         >
-          {section === "subagent" && <SubagentRows steps={steps} />}
-          {section === "todo" && <TodoRows items={todos} live={live} />}
+          {section === "subagent" && <SubagentRows steps={steps} native={native} />}
+          {section === "todo" && <TodoRows items={todos} live={live} native={native} />}
           {section === "files" && (
             <FileRows files={files} perFile={perFile} total={total} live={live} />
           )}
@@ -710,6 +771,7 @@ function RunStatusPills({
   files,
   stats,
   streaming,
+  native,
   onToggle,
 }: {
   section: SectionId | null;
@@ -718,11 +780,17 @@ function RunStatusPills({
   files: string[];
   stats: FileStat | null;
   streaming: boolean;
+  native: boolean;
   onToggle: (id: SectionId) => void;
 }) {
   const { t } = useTranslation();
-  const completedCount = steps.filter((step) => step.state === "complete").length;
-  const anyRunning = streaming && completedCount < steps.length;
+  const completedCount = steps.filter((step) => step.nativeStatus ? step.nativeStatus === "completed" : step.state === "complete").length;
+  const nativeRunningCount = native ? steps.filter((step) => step.nativeStatus === "running" && !step.nativeAmbient).length : 0;
+  // Legacy mode keys off step.state, not completedCount: a historical async
+  // launch of unknown status is state "complete" but never counts as completed,
+  // so completedCount < steps.length would pulse the pill all turn for a step
+  // that is settled history.
+  const anyRunning = native ? nativeRunningCount > 0 : streaming && steps.some((step) => step.state === "active");
   const todosDone = todos.filter((item) => item.status === "complete").length;
   const todosRunning = streaming && todos.some((item) => item.status === "active");
   return (
@@ -731,7 +799,7 @@ function RunStatusPills({
         <Pill
           selected={section === "todo"}
           running={todosRunning}
-          label={t("chat.todoPill")}
+          label={t(native ? "chat.nativeTodoPill" : "chat.todoPill")}
           count={`${todosDone}/${todos.length}`}
           icon={<ListChecksIcon />}
           onClick={() => onToggle("todo")}
@@ -741,8 +809,8 @@ function RunStatusPills({
         <Pill
           selected={section === "subagent"}
           running={anyRunning}
-          label={t("chat.subagentPill")}
-          count={`${completedCount}/${steps.length}`}
+          label={t(native ? "chat.nativeTasksPill" : "chat.subagentPill")}
+          count={nativeRunningCount > 0 ? `${t("chat.nativeTaskRunningCount", { count: nativeRunningCount })} · ${completedCount}/${steps.length}` : `${completedCount}/${steps.length}`}
           icon={<BotIcon />}
           onClick={() => onToggle("subagent")}
         />
@@ -796,13 +864,16 @@ export const RunStatusStrip = memo(function RunStatusStrip({
   const streaming = useChatStore((s) =>
     sessionKey ? (s.bySession[sessionKey]?.streaming ?? false) : false,
   );
+  const nativeTasks = useChatStore((s) => sessionKey ? s.bySession[sessionKey]?.nativeTasks : undefined);
+  const nativeRunId = useChatStore((s) => sessionKey ? s.bySession[sessionKey]?.nativeTaskRunId : undefined);
+  const native = engine === "claude" && nativeTasks !== undefined;
   const allHistory = useMemo(
     () => (subagentHistory.length ? [...subagentHistory, ...messages] : messages),
     [subagentHistory, messages],
   );
   const steps = useMemo(
-    () => deriveAgentTaskSteps(allHistory, streaming, engine),
-    [allHistory, streaming, engine],
+    () => native ? deriveNativeTaskSteps(nativeTasks!, nativeRunId ?? "") : deriveAgentTaskSteps(allHistory, streaming, engine),
+    [allHistory, streaming, engine, native, nativeTasks, nativeRunId],
   );
   const files = useMemo(() => deriveEditedFiles(messages), [messages]);
   const todos = useMemo(() => deriveTodoList(allHistory), [allHistory]);
@@ -868,6 +939,7 @@ export const RunStatusStrip = memo(function RunStatusStrip({
         perFile={perFile}
         total={total}
         live={streaming}
+        native={native}
       />
       <div className="flex min-h-7 items-center gap-1.5">
         {chromeOpen ? (
@@ -878,6 +950,7 @@ export const RunStatusStrip = memo(function RunStatusStrip({
             files={files}
             stats={total}
             streaming={streaming}
+            native={native}
             onToggle={toggleSection}
           />
         ) : (

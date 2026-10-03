@@ -53,6 +53,7 @@ import {
   migrateSelectedAgent,
 } from "@/features/agents/selected-agent";
 import { appendCommittedRows } from "./session-utils";
+import { beginNativeRun } from "./native-tasks";
 import type { ChatStore } from "./types";
 import type {
   LoadHistoryPage,
@@ -247,6 +248,7 @@ export function createMessagingActions(
       }
     }
     // Optimistic user message.
+    const requestedRunId = options?.requestedRunId ?? `run-${newId()}`;
     // Built-in agent resolution above can yield: recheck immediately before
     // claiming this timeline so an external queued send cannot overlap a user.
     assertHostIdle();
@@ -265,6 +267,7 @@ export function createMessagingActions(
         },
       ],
       {
+        ...(engine === "claude" ? beginNativeRun(get().bySession[key] ?? EMPTY_SESSION, requestedRunId) : {}),
         streaming: true,
         error: null,
         interrupted: false,
@@ -282,7 +285,6 @@ export function createMessagingActions(
     );
     // Refresh independently: a slow history read must not delay sending or Stop.
     void get().refreshSessionUsage(key);
-    const requestedRunId = options?.requestedRunId ?? `run-${newId()}`;
     settleOrphanedRuns(set, routeRun(requestedRunId, key));
     if (agentResolveError) {
       patchSession(set, key, { error: agentResolveError });

@@ -1,4 +1,5 @@
 import type { Message, TodosPayload } from "@/lib/ipc";
+import type { NativeActivity, NativeTask } from "@/lib/events";
 
 /**
  * Streaming buffers and bySession write helpers. Leaf module: functions are
@@ -37,6 +38,14 @@ export interface SessionState {
   nextBefore: number | null;
   loading: boolean;
   streaming: boolean;
+  /** Native Claude task catalog: presence suppresses heuristic Agent rows.
+   * Statuses are exclusively owned by native task events, including after done. */
+  nativeTasks?: NativeTask[];
+  nativeTaskRunId?: string;
+  nativeTaskSeq?: number;
+  nativeActivity?: NativeActivity | null;
+  /** Retired catalog owners cannot replace the next run with delayed events. */
+  retiredNativeRunIds?: string[];
   /** Epoch ms when the current streaming turn began; drives the tail
    * indicator's elapsed timer so it survives the indicator's unmount/remount
    * cycle (idle ↔ growing) instead of restarting from 0 every pause. */
@@ -188,7 +197,7 @@ export function rememberSettledRun(session: SessionState | undefined, runId: str
  * routed run sweeps entries silent for longer than the TTL — bounded, no
  * timer. Activity-based rather than start-based so an hours-long codex turn
  * is never swept while it is still talking. */
-const runActivity = new Map<string, number>();
+const runActivity = new Map<string, { seenAt: number; nativeBackgroundActive: boolean }>();
 const RUN_ORPHAN_TTL_MS = 30 * 60_000;
 
 /** Route a run to its session key and stamp its activity. Each call also
@@ -197,13 +206,21 @@ const RUN_ORPHAN_TTL_MS = 30 * 60_000;
  * state (usage maps, streaming flags). */
 export function routeRun(runId: string, key: string): Array<[string, string]> {
   runRouting.set(runId, key);
-  runActivity.set(runId, Date.now());
+  runActivity.set(runId, { seenAt: Date.now(), nativeBackgroundActive: runActivity.get(runId)?.nativeBackgroundActive ?? false });
   return sweepOrphanRuns();
 }
 
 /** Refresh a live run's activity stamp on each routed event. */
 export function touchRun(runId: string) {
-  if (runActivity.has(runId)) runActivity.set(runId, Date.now());
+  const activity = runActivity.get(runId);
+  if (activity) activity.seenAt = Date.now();
+}
+
+/** A native task catalog explicitly proves background work is still running.
+ * Silence cannot end that work; real done/error/stop removes this entry. */
+export function setNativeBackgroundActive(runId: string, active: boolean) {
+  const activity = runActivity.get(runId);
+  if (activity) activity.nativeBackgroundActive = active;
 }
 
 /** Forget a settled run (its routing entry is dropped by the settling path). */
@@ -215,8 +232,8 @@ export function untrackRun(runId: string) {
 function sweepOrphanRuns(): Array<[string, string]> {
   const now = Date.now();
   const orphaned: Array<[string, string]> = [];
-  for (const [runId, seenAt] of runActivity) {
-    if (now - seenAt < RUN_ORPHAN_TTL_MS) continue;
+  for (const [runId, activity] of runActivity) {
+    if (activity.nativeBackgroundActive || now - activity.seenAt < RUN_ORPHAN_TTL_MS) continue;
     runActivity.delete(runId);
     const key = runRouting.get(runId);
     runRouting.delete(runId);

@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 pub struct ClaudeEngine {
+    lifecycle: Mutex<super::claude_lifecycle::ClaudeLifecycle>,
     /// Per-block partial JSON for tool_use inputs. Streamed as
     /// `input_json_delta` after a name-only `content_block_start`.
     pending_tool_json: Mutex<HashMap<u64, PendingTool>>,
@@ -34,6 +35,7 @@ struct PendingTool {
 impl ClaudeEngine {
     pub fn new() -> Self {
         Self {
+            lifecycle: Mutex::new(super::claude_lifecycle::ClaudeLifecycle::default()),
             pending_tool_json: Mutex::new(HashMap::new()),
             tool_names: Mutex::new(HashMap::new()),
             tool_paths: Mutex::new(HashMap::new()),
@@ -96,6 +98,9 @@ impl Engine for ClaudeEngine {
                 None
             };
         let mut cmd = command_for_binary(bin);
+        // The native Agent SDK's run-over signal. `result` alone is only a
+        // response boundary and can precede background notification turns.
+        cmd.env("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1");
         cmd.arg("-p");
         cmd.arg("--input-format");
         cmd.arg("stream-json");
@@ -284,6 +289,7 @@ impl Engine for ClaudeEngine {
             }
             "system" => {
                 push_session_id(&value, "session_id", out);
+                self.lifecycle.lock().unwrap_or_else(|p| p.into_inner()).system(&value, out);
                 let subtype = value.get("subtype").and_then(Value::as_str);
                 if subtype == Some("api_retry") {
                     // Live progress, not an error: the CLI backs off for
@@ -508,7 +514,7 @@ impl Engine for ClaudeEngine {
                         .to_string();
                     out.push(EngineEvent::Error(message));
                 } else {
-                    out.push(EngineEvent::Done { session_id, usage });
+                    self.lifecycle.lock().unwrap_or_else(|p| p.into_inner()).result(session_id, usage, out);
                 }
             }
             "control_request" => {

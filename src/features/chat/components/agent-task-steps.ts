@@ -1,6 +1,7 @@
 import type { Message, TodoItem, TodosPayload } from "@/lib/ipc";
+import type { NativeTask } from "@/lib/events";
 
-export type AgentTaskStepState = "active" | "complete";
+export type AgentTaskStepState = "active" | "paused" | "complete";
 
 export interface AgentTaskStep {
   /** Stable identity across renders (steps only append within a run). */
@@ -11,6 +12,22 @@ export interface AgentTaskStep {
   subagentType?: string;
   /** Detailed description or prompt preview */
   detail?: string;
+  /** Native statuses must never be reduced to the legacy active/complete guess. */
+  nativeStatus?: NativeTask["status"];
+  nativeKind?: string;
+  nativeAmbient?: boolean;
+}
+
+export function deriveNativeTaskSteps(tasks: NativeTask[], runId: string): AgentTaskStep[] {
+  return tasks.map((task) => ({
+    key: `native:${runId}:${task.id}`,
+    label: task.description || task.id,
+    state: task.status === "running" ? "active" : task.status === "paused" ? "paused" : "complete",
+    nativeStatus: task.status,
+    nativeKind: task.kind,
+    nativeAmbient: task.ambient,
+    detail: [task.summary, task.progress].filter(Boolean).join("\n\n") || undefined,
+  }));
 }
 
 /**
@@ -294,6 +311,50 @@ function currentTurnStart(messages: Message[]): number {
   return 0;
 }
 
+/** Stable lead sentences of the CLI's background launch receipts: the async
+ * Agent tool, and the Workflow tool ("Workflow launched in background. Task
+ * ID: …"). Both prove a launch only. */
+const LAUNCH_RECEIPT_PREFIXES = [
+  "Async agent launched successfully",
+  "Workflow launched in background",
+];
+
+/** Prefix match, not substring: a synchronous agent's report may quote the
+ * phrase, and only the receipt itself starts with it. */
+function isLaunchReceiptText(text: string): boolean {
+  const lead = text.trimStart();
+  return LAUNCH_RECEIPT_PREFIXES.some((prefix) => lead.startsWith(prefix));
+}
+
+/** Persisted async-launch receipts prove a launch, never completion. When a
+ * reopened Claude session has no native catalog, show an honest unknown state
+ * instead of guessing success from later assistant text or an idle composer.
+ *
+ * Live rows carry the structured `toolUseResult`; the history loader keeps
+ * only the `tool_result` content, so a reopened transcript presents the
+ * receipt as plain text (a string or an array of text blocks). */
+function isAsyncLaunch(result: unknown): boolean {
+  if (typeof result === "string") {
+    if (isLaunchReceiptText(result)) return true;
+    try { result = JSON.parse(result); } catch { return false; }
+  }
+  if (Array.isArray(result)) {
+    return result.some((block) => {
+      if (!block || typeof block !== "object") return false;
+      const text = (block as Record<string, unknown>).text;
+      return typeof text === "string" && isLaunchReceiptText(text);
+    });
+  }
+  if (!result || typeof result !== "object") return false;
+  const row = result as Record<string, unknown>;
+  const details = row.details && typeof row.details === "object" ? row.details as Record<string, unknown> : undefined;
+  return [row, details].some((entry) => entry && (
+    (typeof entry.backgroundTaskId === "string" && !!entry.backgroundTaskId.trim()) ||
+    (typeof entry.background_task_id === "string" && !!entry.background_task_id.trim()) ||
+    entry.isAsync === true || entry.is_async === true || entry.status === "async_launched"
+  ));
+}
+
 /**
  * Fold subagent tool rows across the session into panel steps.
  * Steps in prior turns are settled/complete; current-turn steps stay active
@@ -408,6 +469,8 @@ export function deriveAgentTaskSteps(
 
     const info = extractSubagentTaskInfo(message);
     const state = settled ? "complete" : "active";
+    const asyncStatus = engine === "claude" && isAsyncLaunch(message.result)
+      ? { nativeStatus: "unknown" as const, state: "complete" as const } : {};
     if (refs.length === 0) {
       steps.push({
         key: String(message.seq),
@@ -415,6 +478,7 @@ export function deriveAgentTaskSteps(
         state: settledTurn ? "complete" : state,
         subagentType: info.subagentType,
         detail: info.detail,
+        ...asyncStatus,
       });
       continue;
     }
@@ -434,6 +498,7 @@ export function deriveAgentTaskSteps(
         state: finalState,
         subagentType: ref.agent ?? source?.agent ?? info.subagentType ?? toolHead(message.text),
         detail: ref.detail ?? source?.detail ?? info.detail,
+        ...asyncStatus,
       });
     }
   }

@@ -144,6 +144,33 @@ pub enum EngineEvent {
         servers: Vec<(String, Option<String>)>,
         tools: Vec<String>,
     },
+    /// Native task catalog, including terminal outcomes. Independent of the
+    /// model's response boundary: a reply can finish while tasks still run.
+    Tasks(Vec<NativeTask>),
+    /// Native execution phase; never a terminal event.
+    Activity(&'static str),
+    /// One response completed inside a still-open native run.
+    TurnComplete { usage: Option<Value> },
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTask {
+    pub id: String,
+    pub kind: String,
+    pub description: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
+    /// Native housekeeping/watchers that the CLI excludes from activity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ambient: Option<bool>,
 }
 /// One todo entry carried to the frontend.
 #[derive(Debug, Clone, Serialize)]
