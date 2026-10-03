@@ -403,7 +403,9 @@ export interface PluginContext {
    *  另有仅供展示的 `tasks`（data { tasks: [{ id, kind,
    *  description, status, toolUseId?, summary?, progress?, background?,
    *  ambient? }] }，全量原生任务目录快照）与 `activity`（data { state:
-   *  running | requires_action | waiting }，永不是终态）。桌面专属。 */
+   *  running | requires_action | waiting }，永不是终态；`waiting` 表示主回复
+   *  已结束而后台任务仍在、主线程可接收新消息——后台子代理仍在忙时 CLI 自身会
+   *  一直报「运行中」，不影响它，`running` 只表示主线程正在回复）。桌面专属。 */
   agent: {
     catalog(workspacePath: string): Promise<PluginAgentCatalogEntry[]>;
     start(def: {

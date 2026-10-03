@@ -14,6 +14,14 @@ pub(super) struct ClaudeLifecycle {
     /// `idle`, task events never touch it: a completion that merely made the
     /// run unfinished is not a reply an interrupt could still abort.
     mid_turn: bool,
+    /// The MAIN loop is producing a reply (initial prompt, a follow-up, a
+    /// notification continuation). session_state alone cannot say so: a busy
+    /// background subagent keeps the CLI "running" (and its tool-permission
+    /// requests flip it to requires_action) for minutes after the main reply
+    /// ended, and the CLI never reports idle meanwhile. The native main loop
+    /// takes a user message in that window (verified with the real CLI), so
+    /// "the CLI is working" must not hide the main loop's availability.
+    main_in_flight: bool,
     /// An interrupt was acknowledged while a reply was in flight, so that
     /// reply's error_during_execution result is the interrupt's own outcome.
     interrupt_armed: bool,
@@ -58,17 +66,27 @@ impl ClaudeLifecycle {
                     self.state_seen = true;
                     self.idle = false;
                     self.result_ready = false;
-                    out.push(EngineEvent::Activity("running"));
+                    // With background work alive and no main reply known to be
+                    // in flight this is the subagents' activity, not the main
+                    // loop's: the run stays "waiting" for the UI.
+                    if self.background.is_empty() || self.main_in_flight {
+                        self.main_in_flight = true;
+                        out.push(EngineEvent::Activity("running"));
+                    }
                 }
                 Some("requires_action") => {
                     self.enter_turn();
                     self.state_seen = true;
                     self.idle = false;
-                    out.push(EngineEvent::Activity("requires_action"));
+                    if self.background.is_empty() || self.main_in_flight {
+                        self.main_in_flight = true;
+                        out.push(EngineEvent::Activity("requires_action"));
+                    }
                 }
                 Some("idle") => {
                     self.state_seen = true;
                     self.idle = true;
+                    self.main_in_flight = false;
                     // The armed flag deliberately survives idle: native can
                     // report the interrupted result after the idle state.
                     self.mid_turn = false;
@@ -169,6 +187,16 @@ impl ClaudeLifecycle {
                     Self::patch(row, value);
                 }
                 self.publish_tasks(out);
+                // The CLI answers a task's completion with a reply of its own;
+                // an ambient watcher owes none.
+                let owes_reply = self
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == id)
+                    .map_or(true, |task| task.ambient != Some(true));
+                if owes_reply {
+                    self.enter_main_turn(out);
+                }
             }
             "task_progress" => {
                 if let Some(row) = self.row(value) {
@@ -198,9 +226,24 @@ impl ClaudeLifecycle {
     /// in flight can be interrupted: an ack while idle (or after the final
     /// Done, when stdin is closed) has nothing to abort and arms nothing.
     pub(super) fn interrupt_acknowledged(&mut self) {
-        if self.mid_turn && !self.finished {
+        if (self.mid_turn || self.main_in_flight) && !self.finished {
             self.interrupt_armed = true;
         }
+    }
+
+    /// Main-loop content (a streamed delta or an assistant message that does
+    /// not belong to a subagent) arrived: the main loop is replying, whether
+    /// it started because we wrote a follow-up or on its own.
+    pub(super) fn main_message(&mut self, out: &mut Vec<EngineEvent>) {
+        self.enter_main_turn(out);
+    }
+
+    fn enter_main_turn(&mut self, out: &mut Vec<EngineEvent>) {
+        if self.main_in_flight || self.finished || !self.state_seen {
+            return;
+        }
+        self.main_in_flight = true;
+        out.push(EngineEvent::Activity("running"));
     }
 
     /// Consume the armed interrupt at a `result` line. Any result ends the
@@ -256,6 +299,7 @@ impl ClaudeLifecycle {
         if let Some(id) = session_id {
             out.push(EngineEvent::SessionId(id));
         }
+        self.main_in_flight = false;
         self.result_ready = true;
         out.push(EngineEvent::TurnComplete { usage, interrupted });
         if !self.finish_if_ready(out) && !self.background.is_empty() {
@@ -622,6 +666,101 @@ mod tests {
         ));
     }
 
+    fn activity_sequence(events: &[EngineEvent]) -> Vec<&'static str> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                EngineEvent::Activity(state) => Some(*state),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn busy_subagent_after_the_main_reply_leaves_the_run_waiting_until_the_main_loop_replies() {
+        // Real CLI (hooks loaded): after the main result a busy background
+        // subagent keeps session_state running / requires_action for minutes and
+        // idle only comes at the very end, yet the main loop answers a user
+        // message meanwhile. The UI must keep saying "waiting" for that window.
+        let mut lifecycle = ClaudeLifecycle::default();
+        let mut events = vec![];
+        state(&mut lifecycle, "running", &mut events);
+        assert_eq!(activity_sequence(&events), vec!["running"]);
+        snapshot(
+            &mut lifecycle,
+            json!([{"task_id":"agent","task_type":"local_agent"}]),
+            &mut events,
+        );
+        response(&mut lifecycle, &mut events);
+        assert_eq!(activity_sequence(&events), vec!["running", "waiting"]);
+        events.clear();
+
+        // The subagent's tool-permission denials and model calls.
+        state(&mut lifecycle, "requires_action", &mut events);
+        state(&mut lifecycle, "running", &mut events);
+        assert!(
+            activity_sequence(&events).is_empty(),
+            "subagent activity is not the main loop replying: {events:?}"
+        );
+
+        // A follow-up reply: main-loop content flips the UI to running once.
+        lifecycle.main_message(&mut events);
+        lifecycle.main_message(&mut events);
+        assert_eq!(activity_sequence(&events), vec!["running"]);
+        response(&mut lifecycle, &mut events);
+        assert_eq!(activity_sequence(&events), vec!["running", "waiting"]);
+        events.clear();
+
+        // The subagent finishes: its notification starts the main loop's reply.
+        lifecycle.system(
+            &json!({"subtype":"task_notification","task_id":"agent","status":"completed"}),
+            &mut events,
+        );
+        snapshot(&mut lifecycle, json!([]), &mut events);
+        assert_eq!(activity_sequence(&events), vec!["running"]);
+        response(&mut lifecycle, &mut events);
+        state(&mut lifecycle, "idle", &mut events);
+        assert_eq!(done(&events), 1, "one final Done after the notification reply");
+    }
+
+    #[test]
+    fn main_loop_questions_still_surface_while_its_reply_is_in_flight() {
+        let mut lifecycle = ClaudeLifecycle::default();
+        let mut events = vec![];
+        state(&mut lifecycle, "running", &mut events);
+        snapshot(
+            &mut lifecycle,
+            json!([{"task_id":"agent","task_type":"local_agent"}]),
+            &mut events,
+        );
+        response(&mut lifecycle, &mut events);
+        lifecycle.main_message(&mut events);
+        events.clear();
+        // The main loop (not a subagent) now needs the user.
+        state(&mut lifecycle, "requires_action", &mut events);
+        assert_eq!(activity_sequence(&events), vec!["requires_action"]);
+    }
+
+    #[test]
+    fn an_ambient_watcher_completion_does_not_claim_a_main_reply() {
+        let mut lifecycle = ClaudeLifecycle::default();
+        let mut events = vec![];
+        state(&mut lifecycle, "running", &mut events);
+        snapshot(
+            &mut lifecycle,
+            json!([{"task_id":"watch","task_type":"local_monitor","ambient":true}]),
+            &mut events,
+        );
+        response(&mut lifecycle, &mut events);
+        state(&mut lifecycle, "idle", &mut events);
+        events.clear();
+        lifecycle.system(
+            &json!({"subtype":"task_notification","task_id":"watch","status":"completed"}),
+            &mut events,
+        );
+        assert!(activity_sequence(&events).is_empty());
+    }
+
     fn last_tasks(events: &[EngineEvent]) -> Vec<NativeTask> {
         events
             .iter()
@@ -839,8 +978,13 @@ mod tests {
         idle_with_background_task(&mut lifecycle, &mut events);
 
         // The user's follow-up is a whole new response cycle on the live CLI.
+        // With the task alive a bare `running` state is not proof of a main
+        // reply (a busy subagent reports it too); the main loop's own streamed
+        // content that follows is what starts the response.
         let running_before = activities(&events, "running");
         state(&mut lifecycle, "running", &mut events);
+        assert_eq!(activities(&events, "running"), running_before);
+        lifecycle.main_message(&mut events);
         assert_eq!(activities(&events, "running"), running_before + 1);
         reply(&mut lifecycle, 11, &mut events);
         assert_eq!(done(&events), 0, "the follow-up result alone ends nothing");

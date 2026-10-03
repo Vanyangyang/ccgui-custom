@@ -29,6 +29,16 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.13",
+    date: "2026-10-04",
+    content: {
+      zh: `定制维护版
+- **后台调查期间也能继续对话**：后台子代理仍在做模型调用时，CLI 自身会一直报「运行中」、直到全部结束才报空闲；现在主回复一结束就按「等待后台任务」处理，追问直接发给运行中的会话，子代理的权限提示和状态翻转不再把界面拉回「响应中」。`,
+      en: `Maintained custom build
+- **Keep chatting during a background investigation**: while a background subagent is busy with model calls the CLI itself reports "running" until everything ends and only then idle; the run now counts as waiting for background tasks as soon as the main reply ends, a follow-up goes straight to the running session, and a subagent's permission prompts and state flips no longer pull the UI back to "responding".`,
+    },
+  },
+  {
     version: "1.1.1+protected.12",
     date: "2026-10-04",
     content: {

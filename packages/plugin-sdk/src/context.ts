@@ -354,7 +354,9 @@ export interface PluginContext {
    *  status: running|paused|completed|failed|stopped|unknown, toolUseId?,
    *  summary?, progress?, background?, ambient? }] }，完整原生任务目录，
    *  每次事件都是全量快照）与 `activity`（data { state: running |
-   *  requires_action | waiting }，原生执行阶段，永不是终态）。桌面专属
+   *  requires_action | waiting }，原生执行阶段，永不是终态；`waiting` 表示
+   *  主回复已结束而后台任务仍在、主线程可接收新消息——后台子代理仍在忙时 CLI
+   *  自身会一直报「运行中」，不影响它，`running` 只表示主线程正在回复）。桌面专属
    *  （isWeb 下不可用的插件要自呈现）。 */
   agent: {
     catalog(workspacePath: string): Promise<PluginAgentCatalogEntry[]>;

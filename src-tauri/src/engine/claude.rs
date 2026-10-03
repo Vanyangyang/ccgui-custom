@@ -272,6 +272,16 @@ impl Engine for ClaudeEngine {
             return;
         };
         let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+        // A subagent's messages carry parent_tool_use_id; only the main loop's
+        // own content shows that it is replying (see ClaudeLifecycle).
+        if matches!(event_type, "stream_event" | "assistant")
+            && value.get("parent_tool_use_id").map_or(true, Value::is_null)
+        {
+            self.lifecycle
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .main_message(out);
+        }
         match event_type {
             "rate_limit_event" => {
                 if line.len() <= 256 * 1024 {

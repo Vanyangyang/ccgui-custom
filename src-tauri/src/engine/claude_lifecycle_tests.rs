@@ -347,6 +347,10 @@ fn last_tasks(events: &[Value]) -> Vec<Value> {
 }
 
 const REAL_BACKGROUND_PROMPT: &str = "This is an isolated native CLI lifecycle regression. Launch exactly one Bash command with run_in_background=true: node -e \"setTimeout(()=>console.log('BG_DONE'),40000)\". Immediately finish your first reply with STARTED. Do not poll, wait, read its output, edit files or call other tools. Later user messages may arrive while it runs: answer each exactly as asked. When its completion notification arrives, reply with one short sentence.";
+/// A background subagent that stays busy with model calls and reads for a good
+/// while, and first trips a tool-permission denial (the GUI cannot show permission
+/// prompts, so each one flips the CLI to requires_action and back to running).
+const REAL_BUSY_AGENT_PROMPT: &str = "This is an isolated native CLI lifecycle regression. Launch exactly one Agent (general-purpose) with run_in_background=true. Its prompt: \"Step 1: call the Bash tool with the command whoami exactly once (it may be denied; that is expected, just continue). Step 2: use the Read tool on a.txt, b.txt, c.txt, d.txt, e.txt, f.txt, g.txt and h.txt in that order, strictly ONE file per tool call (never in parallel), and write one sentence of commentary after each file before the next call. Step 3: summarize all files in two sentences.\" Immediately finish your own first reply with STARTED. Do not poll, wait, read output or call any other tool yourself. When the agent finishes and you are notified, reply with the single word FINISHED.";
 const REAL_PONG_PROMPT: &str = "Reply with exactly the single word PONG. Do not use any tools.";
 const REAL_COUNT_PROMPT: &str = "Count from 1 to 400, one number per line with a short comment after each number. Do not use any tools.";
 
@@ -376,6 +380,68 @@ async fn drive_real_live_input(
         },
     )
     .await?;
+    if mode == "native-busy-followup" {
+        // The subagent now trips its denied tool call and keeps reading: the
+        // CLI reports requires_action / running for it and never idles. None of
+        // that is the main loop replying, so the run must stay "waiting".
+        // Wait until the subagent is demonstrably busy (several progress
+        // updates after the first reply) and still running.
+        poll_events(
+            sink,
+            capture,
+            Duration::from_secs(40),
+            "the background subagent to make progress",
+            |events| {
+                let Some(first) = events.iter().position(|e| e["kind"] == "turn_complete") else {
+                    return false;
+                };
+                events
+                    .iter()
+                    .skip(first)
+                    .filter(|e| e["kind"] == "tasks")
+                    .count()
+                    >= 3
+                    && last_tasks(events).iter().all(|t| !terminal_task(t))
+            },
+        )
+        .await?;
+        sink.flush();
+        let events = capture.0.lock().unwrap().clone();
+        let first = events
+            .iter()
+            .position(|e| e["kind"] == "turn_complete")
+            .ok_or("the first reply never ended before the busy wait")?;
+        let states: Vec<&str> = events
+            .iter()
+            .skip(first)
+            .filter(|e| e["kind"] == "activity")
+            .filter_map(|e| e["data"]["state"].as_str())
+            .collect();
+        if states.iter().any(|state| *state != "waiting") {
+            let timeline: Vec<String> = events
+                .iter()
+                .skip(first)
+                .map(|e| match e["kind"].as_str().unwrap_or("?") {
+                    "activity" => format!("activity:{}", e["data"]["state"].as_str().unwrap_or("?")),
+                    "tasks" => format!(
+                        "tasks:{}",
+                        e["data"]["tasks"]
+                            .as_array()
+                            .map(|rows| rows
+                                .iter()
+                                .map(|t| t["status"].as_str().unwrap_or("?"))
+                                .collect::<Vec<_>>()
+                                .join("/"))
+                            .unwrap_or_default()
+                    ),
+                    kind => kind.to_string(),
+                })
+                .collect();
+            return Err(format!(
+                "subagent activity leaked into the run's activity: {states:?}; timeline after the first reply: {timeline:?}"
+            ));
+        }
+    }
     let prompt = if interrupt {
         REAL_COUNT_PROMPT
     } else {
@@ -446,7 +512,7 @@ async fn drive_real_live_input(
 async fn exercise(mode: &str) -> Vec<Value> {
     let real_native = matches!(
         mode,
-        "native" | "native-agent" | "native-followup" | "native-interrupt"
+        "native" | "native-agent" | "native-followup" | "native-interrupt" | "native-busy-followup"
     );
     let dir = std::env::temp_dir().join(format!("ccgui-native-lifecycle-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -466,6 +532,14 @@ async fn exercise(mode: &str) -> Vec<Value> {
         }
         if matches!(mode, "native-followup" | "native-interrupt") {
             req.prompt = REAL_BACKGROUND_PROMPT.into();
+        }
+        if mode == "native-busy-followup" {
+            req.prompt = REAL_BUSY_AGENT_PROMPT.into();
+            for x in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+                std::fs::write(dir.join(format!("{x}.txt")), format!("{x} one
+{x} two
+")).unwrap();
+            }
         }
         let mut built = engine.build_command(&req, &bin).unwrap();
         built.command.args([
@@ -559,7 +633,7 @@ async fn exercise(mode: &str) -> Vec<Value> {
         _tree_guard: Some(tree_guard),
     };
     let mut reader = tokio::spawn(run_reader(stdout, ctx));
-    if matches!(mode, "native-followup" | "native-interrupt") {
+    if matches!(mode, "native-followup" | "native-interrupt" | "native-busy-followup") {
         if let Err(failure) = drive_real_live_input(mode, &registry, &sink, &capture, &dir).await {
             registry.kill("native-run");
             let _ = tokio::time::timeout(Duration::from_secs(12), &mut reader).await;
@@ -627,7 +701,7 @@ async fn exercise(mode: &str) -> Vec<Value> {
     }
     match tokio::time::timeout(
         Duration::from_secs(match mode {
-            "native-followup" | "native-interrupt" => 150,
+            "native-followup" | "native-interrupt" | "native-busy-followup" => 150,
             _ if real_native => 120,
             _ => 12,
         }),
@@ -920,6 +994,37 @@ async fn real_native_claude_followup_smoke() {
     assert!(
         live.iter().any(|t| t["status"] == "running") && !live.iter().any(terminal_task),
         "the task was not running when the follow-up's reply ended: {live:?}"
+    );
+    let continuation = find_from(&events, terminal, |e| e["kind"] == "turn_complete")
+        .unwrap_or_else(|| panic!("no notification continuation; model reply: {reply}"));
+    assert!(
+        continuation > pong_turn && continuation < done,
+        "the continuation must be its own reply before done; model reply: {reply}"
+    );
+}
+
+/// The real-world background investigation: a model-busy subagent keeps the CLI
+/// "running" (it never reports idle) while the main loop is free. The run must
+/// stay in the waiting state and a follow-up must be answered live, in parallel
+/// with the subagent, exactly as the native CLI does.
+#[tokio::test]
+#[ignore = "opt-in authenticated native Claude CLI smoke test; makes model requests"]
+async fn real_native_claude_busy_agent_followup_smoke() {
+    let events = exercise("native-busy-followup").await;
+    let reply = real_live_report("native busy-agent follow-up", &events);
+    assert_no_error(&events, &reply);
+    let first_turn = find_from(&events, 0, |e| e["kind"] == "turn_complete")
+        .unwrap_or_else(|| panic!("native CLI never ended its first reply; model reply: {reply}"));
+    let pong = find_from(&events, first_turn, |e| {
+        e["kind"] == "delta" && e["data"].as_str().is_some_and(|t| t.contains("PONG"))
+    })
+    .unwrap_or_else(|| panic!("the live follow-up was never answered; model reply: {reply}"));
+    let pong_turn = find_from(&events, pong, |e| e["kind"] == "turn_complete")
+        .unwrap_or_else(|| panic!("the follow-up's reply never ended; model reply: {reply}"));
+    let (terminal, done) = assert_real_run_outcome(&events, &reply);
+    assert!(
+        pong_turn < terminal,
+        "the follow-up was answered only after the subagent ended, not alongside it; model reply: {reply}"
     );
     let continuation = find_from(&events, terminal, |e| e["kind"] == "turn_complete")
         .unwrap_or_else(|| panic!("no notification continuation; model reply: {reply}"));
