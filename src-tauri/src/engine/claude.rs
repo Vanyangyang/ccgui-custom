@@ -1,6 +1,6 @@
 use super::{
     command_for_binary, images, push_session_id, tool_call_message, tool_call_patch, BuiltCommand,
-    Engine, EngineEvent, SendRequest,
+    Engine, EngineEvent, SendRequest, INTERRUPT_REQUEST_ID_PREFIX,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -506,7 +506,23 @@ impl Engine for ClaudeEngine {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let subtype = value.get("subtype").and_then(Value::as_str).unwrap_or("");
-                if is_error || subtype.starts_with("error") {
+                // Consumed by every result, so an ack never outlives its reply.
+                let acked_interrupt = self
+                    .lifecycle
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take_interrupt();
+                if acked_interrupt && is_error && subtype == "error_during_execution" {
+                    // The reply the user interrupted (native: control_response
+                    // success -> this result -> idle). Only the reply ended; the
+                    // CLI and its background tasks live on, so this is a turn
+                    // boundary, not a failure. Without a prior ack the same
+                    // result stays the terminal Error below, a genuine failure.
+                    self.lifecycle
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .interrupted_result(session_id, usage, out);
+                } else if is_error || subtype.starts_with("error") {
                     let message = value
                         .get("result")
                         .and_then(Value::as_str)
@@ -557,6 +573,27 @@ impl Engine for ClaudeEngine {
                             tool_name,
                         });
                     }
+                }
+            }
+            "control_response" => {
+                // The CLI's answer to a control_request this client wrote. Only
+                // the interrupt ack matters: it turns the reply's coming
+                // error_during_execution result into an interrupted turn end.
+                // A failed interrupt (subtype "error") arms nothing.
+                let response = value.get("response");
+                let acked = response
+                    .and_then(|r| r.get("subtype"))
+                    .and_then(Value::as_str)
+                    == Some("success")
+                    && response
+                        .and_then(|r| r.get("request_id"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id.starts_with(INTERRUPT_REQUEST_ID_PREFIX));
+                if acked {
+                    self.lifecycle
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .interrupt_acknowledged();
                 }
             }
             "control_cancel_request" => {
@@ -1815,5 +1852,199 @@ mod tests {
         request.allowed_tools = Some(vec!["Read".into()]);
         assert!(engine.build_command_with_host_chat(&request, "claude", Some(&server)).is_err(),
             "a constrained run must not gain cross-chat side effects");
+    }
+
+    fn feed(engine: &ClaudeEngine, value: serde_json::Value) -> Vec<EngineEvent> {
+        let mut out = Vec::new();
+        engine.parse_line(&value.to_string(), &mut out);
+        out
+    }
+    fn state_line(state: &str) -> serde_json::Value {
+        serde_json::json!({"type":"system","subtype":"session_state_changed","state":state,"session_id":"s-1"})
+    }
+    fn interrupt_ack(request_id: &str, subtype: &str) -> serde_json::Value {
+        serde_json::json!({"type":"control_response","response":{"subtype":subtype,"request_id":request_id}})
+    }
+    /// The result native writes for an interrupted reply (verified against
+    /// Claude Code 2.1.287): error subtype, is_error, empty text.
+    fn interrupted_result_line() -> serde_json::Value {
+        serde_json::json!({"type":"result","subtype":"error_during_execution","is_error":true,"result":"","session_id":"s-1","usage":{"output_tokens":4}})
+    }
+    fn background_snapshot() -> serde_json::Value {
+        serde_json::json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"bg","task_type":"local_bash"}]})
+    }
+    fn count(events: &[EngineEvent], f: impl Fn(&EngineEvent) -> bool) -> usize {
+        events.iter().filter(|e| f(e)).count()
+    }
+    fn is_done(e: &EngineEvent) -> bool {
+        matches!(e, EngineEvent::Done { .. })
+    }
+    fn is_error(e: &EngineEvent) -> bool {
+        matches!(e, EngineEvent::Error(_))
+    }
+
+    #[test]
+    fn acknowledged_interrupt_makes_the_error_result_an_interrupted_turn_end() {
+        let engine = ClaudeEngine::new();
+        let mut events = Vec::new();
+        for line in [
+            state_line("running"),
+            background_snapshot(),
+            interrupt_ack("ccgui-interrupt-7", "success"),
+            interrupted_result_line(),
+        ] {
+            events.extend(feed(&engine, line));
+        }
+        assert_eq!(count(&events, is_error), 0, "{events:?}");
+        assert_eq!(count(&events, is_done), 0, "{events:?}");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                EngineEvent::TurnComplete { usage: Some(u), interrupted: true } if u["output_tokens"] == 4
+            )),
+            "{events:?}"
+        );
+        assert!(
+            matches!(events.last(), Some(EngineEvent::Activity("waiting"))),
+            "background work keeps the run waiting: {events:?}"
+        );
+        // Native's idle after the result neither ends the run nor errors.
+        let idle = feed(&engine, state_line("idle"));
+        assert_eq!(count(&idle, is_done) + count(&idle, is_error), 0);
+        assert!(matches!(idle.last(), Some(EngineEvent::Activity("waiting"))));
+    }
+
+    #[test]
+    fn interrupted_run_without_background_work_ends_with_one_done_at_idle() {
+        let engine = ClaudeEngine::new();
+        let mut events = Vec::new();
+        for line in [
+            state_line("running"),
+            interrupt_ack("ccgui-interrupt-1", "success"),
+            interrupted_result_line(),
+        ] {
+            events.extend(feed(&engine, line));
+        }
+        assert_eq!(count(&events, is_done) + count(&events, is_error), 0);
+        let idle = feed(&engine, state_line("idle"));
+        assert_eq!(count(&idle, is_done), 1);
+        assert_eq!(count(&idle, is_error), 0);
+    }
+
+    #[test]
+    fn error_during_execution_without_an_acknowledged_interrupt_stays_terminal() {
+        let engine = ClaudeEngine::new();
+        feed(&engine, state_line("running"));
+        feed(&engine, background_snapshot());
+        let out = feed(&engine, interrupted_result_line());
+        assert!(matches!(out.as_slice(), [EngineEvent::Error(_)]), "{out:?}");
+    }
+
+    #[test]
+    fn a_result_before_the_ack_is_a_genuine_error_not_a_swallowed_interrupt() {
+        // Native orders ack -> result. The reverse cannot be told apart from a
+        // real failure, and hiding a failure is worse than a rare false error.
+        let engine = ClaudeEngine::new();
+        feed(&engine, state_line("running"));
+        let out = feed(&engine, interrupted_result_line());
+        assert!(matches!(out.as_slice(), [EngineEvent::Error(_)]), "{out:?}");
+        assert!(feed(&engine, interrupt_ack("ccgui-interrupt-1", "success")).is_empty());
+    }
+
+    #[test]
+    fn other_error_results_stay_terminal_even_after_an_acknowledged_interrupt() {
+        for (subtype, is_error) in [
+            ("error_max_turns", true),
+            ("error_during_execution", false),
+            ("success", true),
+        ] {
+            let engine = ClaudeEngine::new();
+            feed(&engine, state_line("running"));
+            feed(&engine, interrupt_ack("ccgui-interrupt-1", "success"));
+            let out = feed(
+                &engine,
+                serde_json::json!({"type":"result","subtype":subtype,"is_error":is_error,"result":"boom"}),
+            );
+            assert!(
+                matches!(out.as_slice(), [EngineEvent::Error(m)] if m == "boom"),
+                "{subtype}/{is_error}: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_successful_ccgui_interrupt_ack_arms_the_interrupt() {
+        for ack in [
+            interrupt_ack("ccgui-interrupt-1", "error"),
+            interrupt_ack("some-other-request", "success"),
+            serde_json::json!({"type":"control_response","response":{"subtype":"success"}}),
+            serde_json::json!({"type":"control_response"}),
+        ] {
+            let engine = ClaudeEngine::new();
+            feed(&engine, state_line("running"));
+            assert!(feed(&engine, ack.clone()).is_empty(), "{ack}");
+            let out = feed(&engine, interrupted_result_line());
+            assert!(
+                matches!(out.as_slice(), [EngineEvent::Error(_)]),
+                "{ack}: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ack_while_idle_or_for_an_earlier_turn_never_masks_a_later_failure() {
+        // Ack while idle: nothing in flight.
+        let engine = ClaudeEngine::new();
+        feed(&engine, state_line("running"));
+        feed(&engine, background_snapshot());
+        feed(
+            &engine,
+            serde_json::json!({"type":"result","subtype":"success","is_error":false,"usage":{"output_tokens":1}}),
+        );
+        feed(&engine, state_line("idle"));
+        feed(&engine, interrupt_ack("ccgui-interrupt-1", "success"));
+        feed(&engine, state_line("running"));
+        let out = feed(&engine, interrupted_result_line());
+        assert!(matches!(out.as_slice(), [EngineEvent::Error(_)]), "{out:?}");
+
+        // Ack that raced a reply finishing normally: the result consumes it.
+        let engine = ClaudeEngine::new();
+        feed(&engine, state_line("running"));
+        feed(&engine, background_snapshot());
+        feed(&engine, interrupt_ack("ccgui-interrupt-2", "success"));
+        feed(
+            &engine,
+            serde_json::json!({"type":"result","subtype":"success","is_error":false,"usage":{"output_tokens":1}}),
+        );
+        feed(&engine, state_line("idle"));
+        feed(&engine, state_line("running"));
+        let out = feed(&engine, interrupted_result_line());
+        assert!(matches!(out.as_slice(), [EngineEvent::Error(_)]), "{out:?}");
+
+        // Ack that landed after its reply stopped (idle, no result): the
+        // next turn's failure is its own.
+        let engine = ClaudeEngine::new();
+        feed(&engine, state_line("running"));
+        feed(&engine, background_snapshot());
+        feed(&engine, interrupt_ack("ccgui-interrupt-3", "success"));
+        feed(&engine, state_line("idle"));
+        feed(&engine, state_line("running"));
+        let out = feed(&engine, interrupted_result_line());
+        assert!(matches!(out.as_slice(), [EngineEvent::Error(_)]), "{out:?}");
+    }
+
+    #[test]
+    fn an_ack_with_the_cli_idle_cannot_hide_a_failure_that_follows_directly() {
+        let engine = ClaudeEngine::new();
+        feed(&engine, state_line("running"));
+        feed(&engine, background_snapshot());
+        feed(
+            &engine,
+            serde_json::json!({"type":"result","subtype":"success","is_error":false,"usage":{"output_tokens":1}}),
+        );
+        feed(&engine, state_line("idle"));
+        feed(&engine, interrupt_ack("ccgui-interrupt-1", "success"));
+        let out = feed(&engine, interrupted_result_line());
+        assert!(matches!(out.as_slice(), [EngineEvent::Error(_)]), "{out:?}");
     }
 }

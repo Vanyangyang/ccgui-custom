@@ -1,5 +1,6 @@
 import type { Message, TodosPayload } from "@/lib/ipc";
 import type { NativeActivity, NativeTask } from "@/lib/events";
+import type { LiveLaunch } from "./live-follow-up";
 
 /**
  * Streaming buffers and bySession write helpers. Leaf module: functions are
@@ -15,6 +16,10 @@ export interface QueuedMessage {
   /** Computer-use send: the flag rides the queue so the drained turn still
    *  mounts the driver instead of silently running text-only. */
   computerUse?: boolean;
+  /** The live path already failed for this row (image load / pipe write): it
+   *  waits for the final done like an ordinary queued message instead of
+   *  retrying at every idle boundary. */
+  noLive?: boolean;
 }
 
 /** Where a turn handed to Codex Desktop stands (see the backend's
@@ -46,6 +51,25 @@ export interface SessionState {
   nativeActivity?: NativeActivity | null;
   /** Retired catalog owners cannot replace the next run with delayed events. */
   retiredNativeRunIds?: string[];
+  /** What the live CLI process was launched with (the CLI fixes model, effort,
+   *  provider and permission at launch); a user message may only go straight
+   *  into that process while the session still resolves to the same values.
+   *  Unknown for a run this client did not launch. */
+  liveLaunch?: LiveLaunch;
+  /** When a message was last handed to the live CLI while it idled. Guards the
+   *  queue: one idle boundary emits two `waiting` events and must release one
+   *  item. Cleared by the CLI's own next event; expires on its own because a
+   *  CLI that never reacts emits nothing to clear it. */
+  followUpAt?: number | null;
+  /** The queue is parked by an explicit Stop that left the run alive (a kill
+   *  parks through `interrupted` instead): nothing drains until the user sends. */
+  queueParked?: boolean;
+  /** When Stop interrupted the current reply and the CLI has not yet ended it. */
+  interruptRequestedAt?: number | null;
+  /** When Stop last interrupted this run's reply. Unlike interruptRequestedAt
+   *  the CLI's acknowledgement does not clear it: a second Stop right behind it
+   *  is a double click on a run that already idles, not a request to kill. */
+  lastInterruptAt?: number | null;
   /** Epoch ms when the current streaming turn began; drives the tail
    * indicator's elapsed timer so it survives the indicator's unmount/remount
    * cycle (idle ↔ growing) instead of restarting from 0 every pause. */

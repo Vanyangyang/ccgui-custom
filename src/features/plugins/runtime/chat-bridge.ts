@@ -26,6 +26,7 @@ const MAX_TEXT = 65_536;
 const MAX_REQUESTS = 512; // Never evict idempotency keys silently.
 const terminal = new Set(["completed", "failed", "unknown"]);
 const statuses = new Set(["queued", "received", "executing", "awaiting_permission", ...terminal]);
+const interruptedResult: Partial<HostChatReceipt> = { status: "failed", error: "Original GUI turn was interrupted" };
 const reservations = new Set<string>();
 let desktopIdentity: HostChatFacade["identity"] | undefined;
 
@@ -302,8 +303,16 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
           update(entry, { status: "executing" }); break;
         case "error":
           settle(entry, { status: "failed", error: typeof data === "string" ? clip(data, 1024) : "Native engine failed" }); break;
+        case "turn_complete":
+          // Stop that only interrupts the reply (the run lives on for its
+          // background tasks) sets no store flag and never reaches a done for
+          // this request, but to the requester it is the same stopped turn as a
+          // kill. The event itself carries the proof; the target stays busy
+          // until the run's final done like any other live run.
+          if ((data as { interrupted?: unknown } | null)?.interrupted === true) settle(entry, interruptedResult);
+          break;
         case "done":
-          settle(entry, host.wasInterrupted(entry.receipt.target) ? { status: "failed", error: "Original GUI turn was interrupted" } : { status: "completed" });
+          settle(entry, host.wasInterrupted(entry.receipt.target) ? interruptedResult : { status: "completed" });
           break;
       }
     }

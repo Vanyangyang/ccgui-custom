@@ -149,8 +149,14 @@ pub enum EngineEvent {
     Tasks(Vec<NativeTask>),
     /// Native execution phase; never a terminal event.
     Activity(&'static str),
-    /// One response completed inside a still-open native run.
-    TurnComplete { usage: Option<Value> },
+    /// One response completed inside a still-open native run. `interrupted`
+    /// marks a response the user cut short with an acknowledged interrupt
+    /// (the CLI and its background tasks live on): never an error, and the
+    /// run itself still ends only through Done.
+    TurnComplete {
+        usage: Option<Value>,
+        interrupted: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

@@ -54,6 +54,25 @@ describe("agent://<pluginId> stream contract (SDK ctx.agent)", () => {
     expect(hostUsage).not.toHaveBeenCalled();
   });
 
+  it("keeps an interrupted turn_complete non-terminal and untouched (interrupted flag preserved)", () => {
+    bridgePluginAgentEvents();
+    const handler = handlers.get("plugin-agent://event")!;
+    const seen: Array<{ kind: string; data: unknown }> = [];
+    pluginBus.on(`${AGENT_EVENT_TOPIC_PREFIX}demo`, (e) => seen.push(e as { kind: string; data: unknown }));
+
+    const batch = [
+      { ...base, seq: 1, kind: "turn_complete", data: { usage: { output_tokens: 3 }, interrupted: true } },
+      { ...base, seq: 2, kind: "activity", data: { state: "waiting" } },
+      { ...base, seq: 3, kind: "done", data: { usage: null } },
+    ];
+    handler({ payload: batch });
+
+    // 打断后的响应是普通 turn_complete（不是 error）；其后运行仍可继续到 waiting / done。
+    expect(seen).toEqual(batch);
+    expect(seen.map((e) => e.kind)).toEqual(["turn_complete", "activity", "done"]);
+    expect(seen[0].data).toEqual({ usage: { output_tokens: 3 }, interrupted: true });
+  });
+
   it("routes by run-id owner prefix and drops runs without a plugin prefix", () => {
     bridgePluginAgentEvents();
     const handler = handlers.get("plugin-agent://event")!;

@@ -20,6 +20,15 @@
     的 `tasks`（`data.tasks` 全量原生任务目录快照）与 `activity`
     （`data.state` ∈ `running | requires_action | waiting`）两种 kind。消费方须忽略
     不认识的 kind；`done` / `error` 才是整个运行的终态。
+  - **宿主打断一次响应**：宿主 UI 在 Claude 原生运行里只打断当前回复（CC GUI 里
+    后台任务运行期间的 Stop；进程与后台任务继续存活）时，被打断的响应在 CLI 确认后
+    以 `turn_complete` 结束，`data` 为 `{ usage, interrupted: true }`（`data.interrupted`
+    仅此情形出现，其余缺省 / false）。它既不是 `error` 也不是终态：其后运行进入
+    `activity: waiting`（仍有后台任务），或在没有后台任务时发最终 `done`。消费方不得
+    把它当作失败或整个运行的收尾。被打断响应的 usage 可能为零（真实 CLI 不为它计用量），
+    `usage://updated` 仍照常携带它（usage 为 null 时不发更新；话题的 `data` 只是用量，
+    不带 `interrupted`）。`ctx.agent.interrupt()` 是终止进程树，不会产生该标记；插件
+    自启的 run 不受宿主 Stop 影响，`ctx.agent` 流对宿主事件原样透传、不剥离该字段。
 
 ## 0.3.15 — 2026-09-23
 - **payload 增强**：引擎事件 wire payload 新增 `genMs`（宿主实测生成窗口毫秒数）——只出现在 `usage` / `done` 事件上，计量该报告对应的模型

@@ -340,7 +340,16 @@ export interface PluginContext {
    *  turn_complete.data.usage 与非 null 的 done.data.usage。只有既不报告
    *  会话状态、响应结束时也没有后台任务的旧版 CLI 保持一次性：只在 done 上报
    *  用量、没有 turn_complete。`done` / `error` 才是整个运行（含后台任务与
-   *  自动续答）的终态，turn_complete 只是一次响应结束。
+   *  自动续答）的终态，turn_complete 只是一次响应结束。宿主 UI 只打断当前
+   *  Claude 回复时（CC GUI 里后台任务运行期间的 Stop；进程与后台任务继续
+   *  存活），被打断的响应在 CLI 确认后以 `turn_complete` 结束，`data` 为
+   *  { usage, interrupted: true }（其余响应缺省 / false）。它不是 `error`，
+   *  也不是终态：运行随后进入 `activity: waiting`（仍有后台任务）或最终的
+   *  `done`，消费方不得据此判定失败或收尾；其 usage 可能为零（真实 CLI 对
+   *  被打断的响应不计用量），按累计规则照常合计即可。`ctx.agent.interrupt()`
+   *  不会产生该标记：它终止进程树，运行仍以终态事件（`done` / `error`）收尾。
+   *  插件自启的 run 不在聊天会话里，宿主的 Stop 不会作用于它，所以本流通常
+   *  见不到该标记；流对宿主事件原样透传、不剥离它，遇到时按本契约处理。
    *  另有仅供展示的 `tasks`（data { tasks: [{ id, kind, description,
    *  status: running|paused|completed|failed|stopped|unknown, toolUseId?,
    *  summary?, progress?, background?, ambient? }] }，完整原生任务目录，

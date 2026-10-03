@@ -10,6 +10,13 @@ use std::collections::HashSet;
 pub(super) struct ClaudeLifecycle {
     state_seen: bool,
     idle: bool,
+    /// The last native session_state was running/requires_action. Unlike
+    /// `idle`, task events never touch it: a completion that merely made the
+    /// run unfinished is not a reply an interrupt could still abort.
+    mid_turn: bool,
+    /// An interrupt was acknowledged while a reply was in flight, so that
+    /// reply's error_during_execution result is the interrupt's own outcome.
+    interrupt_armed: bool,
     result_ready: bool,
     finished: bool,
     snapshot_seen: bool,
@@ -47,12 +54,14 @@ impl ClaudeLifecycle {
         match subtype {
             "session_state_changed" => match value.get("state").and_then(Value::as_str) {
                 Some("running") => {
+                    self.enter_turn();
                     self.state_seen = true;
                     self.idle = false;
                     self.result_ready = false;
                     out.push(EngineEvent::Activity("running"));
                 }
                 Some("requires_action") => {
+                    self.enter_turn();
                     self.state_seen = true;
                     self.idle = false;
                     out.push(EngineEvent::Activity("requires_action"));
@@ -60,6 +69,9 @@ impl ClaudeLifecycle {
                 Some("idle") => {
                     self.state_seen = true;
                     self.idle = true;
+                    // The armed flag deliberately survives idle: native can
+                    // report the interrupted result after the idle state.
+                    self.mid_turn = false;
                     if !self.finish_if_ready(out) && !self.background.is_empty() {
                         out.push(EngineEvent::Activity("waiting"));
                     }
@@ -172,10 +184,60 @@ impl ClaudeLifecycle {
         }
     }
 
+    /// A reply starting after idle is a new turn: an interrupt acknowledged
+    /// for the previous one must not turn this turn's genuine failure into a
+    /// quiet interrupt.
+    fn enter_turn(&mut self) {
+        if !self.mid_turn {
+            self.interrupt_armed = false;
+        }
+        self.mid_turn = true;
+    }
+
+    /// The CLI acknowledged a ccgui interrupt control_request. Only a reply
+    /// in flight can be interrupted: an ack while idle (or after the final
+    /// Done, when stdin is closed) has nothing to abort and arms nothing.
+    pub(super) fn interrupt_acknowledged(&mut self) {
+        if self.mid_turn && !self.finished {
+            self.interrupt_armed = true;
+        }
+    }
+
+    /// Consume the armed interrupt at a `result` line. Any result ends the
+    /// reply the interrupt was aimed at, so the flag never outlives it.
+    /// Native orders the ack before the result; a result that comes first
+    /// finds nothing armed and keeps its error terminal: a genuine failure
+    /// must never be swallowed on the strength of an ack that has not arrived.
+    pub(super) fn take_interrupt(&mut self) -> bool {
+        std::mem::take(&mut self.interrupt_armed)
+    }
+
     pub(super) fn result(
         &mut self,
         session_id: Option<String>,
         usage: Option<Value>,
+        out: &mut Vec<EngineEvent>,
+    ) {
+        self.finish_response(session_id, usage, false, out);
+    }
+
+    /// The reply ended by an acknowledged interrupt. The run stays open: the
+    /// CLI idles and background tasks keep running, so only the usual idle
+    /// logic may finish it.
+    pub(super) fn interrupted_result(
+        &mut self,
+        session_id: Option<String>,
+        usage: Option<Value>,
+        out: &mut Vec<EngineEvent>,
+    ) {
+        self.finish_response(session_id, usage, true, out);
+    }
+
+    fn finish_response(
+        &mut self,
+        session_id: Option<String>,
+        usage: Option<Value>,
+        interrupted: bool,
         out: &mut Vec<EngineEvent>,
     ) {
         if self.finished {
@@ -195,7 +257,7 @@ impl ClaudeLifecycle {
             out.push(EngineEvent::SessionId(id));
         }
         self.result_ready = true;
-        out.push(EngineEvent::TurnComplete { usage });
+        out.push(EngineEvent::TurnComplete { usage, interrupted });
         if !self.finish_if_ready(out) && !self.background.is_empty() {
             out.push(EngineEvent::Activity("waiting"));
         }
@@ -546,7 +608,7 @@ mod tests {
         ));
         assert!(events.iter().any(|e| matches!(
             e,
-            EngineEvent::TurnComplete { usage: Some(u) } if u["output_tokens"] == 3
+            EngineEvent::TurnComplete { usage: Some(u), interrupted: false } if u["output_tokens"] == 3
         )));
         lifecycle.system(
             &json!({"subtype":"task_notification","task_id":"bg","status":"completed"}),
@@ -720,5 +782,248 @@ mod tests {
             &mut events,
         );
         assert_eq!(done(&events), 1);
+    }
+
+    fn reply(lifecycle: &mut ClaudeLifecycle, tokens: u64, out: &mut Vec<EngineEvent>) {
+        lifecycle.result(
+            Some("native-session".into()),
+            Some(json!({"output_tokens": tokens})),
+            out,
+        );
+    }
+    /// (output_tokens, interrupted) of every response end, in order.
+    fn turns(events: &[EngineEvent]) -> Vec<(u64, bool)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                EngineEvent::TurnComplete { usage, interrupted } => Some((
+                    usage
+                        .as_ref()
+                        .map_or(0, |u| u["output_tokens"].as_u64().unwrap_or(0)),
+                    *interrupted,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+    fn activities(events: &[EngineEvent], name: &str) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(e, EngineEvent::Activity(a) if *a == name))
+            .count()
+    }
+    /// Reply ended, CLI idle, one background task still alive.
+    fn idle_with_background_task(lifecycle: &mut ClaudeLifecycle, out: &mut Vec<EngineEvent>) {
+        state(lifecycle, "running", out);
+        snapshot(
+            lifecycle,
+            json!([{"task_id":"bg","task_type":"local_bash","description":"dev server"}]),
+            out,
+        );
+        reply(lifecycle, 7, out);
+        state(lifecycle, "idle", out);
+        assert_eq!(done(out), 0);
+    }
+    fn complete_background_task(lifecycle: &mut ClaudeLifecycle, out: &mut Vec<EngineEvent>) {
+        snapshot(lifecycle, json!([]), out);
+        lifecycle.system(
+            &json!({"subtype":"task_notification","task_id":"bg","status":"completed","summary":"done"}),
+            out,
+        );
+    }
+
+    #[test]
+    fn follow_up_replies_keep_the_run_open_and_each_keeps_its_own_usage() {
+        let mut lifecycle = ClaudeLifecycle::default();
+        let mut events = vec![];
+        idle_with_background_task(&mut lifecycle, &mut events);
+
+        // The user's follow-up is a whole new response cycle on the live CLI.
+        let running_before = activities(&events, "running");
+        state(&mut lifecycle, "running", &mut events);
+        assert_eq!(activities(&events, "running"), running_before + 1);
+        reply(&mut lifecycle, 11, &mut events);
+        assert_eq!(done(&events), 0, "the follow-up result alone ends nothing");
+        assert!(matches!(
+            events.last(),
+            Some(EngineEvent::Activity("waiting"))
+        ));
+        state(&mut lifecycle, "idle", &mut events);
+        assert_eq!(
+            done(&events),
+            0,
+            "the task still runs after the follow-up idles"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(EngineEvent::Activity("waiting"))
+        ));
+
+        // A second follow-up cycles the same way.
+        state(&mut lifecycle, "running", &mut events);
+        reply(&mut lifecycle, 13, &mut events);
+        state(&mut lifecycle, "idle", &mut events);
+        assert_eq!(done(&events), 0);
+
+        // Only the task's own notification turn can end the run, once.
+        complete_background_task(&mut lifecycle, &mut events);
+        state(&mut lifecycle, "running", &mut events);
+        reply(&mut lifecycle, 17, &mut events);
+        assert_eq!(done(&events), 0);
+        state(&mut lifecycle, "idle", &mut events);
+        assert_eq!(done(&events), 1);
+        assert!(matches!(events.last(), Some(EngineEvent::Done { .. })));
+        assert_eq!(
+            turns(&events),
+            vec![(7, false), (11, false), (13, false), (17, false)],
+            "every response reports its own usage exactly once"
+        );
+        // Echoes after the final Done stay ignored.
+        state(&mut lifecycle, "idle", &mut events);
+        assert_eq!(done(&events), 1);
+    }
+
+    #[test]
+    fn a_task_finishing_during_a_follow_up_waits_for_its_own_continuation_turn() {
+        let mut lifecycle = ClaudeLifecycle::default();
+        let mut events = vec![];
+        idle_with_background_task(&mut lifecycle, &mut events);
+
+        state(&mut lifecycle, "running", &mut events);
+        let waiting_before = activities(&events, "waiting");
+        // The task ends while the follow-up reply is still streaming.
+        complete_background_task(&mut lifecycle, &mut events);
+        reply(&mut lifecycle, 11, &mut events);
+        assert_eq!(done(&events), 0, "the follow-up result is not the run's end");
+        assert_eq!(
+            activities(&events, "waiting"),
+            waiting_before,
+            "no task is left to wait for"
+        );
+        // Native then runs the notification as its own continuation turn.
+        state(&mut lifecycle, "running", &mut events);
+        reply(&mut lifecycle, 13, &mut events);
+        assert_eq!(done(&events), 0);
+        state(&mut lifecycle, "idle", &mut events);
+        assert_eq!(done(&events), 1);
+        assert!(matches!(events.last(), Some(EngineEvent::Done { .. })));
+        assert_eq!(turns(&events), vec![(7, false), (11, false), (13, false)]);
+        let rows = last_tasks(&events);
+        assert!(rows.iter().all(|row| row.status == "completed"), "{rows:?}");
+    }
+
+    #[test]
+    fn acknowledged_interrupt_ends_only_the_reply_and_keeps_background_work() {
+        let mut lifecycle = ClaudeLifecycle::default();
+        let mut events = vec![];
+        idle_with_background_task(&mut lifecycle, &mut events);
+        state(&mut lifecycle, "running", &mut events);
+        lifecycle.interrupt_acknowledged();
+        assert!(lifecycle.take_interrupt());
+        lifecycle.interrupted_result(
+            Some("native-session".into()),
+            Some(json!({"output_tokens": 3})),
+            &mut events,
+        );
+        assert_eq!(done(&events), 0);
+        assert!(matches!(
+            events.last(),
+            Some(EngineEvent::Activity("waiting"))
+        ));
+        state(&mut lifecycle, "idle", &mut events);
+        assert_eq!(
+            done(&events),
+            0,
+            "the background task survived the interrupt"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(EngineEvent::Activity("waiting"))
+        ));
+
+        complete_background_task(&mut lifecycle, &mut events);
+        state(&mut lifecycle, "running", &mut events);
+        reply(&mut lifecycle, 5, &mut events);
+        state(&mut lifecycle, "idle", &mut events);
+        assert_eq!(done(&events), 1);
+        assert_eq!(turns(&events), vec![(7, false), (3, true), (5, false)]);
+    }
+
+    #[test]
+    fn interrupted_reply_without_background_tasks_still_finishes_through_idle() {
+        let mut lifecycle = ClaudeLifecycle::default();
+        let mut events = vec![];
+        state(&mut lifecycle, "running", &mut events);
+        lifecycle.interrupt_acknowledged();
+        lifecycle.interrupted_result(None, Some(json!({"output_tokens": 2})), &mut events);
+        assert_eq!(
+            done(&events),
+            0,
+            "the interrupted result is no Done by itself"
+        );
+        assert_eq!(activities(&events, "waiting"), 0, "no task to wait for");
+        state(&mut lifecycle, "idle", &mut events);
+        assert_eq!(done(&events), 1);
+        assert_eq!(turns(&events), vec![(2, true)]);
+    }
+
+    #[test]
+    fn an_interrupt_ack_with_nothing_in_flight_arms_nothing() {
+        let mut lifecycle = ClaudeLifecycle::default();
+        let mut events = vec![];
+        // No session state seen yet.
+        lifecycle.interrupt_acknowledged();
+        assert!(!lifecycle.take_interrupt());
+        // Idle with a background task alive: nothing to interrupt.
+        idle_with_background_task(&mut lifecycle, &mut events);
+        lifecycle.interrupt_acknowledged();
+        assert!(!lifecycle.take_interrupt());
+        // A task event clears `idle` but is not a reply in flight either.
+        snapshot(&mut lifecycle, json!([]), &mut events);
+        lifecycle.interrupt_acknowledged();
+        assert!(!lifecycle.take_interrupt());
+        // After the final Done the CLI's stdin is closed.
+        state(&mut lifecycle, "running", &mut events);
+        reply(&mut lifecycle, 1, &mut events);
+        state(&mut lifecycle, "idle", &mut events);
+        assert_eq!(done(&events), 1);
+        lifecycle.interrupt_acknowledged();
+        assert!(!lifecycle.take_interrupt());
+    }
+
+    #[test]
+    fn an_armed_interrupt_never_survives_into_the_next_turn() {
+        let mut lifecycle = ClaudeLifecycle::default();
+        let mut events = vec![];
+        idle_with_background_task(&mut lifecycle, &mut events);
+        state(&mut lifecycle, "running", &mut events);
+        lifecycle.interrupt_acknowledged();
+        // The reply finished before the interrupt landed; idle follows.
+        state(&mut lifecycle, "idle", &mut events);
+        // A new reply after idle is a new turn: its failure is genuine.
+        state(&mut lifecycle, "running", &mut events);
+        assert!(!lifecycle.take_interrupt());
+
+        // A requires_action after idle starts a new turn as well.
+        lifecycle.interrupt_acknowledged();
+        state(&mut lifecycle, "idle", &mut events);
+        state(&mut lifecycle, "requires_action", &mut events);
+        assert!(!lifecycle.take_interrupt());
+
+        // Consuming clears it: one ack interrupts one reply.
+        state(&mut lifecycle, "running", &mut events);
+        lifecycle.interrupt_acknowledged();
+        assert!(lifecycle.take_interrupt());
+        assert!(!lifecycle.take_interrupt());
+    }
+
+    #[test]
+    fn the_interrupt_ack_survives_idle_for_a_result_reported_after_it() {
+        let mut lifecycle = ClaudeLifecycle::default();
+        let mut events = vec![];
+        state(&mut lifecycle, "running", &mut events);
+        lifecycle.interrupt_acknowledged();
+        state(&mut lifecycle, "idle", &mut events);
+        assert!(lifecycle.take_interrupt());
     }
 }

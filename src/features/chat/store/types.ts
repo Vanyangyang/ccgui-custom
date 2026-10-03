@@ -227,6 +227,16 @@ export interface ChatStore {
     options?: SendOptions,
     target?: ActiveSession | null,
   ) => void;
+  /** A message typed while a turn is in flight (default: the active session).
+   *  A Claude CLI that is idle with background tasks still running takes it at
+   *  once, like the native CLI; every other state queues it as queueMessage
+   *  does. */
+  sendWhileBusy: (
+    text: string,
+    images: string[],
+    options?: SendOptions,
+    target?: ActiveSession | null,
+  ) => Promise<void>;
   /** Drop a queued message (default: the active session). */
   removeQueued: (id: string, key?: string) => void;
   /** Move a queued message one row up or down in the queue card; directions
@@ -237,7 +247,9 @@ export interface ChatStore {
   sendQueuedNow: (id: string, key?: string) => Promise<void>;
   /** Drop every queued message from a session (default: the active one). */
   clearQueue: (key?: string) => void;
-  /** Stop the running turn (default: the active session). */
+  /** Stop the running turn (default: the active session). While a Claude run
+   *  generates a reply and background tasks run, only the reply is interrupted
+   *  and the tasks survive; otherwise the run and its tasks are killed. */
   interrupt: (target?: ActiveSession | null) => Promise<void>;
   archiveSession: (session: SessionMeta) => Promise<void>;
   deleteSession: (engine: string, sessionId: string) => Promise<void>;

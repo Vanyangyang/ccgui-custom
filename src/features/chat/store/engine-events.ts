@@ -1,6 +1,6 @@
 import { ipc, type Message, type QuestionSpec, type SessionMeta } from "@/lib/ipc";
 import type { PlanReview, PlanReviewStatus } from "@/lib/ipc";
-import type { EngineEventPayload } from "@/lib/events";
+import type { EngineEventPayload, TurnCompletePayload } from "@/lib/events";
 import {
   applyPlanDraft,
   applyPlanReview,
@@ -49,6 +49,7 @@ import { usageTrackingEnabled } from "@/features/settings/usage-tracking";
 import { migrateSelectedAgent } from "@/features/agents/selected-agent";
 import { claimLeaderAssignment, isReclaimedLeaderSession, leaderEventAllowed, markLeaderSession, rememberLeaderSession } from "@/features/leader/event-state";
 import { beginNativeRun, readNativeTasks } from "./native-tasks";
+import { followUpGuardActive, runsEffort, runsModel } from "./live-follow-up";
 
 /**
  * Engine-event handling: the main loop resolves each event's session key and
@@ -73,6 +74,9 @@ export interface EngineEventDeps {
   get: () => ChatStore;
   /** After a turn ends, send the oldest queued message for that session. */
   drainQueue: (key: string) => void;
+  /** The native CLI went idle with background tasks still running: hand the
+   *  head of the queue to the live process (one item per idle boundary). */
+  drainQueueLive?: (key: string) => void;
   /** Flag a finished background session for the sidebar's unseen dot. */
   markUnseenIfBackground: (key: string) => void;
   /** Insert/bump a freshly created session in the sidebar list cache. */
@@ -198,12 +202,31 @@ function onModel(
         m.role === "assistant" && m.live ? { ...m, model } : m,
       );
     }
+    // A report is the CLI naming the model it runs (always the full id, which
+    // can differ from the picker's spelling). The launch spelling stays as it
+    // was; the reported one is recorded beside it, because the session refresh
+    // later writes the remembered picker spelling back and both mean "still the
+    // same model". A pick the user changed after launch is not a report: only a
+    // resolved model the process already runs may be extended.
+    let liveLaunch = cur.liveLaunch;
+    if (liveLaunch) {
+      const tab = s.openTabs.find(
+        (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
+      );
+      const before = resolveSessionModel(tab, cur, s.models[event.engine]) || null;
+      if (runsModel(liveLaunch, before)) {
+        const after =
+          resolveSessionModel(tab, { ...cur, activeModel: model }, s.models[event.engine]) || null;
+        liveLaunch = { ...liveLaunch, reportedModel: after };
+      }
+    }
     return {
       bySession: {
         ...s.bySession,
         [key]: {
           ...cur,
           activeModel: model,
+          ...(liveLaunch ? { liveLaunch } : {}),
           messages,
         },
       },
@@ -221,10 +244,24 @@ function onEffort(
   deps.set((s) => {
     const cur = s.bySession[key];
     if (!cur || cur.activeEffort === reported) return {};
+    // Same as onModel: the report is what the live process runs, recorded
+    // beside the launch spelling.
+    let liveLaunch = cur.liveLaunch;
+    if (liveLaunch) {
+      const tab = s.openTabs.find(
+        (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
+      );
+      const before = resolveSessionEffort(tab, cur, s.efforts[event.engine]) ?? null;
+      if (runsEffort(liveLaunch, before)) {
+        const after =
+          resolveSessionEffort(tab, { ...cur, activeEffort: reported }, s.efforts[event.engine]) ?? null;
+        liveLaunch = { ...liveLaunch, reportedEffort: after };
+      }
+    }
     return {
       bySession: {
         ...s.bySession,
-        [key]: { ...cur, activeEffort: reported },
+        [key]: { ...cur, activeEffort: reported, ...(liveLaunch ? { liveLaunch } : {}) },
       },
     };
   });
@@ -740,6 +777,10 @@ function onError(
           turnUsage: null,
           handoff: null,
           nativeActivity: null,
+          followUpAt: null,
+          queueParked: false,
+          interruptRequestedAt: null,
+          lastInterruptAt: null,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
@@ -759,8 +800,9 @@ function onError(
   // An error settles the turn exactly like done does — the messages typed
   // behind it are the user's next step, and parking them here left the queue
   // stuck until it was sent or cleared by hand. A stop is still the user's
-  // own call: that queue stays parked.
-  if (!prev.interrupted) deps.drainQueue(key);
+  // own call: that queue stays parked (a kill via `interrupted`, an interrupt
+  // that left the run alive via `queueParked`).
+  if (!prev.interrupted && !prev.queueParked) deps.drainQueue(key);
 }
 
 /** Patch the grant state of one card row, located by its message seq. */
@@ -1227,11 +1269,19 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
   if (!responseOnly) askLoops.delete(key);
   if (deps.get().bySession[key]?.compaction) patchSession(deps.set, key, { compaction: null });
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
-  const data = event.data as { usage: unknown };
+  // done and turn_complete share this payload; an interrupted turn_complete
+  // (native Esc) seals the response like any other and the run lives on.
+  const data = event.data as TurnCompletePayload;
   // Occupancy for the context meter: the newest single report (claude's one
   // payload already carries the turn's totals).
   const turnTotals = turnUsageTotals.get(event.runId);
-  let settledUsage = mergeUsage(turnTotals ? prev.usage : data.usage, prev.usage);
+  // Zero (or no) usage is "nothing measured", not a reply that cost nothing: the
+  // real CLI reports zero for an interrupted response. It must neither replace
+  // the meter's occupancy nor be stamped on a row as the reply's cost.
+  const tokensReported = turnTotals !== undefined || parseUsage(data.usage) !== null;
+  let settledUsage = tokensReported
+    ? mergeUsage(turnTotals ? prev.usage : data.usage, prev.usage)
+    : (prev.usage ?? null);
   const finalWindow = reportedContextWindow(data.usage);
   if (finalWindow && settledUsage && typeof settledUsage === "object") {
     settledUsage = { ...settledUsage, model_context_window: finalWindow };
@@ -1242,6 +1292,9 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
   const finalUsage = turnTotals
     ? mergeUsage(usageSnapshot(turnTotals), settledUsage)
     : settledUsage;
+  // What the ledger may count: only tokens this turn reported, never the
+  // occupancy carried over from an earlier reply.
+  const ledgerUsage = tokensReported ? finalUsage : null;
   // Fold the turn's last unflushed chunks (the final sink batch can arrive
   // in the same frame as done), then settle every live row: the streamed
   // text the user watched arrive *is* the final message.
@@ -1264,6 +1317,10 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
     const effort = stampedEffort(deps, event.engine, key);
     // Stamp usage, durationMs, effort, and model onto the turn's last assistant message.
     for (let i = responseAlreadyComplete ? -1 : messages.length - 1; i >= 0; i--) {
+      // The user's message starts the turn: an assistant row before it is an
+      // older reply, not this response's (a response with only thinking or tool
+      // calls has no row of its own to carry the metadata).
+      if (messages[i].role === "user") break;
       if (messages[i].role === "assistant") {
         // A background result can have usage without new assistant text.
         // Its metadata must not rewrite the already sealed parent response.
@@ -1273,7 +1330,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
           ...messages.slice(0, i),
           {
             ...messages[i],
-            ...(finalUsage ? { usage: finalUsage } : {}),
+            ...(tokensReported && finalUsage ? { usage: finalUsage } : {}),
             ...(durationMs != null ? { durationMs } : {}),
             ...(effort ? { effort } : {}),
             ...(model ? { model } : {}),
@@ -1297,6 +1354,15 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
           interrupted: responseOnly ? cur.interrupted : false,
           handoff: responseOnly ? cur.handoff : null,
           nativeActivity: responseOnly ? cur.nativeActivity : null,
+          // The CLI ended a response: a pending follow-up reached it and the
+          // interrupt (if any) took effect. A final done also ends the park.
+          followUpAt: null,
+          interruptRequestedAt: null,
+          // The acknowledgement must not clear it (a Stop right behind the
+          // first would then kill the tasks the first one kept); the run's
+          // final done does.
+          lastInterruptAt: responseOnly ? cur.lastInterruptAt : null,
+          queueParked: responseOnly ? cur.queueParked : false,
           settledRunIds: responseOnly ? cur.settledRunIds : rememberSettledRun(cur, event.runId),
         },
       },
@@ -1305,7 +1371,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
     };
   });
   if (responseOnly) {
-    if (data.usage != null) recordTurnUsage(deps, event, key, finalUsage);
+    if (data.usage != null) recordTurnUsage(deps, event, key, ledgerUsage);
     responseCompletedRuns.add(event.runId);
     responseCompleteSeqs.set(event.runId, event.seq);
     if (stampedAssistantSeq !== undefined) responseAssistantSeqs.set(event.runId, stampedAssistantSeq);
@@ -1321,14 +1387,14 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
   // Ledger the turn's tokens now that it is settled: the same report that
   // stamps the row above, so the usage page counts real engine numbers. The
   // feature's own switch gates it (localStorage-backed, see usage-tracking.ts).
-  if (!responseAlreadyComplete) recordTurnUsage(deps, event, key, finalUsage);
+  if (!responseAlreadyComplete) recordTurnUsage(deps, event, key, ledgerUsage);
   dropRunUsage(event.runId);
   // Native file changed; refresh list cache in background.
   void ipc.rescanSessions().catch(() => {});
   deps.markUnseenIfBackground(key);
   // An interrupted turn settles here too: keep the queue parked — the user
   // stopped the session, the next message is theirs to send.
-  if (!prev.interrupted) {
+  if (!prev.interrupted && !prev.queueParked) {
     deps.drainQueue(key);
     // Claude's result line reports the turn's summed usage (every request of
     // the turn added up), not the occupancy the meter shows — so re-read the
@@ -1592,8 +1658,25 @@ export function handleEngineEvents(
       case "activity": {
         const activity = (event.data as { state?: unknown } | null)?.state;
         if (activity === "running" || activity === "waiting" || activity === "requires_action") {
-          patchSession(deps.set, key, { nativeActivity: activity });
+          // One idle cycle reports `waiting` twice (after the result, after
+          // idle). The first released a queued message into the CLI; the second
+          // is that same cycle, not a CLI that is idle again, and must not undo
+          // the optimistic "running" or release a second item. Any real work of
+          // the CLI reports running/requires_action first, which lifts the guard.
+          if (activity === "waiting" && followUpGuardActive(deps.get().bySession[key])) break;
+          // Any activity change also ends an interrupt that never produced a
+          // response boundary (the reply had already ended when it arrived).
+          patchSession(
+            deps.set,
+            key,
+            activity === "waiting"
+              ? { nativeActivity: activity, interruptRequestedAt: null }
+              : { nativeActivity: activity, interruptRequestedAt: null, followUpAt: null },
+          );
           setNativeBackgroundActive(event.runId, activity === "requires_action" || Boolean(deps.get().bySession[key]?.nativeTasks?.some((task) => task.status === "running" && !task.ambient)));
+          // The CLI idles with background tasks still running: the next queued
+          // message goes straight in, as the native CLI would take it.
+          if (activity === "waiting") deps.drainQueueLive?.(key);
         }
         break;
       }

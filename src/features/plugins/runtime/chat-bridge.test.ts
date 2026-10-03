@@ -241,6 +241,48 @@ describe("desktop existing host chat request ledger", () => {
     expect(saved.entries[0].receipt.text).not.toMatch(/[\uD800-\uDBFF]$/);
   });
 
+  it("settles a Stop that interrupts only the reply as the same interrupted failure a kill gets", async () => {
+    const f = fixture(); const receipt = await f.bridge.submit({ requestId: "reply-only-stop", target: a, prompt: "act" }); await sent(f);
+    f.event(receipt, 1, "delta", "partial");
+    // The store sets no interrupted flag for this Stop: the run lives on for its background tasks.
+    f.event(receipt, 2, "turn_complete", { usage: null, interrupted: true });
+    await vi.waitFor(async () => expect(await f.bridge.receipt("reply-only-stop")).toMatchObject({
+      status: "failed", error: "Original GUI turn was interrupted", text: "partial", target: a }));
+    expect(f.host.wasInterrupted).not.toHaveBeenCalled();
+    // The run keeps going; its final done, delta or error cannot turn the stopped request around.
+    f.event(receipt, 3, "delta", "late"); f.event(receipt, 4, "done", {});
+    await f.bridge.receipt("reply-only-stop");
+    expect(await f.bridge.receipt("reply-only-stop")).toMatchObject({ status: "failed", text: "partial" });
+  });
+
+  it("does not treat an ordinary response boundary as the end of the request", async () => {
+    const f = fixture(); const receipt = await f.bridge.submit({ requestId: "boundary", target: a, prompt: "act" }); await sent(f);
+    f.event(receipt, 1, "delta", "first reply"); f.event(receipt, 2, "turn_complete", { usage: null });
+    f.event(receipt, 3, "turn_complete", { usage: null, interrupted: false });
+    await vi.waitFor(async () => expect(await f.bridge.receipt("boundary")).toMatchObject({ status: "executing", text: "first reply" }));
+    f.event(receipt, 4, "done", {});
+    await vi.waitFor(async () => expect((await f.bridge.receipt("boundary"))?.status).toBe("completed"));
+  });
+
+  it("holds an early interrupted response until the ACK like any terminal result", async () => {
+    const f = fixture(); const changes = vi.fn(); f.bridge.onEvent(changes);
+    let resolve!: (v: { runId: string; sessionId: string | null }) => void;
+    vi.mocked(f.host.send).mockImplementation(() => new Promise((r) => { resolve = r; }));
+    const receipt = await f.bridge.submit({ requestId: "early-stop", target: a, prompt: "act" }); await sent(f);
+    f.event(receipt, 1, "delta", "partial"); f.event(receipt, 2, "turn_complete", { usage: null, interrupted: true });
+    await vi.waitFor(async () => expect(await f.bridge.receipt("early-stop")).toMatchObject({ status: "executing", text: "partial" }));
+    expect(changes.mock.calls.some(([value]) => value.status === "failed")).toBe(false);
+    resolve({ runId: receipt.runId, sessionId: a.nativeSessionId });
+    await vi.waitFor(async () => expect(await f.bridge.receipt("early-stop")).toMatchObject({ status: "failed", error: "Original GUI turn was interrupted" }));
+  });
+
+  it("keeps the kill case settled with the same wording", async () => {
+    const f = fixture(); vi.mocked(f.host.wasInterrupted).mockReturnValue(true);
+    const receipt = await f.bridge.submit({ requestId: "killed", target: a, prompt: "act" }); await sent(f);
+    f.event(receipt, 1, "done", {});
+    await vi.waitFor(async () => expect(await f.bridge.receipt("killed")).toMatchObject({ status: "failed", error: "Original GUI turn was interrupted" }));
+  });
+
   it("never rebinds an unexpected native session announcement", async () => {
     const f = fixture(); const receipt = await f.bridge.submit({ requestId: "session", target: a, prompt: "act" }); await sent(f);
     f.event(receipt, 1, "session", b.nativeSessionId); f.event(receipt, 2, "done", {});

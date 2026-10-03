@@ -66,10 +66,24 @@ fn system(subtype: &str, extra: Value) {
     emit(value);
 }
 fn result(text: &str) {
+    result_tokens(text, 1);
+}
+fn result_tokens(text: &str, tokens: u64) {
     emit(
-        json!({"type":"result","subtype":"success","session_id":"native-fixture","result":text,"usage":{"output_tokens":1}}),
+        json!({"type":"result","subtype":"success","session_id":"native-fixture","result":text,"usage":{"output_tokens":tokens}}),
     );
 }
+fn delta(text: &str) {
+    emit(
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}}),
+    );
+}
+
+/// The user message the live-input modes receive while background work runs,
+/// and the text its reply streams back.
+const FOLLOW_UP_TEXT: &str = "follow-up 中文 🧪";
+const FOLLOW_UP_REPLY: &str = "FOLLOW-UP REPLY 中文 🧪";
+const PARTIAL_REPLY: &str = "PARTIAL BEFORE INTERRUPT";
 
 #[test]
 #[ignore = "subprocess fixture, invoked by lifecycle regressions"]
@@ -78,18 +92,99 @@ fn background_child_fixture() {
         return;
     };
     let dir = std::path::PathBuf::from(dir);
-    let ms = if matches!(
-        std::env::var("CCGUI_NATIVE_LIFECYCLE_MODE")
-            .unwrap()
-            .as_str(),
-        "continue" | "clean"
-    ) {
-        500
+    let mode = std::env::var("CCGUI_NATIVE_LIFECYCLE_MODE").unwrap();
+    if matches!(mode.as_str(), "followup" | "interrupt") {
+        // Held until the CLI fixture has answered the user's message, so that
+        // answer provably happens while this task is still alive. Never
+        // released (a failed test) means never completed.
+        let release = dir.join("background-release");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !release.exists() {
+            if std::time::Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     } else {
-        30_000
-    };
-    std::thread::sleep(Duration::from_millis(ms));
+        let ms = if matches!(mode.as_str(), "continue" | "clean") {
+            500
+        } else {
+            30_000
+        };
+        std::thread::sleep(Duration::from_millis(ms));
+    }
     std::fs::write(dir.join("background-completed"), b"completed").unwrap();
+}
+
+/// The CLI side of the live-input modes. The first reply ended and the CLI is
+/// idle with its background child alive; the user's message then arrives on
+/// the SAME stdin, as the native CLI accepts it, and is answered (`followup`)
+/// or interrupted mid-reply (`interrupt`) while the child keeps running. The
+/// child's completion notification comes afterwards and ends the run.
+fn live_input_fixture(
+    mode: &str,
+    dir: &std::path::Path,
+    rx: &std::sync::mpsc::Receiver<Option<String>>,
+    background: &mut std::process::Child,
+) {
+    let line = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the follow-up message never arrived")
+        .expect("stdin must stay open for a message while background work runs");
+    let message: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(message["type"], "user");
+    assert_eq!(message["message"]["content"][0]["text"], FOLLOW_UP_TEXT);
+    assert!(
+        background.try_wait().unwrap().is_none(),
+        "the background child must still be alive when the message is handled"
+    );
+    system("session_state_changed", json!({"state":"running"}));
+    if mode == "interrupt" {
+        delta(PARTIAL_REPLY);
+        let frame = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the interrupt never arrived")
+            .expect("stdin must stay open for the interrupt");
+        let request: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(request["type"], "control_request");
+        assert_eq!(request["request"]["subtype"], "interrupt");
+        let id = request["request_id"].as_str().unwrap();
+        // Order verified against Claude Code 2.1.287: acknowledgement, the
+        // aborted reply's result (error, empty text), then idle.
+        emit(json!({"type":"control_response","response":{"subtype":"success","request_id":id}}));
+        emit(
+            json!({"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"native-fixture","result":"","usage":{"output_tokens":2}}),
+        );
+    } else {
+        delta(FOLLOW_UP_REPLY);
+        result_tokens("FOLLOW-UP", 2);
+    }
+    system("session_state_changed", json!({"state":"idle"}));
+    // Neither answering nor interrupting ends the run: stdin stays open and
+    // the background child is untouched.
+    assert!(
+        matches!(
+            rx.recv_timeout(Duration::from_millis(300)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ),
+        "stdin was closed or written to while background work still runs"
+    );
+    assert!(background.try_wait().unwrap().is_none());
+    std::fs::write(dir.join("background-release"), b"release").unwrap();
+    assert!(background.wait().unwrap().success());
+    system("background_tasks_changed", json!({"tasks":[]}));
+    system(
+        "task_notification",
+        json!({"task_id":"bg","status":"completed","summary":"timer completed"}),
+    );
+    system("session_state_changed", json!({"state":"running"}));
+    delta("COMPLETE");
+    result_tokens("COMPLETE", 3);
+    system("session_state_changed", json!({"state":"idle"}));
+    assert!(
+        rx.recv_timeout(Duration::from_secs(5)).unwrap().is_none(),
+        "only the fully drained native run may receive EOF"
+    );
 }
 
 #[test]
@@ -142,6 +237,10 @@ fn native_cli_fixture() {
     );
     result("PENDING");
     system("session_state_changed", json!({"state":"idle"}));
+    if matches!(mode.as_str(), "followup" | "interrupt") {
+        live_input_fixture(&mode, &dir, &rx, &mut background);
+        return;
+    }
     // Old reader closes stdin here: fail immediately, before background work
     // can finish. Its Windows Job then kills that child too.
     if let Ok(None) = rx.recv_timeout(Duration::from_millis(150)) {
@@ -190,8 +289,165 @@ fn native_cli_fixture() {
     );
 }
 
+/// Poll the captured events until `ready`, failing fast if the run already
+/// ended: a message the frontend would deliver live must find the run open.
+async fn wait_for_events(
+    sink: &Arc<EventSink>,
+    capture: &Arc<Capture>,
+    what: &str,
+    ready: impl Fn(&[Value]) -> bool,
+) {
+    poll_events(sink, capture, Duration::from_secs(12), what, ready)
+        .await
+        .unwrap_or_else(|failure| panic!("{failure}"));
+}
+
+/// `wait_for_events` with its own bound and a returned failure, so a real-CLI
+/// caller can stop the process before reporting it.
+async fn poll_events(
+    sink: &Arc<EventSink>,
+    capture: &Arc<Capture>,
+    limit: Duration,
+    what: &str,
+    ready: impl Fn(&[Value]) -> bool,
+) -> Result<(), String> {
+    tokio::time::timeout(limit, async {
+        loop {
+            sink.flush();
+            let events = capture.0.lock().unwrap().clone();
+            if events
+                .iter()
+                .any(|e| e["kind"] == "done" || e["kind"] == "error")
+            {
+                return Err(format!("native run ended before {what}: {events:#?}"));
+            }
+            if ready(&events) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(format!(
+            "timed out waiting for {what}: {:#?}",
+            capture.0.lock().unwrap()
+        ))
+    })
+}
+
+/// The newest `tasks` snapshot among `events`.
+fn last_tasks(events: &[Value]) -> Vec<Value> {
+    events
+        .iter()
+        .rev()
+        .find(|e| e["kind"] == "tasks")
+        .and_then(|e| e["data"]["tasks"].as_array().cloned())
+        .unwrap_or_default()
+}
+
+const REAL_BACKGROUND_PROMPT: &str = "This is an isolated native CLI lifecycle regression. Launch exactly one Bash command with run_in_background=true: node -e \"setTimeout(()=>console.log('BG_DONE'),40000)\". Immediately finish your first reply with STARTED. Do not poll, wait, read its output, edit files or call other tools. Later user messages may arrive while it runs: answer each exactly as asked. When its completion notification arrives, reply with one short sentence.";
+const REAL_PONG_PROMPT: &str = "Reply with exactly the single word PONG. Do not use any tools.";
+const REAL_COUNT_PROMPT: &str = "Count from 1 to 400, one number per line with a short comment after each number. Do not use any tools.";
+
+/// What the frontend does against the real CLI once its first reply idles with
+/// the background task still running: the user's message (and, for the
+/// interrupt mode, Stop) goes through the production functions the
+/// `send_follow_up` / `interrupt_turn` commands wrap. Every wait polls the
+/// captured events within a bound; the caller stops the CLI on failure.
+async fn drive_real_live_input(
+    mode: &str,
+    registry: &ProcessRegistry,
+    sink: &Arc<EventSink>,
+    capture: &Arc<Capture>,
+    workspace: &std::path::Path,
+) -> Result<(), String> {
+    let interrupt = mode == "native-interrupt";
+    poll_events(
+        sink,
+        capture,
+        Duration::from_secs(60),
+        "the idle wait with a running background task",
+        |events| {
+            events
+                .iter()
+                .any(|e| e["kind"] == "activity" && e["data"]["state"] == "waiting")
+                && last_tasks(events).iter().any(|t| t["status"] == "running")
+        },
+    )
+    .await?;
+    let prompt = if interrupt {
+        REAL_COUNT_PROMPT
+    } else {
+        REAL_PONG_PROMPT
+    };
+    let wrote =
+        super::send_follow_up_inner(registry, "native-run", "claude", workspace, prompt, &[])
+            .await
+            .map_err(|e| format!("send_follow_up_inner failed: {e}"))?;
+    if !wrote {
+        return Err("send_follow_up_inner reported no live run for the follow-up".into());
+    }
+    if !interrupt {
+        return Ok(());
+    }
+    // The follow-up's own reply is streaming: its running activity comes after
+    // the first reply's end, a few deltas follow, and it has not ended yet.
+    poll_events(
+        sink,
+        capture,
+        Duration::from_secs(60),
+        "the follow-up reply to start streaming",
+        |events| {
+            let Some(first) = events.iter().position(|e| e["kind"] == "turn_complete") else {
+                return false;
+            };
+            let Some(running) = events
+                .iter()
+                .skip(first)
+                .position(|e| e["kind"] == "activity" && e["data"]["state"] == "running")
+            else {
+                return false;
+            };
+            events
+                .iter()
+                .skip(first + running)
+                .filter(|e| e["kind"] == "delta")
+                .count()
+                >= 3
+                && events
+                    .iter()
+                    .filter(|e| e["kind"] == "turn_complete")
+                    .count()
+                    == 1
+        },
+    )
+    .await?;
+    if !super::interrupt_turn_inner(registry, "native-run")
+        .await
+        .map_err(|e| format!("interrupt_turn_inner failed: {e}"))?
+    {
+        return Err("interrupt_turn_inner reported no live run to interrupt".into());
+    }
+    poll_events(
+        sink,
+        capture,
+        Duration::from_secs(30),
+        "the interrupted reply to end",
+        |events| {
+            events
+                .iter()
+                .any(|e| e["kind"] == "turn_complete" && e["data"]["interrupted"] == true)
+        },
+    )
+    .await
+}
+
 async fn exercise(mode: &str) -> Vec<Value> {
-    let real_native = matches!(mode, "native" | "native-agent");
+    let real_native = matches!(
+        mode,
+        "native" | "native-agent" | "native-followup" | "native-interrupt"
+    );
     let dir = std::env::temp_dir().join(format!("ccgui-native-lifecycle-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let engine = ClaudeEngine::new();
@@ -207,6 +463,9 @@ async fn exercise(mode: &str) -> Vec<Value> {
         };
         if mode == "native-agent" {
             req.prompt = "This is an isolated native CLI lifecycle regression. Launch exactly one Agent (general-purpose) with run_in_background=true. Its prompt: Run exactly one Bash command: node -e \"setTimeout(()=>console.log('AGENT_COMPLETE'),12000)\". Then reply AGENT_COMPLETE. Do not edit files, read other files, contact services, or delegate. As the parent, immediately finish your first reply with PENDING after launching the Agent. Do not poll, wait, or call other tools. When the native Agent completion notification arrives, reply COMPLETE.".into();
+        }
+        if matches!(mode, "native-followup" | "native-interrupt") {
+            req.prompt = REAL_BACKGROUND_PROMPT.into();
         }
         let mut built = engine.build_command(&req, &bin).unwrap();
         built.command.args([
@@ -300,6 +559,42 @@ async fn exercise(mode: &str) -> Vec<Value> {
         _tree_guard: Some(tree_guard),
     };
     let mut reader = tokio::spawn(run_reader(stdout, ctx));
+    if matches!(mode, "native-followup" | "native-interrupt") {
+        if let Err(failure) = drive_real_live_input(mode, &registry, &sink, &capture, &dir).await {
+            registry.kill("native-run");
+            let _ = tokio::time::timeout(Duration::from_secs(12), &mut reader).await;
+            sink.flush();
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!("{failure}");
+        }
+    }
+    if matches!(mode, "followup" | "interrupt") {
+        // What the frontend does once the run idles with tasks alive: the
+        // user's message goes to the live CLI through the registry's write
+        // path (the one send_follow_up / interrupt_turn use).
+        wait_for_events(&sink, &capture, "the idle wait with a live background task", |events| {
+            events
+                .iter()
+                .filter(|e| e["kind"] == "activity" && e["data"]["state"] == "waiting")
+                .count()
+                >= 2
+        })
+        .await;
+        let line = super::images::claude_stdin_message(FOLLOW_UP_TEXT, &[], &dir).unwrap();
+        registry.write_line("native-run", line).await.unwrap();
+        if mode == "interrupt" {
+            wait_for_events(&sink, &capture, "the partial reply to interrupt", |events| {
+                events
+                    .iter()
+                    .any(|e| e["kind"] == "delta" && e["data"] == PARTIAL_REPLY)
+            })
+            .await;
+            registry
+                .write_line("native-run", super::interrupt_frame())
+                .await
+                .unwrap();
+        }
+    }
     if matches!(mode, "stop" | "continue") {
         tokio::time::timeout(Duration::from_secs(12), async {
             loop {
@@ -331,7 +626,11 @@ async fn exercise(mode: &str) -> Vec<Value> {
         }
     }
     match tokio::time::timeout(
-        Duration::from_secs(if real_native { 120 } else { 12 }),
+        Duration::from_secs(match mode {
+            "native-followup" | "native-interrupt" => 150,
+            _ if real_native => 120,
+            _ => 12,
+        }),
         &mut reader,
     )
     .await
@@ -353,7 +652,7 @@ async fn exercise(mode: &str) -> Vec<Value> {
         0,
         "no leaked process/concurrency slots"
     );
-    if mode == "continue" {
+    if matches!(mode, "continue" | "followup" | "interrupt") {
         assert!(
             dir.join("background-completed").exists(),
             "background child actually completed"
@@ -514,6 +813,153 @@ async fn real_native_claude_background_agent_smoke() {
     );
 }
 
+fn terminal_task(task: &Value) -> bool {
+    matches!(
+        task["status"].as_str(),
+        Some("completed" | "failed" | "stopped")
+    )
+}
+fn find_from(events: &[Value], from: usize, hit: impl Fn(&Value) -> bool) -> Option<usize> {
+    events
+        .iter()
+        .enumerate()
+        .skip(from)
+        .find(|(_, e)| hit(e))
+        .map(|(i, _)| i)
+}
+fn real_live_report(label: &str, events: &[Value]) -> String {
+    for event in events {
+        if matches!(
+            event["kind"].as_str(),
+            Some("tasks" | "activity" | "turn_complete" | "done" | "error")
+        ) {
+            eprintln!("{label} {}: {}", event["kind"], event["data"]);
+        }
+    }
+    let reply = events
+        .iter()
+        .filter(|e| e["kind"] == "delta")
+        .filter_map(|e| e["data"].as_str())
+        .collect::<String>();
+    eprintln!("{label} reply text: {reply}");
+    reply
+}
+fn assert_no_error(events: &[Value], reply: &str) {
+    assert!(
+        !events.iter().any(|e| e["kind"] == "error"),
+        "native CLI reported an error; model reply: {reply}"
+    );
+}
+/// What both live-input smokes share once the run has ended: the model really
+/// went idle with a running background task, the task later completed on its
+/// own, and the run ended exactly once, after it, with no error. Returns the
+/// terminal task event's index and the done event's index.
+fn assert_real_run_outcome(events: &[Value], reply: &str) -> (usize, usize) {
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "activity" && e["data"]["state"] == "waiting"),
+        "native CLI never entered the background wait; model reply: {reply}"
+    );
+    let terminal = find_from(events, 0, |e| {
+        e["kind"] == "tasks"
+            && e["data"]["tasks"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(terminal_task))
+    })
+    .unwrap_or_else(|| panic!("the background task never completed; model reply: {reply}"));
+    assert!(
+        last_tasks(events)
+            .iter()
+            .any(|t| t["status"] == "completed")
+            && !last_tasks(events).iter().any(|t| t["status"] == "running"),
+        "the background task must end completed: {:?}",
+        last_tasks(events)
+    );
+    let done: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e["kind"] == "done")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(done.len(), 1, "exactly one done; model reply: {reply}");
+    assert!(
+        done[0] > terminal,
+        "the run ended before its background task finished; model reply: {reply}"
+    );
+    assert!(
+        events[done[0]..]
+            .iter()
+            .all(|e| e["kind"] != "delta" && e["kind"] != "turn_complete"),
+        "the CLI kept replying after done: stdin was closed before the run was drained; model reply: {reply}"
+    );
+    (terminal, done[0])
+}
+
+#[tokio::test]
+#[ignore = "opt-in authenticated native Claude CLI smoke test; makes model requests"]
+async fn real_native_claude_followup_smoke() {
+    let events = exercise("native-followup").await;
+    let reply = real_live_report("native follow-up", &events);
+    assert_no_error(&events, &reply);
+    let first_turn = find_from(&events, 0, |e| e["kind"] == "turn_complete")
+        .unwrap_or_else(|| panic!("native CLI never ended its first reply; model reply: {reply}"));
+    // The PONG answer must come after the first reply, never be part of it.
+    let pong = find_from(&events, first_turn, |e| {
+        e["kind"] == "delta" && e["data"].as_str().is_some_and(|t| t.contains("PONG"))
+    })
+    .unwrap_or_else(|| panic!("the live follow-up was never answered; model reply: {reply}"));
+    let pong_turn = find_from(&events, pong, |e| e["kind"] == "turn_complete")
+        .unwrap_or_else(|| panic!("the follow-up's reply never ended; model reply: {reply}"));
+    let (terminal, done) = assert_real_run_outcome(&events, &reply);
+    assert!(
+        pong_turn < terminal,
+        "the follow-up was answered only after the task ended, not live; model reply: {reply}"
+    );
+    let live = last_tasks(&events[..pong_turn]);
+    assert!(
+        live.iter().any(|t| t["status"] == "running") && !live.iter().any(terminal_task),
+        "the task was not running when the follow-up's reply ended: {live:?}"
+    );
+    let continuation = find_from(&events, terminal, |e| e["kind"] == "turn_complete")
+        .unwrap_or_else(|| panic!("no notification continuation; model reply: {reply}"));
+    assert!(
+        continuation > pong_turn && continuation < done,
+        "the continuation must be its own reply before done; model reply: {reply}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "opt-in authenticated native Claude CLI smoke test; makes model requests"]
+async fn real_native_claude_interrupt_smoke() {
+    let events = exercise("native-interrupt").await;
+    let reply = real_live_report("native interrupt", &events);
+    assert_no_error(&events, &reply);
+    let interrupted = find_from(&events, 0, |e| {
+        e["kind"] == "turn_complete" && e["data"]["interrupted"] == true
+    })
+    .unwrap_or_else(|| panic!("no interrupted turn_complete; model reply: {reply}"));
+    let first_turn = find_from(&events, 0, |e| e["kind"] == "turn_complete").unwrap();
+    assert!(
+        first_turn < interrupted,
+        "the interrupt must end the follow-up's reply, not the first one; model reply: {reply}"
+    );
+    assert!(
+        events[..interrupted].iter().all(|e| e["kind"] != "done"),
+        "the interrupt must not end the run; model reply: {reply}"
+    );
+    let live = last_tasks(&events[..interrupted]);
+    assert!(
+        live.iter().any(|t| t["status"] == "running") && !live.iter().any(terminal_task),
+        "the interrupt must leave the background task running: {live:?}"
+    );
+    let (terminal, done) = assert_real_run_outcome(&events, &reply);
+    assert!(
+        interrupted < terminal && interrupted < done,
+        "the interrupted reply ended after the task or the run; model reply: {reply}"
+    );
+}
+
 #[tokio::test]
 async fn native_background_and_late_question_survive_response_completion() {
     let events = exercise("continue").await;
@@ -602,4 +1048,114 @@ async fn failed_exit_keeps_its_status_in_the_native_settle_banners() {
         );
         assert!(!events.iter().any(|e| e["kind"] == "done"), "{mode}");
     }
+}
+
+/// The response/activity skeleton of a run: consecutive duplicates collapse
+/// (one reply cycle reports `waiting` after its result and again after idle).
+fn flow(events: &[Value]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for e in events {
+        let label = match e["kind"].as_str() {
+            Some("activity") => format!("activity:{}", e["data"]["state"].as_str().unwrap_or("")),
+            Some("turn_complete") if e["data"]["interrupted"] == true => {
+                "turn_complete:interrupted".to_string()
+            }
+            Some("turn_complete") => "turn_complete".to_string(),
+            Some("delta") => format!("delta:{}", e["data"].as_str().unwrap_or("")),
+            Some("done") => "done".to_string(),
+            Some("error") => "error".to_string(),
+            _ => continue,
+        };
+        if out.last() != Some(&label) {
+            out.push(label);
+        }
+    }
+    out
+}
+fn turn_tokens(events: &[Value]) -> Vec<u64> {
+    events
+        .iter()
+        .filter(|e| e["kind"] == "turn_complete")
+        .map(|e| e["data"]["usage"]["output_tokens"].as_u64().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn follow_up_is_answered_live_while_background_work_runs_and_the_run_ends_once() {
+    let events = exercise("followup").await;
+    assert_eq!(
+        flow(&events),
+        [
+            "activity:running",
+            "turn_complete",
+            "activity:waiting",
+            // The user's message, written through registry.write_line while
+            // the child still runs: answered as its own reply cycle.
+            "activity:running",
+            "delta:FOLLOW-UP REPLY 中文 🧪",
+            "turn_complete",
+            "activity:waiting",
+            // Then the child's completion notification continues the run.
+            "activity:running",
+            "delta:COMPLETE",
+            "turn_complete",
+            "done",
+        ]
+    );
+    assert_eq!(turn_tokens(&events), [1, 2, 3], "each reply keeps its own usage");
+    assert_eq!(events.iter().filter(|e| e["kind"] == "done").count(), 1);
+    assert!(
+        events.iter().all(|e| e["kind"] != "error" && e["kind"] != "warn"),
+        "{events:#?}"
+    );
+    assert!(events.iter().all(|e| e["runId"] == "native-run"));
+    assert!(
+        events
+            .iter()
+            .filter(|e| e["kind"] == "turn_complete")
+            .all(|e| e["data"].get("interrupted").is_none()),
+        "ordinary replies keep their payload shape"
+    );
+    let tasks = events.iter().rev().find(|e| e["kind"] == "tasks").unwrap();
+    assert_eq!(tasks["data"]["tasks"][0]["status"], "completed");
+}
+
+#[tokio::test]
+async fn interrupt_ends_only_the_reply_and_background_work_still_finishes_the_run() {
+    let events = exercise("interrupt").await;
+    assert!(
+        !events.iter().any(|e| e["kind"] == "error"),
+        "an acknowledged interrupt is never an error: {events:#?}"
+    );
+    assert_eq!(
+        flow(&events),
+        [
+            "activity:running",
+            "turn_complete",
+            "activity:waiting",
+            "activity:running",
+            "delta:PARTIAL BEFORE INTERRUPT",
+            // No done here: the CLI idles, the child lives on.
+            "turn_complete:interrupted",
+            "activity:waiting",
+            "activity:running",
+            "delta:COMPLETE",
+            "turn_complete",
+            "done",
+        ]
+    );
+    let interrupted = events
+        .iter()
+        .find(|e| e["kind"] == "turn_complete" && e["data"]["interrupted"] == true)
+        .unwrap();
+    assert_eq!(interrupted["data"]["usage"]["output_tokens"], 2);
+    assert_eq!(turn_tokens(&events), [1, 2, 3]);
+    assert_eq!(events.iter().filter(|e| e["kind"] == "done").count(), 1);
+    assert!(events.iter().all(|e| e["kind"] != "warn"), "{events:#?}");
+    // The aborted reply's text stays; the interrupt never rewrites it.
+    assert!(events
+        .iter()
+        .any(|e| e["kind"] == "delta" && e["data"] == PARTIAL_REPLY));
+    let tasks = events.iter().rev().find(|e| e["kind"] == "tasks").unwrap();
+    assert_eq!(tasks["data"]["tasks"][0]["status"], "completed");
 }

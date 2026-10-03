@@ -153,7 +153,11 @@ export function bridgeUsageEvents(): void {
 
 /** A native response may finish while the run still owns background work.
  * Preserve its usage on the existing nonterminal channel; only actual run
- * settlement belongs on usage://done. */
+ * settlement belongs on usage://done. A response the host UI interrupted (Stop
+ * while background tasks run) is the same turn_complete with data.interrupted=true
+ * and the run stays open, so it is forwarded like any other. Its usage may be
+ * zero (the real CLI reports none for an interrupted response); a null usage
+ * emits nothing. The flag itself is not part of the usage topic. */
 export function forwardUsageEvent(event: EngineEventPayload): void {
   if (event.kind === "usage") pluginBus.emit(USAGE_UPDATED_TOPIC, event);
   else if (event.kind === "turn_complete") {

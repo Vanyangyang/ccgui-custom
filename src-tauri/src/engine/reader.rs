@@ -859,9 +859,14 @@ impl TurnCore {
                 state.native_lifecycle_seen = true;
                 state.push(&self.sink, &run_id, &self.engine_id, "activity", serde_json::json!({ "state": activity }));
             }
-            EngineEvent::TurnComplete { usage } => {
+            EngineEvent::TurnComplete { usage, interrupted } => {
                 let gen_ms = state.take_gen_ms();
-                state.push_with_gen_ms(&self.sink, &run_id, &self.engine_id, "turn_complete", serde_json::json!({ "usage": usage }), gen_ms);
+                let mut data = serde_json::json!({ "usage": usage });
+                // Present only when true, so ordinary payloads keep their shape.
+                if interrupted {
+                    data["interrupted"] = Value::Bool(true);
+                }
+                state.push_with_gen_ms(&self.sink, &run_id, &self.engine_id, "turn_complete", data, gen_ms);
             }
             EngineEvent::Done { session_id, usage } => {
                 // A final result can be the first identity announcement. A

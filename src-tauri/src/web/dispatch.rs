@@ -145,6 +145,15 @@ struct SessionIdArgs {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SendFollowUpArgs {
+    session_id: String,
+    engine: String,
+    workspace_path: String,
+    prompt: String,
+    image_paths: Option<Vec<String>>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AnswerQuestionArgs {
     session_id: String,
     request_id: String,
@@ -597,6 +606,24 @@ pub(super) async fn dispatch(
         "interrupt_session" => {
             let a: SessionIdArgs = parse_args(&raw)?;
             ser(crate::engine::interrupt_session(app.state(), a.session_id).await)
+        }
+        // Native follow-up / Esc against a live claude CLI: the remote UI runs
+        // the same chat store, so it calls them too (else `unknown command`).
+        "interrupt_turn" => {
+            let a: SessionIdArgs = parse_args(&raw)?;
+            ser(crate::engine::interrupt_turn(app.state(), a.session_id).await)
+        }
+        "send_follow_up" => {
+            let a: SendFollowUpArgs = parse_args(&raw)?;
+            ser(crate::engine::send_follow_up(
+                app.state(),
+                a.session_id,
+                a.engine,
+                a.workspace_path,
+                a.prompt,
+                a.image_paths,
+            )
+            .await)
         }
         // The remote UI renders the same AskUserQuestion card as the desktop
         // (events already reach it); without this case its 提交/忽略 buttons
@@ -1089,5 +1116,37 @@ pub(super) async fn dispatch(
         }
         "plugin_check_updates" => ser(crate::plugins::market::plugin_check_updates().await),
         _ => Err(format!("unknown command: {cmd}")),
+    }
+}
+
+#[cfg(test)]
+mod follow_up_args_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The remote UI sends the same camelCase args as the desktop invoke;
+    /// `imagePaths` is null/absent for a text-only message.
+    #[test]
+    fn send_follow_up_args_follow_the_desktop_wire_shape() {
+        let a: SendFollowUpArgs = parse_args(&json!({
+            "sessionId": "run-1",
+            "engine": "claude",
+            "workspacePath": "/ws",
+            "prompt": "hi",
+            "imagePaths": ["a.png"],
+        }))
+        .unwrap();
+        assert_eq!(
+            (a.session_id.as_str(), a.engine.as_str(), a.workspace_path.as_str(), a.prompt.as_str()),
+            ("run-1", "claude", "/ws", "hi")
+        );
+        assert_eq!(a.image_paths, Some(vec!["a.png".to_string()]));
+        for body in [
+            json!({"sessionId":"s","engine":"claude","workspacePath":"/ws","prompt":"p","imagePaths":null}),
+            json!({"sessionId":"s","engine":"claude","workspacePath":"/ws","prompt":"p"}),
+        ] {
+            assert!(parse_args::<SendFollowUpArgs>(&body).unwrap().image_paths.is_none());
+        }
+        assert!(parse_args::<SendFollowUpArgs>(&json!({"sessionId":"s"})).is_err());
     }
 }

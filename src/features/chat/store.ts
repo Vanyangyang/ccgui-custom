@@ -78,7 +78,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
     forgetClosedTabs,
     ...tabActions
   } = createTabActions({ set, get });
-  const { drainQueue, markUnseenIfBackground, ...messagingActions } =
+  const { drainQueue, drainQueueLive, markUnseenIfBackground, ...messagingActions } =
     createMessagingActions({
       set,
       get,
@@ -99,6 +99,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
     removeTab,
     forgetClosedTab,
     drainQueue,
+    drainQueueLive,
     markUnseenIfBackground,
   });
   const workspaceActions = createWorkspaceActions({

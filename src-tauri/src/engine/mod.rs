@@ -3,6 +3,8 @@ pub mod claude;
 mod claude_lifecycle;
 #[cfg(test)]
 mod claude_lifecycle_tests;
+#[cfg(test)]
+mod claude_live_input_tests;
 mod claude_channel;
 pub mod codex;
 mod codex_app;
@@ -1412,6 +1414,137 @@ pub async fn interrupt_session(
         .await
         .map_err(|e| e.to_string())
 }
+
+/// `request_id` prefix of the interrupt `control_request` this app writes:
+/// the reader recognises the CLI's acknowledgement (`control_response` with
+/// the same id, then an `error_during_execution` result) by it.
+pub(crate) const INTERRUPT_REQUEST_ID_PREFIX: &str = "ccgui-interrupt-";
+
+/// The native Esc: interrupts only the CLI's current response; background
+/// tasks and the process survive (unlike `interrupt_session`, which kills).
+/// The id only needs to be unique within one CLI process.
+fn interrupt_frame() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    serde_json::json!({
+        "type": "control_request",
+        "request_id": format!("{INTERRUPT_REQUEST_ID_PREFIX}{id}"),
+        "request": { "subtype": "interrupt" },
+    })
+    .to_string()
+}
+
+/// Body of `send_follow_up`: deliver a user message to a LIVE native claude
+/// CLI that is idle but still running background tasks, exactly as the CLI
+/// processes a typed message there. `Ok(false)` = nothing live can take it
+/// (not claude, unknown/stopped run, stdin closed or the CLI hung up) and
+/// the caller falls back to an ordinary send; `Err` = a failure the user
+/// must see (image load, pipe write). One `write_frame` per message: a
+/// follow-up cannot interleave with a concurrent answer/interrupt frame.
+pub(crate) async fn send_follow_up_inner(
+    registry: &ProcessRegistry,
+    key: &str,
+    engine: &str,
+    workspace: &Path,
+    prompt: &str,
+    images: &[String],
+) -> Result<bool, String> {
+    if engine != "claude" {
+        return Ok(false);
+    }
+    // Liveness before the (possibly multi-MB) image read: a dead run falls
+    // back to an ordinary send, which reports a bad image itself.
+    let Some(entry) = registry.get_live(key) else {
+        return Ok(false);
+    };
+    if prompt.trim().is_empty() && images.is_empty() {
+        return Err("the follow-up message is empty".to_string());
+    }
+    // Same payload as the launch prompt: images first, then the text.
+    let line = images::claude_stdin_message(prompt, images, workspace)?;
+    match entry.write_frame(&line).await {
+        Ok(()) => Ok(true),
+        Err(error) if error.is_unavailable() => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Body of `interrupt_turn`: write the native interrupt to a live claude
+/// CLI. `Ok(false)` — nothing live, or the frame could not be delivered —
+/// tells the caller to fall back to `interrupt_session` (kill): a Stop must
+/// never silently do nothing, so a pipe failure is reported on stderr and
+/// escalated the same way instead of surfacing as a second failure mode.
+pub(crate) async fn interrupt_turn_inner(
+    registry: &ProcessRegistry,
+    key: &str,
+) -> Result<bool, String> {
+    interrupt_turn_within(registry, key, INTERRUPT_WRITE_TIMEOUT).await
+}
+
+/// How long Stop waits for the interrupt frame to reach the pipe. Normally
+/// milliseconds; it only runs out when the CLI stopped reading stdin (a
+/// multi-MB follow-up still blocked in the pipe holds the writer), and Stop
+/// must stay responsive then: the caller kills instead.
+const INTERRUPT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn interrupt_turn_within(
+    registry: &ProcessRegistry,
+    key: &str,
+    limit: std::time::Duration,
+) -> Result<bool, String> {
+    let Some(entry) = registry.get_live(key) else {
+        return Ok(false);
+    };
+    let frame = interrupt_frame();
+    match tokio::time::timeout(limit, entry.write_frame(&frame)).await {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(error)) if error.is_unavailable() => Ok(false),
+        Ok(Err(error)) => {
+            eprintln!("[engine] interrupt_turn for {key} not delivered: {error}");
+            Ok(false)
+        }
+        Err(_) => {
+            eprintln!("[engine] interrupt_turn for {key} timed out: the CLI is not reading stdin");
+            Ok(false)
+        }
+    }
+}
+
+/// Send a message into a live native claude run that is idle but still has
+/// background tasks (the CLI processes it immediately; queuing it until the
+/// tasks end would wait forever on a dev server). Accepts either the run id
+/// or the conversation session id, like `interrupt_session`.
+#[tauri::command]
+pub async fn send_follow_up(
+    state: tauri::State<'_, crate::AppState>,
+    session_id: String,
+    engine: String,
+    workspace_path: String,
+    prompt: String,
+    image_paths: Option<Vec<String>>,
+) -> Result<bool, String> {
+    send_follow_up_inner(
+        &state.processes,
+        &session_id,
+        &engine,
+        Path::new(&workspace_path),
+        &prompt,
+        image_paths.as_deref().unwrap_or(&[]),
+    )
+    .await
+}
+
+/// Interrupt only the current native response (Esc): the process and its
+/// background tasks stay alive. Run id or session id, like
+/// `interrupt_session`; `Ok(false)` = fall back to `interrupt_session`.
+#[tauri::command]
+pub async fn interrupt_turn(
+    state: tauri::State<'_, crate::AppState>,
+    session_id: String,
+) -> Result<bool, String> {
+    interrupt_turn_inner(&state.processes, &session_id).await
+}
+
 /// Answer a pending question card. Five transports share this command:
 /// - claude (control protocol): the answers merge into the parked tool input
 ///   and ride stdin as a `control_response`.

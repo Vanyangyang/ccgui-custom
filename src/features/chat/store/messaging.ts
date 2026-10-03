@@ -24,6 +24,8 @@ import {
   setStreamingFlag,
   settleLiveRows,
   untrackRun,
+  type QueuedMessage,
+  type SessionState,
 } from "./stream";
 import { mergeUsage, parseUsage } from "../usage";
 import {
@@ -54,6 +56,14 @@ import {
 } from "@/features/agents/selected-agent";
 import { appendCommittedRows } from "./session-utils";
 import { beginNativeRun } from "./native-tasks";
+import {
+  INTERRUPT_GRACE_MS,
+  followUpGuardActive,
+  hasOpenCard,
+  isInterruptEcho,
+  liveFollowUpBlocker,
+  shouldInterruptTurn,
+} from "./live-follow-up";
 import type { ChatStore } from "./types";
 import type {
   LoadHistoryPage,
@@ -100,6 +110,16 @@ function answerText(answers: Record<string, string | string[]>): string {
   return Array.isArray(value) ? value.join(", ") : value ?? "";
 }
 
+/** How a message reaches a Claude CLI that is alive but idle (background tasks
+ *  still running) instead of launching a process: see sendPrompt. */
+interface LiveDelivery {
+  /** A composer send (already past the queue) or the queue's head released at
+   *  an idle boundary. */
+  origin: "composer" | "queue";
+  /** The queue row this delivery consumed; put back when it cannot go live. */
+  item?: QueuedMessage;
+}
+
 export function createMessagingActions(
   deps: MessagingDeps,
 ): Pick<
@@ -111,6 +131,7 @@ export function createMessagingActions(
   | "respondToQuestion"
   | "resendLastUser"
   | "queueMessage"
+  | "sendWhileBusy"
   | "removeQueued"
   | "moveQueued"
   | "clearQueue"
@@ -121,6 +142,9 @@ export function createMessagingActions(
 > & {
   /** After a turn ends, send the oldest queued message for that session. */
   drainQueue: (key: string) => void;
+  /** The native CLI idles while background tasks run: hand the head of the
+   *  queue to the live process (one item per idle boundary). */
+  drainQueueLive: (key: string) => void;
   /** Flag a finished background session for the sidebar's unseen dot. */
   markUnseenIfBackground: (key: string) => void;
 } {
@@ -136,8 +160,10 @@ export function createMessagingActions(
     prompt: string,
     images: string[],
     options?: SendOptions,
+    live?: LiveDelivery,
   ) {
     if (!prompt.trim() && images.length === 0) return;
+    const typedPrompt = prompt;
     const assertHostIdle = () => {
       if (!options?.requestedRunId) return;
       const state = get();
@@ -147,8 +173,7 @@ export function createMessagingActions(
         !state.openTabs.some((t) => t.engine === tab.engine && t.sessionId === tab.sessionId && t.workspacePath === tab.workspacePath)) {
         throw new Error("Exact host chat target is no longer reachable");
       }
-      if (session.streaming || session.queue.length || session.messages.some((m) => m.question?.status === "pending" || m.grant?.status === "pending" ||
-        m.planReview?.status === "awaiting_review" || m.planReview?.status === "deferred" || m.planReview?.status === "submitting")) {
+      if (session.streaming || session.queue.length || hasOpenCard(session)) {
         throw new HostChatBusyError();
       }
     };
@@ -247,6 +272,16 @@ export function createMessagingActions(
         rememberProviderForRun(key, provider);
       }
     }
+    const permission = effectivePermission(
+      get().engines,
+      engine,
+      get().permission,
+    );
+    // The CLI behind this session is alive and idle: the message goes into
+    // that process, no launch.
+    if (live) {
+      return deliverFollowUp(tab, key, prompt, typedPrompt, images, options, live, agentResolveError);
+    }
     // Optimistic user message.
     const requestedRunId = options?.requestedRunId ?? `run-${newId()}`;
     // Built-in agent resolution above can yield: recheck immediately before
@@ -267,7 +302,13 @@ export function createMessagingActions(
         },
       ],
       {
-        ...(engine === "claude" ? beginNativeRun(get().bySession[key] ?? EMPTY_SESSION, requestedRunId) : {}),
+        ...(engine === "claude"
+          ? {
+              ...beginNativeRun(get().bySession[key] ?? EMPTY_SESSION, requestedRunId),
+              // The CLI fixes these at launch: a later live follow-up compares.
+              liveLaunch: { model, effort, provider, permission },
+            }
+          : {}),
         streaming: true,
         error: null,
         interrupted: false,
@@ -305,11 +346,7 @@ export function createMessagingActions(
         imagePaths: images.length ? images : null,
         model,
         effort,
-        permission: effectivePermission(
-          get().engines,
-          engine,
-          get().permission,
-        ),
+        permission,
         providerId: provider,
         computerUse: options?.computerUse === true,
       });
@@ -495,6 +532,325 @@ export function createMessagingActions(
     });
   }
 
+  /** The CLI idles while background tasks run: take a queued message out of the
+   *  queue and hand it to the live process. Without `only` this is the idle
+   *  boundary's release (head only, never while a Stop parked the queue or an
+   *  earlier delivery is still unconfirmed); with `only` it is the user's own
+   *  "send now" on that row. Returns whether a delivery started; a row the live
+   *  path cannot take stays queued until the final done (today's drain). */
+  function releaseQueuedLive(key: string, only?: string): boolean {
+    const s = get();
+    const session = s.bySession[key];
+    if (!session || session.queue.length === 0) return false;
+    const tab = s.openTabs.find(
+      (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
+    );
+    const item = only ? session.queue.find((q) => q.id === only) : session.queue[0];
+    if (!tab || !item || item.noLive) return false;
+    if (
+      !only &&
+      (session.queueParked || session.interrupted || followUpGuardActive(session))
+    ) {
+      return false;
+    }
+    if (liveFollowUpBlocker(s, tab, session, { computerUse: item.computerUse === true })) {
+      return false;
+    }
+    // Claim the boundary synchronously: the duplicate `waiting` event of the
+    // same idle cycle must find the guard set, even while the agent-block
+    // resolve below is still pending.
+    set((prev) => {
+      const cur = prev.bySession[key] ?? EMPTY_SESSION;
+      return {
+        bySession: {
+          ...prev.bySession,
+          [key]: {
+            ...cur,
+            queue: cur.queue.filter((q) => q.id !== item.id),
+            followUpAt: Date.now(),
+          },
+        },
+      };
+    });
+    void sendPrompt(
+      tab,
+      item.text,
+      item.images,
+      { computerUse: item.computerUse },
+      { origin: "queue", item },
+    );
+    return true;
+  }
+
+  /** Park a message in the session's queue (the tail). */
+  function enqueue(
+    tab: ActiveSession,
+    text: string,
+    images: string[],
+    options?: SendOptions,
+  ) {
+    const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+    set((s) => {
+      const prev = s.bySession[key] ?? EMPTY_SESSION;
+      return {
+        bySession: {
+          ...s.bySession,
+          [key]: {
+            ...prev,
+            queue: [
+              ...prev.queue,
+              {
+                id: newId(),
+                text,
+                images,
+                queuedAt: Date.now(),
+                computerUse: options?.computerUse === true,
+              },
+            ],
+          },
+        },
+      };
+    });
+  }
+
+  /** Put a message back at the head of the queue: it was taken out for a live
+   *  delivery that did not happen. */
+  function requeueFirst(key: string, item: QueuedMessage, patch: Partial<SessionState> = {}) {
+    set((s) => {
+      const session = s.bySession[key];
+      return session
+        ? { bySession: { ...s.bySession, [key]: { ...session, ...patch, queue: [item, ...session.queue] } } }
+        : {};
+    });
+  }
+
+  /** A row taken out for a live delivery that did not happen has been put back
+   *  at the head of the queue. If the run ended meanwhile, its final done has
+   *  already drained the queue (empty, or onto a later run), so nothing else
+   *  would ever send the row: it goes out the ordinary way now. A Stop (kill or
+   *  interrupt park) keeps it queued: the next message is the user's to send. */
+  function drainWhenRunEnded(key: string) {
+    const after = get().bySession[key];
+    if (after && !after.streaming && !after.interrupted && !after.queueParked) drainQueue(key);
+  }
+
+  /** Park a message the user explicitly sent behind the run in flight. Any
+   *  explicit send is the user's next move and lifts a Stop's park, in every CLI
+   *  state: left parked, nothing would ever send this message (the release
+   *  refuses while parked and the final done keeps a parked queue), so it would
+   *  sit behind a run that has long ended. The interrupt that may still be
+   *  winding down (interruptRequestedAt) stays: it is the escalation clock of a
+   *  CLI that ignores it. The queue is released at the next idle boundary, FIFO
+   *  and one item per boundary, or right now when the CLI already idles (a head
+   *  the live path can take). */
+  function enqueueExplicit(
+    tab: ActiveSession,
+    text: string,
+    images: string[],
+    options?: SendOptions,
+  ) {
+    const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+    enqueue(tab, text, images, options);
+    if (get().bySession[key]?.queueParked) {
+      patchSession(set, key, { queueParked: false });
+      releaseQueuedLive(key);
+    }
+  }
+
+  /** Write a message straight into the live CLI behind `key`, which is idle
+   *  while its background tasks run (the native CLI takes a typed message at
+   *  once). The row, activity and timer are optimistic; whatever the CLI cannot
+   *  take is rolled back so nothing is shown twice or lost. */
+  async function deliverFollowUp(
+    tab: ActiveSession,
+    key: string,
+    prompt: string,
+    typedPrompt: string,
+    images: string[],
+    options: SendOptions | undefined,
+    live: LiveDelivery,
+    agentResolveError: string | null,
+  ) {
+    // The preparation before this (built-in agent resolve) can yield: the CLI
+    // may have moved on since the caller looked. Give the message back to
+    // whoever it came from and let the ordinary rules decide.
+    const cur = get().bySession[key];
+    const runId = cur?.nativeTaskRunId;
+    if (!cur || !runId || liveFollowUpBlocker(get(), tab, cur, { computerUse: options?.computerUse === true })) {
+      patchSession(set, key, { followUpAt: null });
+      if (live.origin === "queue" && live.item) {
+        requeueFirst(key, live.item);
+        // The run may have ended during the preparation: its final done drained
+        // a queue that no longer held this row.
+        drainWhenRunEnded(key);
+      } else if (get().bySession[key]?.streaming) {
+        // An explicit send: the park the direct-live path never lifted goes now.
+        enqueueExplicit(tab, typedPrompt, images, options);
+      } else {
+        await sendPrompt(tab, typedPrompt, images, options);
+      }
+      return;
+    }
+    const claimedAt = Date.now();
+    const before = {
+      activity: cur.nativeActivity ?? null,
+      turnStartedAt: cur.turnStartedAt,
+      turnUsage: cur.turnUsage,
+      error: cur.error,
+    };
+    appendCommittedRows(
+      set,
+      key,
+      [
+        {
+          role: "user",
+          text: prompt,
+          ts: new Date().toISOString(),
+          images: images.length ? [...images] : undefined,
+        },
+      ],
+      {
+        streaming: true,
+        error: null,
+        // The CLI starts the turn within ~100ms and says so; until then the
+        // tail already reads "running" and the next typed message queues.
+        nativeActivity: "running",
+        turnStartedAt: claimedAt,
+        turnUsage: null,
+        // An explicit send is the user's next move: it lifts a Stop's park.
+        queueParked: false,
+        interruptRequestedAt: null,
+        followUpAt: claimedAt,
+      },
+    );
+    const userSeq = get().bySession[key]?.messages.at(-1)?.seq;
+    if (agentResolveError) patchSession(set, key, { error: agentResolveError });
+    // Take the optimistic state back. What the CLI itself reported since (it
+    // clears followUpAt) is newer than the snapshot and stays.
+    const rollback = () =>
+      set((s) => {
+        const session = s.bySession[key];
+        if (!session) return {};
+        const untouched = session.followUpAt === claimedAt;
+        return {
+          bySession: {
+            ...s.bySession,
+            [key]: {
+              ...session,
+              messages: session.messages.filter(
+                (m) => !(m.seq === userSeq && m.role === "user"),
+              ),
+              ...(untouched
+                ? {
+                    followUpAt: null,
+                    nativeActivity: before.activity,
+                    turnStartedAt: before.turnStartedAt,
+                    turnUsage: before.turnUsage,
+                    error: before.error,
+                  }
+                : {}),
+            },
+          },
+        };
+      });
+    let delivered: boolean;
+    try {
+      delivered = await ipc.sendFollowUp({
+        sessionId: runId,
+        engine: tab.engine,
+        workspacePath: tab.workspacePath,
+        prompt,
+        imagePaths: images.length ? images : null,
+      });
+    } catch (error) {
+      rollback();
+      // A real failure (image load, pipe write): surface it and keep the text
+      // where the user can see and resend it, in the queue. It is not retried
+      // at every idle boundary; the final done sends it the ordinary way.
+      requeueFirst(
+        key,
+        { ...(live.item ?? { id: newId(), text: typedPrompt, images, queuedAt: Date.now() }), noLive: true },
+        { error: errorText(error) },
+      );
+      // The run may have ended while the write was failing (the broken pipe is
+      // often that very exit): its final done already drained the queue, so
+      // nothing is left to send the row the ordinary way. Without this it would
+      // sit in an idle session until some later run's done.
+      drainWhenRunEnded(key);
+      return;
+    }
+    if (!delivered) {
+      // The run ended while the message was on its way (final done, stdin
+      // closed): nothing took it, so it is an ordinary send now. The row it
+      // would have shown twice is taken back first.
+      rollback();
+      const item = live.item ?? { id: newId(), text: typedPrompt, images, queuedAt: Date.now() };
+      if (get().bySession[key]?.interrupted) {
+        // The user pressed Stop meanwhile and that kill is what closed stdin:
+        // sending now would start the run they just stopped. The text waits in
+        // the parked queue instead.
+        requeueFirst(key, item);
+        return;
+      }
+      const now = get().bySession[key];
+      if (now?.streaming && now.nativeTaskRunId !== runId) {
+        // The final done that closed the CLI can arrive before this reply, and
+        // its queue drain may already have started the next run: a second
+        // launch now would run two processes on one session. The message waits
+        // in the queue (ahead of what is left, as an explicit send does) and
+        // goes with that run's final done. A session still streaming the SAME
+        // run is the done not having arrived yet: the backend said nothing live
+        // takes the message, so the ordinary send is the right answer there.
+        requeueFirst(key, item);
+        return;
+      }
+      await sendPrompt(tab, prompt, images, options);
+    }
+  }
+
+  /** Native Esc: interrupt only the reply the CLI is generating while its
+   *  background tasks run, so the tasks survive. Returns whether Stop is
+   *  handled; false hands over to the kill path (every other state, a CLI that
+   *  has nothing to interrupt, or an interrupt that was ignored). The run stays
+   *  live, so `interrupted` (which makes every later event of the run get
+   *  dropped) is deliberately not set.
+   *
+   *  The partial reply is NOT sealed here: the CLI can still flush deltas
+   *  between the IPC and its acknowledgement, and sealing now would render them
+   *  as a second assistant bubble. The interrupted turn_complete seals it like
+   *  any response (onDone); an interrupt the CLI ignores ends in the kill path,
+   *  which settles the rows itself (settleStopped). */
+  async function interruptReplyOnly(key: string, park: boolean): Promise<boolean> {
+    const session = get().bySession[key];
+    if (!shouldInterruptTurn(session, key)) return false;
+    const runId = session!.nativeTaskRunId!;
+    const requestedAt = session!.interruptRequestedAt;
+    // A first interrupt is still waiting for the CLI to end the reply. Inside
+    // the grace window a second Stop is a double click and must not escalate
+    // to the kill; past it the CLI ignored the interrupt and Stop is the only
+    // way out, so the kill path runs.
+    if (requestedAt != null) return Date.now() - requestedAt < INTERRUPT_GRACE_MS;
+    // Park before the IPC: a final done racing the call must not drain the
+    // queue behind the user's Stop.
+    const requested = Date.now();
+    patchSession(set, key, {
+      interruptRequestedAt: requested,
+      lastInterruptAt: requested,
+      ...(park ? { queueParked: true } : {}),
+    });
+    let accepted = false;
+    try {
+      accepted = (await ipc.interruptTurn?.(runId)) === true;
+    } catch {
+      // Same as "nothing live": Stop must always end the run one way or another.
+    }
+    if (!accepted) {
+      patchSession(set, key, { interruptRequestedAt: null, lastInterruptAt: null });
+      return false;
+    }
+    return true;
+  }
+
   /** End a stopped session's busy state: fold unflushed chunks into settled
    *  rows and park the queue (`interrupted`). */
   function settleStopped(key: string) {
@@ -514,6 +870,12 @@ export function createMessagingActions(
             messages,
             streaming: false,
             interrupted: true,
+            // The kill ended the process: no interrupt is pending, no delivery
+            // in flight; `interrupted` is what parks the queue now.
+            followUpAt: null,
+            queueParked: false,
+            interruptRequestedAt: null,
+            lastInterruptAt: null,
             turnStartedAt: null,
             retry: null,
             // A stop ends following a Codex Desktop turn here, even before
@@ -530,6 +892,19 @@ export function createMessagingActions(
   /** 按会话 key 中断：公共 `interrupt(target)` 与队列「立即发送」共用。
    *  key 而不是会话对象，是因为后台会话的排队项只有 key。 */
   async function interruptByKey(key: string) {
+    // Right behind a Stop whose interrupt the CLI already acknowledged (it acks
+    // and idles within milliseconds): a double click, not a request to end the
+    // tasks that Stop preserved.
+    if (isInterruptEcho(get().bySession[key])) return;
+    // Background tasks run and the CLI is mid-reply: Stop ends the reply, not
+    // the process (and with it the tasks), like Esc in the native CLI.
+    if (await interruptReplyOnly(key, true)) return;
+    await killByKey(key);
+  }
+
+  /** Stop that ends the run: kill the process tree (and with it any background
+   *  task) and park the queue. */
+  async function killByKey(key: string) {
     // Settle locally FIRST: the killed run's done event can arrive while
     // the kill IPCs below are still in flight, and onDone drains the queue
     // whenever interrupted is still false — that would fire the next
@@ -572,8 +947,30 @@ export function createMessagingActions(
     void get().refreshSessionUsage(key);
   }
 
+  /** A granted directory is stored for the NEXT launch: `--add-dir` is a launch
+   *  argument and a running CLI cannot widen its allowed dirs. Every live CLI
+   *  launched before the grant (the grant is global, not per session) would deny
+   *  the same path again, and the duplicate denial is deduped away, so the user
+   *  would see "granted but still fails". Their follow-ups queue instead and the
+   *  next launch carries the grant, as every message did before live follow-ups.
+   *  The flag lives in liveLaunch, so the next launch starts without it. */
+  function markLiveRunsLaunchedBeforeGrant() {
+    set((s) => {
+      let bySession: typeof s.bySession | undefined;
+      for (const [liveKey, cur] of Object.entries(s.bySession)) {
+        if (!cur.streaming || !cur.liveLaunch || cur.liveLaunch.grantedSinceLaunch) continue;
+        bySession ??= { ...s.bySession };
+        bySession[liveKey] = { ...cur, liveLaunch: { ...cur.liveLaunch, grantedSinceLaunch: true } };
+      }
+      return bySession ? { bySession } : {};
+    });
+  }
+
   return {
     drainQueue,
+    drainQueueLive: (key) => {
+      releaseQueuedLive(key);
+    },
     markUnseenIfBackground,
 
     send: async (prompt, images, options, target) => {
@@ -598,6 +995,7 @@ export function createMessagingActions(
           ...grant,
           status: "granted",
         }));
+        markLiveRunsLaunchedBeforeGrant();
       } catch (error) {
         patchSession(set, key, { error: errorText(error) });
       }
@@ -718,32 +1116,31 @@ export function createMessagingActions(
     queueMessage: (text, images, options, target) => {
       const session = target === undefined ? get().active : target;
       if (!session || (!text.trim() && images.length === 0)) return;
-      const key = sessionKey(
-        session.engine,
-        session.sessionId,
-        session.workspacePath,
-      );
-      set((s) => {
-        const prev = s.bySession[key] ?? EMPTY_SESSION;
-        return {
-          bySession: {
-            ...s.bySession,
-            [key]: {
-              ...prev,
-              queue: [
-                ...prev.queue,
-                {
-                  id: newId(),
-                  text,
-                  images,
-                  queuedAt: Date.now(),
-                  computerUse: options?.computerUse === true,
-                },
-              ],
-            },
-          },
-        };
-      });
+      enqueue(session, text, images, options);
+    },
+
+    /** A message typed while a turn is in flight. A Claude CLI that is idle
+     *  with background tasks running takes it at once (as the native CLI
+     *  does); anything else queues, as before. */
+    sendWhileBusy: async (text, images, options, target) => {
+      const tab = target === undefined ? get().active : target;
+      if (!tab || (!text.trim() && images.length === 0)) return;
+      const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+      const session = get().bySession[key];
+      // The turn ended between the composer's look and this call: nothing is
+      // left to queue behind, so it is an ordinary send.
+      if (!session?.streaming) {
+        await sendPrompt(tab, text, images, options);
+        return;
+      }
+      if (!liveFollowUpBlocker(get(), tab, session, { computerUse: options?.computerUse === true })) {
+        // Claim the idle boundary before anything yields, so a queued item
+        // cannot overtake this explicit send.
+        patchSession(set, key, { followUpAt: Date.now() });
+        await sendPrompt(tab, text, images, options, { origin: "composer" });
+        return;
+      }
+      enqueueExplicit(tab, text, images, options);
     },
 
     removeQueued: (id, key) => {
@@ -823,11 +1220,32 @@ export function createMessagingActions(
               ...prev,
               queue: [item, ...prev.queue.filter((entry) => entry.id !== id)],
               interrupted: false,
+              queueParked: false,
             },
           },
         };
       });
-      if (running) await interruptByKey(targetKey);
+      // A live CLI needs no kill: an idle one takes the row right now, a busy
+      // one only has its reply interrupted (the tasks survive) and the row
+      // leaves at the idle boundary that follows.
+      if (running && releaseQueuedLive(targetKey, id)) return;
+      if (running && !item.noLive) {
+        const tab = get().openTabs.find(
+          (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === targetKey,
+        );
+        const next = get().bySession[targetKey];
+        if (
+          tab &&
+          !liveFollowUpBlocker(get(), tab, next, {
+            computerUse: item.computerUse === true,
+            activity: "running",
+          }) &&
+          (await interruptReplyOnly(targetKey, false))
+        ) {
+          return;
+        }
+      }
+      if (running) await killByKey(targetKey);
       drainQueue(targetKey);
     },
 

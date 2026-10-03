@@ -51,6 +51,82 @@ pub struct ChildEntry {
     pub plans: Arc<Mutex<HashMap<String, Value>>>,
 }
 
+/// Why a frame did not land on a run's interactive stdin. Callers that can
+/// fall back (a live follow-up that may become an ordinary send) need to tell
+/// "nothing live can take it" from a genuine pipe failure without matching
+/// message text; `Display` keeps the texts `write_line` always returned.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StdinWriteError {
+    /// No run under the key, or the run never kept an interactive stdin.
+    NoRun,
+    /// stdin was already closed (final Done, EOF sent).
+    Closed,
+    /// The CLI hung up: the pipe's reader is gone (broken pipe). The run is
+    /// dying, so this is "nothing live" for fallback purposes.
+    PeerGone(String),
+    /// Any other write failure.
+    Io(String),
+}
+
+impl StdinWriteError {
+    /// True when no live process can take the frame (as opposed to a real
+    /// failure the user must be told about).
+    pub(crate) fn is_unavailable(&self) -> bool {
+        !matches!(self, Self::Io(_))
+    }
+}
+
+impl std::fmt::Display for StdinWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoRun => f.write_str("the session is no longer accepting input"),
+            Self::Closed => f.write_str("the session's stdin is already closed"),
+            Self::PeerGone(e) | Self::Io(e) => write!(f, "write to the session's stdin: {e}"),
+        }
+    }
+}
+
+impl ChildEntry {
+    /// Write one NDJSON frame (`line` + `\n`) to this run's interactive
+    /// stdin as a single, uninterruptible unit. The stdin mutex is held for
+    /// the whole write, so concurrent frames (follow-up message, question
+    /// answer, interrupt) can never interleave bytes. The write runs in its
+    /// own task: a caller dropped mid-write (HTTP client gone) must not
+    /// leave half a JSON line in the pipe, which would corrupt the NEXT
+    /// frame the CLI parses.
+    pub(crate) async fn write_frame(&self, line: &str) -> Result<(), StdinWriteError> {
+        let stdin = self
+            .stdin
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or(StdinWriteError::NoRun)?;
+        let mut frame = Vec::with_capacity(line.len() + 1);
+        frame.extend_from_slice(line.as_bytes());
+        frame.push(b'\n');
+        tokio::spawn(async move {
+            let mut guard = stdin.lock().await;
+            let handle = guard.as_mut().ok_or(StdinWriteError::Closed)?;
+            // The flush matters: on Windows tokio hands the bytes to a
+            // background blocking write and `write_all` returns Ok before the
+            // OS accepted them, so a dead pipe only reports on the NEXT
+            // operation. Without it a dead CLI looks like a delivered frame.
+            let written = match handle.write_all(&frame).await {
+                Ok(()) => handle.flush().await,
+                Err(e) => Err(e),
+            };
+            written.map_err(|e| {
+                if e.kind() == std::io::ErrorKind::BrokenPipe {
+                    StdinWriteError::PeerGone(e.to_string())
+                } else {
+                    StdinWriteError::Io(e.to_string())
+                }
+            })
+        })
+        .await
+        .map_err(|e| StdinWriteError::Io(format!("stdin writer task failed: {e}")))?
+    }
+}
+
 #[derive(Default)]
 pub struct ProcessRegistry(pub Mutex<HashMap<String, ChildEntry>>);
 /// Count in-flight runs, not map entries: one run is keyed twice (run id +
@@ -87,22 +163,27 @@ impl ProcessRegistry {
     /// pipe refuses the write — a swallowed failure would leave the CLI
     /// parked while the caller believes the answer landed.
     pub(crate) async fn write_line(&self, key: &str, line: String) -> Result<(), String> {
-        let stdin = self
-            .get(key)
-            .and_then(|entry| entry.stdin)
-            .ok_or_else(|| "the session is no longer accepting input".to_string())?;
-        let mut guard = stdin.lock().await;
-        let handle = guard
-            .as_mut()
-            .ok_or_else(|| "the session's stdin is already closed".to_string())?;
-        handle
-            .write_all(line.as_bytes())
+        self.write_frame(key, &line)
             .await
-            .map_err(|e| format!("write to the session's stdin: {e}"))?;
-        handle
-            .write_all(b"\n")
-            .await
-            .map_err(|e| format!("write to the session's stdin: {e}"))
+            .map_err(|e| e.to_string())
+    }
+
+    /// `write_line` with a typed failure (see `StdinWriteError`).
+    pub(crate) async fn write_frame(&self, key: &str, line: &str) -> Result<(), StdinWriteError> {
+        let entry = self.get(key).ok_or(StdinWriteError::NoRun)?;
+        entry.write_frame(line).await
+    }
+
+    /// The entry under `key` when a live claude-style interactive frame
+    /// (follow-up message, interrupt) can still be delivered to it: a real
+    /// child process that is not being killed. Virtual runs (host-stream
+    /// drivers keep their own protocol on the pipe) and a run the user
+    /// already stopped yield `None` — the caller then falls back instead of
+    /// writing into a dying or foreign pipe. Does not touch `killed`.
+    pub(crate) fn get_live(&self, key: &str) -> Option<ChildEntry> {
+        self.get(key).filter(|entry| {
+            entry.child.is_some() && !entry.killed.load(std::sync::atomic::Ordering::SeqCst)
+        })
     }
 
     /// Close a run's interactive stdin: the CLI treats EOF as the end of the

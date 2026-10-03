@@ -86,6 +86,21 @@ describe("pluginBus retained topics", () => {
     expect(updates).toHaveBeenCalledTimes(2);
   });
 
+  it("forwards an interrupted response's usage as a nonterminal update, not a done", () => {
+    const updates = vi.fn(); const done = vi.fn();
+    pluginBus.on(USAGE_UPDATED_TOPIC, updates);
+    pluginBus.on(USAGE_DONE_TOPIC, done);
+    const base = { engine: "claude", runId: "native", sessionId: "s", seq: 1, ts: 123, genMs: 20 };
+    forwardUsageEvent({ ...base, kind: "turn_complete", data: { usage: { output_tokens: 3 }, interrupted: true } });
+    // 打断只结束这次回复，运行（及后台任务）仍开着：用量照常上报，data 只是用量。
+    expect(done).not.toHaveBeenCalled();
+    expect(updates).toHaveBeenCalledTimes(1);
+    expect(updates.mock.calls[0][0]).toEqual({ ...base, kind: "usage", data: { output_tokens: 3 } });
+    // 被打断且没有可用用量的响应不发出空更新。
+    forwardUsageEvent({ ...base, seq: 2, kind: "turn_complete", data: { usage: null, interrupted: true } });
+    expect(updates).toHaveBeenCalledTimes(1);
+  });
+
   it("isolates a throwing retained listener", () => {
     emitSessionActivated("codex", "s-1");
     const good = vi.fn();

@@ -899,6 +899,32 @@ fn claude_block_rows(
     }
 }
 
+/// Text the CLI logs as a user turn when Stop interrupts a reply or a tool
+/// call without killing the process. It records the abort, not typed input.
+const CLAUDE_INTERRUPT_MARKERS: [&str; 2] = [
+    "[Request interrupted by user]",
+    "[Request interrupted by user for tool use]",
+];
+
+fn is_claude_interrupt_text(text: &str) -> bool {
+    CLAUDE_INTERRUPT_MARKERS.contains(&text.trim())
+}
+
+/// True when the whole turn is an interrupt marker, as a plain string or as
+/// text blocks only. A typed message that merely mentions the phrase, or that
+/// carries an image or other block next to it, has more than the marker and
+/// stays.
+fn is_claude_interrupt_marker(content: Option<&Value>) -> bool {
+    match content {
+        Some(Value::String(text)) => is_claude_interrupt_text(text),
+        Some(Value::Array(blocks)) => {
+            blocks.iter().all(|block| type_str(block) == "text")
+                && is_claude_interrupt_text(&text_of_parts(blocks, true, ""))
+        }
+        _ => false,
+    }
+}
+
 fn extract_claude_line(value: &Value, images: ImageMode) -> LineRows {
     let line_type = type_str(value);
     if line_type == "system" {
@@ -937,6 +963,11 @@ fn extract_claude_line(value: &Value, images: ImageMode) -> LineRows {
         .and_then(Value::as_str)
         .unwrap_or(line_type)
         .to_string();
+    // An interrupt-only Stop leaves the CLI alive and appends this record; the
+    // live stream never shows it, so the reopened history must not either.
+    if role == "user" && is_claude_interrupt_marker(message.get("content")) {
+        return Vec::new();
+    }
     let ts = ts_string(value, &["timestamp"]);
     let usage = message.get("usage").cloned();
     let model = message
@@ -1204,7 +1235,9 @@ fn extract_qoder_line(value: &Value, images: ImageMode) -> LineRows {
         .and_then(Value::as_str)
         .map(str::trim)
     {
-        Some(text) if !text.is_empty() => vec![LineRow::new("user", text.to_string(), ts)],
+        Some(text) if !text.is_empty() && !is_claude_interrupt_text(text) => {
+            vec![LineRow::new("user", text.to_string(), ts)]
+        }
         _ => Vec::new(),
     }
 }
@@ -2191,6 +2224,180 @@ mod tests {
                 Some(serde_json::json!("ghost body")),
             ]
         );
+    }
+
+    /// Record shape the CLI (2.1.28x) appends when an interrupt-only Stop
+    /// leaves the process alive, copied from real transcripts: one text block,
+    /// no `isMeta`, with `promptId`/`interruptedMessageId` siblings.
+    fn claude_interrupt_record(content: Value, ts: &str) -> Value {
+        serde_json::json!({
+            "parentUuid": "6c1cbfe5-ad5d-47c0-ab4c-b7be26ad4c40",
+            "isSidechain": false,
+            "promptId": "d86b9f76-f231-4885-ae09-239687ac534e",
+            "type": "user",
+            "message": {"role": "user", "content": content},
+            "uuid": "85756518-f919-412f-89e7-0a57e226fb74",
+            "timestamp": ts,
+            "interruptedMessageId": "msg_011CfXc8dpZqGqDCjepMYd6U",
+            "userType": "external",
+            "entrypoint": "cli",
+            "version": "2.1.284"
+        })
+    }
+
+    #[test]
+    fn claude_line_drops_interrupt_markers() {
+        for marker in [
+            "[Request interrupted by user]",
+            "[Request interrupted by user for tool use]",
+        ] {
+            let blocks = serde_json::json!([{"type": "text", "text": marker}]);
+            let line = claude_interrupt_record(blocks, "2026-09-29T10:54:02.340Z");
+            assert!(extract_claude_line(&line, ImageMode::Collect).is_empty(), "{marker}");
+
+            // Plain-string content and stray whitespace are the same abort record.
+            let padded = format!("\n{marker} ");
+            for content in [serde_json::json!(marker), serde_json::json!(padded)] {
+                let line = claude_interrupt_record(content, "2026-09-29T10:54:02.340Z");
+                assert!(extract_claude_line(&line, ImageMode::Collect).is_empty(), "{marker}");
+            }
+
+            // qoder reuses the claude walk and its humanInput fallback must
+            // not bring the marker back as a typed prompt.
+            let mut mirrored = claude_interrupt_record(
+                serde_json::json!([{"type": "text", "text": marker}]),
+                "2026-09-29T10:54:02.340Z",
+            );
+            mirrored["humanInput"] = serde_json::json!({"text": marker});
+            assert!(extract_qoder_line(&mirrored, ImageMode::Collect).is_empty(), "{marker}");
+        }
+    }
+
+    /// Only the whole turn being the marker makes it a CLI record; anything a
+    /// person typed around or next to the phrase is real history.
+    #[test]
+    fn claude_line_keeps_user_turns_that_only_mention_interrupt_marker() {
+        let mention = "why does it log [Request interrupted by user] after Stop?";
+        for content in [
+            serde_json::json!(mention),
+            serde_json::json!([{"type": "text", "text": mention}]),
+            serde_json::json!([
+                {"type": "text", "text": "[Request interrupted by user]"},
+                {"type": "text", "text": "and then continue"}
+            ]),
+            serde_json::json!("[Request interrupted by user] please retry"),
+            serde_json::json!("[Request interrupted by user] [Request interrupted by user]"),
+        ] {
+            let line = claude_interrupt_record(content.clone(), "2026-09-29T10:54:02.340Z");
+            let rows = extract_claude_line(&line, ImageMode::Collect);
+            assert_eq!(rows.len(), 1, "{content}");
+            assert_eq!(rows[0].role, "user");
+        }
+
+        // A pasted image next to the marker text is still the user's message.
+        let with_image = claude_interrupt_record(
+            serde_json::json!([
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}},
+                {"type": "text", "text": "[Request interrupted by user]"}
+            ]),
+            "2026-09-29T10:54:02.340Z",
+        );
+        let rows = extract_claude_line(&with_image, ImageMode::Collect);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].images, ["data:image/png;base64,aGk="]);
+
+        // The marker is a user-turn artifact; assistant text is never dropped.
+        let assistant = serde_json::json!({
+            "type": "assistant", "timestamp": "2026-09-29T10:54:02.340Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "[Request interrupted by user]"}]}
+        });
+        assert_eq!(extract_claude_line(&assistant, ImageMode::Collect).len(), 1);
+    }
+
+    /// Reopening a session whose Stop interrupted a reply (and a tool call)
+    /// must read back the typed turns only: no phantom user row, the aborted
+    /// tool keeps its result, and the next prompt still pairs with its reply.
+    #[test]
+    fn claude_history_hides_interrupt_markers_and_keeps_pairing() {
+        let user = |text: &str, ts: &str| {
+            serde_json::json!({
+                "type": "user", "timestamp": ts,
+                "message": {"role": "user", "content": text}
+            })
+        };
+        let assistant = |blocks: Value, ts: &str| {
+            serde_json::json!({
+                "type": "assistant", "timestamp": ts,
+                "message": {"role": "assistant", "content": blocks}
+            })
+        };
+        let marker = |text: &str, ts: &str| {
+            claude_interrupt_record(serde_json::json!([{"type": "text", "text": text}]), ts)
+        };
+        let lines = [
+            user("first question", "2026-10-01T00:00:00.000Z"),
+            assistant(
+                serde_json::json!([
+                    {"type": "text", "text": "running it"},
+                    {"type": "tool_use", "id": "toolu_A", "name": "Bash", "input": {"command": "sleep 99"}}
+                ]),
+                "2026-10-01T00:00:02.000Z",
+            ),
+            claude_tool_result_line(vec![serde_json::json!({
+                "type": "tool_result", "tool_use_id": "toolu_A", "is_error": true,
+                "content": "The user doesn't want to proceed with this tool use."
+            })]),
+            marker("[Request interrupted by user for tool use]", "2026-10-01T00:00:05.000Z"),
+            user("second question", "2026-10-01T00:01:00.000Z"),
+            assistant(serde_json::json!([{"type": "text", "text": "partial answer"}]), "2026-10-01T00:01:03.000Z"),
+            marker("[Request interrupted by user]", "2026-10-01T00:01:04.000Z"),
+            user("third question", "2026-10-01T00:02:00.000Z"),
+            assistant(serde_json::json!([{"type": "text", "text": "full answer"}]), "2026-10-01T00:02:09.000Z"),
+        ];
+        let dir = std::env::temp_dir().join(format!("ccgui-extract-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let transcript = dir.join("session.jsonl");
+        std::fs::write(
+            &transcript,
+            lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"),
+        )
+        .unwrap();
+
+        let parsed = parse_session_file("claude", &transcript).unwrap();
+        let rows: Vec<(&str, &str)> = parsed
+            .messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.text.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("user", "first question"),
+                ("assistant", "running it"),
+                ("tool", "Bash"),
+                ("user", "second question"),
+                ("assistant", "partial answer"),
+                ("user", "third question"),
+                ("assistant", "full answer"),
+            ]
+        );
+        assert_eq!(
+            parsed.messages[2].result,
+            Some(serde_json::json!("The user doesn't want to proceed with this tool use."))
+        );
+        // Each reply is timed from the prompt it answers.
+        assert_eq!(parsed.messages[4].duration_ms, Some(3_000));
+        assert_eq!(parsed.messages[6].duration_ms, Some(9_000));
+        let seqs: Vec<i64> = parsed.messages.iter().map(|m| m.seq).collect();
+        assert_eq!(seqs, [1, 2, 3, 4, 5, 6, 7]);
+
+        // The sidebar count, title and last-activity time ignore the markers too.
+        let summary = scan_summary_file("claude", &transcript).unwrap();
+        assert_eq!(summary.message_count, 7);
+        assert_eq!(summary.title, "first question");
+        assert_eq!(summary.preview, "full answer");
+        assert_eq!(summary.last_ts, parse_ts_ms_str("2026-10-01T00:02:09.000Z"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// qoder's toolUseResult envelope pairs with its tool_use call by id —

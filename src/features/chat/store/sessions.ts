@@ -88,6 +88,8 @@ export interface SessionDeps {
   ) => void;
   forgetClosedTab: (key: string) => void;
   drainQueue: (key: string) => void;
+  /** Optional: hosts that never run a live Claude CLI (tests) can omit it. */
+  drainQueueLive?: (key: string) => void;
   markUnseenIfBackground: (key: string) => void;
 }
 
@@ -114,6 +116,7 @@ export function createSessionActions(
     removeTab,
     forgetClosedTab,
     drainQueue,
+    drainQueueLive,
     markUnseenIfBackground,
   } = deps;
 
@@ -320,6 +323,7 @@ export function createSessionActions(
               set,
               get,
               drainQueue,
+              drainQueueLive,
               markUnseenIfBackground,
               upsertSessionMeta: (meta) => upsertSessionMetaInto(set, meta),
               refreshSessionUsage: (k) => get().refreshSessionUsage(k),

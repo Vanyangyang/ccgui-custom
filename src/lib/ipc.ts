@@ -1165,6 +1165,23 @@ export const ipc = {
   }) => invoke<SendResult>("send_message", args),
   interruptSession: (sessionId: string) =>
     invoke<boolean>("interrupt_session", { sessionId }),
+  /** Hand a user message to a live Claude CLI that is idle while background
+   *  tasks still run (the native CLI takes it immediately). Routed by run id
+   *  or session id. true = written to the CLI's stdin; false = nothing live
+   *  can take it (run ended, stdin closed, not claude), so the caller sends it
+   *  as an ordinary message; a rejection is a real failure. */
+  sendFollowUp: (args: {
+    sessionId: string;
+    engine: string;
+    workspacePath: string;
+    prompt: string;
+    imagePaths: string[] | null;
+  }) => invoke<boolean>("send_follow_up", args),
+  /** Native Esc: interrupt only the reply in flight; the CLI process and its
+   *  background tasks live on. false = nothing live to interrupt, so the
+   *  caller falls back to interruptSession (which kills the process tree). */
+  interruptTurn: (sessionId: string) =>
+    invoke<boolean>("interrupt_turn", { sessionId }),
   // 电脑操控 (computer use)
   /** macOS TCC probe. `osPermissionsRequired` is false on Windows/Linux,
    *  where the driver needs no OS grant. */

@@ -41,7 +41,7 @@ export function useComposerActions({
     setDraft,
     clearPendingMention,
     send,
-    queueMessage,
+    sendWhileBusy,
     interrupt,
     startNewChat,
     compactContext,
@@ -51,7 +51,7 @@ export function useComposerActions({
       setDraft: s.setDraft,
       clearPendingMention: s.clearPendingMention,
       send: s.send,
-      queueMessage: s.queueMessage,
+      sendWhileBusy: s.sendWhileBusy,
       interrupt: s.interrupt,
       startNewChat: s.startNewChat,
       compactContext: s.compactContext,
@@ -84,9 +84,10 @@ export function useComposerActions({
         setDraft(sessionKey, "");
         clearImages();
         // The task rides the queue with its flag, so a drained turn still
-        // drives the machine instead of silently running text-only.
+        // drives the machine instead of silently running text-only (a live CLI
+        // never takes it: sendWhileBusy keeps computer use out of that path).
         if (streaming) {
-          queueMessage(appCommand.arg, images, { computerUse: true }, active);
+          void sendWhileBusy(appCommand.arg, images, { computerUse: true }, active);
           return;
         }
         void send(appCommand.arg, images, { computerUse: true }, active);
@@ -111,15 +112,16 @@ export function useComposerActions({
         useMcpPanel.getState().openPanel();
         return;
       }
-      // A turn is in flight: park the message in the session's queue; the
-      // store drains it FIFO when the turn ends.
+      // A turn is in flight: the store hands the message to a Claude CLI that
+      // is idle with background tasks running, or parks it in the session's
+      // queue and drains it FIFO when the turn ends.
       if (streaming) {
-        queueMessage(value, images, undefined, active);
+        void sendWhileBusy(value, images, undefined, active);
         return;
       }
       void send(value, images, undefined, active);
     },
-    [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, engines, setSessionError, t],
+    [active, images, streaming, sessionKey, setDraft, clearImages, send, sendWhileBusy, startNewChat, compactContext, engines, setSessionError, t],
   );
 
   // 文件树「+」的 pendingMention 是全局信号：分屏时只有当前聚焦那一栏（就是

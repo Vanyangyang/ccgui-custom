@@ -17,6 +17,14 @@ export interface NativeTask {
 
 export type NativeActivity = "running" | "waiting" | "requires_action";
 
+/** `turn_complete` data. `interrupted` marks a response that ended because the
+ *  user's interrupt was acknowledged (native Esc): the run itself lives on, so
+ *  it is a response boundary like any other, never an error. */
+export interface TurnCompletePayload {
+  usage: unknown;
+  interrupted?: boolean;
+}
+
 export interface EngineEventPayload {
   runId: string;
   sessionId: string | null;

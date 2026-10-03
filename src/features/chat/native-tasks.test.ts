@@ -429,3 +429,202 @@ describe("catalog updates after the final done", () => {
     expect(deps.markUnseenIfBackground).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("live follow-up bookkeeping", () => {
+  const patchKey = (patch: Partial<typeof EMPTY_SESSION> & Record<string, unknown>) =>
+    useChatStore.setState((s) => ({ bySession: { ...s.bySession, [KEY]: { ...s.bySession[KEY], ...patch } } }));
+  const liveDeps = () => {
+    const drainQueueLive = vi.fn();
+    deps = { ...deps, drainQueueLive };
+    return drainQueueLive;
+  };
+
+  it("drops the per-run live state when another run takes the session over", () => {
+    const current = {
+      ...EMPTY_SESSION,
+      nativeTaskRunId: "native-run",
+      liveLaunch: { model: "m", effort: null, provider: null, permission: "auto", grantedSinceLaunch: true },
+      followUpAt: 1,
+      queueParked: true,
+      interruptRequestedAt: 2,
+      lastInterruptAt: 3,
+    };
+    expect(beginNativeRun(current, "native-run")).toEqual({});
+    expect(beginNativeRun(current, "native-next")).toMatchObject({
+      liveLaunch: undefined,
+      followUpAt: null,
+      queueParked: false,
+      interruptRequestedAt: null,
+      lastInterruptAt: null,
+    });
+  });
+
+  it("hands the queue to the live CLI at an idle boundary, not at running or requires_action", () => {
+    const drainQueueLive = liveDeps();
+    handleEngineEvents([event("activity", 1, { state: "running" }), event("activity", 2, { state: "requires_action" })], deps);
+    expect(drainQueueLive).not.toHaveBeenCalled();
+    handleEngineEvents([event("activity", 3, { state: "waiting" })], deps);
+    expect(drainQueueLive).toHaveBeenCalledTimes(1);
+    expect(drainQueueLive).toHaveBeenCalledWith(KEY);
+  });
+
+  it("ignores the duplicate waiting of the cycle that already released a message", () => {
+    const drainQueueLive = liveDeps();
+    handleEngineEvents([event("activity", 1, { state: "running" })], deps);
+    // What the live path leaves behind: optimistic running, delivery unconfirmed.
+    patchKey({ nativeActivity: "running", followUpAt: Date.now() });
+    handleEngineEvents([event("activity", 2, { state: "waiting" })], deps);
+    expect(deps.get().bySession[KEY].nativeActivity).toBe("running");
+    expect(drainQueueLive).not.toHaveBeenCalled();
+    // The CLI starts its turn: the guard is lifted and a later idle counts again.
+    handleEngineEvents([event("activity", 3, { state: "running" })], deps);
+    expect(deps.get().bySession[KEY].followUpAt).toBeNull();
+    handleEngineEvents([event("activity", 4, { state: "waiting" })], deps);
+    expect(deps.get().bySession[KEY].nativeActivity).toBe("waiting");
+    expect(drainQueueLive).toHaveBeenCalledTimes(1);
+  });
+
+  it("seals an interrupted response without an error and without draining, and keeps the run live", () => {
+    handleEngineEvents([
+      event("activity", 1, { state: "running" }),
+      event("tasks", 2, { tasks: [task()] }),
+      event("delta", 3, "Partial"),
+      event("turn_complete", 4, { usage: { input_tokens: 4, output_tokens: 1 }, interrupted: true }),
+    ], deps);
+    const state = deps.get().bySession[KEY];
+    expect(state.error).toBeNull();
+    expect(state.streaming).toBe(true);
+    expect(state.interrupted).toBe(false);
+    expect(state.messages.at(-1)).toMatchObject({ role: "assistant", text: "Partial", live: false });
+    expect(state.messages.at(-1)?.usage).toMatchObject({ input_tokens: 4 });
+    expect(runRouting.get("native-run")).toBe(KEY);
+    expect(deps.drainQueue).not.toHaveBeenCalled();
+  });
+
+  it("keeps a queue parked by an interrupt that left the run alive parked through the final done", () => {
+    handleEngineEvents([event("delta", 1, "Working")], deps);
+    patchKey({ queueParked: true, interruptRequestedAt: Date.now() });
+    handleEngineEvents([event("done", 2, { usage: null })], deps);
+    expect(deps.drainQueue).not.toHaveBeenCalled();
+    expect(deps.get().bySession[KEY]).toMatchObject({ streaming: false, queueParked: false, interruptRequestedAt: null });
+  });
+
+  it("keeps it parked through a final error as well", () => {
+    handleEngineEvents([event("delta", 1, "Working")], deps);
+    patchKey({ queueParked: true });
+    handleEngineEvents([event("error", 2, "native CLI exited")], deps);
+    expect(deps.drainQueue).not.toHaveBeenCalled();
+    expect(deps.get().bySession[KEY]).toMatchObject({ streaming: false, queueParked: false });
+  });
+
+  it("still drains an unparked queue at the final done", () => {
+    handleEngineEvents([event("delta", 1, "Working"), event("done", 2, { usage: null })], deps);
+    expect(deps.drainQueue).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a response's metadata belongs to the response's own rows", () => {
+  const OLD_USAGE = { input_tokens: 100, output_tokens: 20 };
+  const oldReply = {
+    seq: 2, role: "assistant", text: "Earlier answer", ts: null,
+    usage: OLD_USAGE, durationMs: 5000, model: "claude-old", effort: "low",
+  };
+  /** What the real CLI reports for an interrupted response (artifacts/claude-interrupt-probe.log). */
+  const ZERO = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+  const toolCall = (seq: number) => event("message", seq, { role: "tool", text: "Bash" });
+  const rows = () => deps.get().bySession[KEY].messages;
+  const before = {} as Pick<ReturnType<typeof useChatStore.getState>, "models" | "efforts">;
+
+  beforeEach(() => {
+    before.models = useChatStore.getState().models;
+    before.efforts = useChatStore.getState().efforts;
+    // This run's settings differ from the earlier reply's, so a stamp on the
+    // wrong row is visible in every field.
+    useChatStore.setState({
+      models: { claude: "claude-new" },
+      efforts: { claude: "high" },
+      streamingByKey: { [KEY]: true },
+      bySession: {
+        [KEY]: {
+          ...EMPTY_SESSION,
+          streaming: true,
+          usage: OLD_USAGE,
+          turnStartedAt: Date.now(),
+          messages: [
+            { seq: 1, role: "user", text: "earlier", ts: null },
+            oldReply,
+            { seq: 3, role: "user", text: "this run's message", ts: null },
+          ],
+        },
+        [OTHER]: { ...EMPTY_SESSION, messages: [] },
+      },
+    });
+    vi.advanceTimersByTime(2000);
+  });
+  afterEach(() => useChatStore.setState({ models: before.models, efforts: before.efforts }));
+
+  it.each<[string, Record<string, unknown>]>([
+    ["zero usage", { usage: ZERO, interrupted: true }],
+    ["null usage", { usage: null, interrupted: true }],
+    ["absent usage", { interrupted: true }],
+  ])("leaves the previous reply's footer and the context meter alone when the first response is interrupted before any text (%s)", (_name, payload) => {
+    handleEngineEvents([
+      event("activity", 1, { state: "running" }),
+      event("tasks", 2, { tasks: [task()] }),
+      toolCall(3),
+      event("turn_complete", 4, payload),
+    ], deps);
+    expect(rows()[1]).toEqual(oldReply);
+    expect(rows().map((row) => row.role)).toEqual(["user", "assistant", "user", "tool"]);
+    expect(deps.get().bySession[KEY].usage).toEqual(OLD_USAGE);
+    expect(ipc.usageRecord).not.toHaveBeenCalled();
+    expect(deps.get().bySession[KEY].streaming).toBe(true);
+  });
+
+  it("does the same for an ordinary response that ends without text, and still takes its tokens", () => {
+    handleEngineEvents([
+      event("tasks", 1, { tasks: [task()] }),
+      toolCall(2),
+      event("turn_complete", 3, { usage: { input_tokens: 40, output_tokens: 6 } }),
+    ], deps);
+    expect(rows()[1]).toEqual(oldReply);
+    // The report is real: the meter and the ledger take it, no row carries it.
+    expect(deps.get().bySession[KEY].usage).toEqual({ input_tokens: 40, output_tokens: 6 });
+    expect(ipc.usageRecord).toHaveBeenCalledTimes(1);
+  });
+
+  it("does the same for a final done that ends a run without any assistant text", () => {
+    handleEngineEvents([toolCall(1), event("done", 2, { usage: { input_tokens: 40, output_tokens: 6 } })], deps);
+    expect(rows()[1]).toEqual(oldReply);
+    expect(deps.get().bySession[KEY].streaming).toBe(false);
+  });
+
+  it("does not ledger the earlier reply's occupancy for a final done that reported no tokens", () => {
+    handleEngineEvents([toolCall(1), event("done", 2, { usage: null })], deps);
+    expect(ipc.usageRecord).not.toHaveBeenCalled();
+    expect(rows()[1]).toEqual(oldReply);
+    expect(deps.get().bySession[KEY].usage).toEqual(OLD_USAGE);
+  });
+
+  it("stamps the next response that does have text, and still never the earlier run's reply", () => {
+    handleEngineEvents([toolCall(1), event("turn_complete", 2, { usage: ZERO, interrupted: true })], deps);
+    handleEngineEvents([
+      event("delta", 3, "All set."),
+      event("turn_complete", 4, { usage: { input_tokens: 50, output_tokens: 9 } }),
+    ], deps);
+    expect(rows()[1]).toEqual(oldReply);
+    expect(rows().at(-1)).toMatchObject({
+      role: "assistant", text: "All set.", live: false, model: "claude-new", effort: "high",
+      usage: { input_tokens: 50, output_tokens: 9 },
+    });
+  });
+
+  it("keeps a zero report off the interrupted reply's own row and off the meter, but still stamps the rest", () => {
+    handleEngineEvents([event("delta", 1, "Partial"), event("turn_complete", 2, { usage: ZERO, interrupted: true })], deps);
+    const row = rows().at(-1)!;
+    expect(row).toMatchObject({ role: "assistant", text: "Partial", live: false, model: "claude-new", effort: "high", durationMs: 2000 });
+    expect(row.usage).toBeUndefined();
+    expect(rows()[1]).toEqual(oldReply);
+    expect(deps.get().bySession[KEY].usage).toEqual(OLD_USAGE);
+  });
+});

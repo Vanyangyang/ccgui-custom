@@ -14,6 +14,13 @@ export function beginNativeRun(session: SessionState, runId: string): Partial<Se
     nativeTasks: undefined,
     nativeTaskSeq: undefined,
     nativeActivity: null,
+    // Per-run live-CLI state never carries over: the launch settings, the
+    // follow-up guard and a Stop's park belong to the process that is gone.
+    liveLaunch: undefined,
+    followUpAt: null,
+    queueParked: false,
+    interruptRequestedAt: null,
+    lastInterruptAt: null,
     retiredNativeRunIds: session.nativeTaskRunId
       ? [...(session.retiredNativeRunIds ?? []), session.nativeTaskRunId].slice(-32)
       : session.retiredNativeRunIds,
