@@ -10,6 +10,8 @@ import { EMPTY_SESSION, runRouting } from "@/features/chat/store/stream";
 import { createSessionActions } from "@/features/chat/store/sessions";
 import type { ChatStore } from "@/features/chat/store/types";
 import type { SessionPage } from "@/lib/ipc";
+import { ipc } from "@/lib/ipc";
+import { pluginBus, resetPluginBusForTests, SESSION_ACTIVATED_TOPIC } from "@/features/plugins/runtime/events";
 import { leaderHistoryLoaded } from "./event-state";
 import { invoke, listen } from "@/lib/transport";
 import { groupLeaderThreads } from "./tree";
@@ -20,7 +22,7 @@ import { LeaderManagementHost } from "./LeaderManagementHost";
 import type { LeaderBranch, LeaderSnapshot } from "./types";
 
 vi.mock("@/lib/transport", () => ({ isWeb: false, invoke: vi.fn(), listen: vi.fn(async () => () => {}) }));
-vi.mock("@/lib/ipc", () => ({ ipc: { rescanSessions: vi.fn(async () => {}), usageRecord: vi.fn(async () => {}), computerUseSetActive: vi.fn(async () => {}), remoteControlActive: vi.fn(async () => false), listPlanReviews: vi.fn(async () => []) } }));
+vi.mock("@/lib/ipc", () => ({ ipc: { loadSessionPage: vi.fn(), rescanSessions: vi.fn(async () => {}), usageRecord: vi.fn(async () => {}), computerUseSetActive: vi.fn(async () => {}), remoteControlActive: vi.fn(async () => false), listPlanReviews: vi.fn(async () => []) } }));
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (key: string) => key }),
   initReactI18next: { type: "3rdParty", init: () => {} },
@@ -38,10 +40,12 @@ let node: HTMLDivElement, root: Root;
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   vi.clearAllMocks(); localStorage.clear(); runRouting.clear(); settledRuns.clear();
+  resetPluginBusForTests();
+  vi.mocked(ipc.loadSessionPage).mockReset().mockResolvedValue({ messages: [], subagentHistory: [], nextBefore: null });
   vi.mocked(invoke).mockReset().mockResolvedValue(snapshot());
   useLeaderTreeUI.setState({ expanded: new Set() });
   useLeaderStore.setState({ snapshot: snapshot(), error: null, busy: false, managing: null });
-  useChatStore.setState({ sessions: [], bySession: {}, openTabs: [], active: null, streamingByKey: {}, retryingByKey: {}, archivedSessionKeys: {} });
+  useChatStore.setState({ sessions: [], bySession: {}, drafts: {}, unseen: {}, openTabs: [], active: null, activeEngine: "codex", streamingByKey: {}, retryingByKey: {}, archivedSessionKeys: {} });
   node = document.createElement("div"); document.body.append(node); root = createRoot(node);
 });
 afterEach(async () => { await act(async () => root.unmount()); node.remove(); });
@@ -157,6 +161,159 @@ describe("native-managed background events", () => {
 });
 
 describe("parent management and lifecycle", () => {
+  it("preserves pending fallback drafts and composer overrides through normal activation", async () => {
+    const dead = branch("pending-fallback-child");
+    const before = { leaders: [parent], branches: [dead] };
+    useLeaderStore.setState({ snapshot: before });
+    const survivor = { engine: "claude", sessionId: null, workspacePath: "/foreground", model: "draft-model", effort: "high" };
+    const active = { engine: dead.engine, sessionId: dead.sessionId, workspacePath: dead.workspacePath };
+    const cached = { ...EMPTY_SESSION, activeModel: "draft-model", activeEffort: "high" };
+    useChatStore.setState({ active, openTabs: [survivor, active], bySession: { "new:claude:/foreground": cached }, drafts: { "new:claude:/foreground": "draft text" } });
+    vi.mocked(invoke).mockResolvedValue(before);
+    const off = startLeaderRuntime(); await Promise.resolve(); await Promise.resolve();
+    const activated = vi.fn(); const offActivated = pluginBus.on(SESSION_ACTIVATED_TOPIC, activated);
+    try {
+      useLeaderStore.setState({ snapshot: { leaders: [parent], branches: [] } });
+      expect(useChatStore.getState().active).toBe(survivor);
+      expect(useChatStore.getState().activeEngine).toBe("claude");
+      expect(useChatStore.getState().bySession["new:claude:/foreground"]).toBe(cached);
+      expect(useChatStore.getState().drafts["new:claude:/foreground"]).toBe("draft text");
+      expect(activated).toHaveBeenCalledExactlyOnceWith({ engine: "claude", sessionId: null });
+      expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    } finally { offActivated(); off(); }
+  });
+
+  it("does not reload or announce a surviving active tab when reclaiming a background branch", async () => {
+    const dead = branch("background-reclaim-child");
+    const before = { leaders: [parent], branches: [dead] };
+    useLeaderStore.setState({ snapshot: before });
+    const survivor = { engine: "claude", sessionId: "active-survivor", workspacePath: "/branches" };
+    const cached = { ...EMPTY_SESSION, messages: [{ seq: 1, role: "assistant", text: "cached history", ts: null }] };
+    useChatStore.setState({ active: survivor, openTabs: [survivor, { engine: dead.engine, sessionId: dead.sessionId, workspacePath: dead.workspacePath }], bySession: { "claude/active-survivor": cached } });
+    vi.mocked(invoke).mockResolvedValue(before);
+    const off = startLeaderRuntime(); await Promise.resolve(); await Promise.resolve();
+    const activated = vi.fn(); const offActivated = pluginBus.on(SESSION_ACTIVATED_TOPIC, activated);
+    try {
+      useLeaderStore.setState({ snapshot: { leaders: [parent], branches: [] } });
+      expect(useChatStore.getState().active).toBe(survivor);
+      expect(useChatStore.getState().bySession["claude/active-survivor"]).toBe(cached);
+      expect(activated).not.toHaveBeenCalled();
+      expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    } finally { offActivated(); off(); }
+  });
+
+  it("activates a cold surviving tab once after reclaiming every generation", async () => {
+    const dead = branch("cold-child"), grandchild = branch("cold-grandchild", "claude", dead.sessionId!, dead.engine);
+    const before = { leaders: [parent], branches: [dead, grandchild] };
+    useLeaderStore.setState({ snapshot: before });
+    const survivor = { engine: "claude", sessionId: "cold-survivor", workspacePath: "/branches", model: "saved-model" };
+    const active = { engine: dead.engine, sessionId: dead.sessionId, workspacePath: dead.workspacePath };
+    useChatStore.setState({ active, openTabs: [survivor, active, { engine: grandchild.engine, sessionId: grandchild.sessionId, workspacePath: grandchild.workspacePath }], drafts: { "claude/cold-survivor": "unsent draft" } });
+    let resolve!: (page: SessionPage) => void;
+    vi.mocked(ipc.loadSessionPage).mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    vi.mocked(invoke).mockResolvedValue(before);
+    const off = startLeaderRuntime(); await Promise.resolve(); await Promise.resolve();
+    const activated = vi.fn(); const offActivated = pluginBus.on(SESSION_ACTIVATED_TOPIC, activated);
+    try {
+      useLeaderStore.setState({ snapshot: { leaders: [parent], branches: [] } });
+      expect(ipc.loadSessionPage).toHaveBeenCalledExactlyOnceWith("claude", "cold-survivor", 100);
+      expect(useChatStore.getState().active).toMatchObject(survivor);
+      expect(useChatStore.getState().activeEngine).toBe("claude");
+      expect(useChatStore.getState().openTabs).toHaveLength(1);
+      expect(useChatStore.getState().bySession["claude/cold-survivor"].loading).toBe(true);
+      expect(useChatStore.getState().drafts["claude/cold-survivor"]).toBe("unsent draft");
+      expect(activated).toHaveBeenCalledExactlyOnceWith({ engine: "claude", sessionId: "cold-survivor" });
+      const messages: SessionPage["messages"] = [{ seq: 1, role: "assistant", text: "restored 中文 🚀", ts: null }];
+      resolve({ messages, subagentHistory: [], nextBefore: null });
+      await vi.waitFor(() => expect(useChatStore.getState().bySession["claude/cold-survivor"].messages).toBe(messages));
+      expect(useChatStore.getState().bySession["claude/cold-survivor"].loading).toBe(false);
+    } finally { offActivated(); off(); }
+  });
+
+  it("does not resurrect a reclaimed fallback when its slow history resolves", async () => {
+    const first = branch("slow-first"), fallback = branch("slow-fallback", "claude");
+    const before = { leaders: [parent], branches: [first, fallback] };
+    useLeaderStore.setState({ snapshot: before });
+    const toTab = (b: LeaderBranch) => ({ engine: b.engine, sessionId: b.sessionId, workspacePath: b.workspacePath });
+    useChatStore.setState({ active: toTab(first), openTabs: [toTab(first), toTab(fallback)] });
+    let resolve!: (page: SessionPage) => void;
+    vi.mocked(ipc.loadSessionPage).mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    vi.mocked(invoke).mockResolvedValue(before);
+    const off = startLeaderRuntime(); await Promise.resolve(); await Promise.resolve();
+    const activated = vi.fn(); const offActivated = pluginBus.on(SESSION_ACTIVATED_TOPIC, activated);
+    try {
+      useLeaderStore.setState({ snapshot: { leaders: [parent], branches: [fallback] } });
+      expect(ipc.loadSessionPage).toHaveBeenCalledExactlyOnceWith("claude", "slow-fallback", 100);
+      useLeaderStore.setState({ snapshot: { leaders: [parent], branches: [] } });
+      expect(useChatStore.getState().active).toBeNull();
+      expect(activated).toHaveBeenLastCalledWith({ engine: null, sessionId: null });
+      resolve({ messages: [{ seq: 1, role: "assistant", text: "late history", ts: null }], subagentHistory: [], nextBefore: null });
+      await new Promise(done => setTimeout(done, 0));
+      expect(useChatStore.getState().bySession["claude/slow-fallback"]).toBeUndefined();
+      expect(useChatStore.getState().openTabs).toEqual([]);
+      expect(useChatStore.getState().active).toBeNull();
+    } finally { offActivated(); off(); }
+  });
+
+  it("keeps a later user selection while a fallback history read finishes", async () => {
+    const dead = branch("switch-race-child");
+    const before = { leaders: [parent], branches: [dead] };
+    useLeaderStore.setState({ snapshot: before });
+    const survivor = { engine: "claude", sessionId: "switch-race-survivor", workspacePath: "/branches" };
+    useChatStore.setState({ active: { engine: dead.engine, sessionId: dead.sessionId, workspacePath: dead.workspacePath }, openTabs: [survivor, { engine: dead.engine, sessionId: dead.sessionId, workspacePath: dead.workspacePath }] });
+    let resolve!: (page: SessionPage) => void;
+    vi.mocked(ipc.loadSessionPage).mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    vi.mocked(invoke).mockResolvedValue(before);
+    const off = startLeaderRuntime(); await Promise.resolve(); await Promise.resolve();
+    try {
+      useLeaderStore.setState({ snapshot: { leaders: [parent], branches: [] } });
+      useChatStore.getState().focusTab("codex", null, "/new-selection");
+      const selected = useChatStore.getState().active;
+      const messages: SessionPage["messages"] = [{ seq: 1, role: "assistant", text: "slow history", ts: null }];
+      resolve({ messages, subagentHistory: [], nextBefore: null });
+      await vi.waitFor(() => expect(useChatStore.getState().bySession["claude/switch-race-survivor"].messages).toBe(messages));
+      expect(useChatStore.getState().active).toBe(selected);
+      expect(useChatStore.getState().activeEngine).toBe("codex");
+    } finally { off(); }
+  });
+
+  it("reuses warm history and preserved model metadata for an explicitly reclaimed branch", async () => {
+    const dead = branch("warm-reclaim-child");
+    const before = { leaders: [parent], branches: [dead] };
+    useLeaderStore.setState({ snapshot: before });
+    const survivor = { engine: "claude", sessionId: "warm-survivor", workspacePath: "/branches", model: "tab-model" };
+    const cached = { ...EMPTY_SESSION, activeModel: "session-model", activeEffort: "high", messages: [{ seq: 1, role: "assistant", text: "warm history", ts: null }] };
+    useChatStore.setState({ active: { engine: dead.engine, sessionId: dead.sessionId, workspacePath: dead.workspacePath }, openTabs: [survivor, { engine: dead.engine, sessionId: dead.sessionId, workspacePath: dead.workspacePath }], bySession: { "claude/warm-survivor": cached } });
+    vi.mocked(invoke).mockResolvedValue(before);
+    const off = startLeaderRuntime(); await Promise.resolve(); await Promise.resolve();
+    try {
+      useLeaderStore.setState({ snapshot: { leaders: [parent], branches: [{ ...dead, state: "reclaimed" }] } });
+      expect(useChatStore.getState().active).toMatchObject(survivor);
+      expect(useChatStore.getState().bySession["claude/warm-survivor"]).toBe(cached);
+      expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    } finally { off(); }
+  });
+
+  it("keeps a failed fallback history load visible and allows normal retry", async () => {
+    const dead = branch("failed-fallback-child");
+    const before = { leaders: [parent], branches: [dead] };
+    useLeaderStore.setState({ snapshot: before });
+    const survivor = { engine: "claude", sessionId: "failed-survivor", workspacePath: "/branches" };
+    useChatStore.setState({ active: { engine: dead.engine, sessionId: dead.sessionId, workspacePath: dead.workspacePath }, openTabs: [survivor, { engine: dead.engine, sessionId: dead.sessionId, workspacePath: dead.workspacePath }] });
+    vi.mocked(ipc.loadSessionPage).mockRejectedValueOnce(new Error("history unavailable"));
+    vi.mocked(invoke).mockImplementation(async command => command === "host_chat_is_running" ? false : before);
+    const off = startLeaderRuntime(); await Promise.resolve(); await Promise.resolve();
+    try {
+      useLeaderStore.setState({ snapshot: { leaders: [parent], branches: [] } });
+      await vi.waitFor(() => expect(useChatStore.getState().bySession["claude/failed-survivor"].error).toContain("history unavailable"));
+      expect(useChatStore.getState().active).toMatchObject(survivor);
+      expect(useChatStore.getState().bySession["claude/failed-survivor"].loading).toBe(false);
+      await useChatStore.getState().selectSession(survivor.engine, survivor.sessionId, survivor.workspacePath);
+      expect(ipc.loadSessionPage).toHaveBeenCalledTimes(2);
+      expect(useChatStore.getState().bySession["claude/failed-survivor"].error).toBeNull();
+    } finally { off(); }
+  });
+
   it("real parent management lists direct children only and renews with that parent", async () => {
     useLeaderStore.setState({ managing: parent });
     await act(async () => root.render(<LeaderManagementHost />));

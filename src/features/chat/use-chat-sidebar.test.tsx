@@ -295,6 +295,17 @@ describe("会话入口切回对话中心面", () => {
     expectOnlyChatLeft();
   });
 
+  it("无原生 ID 的 Leader 分支不能清掉当前中心面", async () => {
+    await act(async () => sidebar.handleThreadSelect("leader-branch:pending"));
+    expect(usePluginHubStore.getState().active).toBe(true);
+    expect(usePluginTabsStore.getState().activeId).toBe("plugin:demo:main");
+    expect(useBrowserStore.getState().activeId).toBe("b1");
+    expect(useMissionStore.getState().active).toBe(true);
+    expect(useFilesStore.getState().activeFilePath).toBe("/ws/a/x.ts");
+    expect(useGitStore.getState().diffView).not.toBeNull();
+    expect(useChatStore.getState().active).toBeNull();
+  });
+
   it("新建浏览器页签时其他中心面让位（页签高亮与画面一致）", async () => {
     await act(async () => {
       sidebar.handleNewBrowser();

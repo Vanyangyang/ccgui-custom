@@ -778,6 +778,34 @@ pub(crate) async fn mission_agent_send(
     .await
 }
 
+/// Exercise the actual isolated entry points from hermetic integration tests.
+#[cfg(feature = "test-harness")]
+#[doc(hidden)]
+pub mod isolated_send_test_support {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum Source { Plugin, Mission, ConstrainedChat }
+
+    pub async fn send(
+        state: &crate::AppState,
+        source: Source,
+        engine: String,
+        workspace: String,
+        session: Option<String>,
+        run: String,
+    ) -> Result<SendResult, String> {
+        match source {
+            Source::Mission => mission_agent_send(state, engine, workspace, session, "fixture".into(), None, None, None, run, None).await,
+            Source::Plugin => plugin_agent_send(state, engine, workspace, session, "fixture".into(), None, None, run, None).await,
+            Source::ConstrainedChat => send_message_inner_with_sink(
+                state, Arc::clone(&state.sink), engine, workspace, session, "fixture".into(),
+                None, None, None, None, None, Some(run), None, Some(vec!["Read".into()]),
+            ).await,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn send_message_inner(
     state: &crate::AppState,
@@ -873,6 +901,12 @@ async fn send_message_inner_with_sink(
         );
     }
     let reserved = run_id.clone();
+    let mut reservation = SendReservation {
+        processes: Arc::clone(&state.processes),
+        run_id: reserved,
+        committed: false,
+        leader_registered: std::sync::atomic::AtomicBool::new(false),
+    };
     let result = send_reserved(
         state,
         sink,
@@ -890,13 +924,36 @@ async fn send_message_inner_with_sink(
         reader_abort,
         computer_use,
         allowed_tools,
+        &reservation.leader_registered,
     )
     .await;
-    if result.is_err() {
-        crate::host_chat::finish_run(&reserved);
-        state.processes.remove_reservation(&reserved);
-    }
+    reservation.committed = result.is_ok();
     result
+}
+
+// Launch futures can be dropped while waiting for a prior process or transport.
+// Retire both fences on errors and cancellation, before a child is registered.
+struct SendReservation {
+    processes: Arc<ProcessRegistry>,
+    run_id: String,
+    committed: bool,
+    // Set once this attempt's Leader registration succeeded. A rejected retry
+    // must not retire the previous run's ledger entry: that would admit the
+    // next retry early and let the old run's late finish retire the new one.
+    leader_registered: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for SendReservation {
+    fn drop(&mut self) {
+        if !self.committed {
+            if self.leader_registered.load(std::sync::atomic::Ordering::SeqCst) {
+                crate::host_chat::finish_run(&self.run_id);
+            } else {
+                crate::host_chat::abandon_launch(&self.run_id);
+            }
+            self.processes.remove_reservation(&self.run_id);
+        }
+    }
 }
 /// Body of [`send_message_inner`] once the run id is reserved: the caller id
 /// is used as-is (never regenerated — the frontend pre-routes events by it),
@@ -920,6 +977,7 @@ async fn send_reserved(
     reader_abort: Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
     computer_use: Option<bool>,
     allowed_tools: Option<Vec<String>>,
+    leader_registered: &std::sync::atomic::AtomicBool,
 ) -> Result<SendResult, String> {
     // WSL 远程工作区:引擎进程经 ssh 在发行版内执行(见 wsl_transport)。
     let wsl_tp = wsl_transport::transport_for_workspace(&state.db, &workspace_path);
@@ -929,6 +987,14 @@ async fn send_reserved(
         && wsl_tp.is_none()
         && allowed_tools.is_none()
         && Arc::ptr_eq(&sink, &state.sink);
+    let session_id = session_id.filter(|session| !session.trim().is_empty());
+    if !ordinary_local_chat {
+        crate::leader::prepare_isolated_run(
+            &state.db, &run_id, &engine, session_id.as_deref(), &workspace_path,
+            &killed,
+        )?;
+        leader_registered.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     let host_chat_server = if ordinary_local_chat {
         crate::host_chat::server_for_run(
             &run_id,
@@ -966,7 +1032,11 @@ async fn send_reserved(
             launch.req.session_id.as_deref(),
             &workspace_path,
             launch.req.permission.as_deref(),
-        ).and_then(|instructions| {
+        );
+        if instructions.is_ok() {
+            leader_registered.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let instructions = instructions.and_then(|instructions| {
             if engine == "claude" {
                 if let Some(text) = instructions.as_deref() {
                     host_instructions::append_claude(&mut launch.built, text)?;
@@ -1002,7 +1072,7 @@ async fn send_reserved(
         if engine == "codex" && !codex_read_only::requested(&launch.req) {
             codex_provider_env::apply(&mut launch.built.command).await;
         }
-        return send_host_stream(state, launch, engine, run_id, killed, reader_abort).await;
+        return send_host_stream(state, sink, launch, engine, run_id, killed, reader_abort).await;
     }
     if engine == "claude" {
         if let Some(session) = launch.req.session_id.clone() {
@@ -1224,6 +1294,7 @@ async fn send_reserved(
 /// and settles the turn itself (done/error + registry cleanup).
 async fn send_host_stream(
     state: &crate::AppState,
+    sink: Arc<event_sink::EventSink>,
     launch: Launch,
     engine: String,
     run_id: String,
@@ -1249,7 +1320,7 @@ async fn send_host_stream(
     }
 
     let core = TurnCore {
-        sink: Arc::clone(&state.sink),
+        sink,
         registry: Arc::clone(&state.processes),
         engine_id: engine.clone(),
         run_id: run_id.clone(),
@@ -2416,6 +2487,47 @@ mod retry_lifecycle_tests {
             .map(|event| event["kind"].as_str().unwrap())
             .collect();
         assert_eq!(kinds, ["error"], "a settled run must not send live events");
+    }
+
+    fn routed_entry(run_id: &str, pid: u32) -> ChildEntry {
+        ChildEntry {
+            child: None,
+            pid,
+            run_id: run_id.to_string(),
+            killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reader_abort: Arc::new(std::sync::OnceLock::new()),
+            stdin: None,
+            questions: Arc::new(Mutex::new(HashMap::new())),
+            plans: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// A session key held by another live run is not this run's identity:
+    /// it must fail visibly, never be announced, and leave the owner intact.
+    #[tokio::test]
+    async fn colliding_session_alias_is_rejected_without_claiming_identity() {
+        let emitter = Arc::new(CollectingEmitter::default());
+        let registry = Arc::new(ProcessRegistry::default());
+        registry.insert("owner-run".into(), routed_entry("owner-run", 41));
+        registry.insert_alias("shared-session".into(), routed_entry("owner-run", 41));
+        registry.insert("late-run".into(), routed_entry("late-run", 42));
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(emitter.clone()),
+            registry: Arc::clone(&registry),
+            engine_id: "omp".to_string(),
+            run_id: "late-run".to_string(),
+            db: None,
+        };
+        let mut state = TurnState::new(None);
+        core.dispatch_event(&mut state, EngineEvent::SessionId("shared-session".into()));
+        core.dispatch_event(&mut state, EngineEvent::Delta("late text".into()));
+        core.sink.flush();
+        let events = emitter.0.lock().unwrap();
+        let kinds: Vec<_> = events.iter().map(|event| event["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["error"]);
+        assert!(events.iter().all(|event| event["sessionId"].is_null()));
+        assert!(state.native_session_id.is_none());
+        assert_eq!(registry.get("shared-session").unwrap().run_id, "owner-run");
     }
 
     async fn replay_cli_output(lines: &[Value]) -> Vec<Value> {

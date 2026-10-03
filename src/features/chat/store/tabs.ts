@@ -23,6 +23,26 @@ export interface TabDeps {
   get: StoreGet;
 }
 
+/** Shared activation path for tab actions and lifecycle cleanup. */
+export function activateChatTab({ set, get }: TabDeps, tab: ActiveSession | null) {
+  if (!tab) {
+    set({ active: null });
+    persistTabs(get().openTabs, null);
+    emitSessionActivated(null, null);
+    return;
+  }
+  if (tab.sessionId) {
+    void get().selectSession(tab.engine, tab.sessionId, tab.workspacePath);
+  } else {
+    // A pending tab sends with its own engine, so the picker must follow it.
+    const syncEngine = tab.engine !== get().activeEngine;
+    if (syncEngine) writeStored(ENGINE_PREF_KEY, tab.engine);
+    set(syncEngine ? { active: tab, activeEngine: tab.engine } : { active: tab });
+    persistTabs(get().openTabs, tab);
+    emitSessionActivated(tab.engine, null);
+  }
+}
+
 /** Private tab helpers other action groups use (lifecycle closes tabs on
  * archive/delete, workspaces drop the reopen cache of a removed root). */
 export interface TabHelpers {
@@ -53,27 +73,7 @@ export function createTabActions(
 
   /** Activate a tab: existing sessions lazy-load via selectSession, pending chats just set. */
   function activateTab(tab: ActiveSession | null) {
-    if (!tab) {
-      set({ active: null });
-      persistTabs(get().openTabs, null);
-      emitSessionActivated(null, null);
-      return;
-    }
-    if (tab.sessionId)
-      void get().selectSession(tab.engine, tab.sessionId, tab.workspacePath);
-    else {
-      // A pending tab sends with its own engine, so the picker must follow it
-      // — otherwise the chip shows one CLI while sends go to another.
-      const syncEngine = tab.engine !== get().activeEngine;
-      if (syncEngine) writeStored(ENGINE_PREF_KEY, tab.engine);
-      set(
-        syncEngine
-          ? { active: tab, activeEngine: tab.engine }
-          : { active: tab },
-      );
-      persistTabs(get().openTabs, tab);
-      emitSessionActivated(tab.engine, null);
-    }
+    activateChatTab(deps, tab);
   }
 
   /** Stamp a per-tab composer override (model/effort) onto the active tab, so

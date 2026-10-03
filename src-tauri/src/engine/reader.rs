@@ -360,24 +360,44 @@ impl TurnCore {
         }
     }
 
-    /// Adopt a native session id: rekey the registry entry (no overwrite) and
-    /// remember it for subsequent event payloads.
+    /// Adopt a native session id: reserve it with the Leader coordinator,
+    /// claim the registry alias (never overwriting another run's), and only
+    /// then commit and remember it for subsequent event payloads.
     fn adopt_session_id(&self, state: &mut TurnState, id: &str, announce: bool) -> bool {
         if state.native_session_id.as_deref() == Some(id) {
             return true;
         }
-        let validation = if id.trim().is_empty() {
+        let reservation = if id.trim().is_empty() {
             Err("Engine returned an empty native session identity".to_string())
         } else {
-            crate::leader::validate_session_binding(&self.run_id, &self.engine_id, id)
+            crate::leader::reserve_session_binding(&self.run_id, &self.engine_id, id)
         };
-        if let Err(error) = validation {
+        let binding = match reservation {
+            Ok(binding) => binding,
+            Err(error) => {
+                crate::host_chat::revoke_run(&self.run_id);
+                self.dispatch_event(state, EngineEvent::Error(error));
+                return false;
+            }
+        };
+        if let Err(error) = self.registry.rekey(&self.run_id, id.to_string()) {
+            crate::leader::release_session_binding(&self.run_id, &self.engine_id, id);
             crate::host_chat::revoke_run(&self.run_id);
             self.dispatch_event(state, EngineEvent::Error(error));
             return false;
         }
+        crate::leader::commit_session_binding(&self.run_id, &self.engine_id, id);
+        // The alias is ours now; settle must drain it under this key.
         state.native_session_id = Some(id.to_string());
-        self.registry.rekey(&self.run_id, id.to_string());
+        if binding == crate::leader::SessionBinding::CleanupOnly {
+            // Recorded only so reclamation deletes this transcript.
+            crate::host_chat::revoke_run(&self.run_id);
+            self.dispatch_event(
+                state,
+                EngineEvent::Error("This managed branch is being reclaimed".into()),
+            );
+            return false;
+        }
         crate::host_chat::adopt_session(&self.run_id, id);
         if announce {
             let run_id = self.current_run_id(state);

@@ -5,6 +5,7 @@
 use ccgui_next_lib::config::ConfigStore;
 use ccgui_next_lib::db::Db;
 use ccgui_next_lib::engine::{self, ProcessRegistry};
+use ccgui_next_lib::engine::isolated_send_test_support::Source;
 use ccgui_next_lib::event_sink::{Emit, EventSink, ENGINE_EVENT_NAME};
 use ccgui_next_lib::test_harness::TestHarness;
 use ccgui_next_lib::AppState;
@@ -89,6 +90,55 @@ fn write_fake_cli(fixture: &TestHarness, name: &str, hang: bool) -> std::path::P
     }
     fixture.register_cli(name, &path).unwrap();
     path
+}
+
+fn write_fake_codex_app_server(fixture: &TestHarness) {
+    let responses = [
+        ("initialize", vec![serde_json::json!({"id":1,"result":{}})]),
+        ("thread/start", vec![serde_json::json!({"id":2,"result":{"thread":{"id":"fake-codex-thread"}}})]),
+        ("turn/start", vec![
+            serde_json::json!({"id":3,"result":{"turn":{"id":"fake-codex-turn"}}}),
+            serde_json::json!({"method":"item/agentMessage/delta","params":{"delta":"isolated codex"}}),
+            serde_json::json!({"method":"turn/completed","params":{"turn":{"id":"fake-codex-turn","status":"completed"}}}),
+        ]),
+    ];
+    #[cfg(windows)]
+    let (path, mut script) = (
+        fixture.root().join("bin/codex.ps1"),
+        "while ($null -ne ($line = [Console]::In.ReadLine())) {\r\n$frame = $line | ConvertFrom-Json\r\nswitch ($frame.method) {\r\n".to_string(),
+    );
+    #[cfg(unix)]
+    let (path, mut script) = (
+        fixture.root().join("bin/codex"),
+        "#!/bin/sh\nwhile IFS= read -r line; do\ncase \"$line\" in\n".to_string(),
+    );
+    for (method, frames) in responses {
+        #[cfg(windows)]
+        script.push_str(&format!("'{method}' {{\r\n"));
+        #[cfg(unix)]
+        script.push_str(&format!("*'\"method\":\"{method}\"'*)\n"));
+        for frame in frames {
+            #[cfg(windows)]
+            script.push_str(&format!("[Console]::Out.WriteLine('{frame}')\r\n"));
+            #[cfg(unix)]
+            script.push_str(&format!("printf '%s\\n' '{frame}'\n"));
+        }
+        #[cfg(windows)]
+        script.push_str("[Console]::Out.Flush()\r\n}\r\n");
+        #[cfg(unix)]
+        script.push_str(";;\n");
+    }
+    #[cfg(windows)]
+    script.push_str("}\r\n}\r\n");
+    #[cfg(unix)]
+    script.push_str("esac\ndone\n");
+    std::fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fixture.register_cli("codex", &path).unwrap();
 }
 
 fn assert_fixture_started(fixture: &TestHarness, name: &str) {
@@ -188,6 +238,415 @@ fn build_app(
         }
     });
     (app, events)
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn isolated_agents_cannot_resume_leader_owned_sessions() {
+    let fixture = TestHarness::new().unwrap();
+    write_fake_cli(&fixture, "claude", false);
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, events) = build_app(&fixture);
+    let state = app.state::<AppState>();
+    ccgui_next_lib::leader::prepare_run(&state.db, "schema-only", "pi", None, &workspace, None).unwrap();
+    state.db.0.lock().execute(
+        "INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES('claude','managed-root',?1,1)",
+        [&workspace],
+    ).unwrap();
+    state.db.0.lock().execute(
+        "INSERT INTO leader_branches(id,parent_engine,parent_session_id,workspace_path,engine,session_id,state,record_json,permission)
+         VALUES('fixture-child','claude','root-with-children',?1,'claude','managed-child','completed','{}','manual')",
+        [&workspace],
+    ).unwrap();
+    for source in [Source::Plugin, Source::Mission, Source::ConstrainedChat] {
+        for branch_state in ["completed", "running", "waiting", "reclaiming", "reclaimed"] {
+            state.db.0.lock().execute("UPDATE leader_branches SET state=?1", [branch_state]).unwrap();
+            for session in ["managed-root", "managed-child", "root-with-children"] {
+                if session == "root-with-children" && branch_state == "reclaimed" { continue; }
+                let result = engine::isolated_send_test_support::send(
+                    state.inner(), source, "claude".into(), format!("{workspace}/."), Some(session.into()),
+                    format!("isolated-managed-{source:?}-{branch_state}-{session}"),
+                ).await;
+                let error = result.err().unwrap_or_else(|| panic!("isolated source {source:?} resumed {session}/{branch_state}"));
+                assert!(error.contains("managed"), "wrong rejection: {error}");
+                assert_eq!(state.processes.active_run_count(), 0);
+                assert!(!fixture.root().join("ws/fixture-started.txt").exists());
+            }
+        }
+    }
+    assert!(events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn ordinary_isolated_agents_keep_their_own_events_and_can_resume_disabled_roots() {
+    let fixture = TestHarness::new().unwrap();
+    write_fake_cli(&fixture, "claude", false);
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, chat_events) = build_app(&fixture);
+    let state = app.state::<AppState>();
+    ccgui_next_lib::leader::prepare_run(&state.db, "schema-only", "pi", None, &workspace, None).unwrap();
+    state.db.0.lock().execute(
+        "INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES('claude','disabled-root',?1,0)", [&workspace],
+    ).unwrap();
+    for (source, event_name) in [(Source::Plugin, ccgui_next_lib::event_sink::PLUGIN_AGENT_EVENT_NAME),
+        (Source::Mission, ccgui_next_lib::event_sink::MISSION_AGENT_EVENT_NAME)] {
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured = Arc::clone(&events);
+        let listener = app.listen_any(event_name, move |event| {
+            if let Ok(batch) = serde_json::from_str::<Vec<Value>>(event.payload()) {
+                captured.lock().unwrap().extend(batch);
+            }
+        });
+        for session in [None, Some("disabled-root".into())] {
+            let run = format!("isolated-normal-{source:?}-{}", session.is_some());
+            engine::isolated_send_test_support::send(state.inner(), source, "claude".into(), workspace.clone(), session, run.clone()).await
+                .unwrap_or_else(|error| panic!("normal isolated send failed: {error}"));
+            wait_for_settlement(&app, &events).await;
+            assert_fixture_started(&fixture, "claude");
+            let collected = events.lock().unwrap();
+            assert!(collected.iter().any(|event| event["runId"] == run && event["kind"] == "done"));
+            assert!(collected.iter().all(|event| event.get("leader").is_none()));
+        }
+        app.unlisten(listener);
+    }
+    assert!(chat_events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn cancelling_an_isolated_launch_releases_its_reservation() {
+    let fixture = TestHarness::new().unwrap();
+    write_fake_cli(&fixture, "claude", true);
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, chat_events) = build_app(&fixture);
+    let state = app.state::<AppState>();
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured = Arc::clone(&events);
+    app.listen_any(ccgui_next_lib::event_sink::PLUGIN_AGENT_EVENT_NAME, move |event| {
+        if let Ok(batch) = serde_json::from_str::<Vec<Value>>(event.payload()) {
+            captured.lock().unwrap().extend(batch);
+        }
+    });
+    engine::isolated_send_test_support::send(state.inner(), Source::Plugin, "claude".into(), workspace.clone(), None, "isolated-previous".into()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if events.lock().unwrap().iter().any(|event| event["kind"] == "session") { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.expect("fake previous process did not announce its session");
+    let result = tokio::time::timeout(std::time::Duration::from_millis(100),
+        engine::isolated_send_test_support::send(state.inner(), Source::Plugin, "claude".into(), workspace,
+            Some("fake-hang-1".into()), "isolated-cancelled".into())).await;
+    assert!(result.is_err(), "launch did not wait for the previous fake process");
+    assert!(!state.processes.0.lock().unwrap().contains_key("isolated-cancelled"));
+    assert_eq!(state.processes.active_run_count(), 1);
+    assert!(chat_events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn own_transport_isolated_agents_do_not_emit_chat_events() {
+    let fixture = TestHarness::new().unwrap();
+    write_fake_codex_app_server(&fixture);
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, chat_events) = build_app(&fixture);
+    for (source, event_name) in [(Source::Plugin, ccgui_next_lib::event_sink::PLUGIN_AGENT_EVENT_NAME),
+        (Source::Mission, ccgui_next_lib::event_sink::MISSION_AGENT_EVENT_NAME)] {
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let mut listeners = Vec::new();
+        for name in [ENGINE_EVENT_NAME, event_name] {
+            let captured = Arc::clone(&events);
+            listeners.push(app.listen_any(name, move |event| {
+                if let Ok(batch) = serde_json::from_str::<Vec<Value>>(event.payload()) {
+                    captured.lock().unwrap().extend(batch);
+                }
+            }));
+        }
+        let run = format!("isolated-own-{source:?}");
+        engine::isolated_send_test_support::send(app.state::<AppState>().inner(), source, "codex".into(), workspace.clone(), None, run.clone()).await
+            .unwrap_or_else(|error| panic!("fake app-server launch failed: {error}"));
+        wait_for_settlement(&app, &events).await;
+        assert!(chat_events.lock().unwrap().is_empty(), "isolated app-server events reached the chat sink");
+        assert!(events.lock().unwrap().iter().any(|event| event["runId"] == run && event["kind"] == "delta"));
+        for listener in listeners { app.unlisten(listener); }
+    }
+    engine::send_message(
+        app.state::<AppState>(), "codex".into(), workspace, None, "ordinary fixture".into(),
+        None, None, None, None, None, Some("ordinary-own-chat".into()), None,
+    ).await.unwrap_or_else(|error| panic!("ordinary fake app-server launch failed: {error}"));
+    wait_for_settlement(&app, &chat_events).await;
+    assert!(chat_events.lock().unwrap().iter().any(|event| event["runId"] == "ordinary-own-chat" && event["kind"] == "delta"));
+}
+
+const COORDINATOR_CHILD: &str = "CCGUI_SEND_PATH_COORDINATOR_CHILD";
+
+/// The Leader coordinator is a process-global OnceLock. A case that installs
+/// it re-runs itself alone in a fresh copy of this test binary, so the real
+/// coordinator never leaks into other send-path cases. True inside that child.
+fn in_coordinator_child(name: &str) -> bool {
+    if std::env::var(COORDINATOR_CHILD).as_deref() == Ok(name) {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture", "--test-threads=1"])
+        .env(COORDINATOR_CHILD, name)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "isolated coordinator case {name} failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+/// Real coordinator over fixture state; reclamation only records deletions.
+fn install_recording_coordinator(state: &AppState) -> Arc<Mutex<Vec<String>>> {
+    let deleted = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&deleted);
+    ccgui_next_lib::leader::install_test_coordinator(
+        state,
+        Arc::new(move |engine: &str, session: &str| {
+            seen.lock().unwrap().push(format!("{engine}/{session}"));
+            Ok(())
+        }),
+    )
+    .unwrap();
+    deleted
+}
+
+fn capture(
+    app: &tauri::App<tauri::test::MockRuntime>,
+    name: &str,
+) -> (Arc<Mutex<Vec<Value>>>, tauri::EventId) {
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured = Arc::clone(&events);
+    let listener = app.listen_any(name, move |event| {
+        if let Ok(batch) = serde_json::from_str::<Vec<Value>>(event.payload()) {
+            captured.lock().unwrap().extend(batch);
+        }
+    });
+    (events, listener)
+}
+
+async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while !ready() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+fn count(events: &Arc<Mutex<Vec<Value>>>, run: &str, kinds: &[&str]) -> usize {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| event["runId"] == run && kinds.iter().any(|kind| event["kind"] == *kind))
+        .count()
+}
+
+fn routed_entry(run_id: &str, pid: u32) -> engine::ChildEntry {
+    engine::ChildEntry {
+        child: None,
+        pid,
+        run_id: run_id.into(),
+        killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        reader_abort: Arc::new(std::sync::OnceLock::new()),
+        stdin: None,
+        questions: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        plans: Arc::new(Mutex::new(std::collections::HashMap::new())),
+    }
+}
+
+fn retired(run: &str) -> Option<bool> {
+    ccgui_next_lib::leader::test_run_retired(run)
+}
+
+/// A client may reuse a completed isolated run id. The engine inserts the new
+/// placeholder first; the coordinator admits the retry once the previous
+/// round retired. Two real rounds each for plugin and mission sends.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn coordinator_accepts_real_retries_of_completed_isolated_run_ids() {
+    if !in_coordinator_child("coordinator_accepts_real_retries_of_completed_isolated_run_ids") {
+        return;
+    }
+    let fixture = TestHarness::new().unwrap();
+    write_fake_cli(&fixture, "claude", false);
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, chat_events) = build_app(&fixture);
+    let state = app.state::<AppState>();
+    let deleted = install_recording_coordinator(state.inner());
+    for (source, event_name) in [
+        (Source::Plugin, ccgui_next_lib::event_sink::PLUGIN_AGENT_EVENT_NAME),
+        (Source::Mission, ccgui_next_lib::event_sink::MISSION_AGENT_EVENT_NAME),
+    ] {
+        let (events, listener) = capture(&app, event_name);
+        let run = format!("retry-{source:?}");
+        for round in 1..=2 {
+            // Retirement trails the terminal event: until then the id still
+            // belongs to the previous round and the retry is refused.
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    let sent = engine::isolated_send_test_support::send(
+                        state.inner(), source, "claude".into(), workspace.clone(), None, run.clone(),
+                    ).await;
+                    match sent {
+                        Ok(_) => break,
+                        Err(error) if error.contains("already") => {
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await
+                        }
+                        Err(error) => panic!("{source:?} round {round} rejected: {error}"),
+                    }
+                }
+            })
+            .await
+            .expect("a completed run id was never accepted again");
+            wait_until("round settlement", || count(&events, &run, &["done", "error"]) == round).await;
+            assert_eq!(count(&events, &run, &["done"]), round);
+        }
+        wait_until("final retirement", || retired(&run) == Some(true)).await;
+        app.unlisten(listener);
+    }
+    assert!(chat_events.lock().unwrap().is_empty());
+    assert!(deleted.lock().unwrap().is_empty());
+}
+
+/// A retry refused while the previous run sits between registry removal and
+/// its own finish must not retire that run's ledger entry: the next retry
+/// would slip in, and the old finish would then retire the live replacement.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn coordinator_rejected_retry_cannot_retire_the_previous_run() {
+    if !in_coordinator_child("coordinator_rejected_retry_cannot_retire_the_previous_run") {
+        return;
+    }
+    let fixture = TestHarness::new().unwrap();
+    write_fake_cli(&fixture, "claude", true);
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, chat_events) = build_app(&fixture);
+    let state = app.state::<AppState>();
+    install_recording_coordinator(state.inner());
+    let (events, _listener) = capture(&app, ccgui_next_lib::event_sink::PLUGIN_AGENT_EVENT_NAME);
+    let run = "retry-window";
+    let send = || engine::isolated_send_test_support::send(
+        state.inner(), Source::Plugin, "claude".into(), workspace.clone(), None, run.into(),
+    );
+    send().await.unwrap();
+    wait_until("previous session", || count(&events, run, &["session"]) == 1).await;
+    // Hold the window open: the registry is drained, finish() has not run.
+    let previous: Vec<engine::ChildEntry> = {
+        let mut map = state.processes.0.lock().unwrap();
+        let keys: Vec<String> =
+            map.iter().filter(|(_, entry)| entry.run_id == run).map(|(key, _)| key.clone()).collect();
+        keys.iter().filter_map(|key| map.remove(key)).collect()
+    };
+    let previous_child = previous.into_iter().find(|entry| entry.child.is_some()).expect("previous child");
+    let Err(error) = send().await else { panic!("retry accepted before the previous finish") };
+    assert!(error.contains("already"), "{error}");
+    assert_eq!(retired(run), Some(false), "a refused retry retired the previous run");
+    assert!(send().await.is_err(), "a second retry slipped in before the previous finish");
+    // The reader's exit watcher owns the child lock: stop the tree the way the
+    // registry does (by pid), without re-registering the previous run.
+    let stopper = Arc::new(ProcessRegistry::default());
+    stopper.0.lock().unwrap().insert("previous".into(), previous_child);
+    assert!(stopper.kill("previous"));
+    wait_until("previous retirement", || retired(run) == Some(true)).await;
+    send().await.unwrap();
+    wait_until("replacement session", || count(&events, run, &["session"]) == 2).await;
+    assert_eq!(retired(run), Some(false), "the previous finish retired its replacement");
+    state.processes.kill(run);
+    wait_until("replacement retirement", || retired(run) == Some(true)).await;
+    assert!(chat_events.lock().unwrap().is_empty());
+}
+
+/// A managed child whose engine announces a session another live run already
+/// routes must not claim it, and reclaiming that child deletes nothing. A
+/// child that owns its first session has it deleted on reclaim, and the
+/// tombstone keeps fencing isolated resumes.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn coordinator_managed_child_never_claims_a_colliding_session() {
+    if !in_coordinator_child("coordinator_managed_child_never_claims_a_colliding_session") {
+        return;
+    }
+    let fixture = TestHarness::new().unwrap();
+    write_fake_cli(&fixture, "claude", false);
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, chat_events) = build_app(&fixture);
+    let state = app.state::<AppState>();
+    ccgui_next_lib::leader::prepare_run(&state.db, "schema-only", "pi", None, &workspace, None).unwrap();
+    {
+        let conn = state.db.0.lock();
+        conn.execute("INSERT INTO workspaces(id,path,name) VALUES('fixture-ws',?1,'ws')", [&workspace]).unwrap();
+        conn.execute(
+            "INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms)
+             VALUES('claude','managed-root',?1,'fixture',0,0)",
+            [&workspace],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES('claude','managed-root',?1,1)",
+            [&workspace],
+        ).unwrap();
+    }
+    let deleted = install_recording_coordinator(state.inner());
+    let caller = ccgui_next_lib::leader::Caller {
+        run_id: "parent-run".into(),
+        engine: "claude".into(),
+        session_id: "managed-root".into(),
+        workspace_path: workspace.clone(),
+    };
+    ccgui_next_lib::leader::prepare_run(&state.db, &caller.run_id, "claude", Some("managed-root"), &workspace, Some("auto")).unwrap();
+    state.processes.0.lock().unwrap().insert(caller.run_id.clone(), routed_entry(&caller.run_id, 4100));
+    let dispatch = |method: &'static str, arguments: Value| {
+        ccgui_next_lib::leader::dispatch(state.inner(), caller.clone(), method, arguments)
+    };
+    let spawn = |request: &str| serde_json::json!({
+        "request_id": request, "engine": "claude", "title": "fixture child", "task": "fixture task",
+    });
+    let listed = |id: &str, views: &Value| -> Value {
+        views["branches"].as_array().unwrap().iter().find(|b| b["id"] == id).unwrap().clone()
+    };
+
+    // Another live run already routes the session the fake engine announces.
+    state.processes.0.lock().unwrap().insert("fake-session-123".into(), routed_entry("foreign-run", 4242));
+    let first = dispatch("leader_spawn", spawn("collides")).await.unwrap();
+    let first_id = first["branch"]["id"].as_str().unwrap().to_string();
+    let first_run = first["branch"]["runId"].as_str().unwrap().to_string();
+    wait_until("colliding child retirement", || retired(&first_run) == Some(true)).await;
+    let branch = listed(&first_id, &dispatch("leader_list", serde_json::json!({})).await.unwrap());
+    assert!(branch["sessionId"].is_null(), "child claimed another run's session: {branch}");
+    assert_eq!(branch["state"], "failed");
+    assert_eq!(count(&chat_events, &first_run, &["error"]), 1);
+    assert_eq!(count(&chat_events, &first_run, &["session"]), 0);
+    assert_eq!(state.processes.0.lock().unwrap()["fake-session-123"].run_id, "foreign-run");
+    dispatch("leader_reclaim", serde_json::json!({"branch_id": first_id})).await.unwrap();
+    assert!(deleted.lock().unwrap().is_empty(), "reclaim deleted another run's session");
+
+    state.processes.0.lock().unwrap().remove("fake-session-123");
+    let second = dispatch("leader_spawn", spawn("owns")).await.unwrap();
+    let second_id = second["branch"]["id"].as_str().unwrap().to_string();
+    let second_run = second["branch"]["runId"].as_str().unwrap().to_string();
+    wait_until("owning child retirement", || retired(&second_run) == Some(true)).await;
+    let branch = listed(&second_id, &dispatch("leader_list", serde_json::json!({})).await.unwrap());
+    assert_eq!(branch["sessionId"], "fake-session-123");
+    assert_eq!(branch["state"], "completed");
+    for (run, phase) in [("plugin-on-child", "live child"), ("plugin-on-tombstone", "tombstone")] {
+        if phase == "tombstone" {
+            dispatch("leader_reclaim", serde_json::json!({"branch_id": second_id})).await.unwrap();
+            assert_eq!(*deleted.lock().unwrap(), vec!["claude/fake-session-123".to_string()]);
+        }
+        let Err(error) = engine::isolated_send_test_support::send(
+            state.inner(), Source::Plugin, "claude".into(), workspace.clone(),
+            Some("fake-session-123".into()), run.into(),
+        ).await else { panic!("{phase}: isolated agent resumed the managed child") };
+        assert!(error.contains("managed"), "{phase}: {error}");
+    }
 }
 
 #[tokio::test]

@@ -221,6 +221,9 @@ export function useChatSidebar({
 
   const handleThreadSelect = useCallback(
     (id: string) => {
+      // Pending Leader branches have no native session to open. Keep the
+      // current center surface intact even if an obsolete row is clicked.
+      if (id.startsWith("leader-branch:")) return;
       // Selecting a conversation brings the chat surface back; other center
       // surfaces step aside (their tabs stay in the strip).
       dismissCenterSurfaces();

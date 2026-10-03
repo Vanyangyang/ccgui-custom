@@ -881,6 +881,296 @@ fn unmanaged_guard_rejects_parent_with_children_and_child_even_when_idle() {
 }
 
 #[test]
+fn unknown_run_cannot_bind_to_managed_identity() {
+    let f = basic();
+    let (id, run) = spawn(&f, "one");
+    settle(&f, &id, &run, "child-session");
+    for (engine, session) in [("claude", "parent-session"), ("codex", "child-session")] {
+        assert!(f.manager.check_binding(&f.manager.inner.lock(), "isolated-unknown", engine, session).is_err(),
+            "an unregistered run adopted managed identity {engine}/{session}");
+    }
+}
+
+#[test]
+fn isolated_launch_rejects_roots_children_and_tombstones_across_workspace_aliases() {
+    let f = basic();
+    assert!(f.manager.prepare_isolated("plugin-root", "claude", Some("parent-session"), "WORKSPACE-ALIAS", &Arc::new(std::sync::atomic::AtomicBool::new(false))).is_err());
+    let (id, run) = spawn(&f, "one");
+    settle(&f, &id, &run, "child-session");
+    f.manager.inner.lock().leaders.remove(&key(&f.parent));
+    for state in ["completed", "running", "waiting", "reclaiming", "reclaimed"] {
+        f.manager.inner.lock().branches.get_mut(&id).unwrap().branch.state = state.into();
+        assert!(f.manager.prepare_isolated("mission-child", "codex", Some("child-session"), "WORKSPACE-ALIAS", &Arc::new(std::sync::atomic::AtomicBool::new(false))).is_err(), "allowed child in {state}");
+        assert_eq!(f.manager.prepare_isolated("plugin-disabled-root", "claude", Some("parent-session"), "WORKSPACE-ALIAS", &Arc::new(std::sync::atomic::AtomicBool::new(false))).is_err(), state != "reclaimed");
+        f.manager.finish("plugin-disabled-root");
+    }
+    assert!(f.manager.prepare_isolated("ordinary-isolated", "claude", Some("unrelated"), "WORKSPACE-ALIAS", &Arc::new(std::sync::atomic::AtomicBool::new(false))).is_ok());
+    assert_eq!(branch(&f, &id).run_id.as_deref(), Some(run.as_str()));
+}
+
+#[test]
+fn isolated_reservation_and_retirement_fence_each_other_until_finish() {
+    let f = basic();
+    f.manager.prepare_isolated("isolated-pending", "claude", Some("unrelated"), &f.parent.workspace_path, &Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+    assert!(f.manager.begin_retirement("claude", "unrelated").is_err());
+    assert!(f.manager.ensure_no_isolated_run(&f.manager.inner.lock(), "claude", "unrelated").is_err());
+    f.manager.finish("isolated-pending");
+    let retirement = f.manager.begin_retirement("claude", "unrelated").unwrap();
+    assert!(f.manager.prepare_isolated("isolated-late", "claude", Some("unrelated"), &f.parent.workspace_path, &Arc::new(std::sync::atomic::AtomicBool::new(false))).is_err());
+    f.manager.prepare_isolated("isolated-fresh", "claude", None, &f.parent.workspace_path, &Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+    assert!(f.manager.bind_session("isolated-fresh", "claude", "unrelated").is_err());
+    drop(retirement);
+    f.manager.bind_session("isolated-fresh", "claude", "unrelated").unwrap();
+    assert!(f.manager.begin_retirement("claude", "unrelated").is_err());
+    f.manager.finish("isolated-fresh");
+    assert!(f.manager.begin_retirement("claude", "unrelated").is_ok());
+}
+
+#[test]
+fn isolated_runs_never_acquire_caller_authority_or_rebind_managed_sessions() {
+    let f = basic();
+    let (id, run) = spawn(&f, "one");
+    settle(&f, &id, &run, "child-session");
+    f.manager.prepare_isolated("isolated-fresh", "codex", None, &f.parent.workspace_path, &Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+    for state in ["completed", "reclaiming", "reclaimed"] {
+        f.manager.inner.lock().branches.get_mut(&id).unwrap().branch.state = state.into();
+        assert!(f.manager.bind_session("isolated-fresh", "codex", "child-session").is_err());
+        assert!(f.manager.inner.lock().runs.get("isolated-fresh").unwrap().session_id.is_none());
+    }
+    f.manager.bind_session("isolated-fresh", "codex", "fresh-isolated-session").unwrap();
+    f.manager.processes.insert("isolated-fresh".into(), reservation("isolated-fresh"));
+    let caller = Caller { run_id: "isolated-fresh".into(), engine: "codex".into(),
+        session_id: "fresh-isolated-session".into(), workspace_path: f.parent.workspace_path.clone() };
+    // Even a later role change cannot convert this run's launch bookkeeping
+    // into the trusted ordinary-chat capability.
+    let root = identity(&caller.engine, &caller.session_id, &caller.workspace_path);
+    f.manager.inner.lock().leaders.insert(key(&root), root);
+    assert!(f.manager.authorize(&f.manager.inner.lock(), &caller).is_err());
+    assert!(f.manager.prepare(&caller.run_id, &caller.engine, Some(&caller.session_id), &caller.workspace_path, None).is_err());
+    assert_eq!(branch(&f, &id).run_id.as_deref(), Some(run.as_str()));
+}
+
+#[test]
+fn managed_first_binding_cannot_take_an_isolated_launch_identity() {
+    let f = basic();
+    let (_, managed_run) = spawn(&f, "one");
+    f.manager.prepare_isolated("isolated-pending", "codex", Some("still-unmanaged"), &f.parent.workspace_path, &Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+    assert!(f.manager.check_binding(&f.manager.inner.lock(), &managed_run, "codex", "still-unmanaged").is_err());
+    f.manager.finish("isolated-pending");
+    assert!(f.manager.check_binding(&f.manager.inner.lock(), &managed_run, "codex", "still-unmanaged").is_ok());
+}
+
+#[test]
+fn isolated_resume_and_announced_id_both_remain_fenced() {
+    let f = basic();
+    f.manager.prepare_isolated("isolated-resume", "claude", Some("resume-id"), &f.parent.workspace_path, &Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+    f.manager.bind_session("isolated-resume", "claude", "announced-id").unwrap();
+    for session in ["resume-id", "announced-id"] {
+        assert!(f.manager.begin_retirement("claude", session).is_err());
+        assert!(f.manager.ensure_no_isolated_run(&f.manager.inner.lock(), "claude", session).is_err());
+    }
+    f.manager.finish("isolated-resume");
+    for session in ["resume-id", "announced-id"] {
+        assert!(f.manager.begin_retirement("claude", session).is_ok());
+        assert!(f.manager.ensure_no_isolated_run(&f.manager.inner.lock(), "claude", session).is_ok());
+    }
+}
+
+#[test]
+fn completed_isolated_request_ids_can_retry_without_reusing_trusted_run_ids() {
+    let f = basic();
+    f.manager.prepare_isolated("isolated-request", "claude", Some("unrelated"), &f.parent.workspace_path, &Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+    f.manager.finish("isolated-request");
+    f.manager.prepare_isolated("isolated-request", "codex", None, &f.parent.workspace_path, &Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+    assert!(!f.manager.inner.lock().runs.get("isolated-request").unwrap().retired);
+    f.manager.finish(&f.caller.run_id);
+    f.manager.processes.remove_reservation(&f.caller.run_id);
+    assert!(f.manager.prepare_isolated(&f.caller.run_id, "codex", None, &f.parent.workspace_path, &Arc::new(std::sync::atomic::AtomicBool::new(false))).is_err());
+}
+
+#[test]
+fn isolated_retry_waits_for_old_finish_and_owns_the_new_placeholder() {
+    let f = basic();
+    let run = "isolated-request";
+    let old_marker = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    f.manager.prepare_isolated(run, "claude", Some("unrelated"), &f.parent.workspace_path, &old_marker).unwrap();
+    // Model RunContext::drop after removing registry entries, before finish.
+    let new_entry = reservation(run);
+    let new_marker = Arc::clone(&new_entry.killed);
+    f.manager.processes.insert(run.into(), new_entry);
+    assert!(f.manager.prepare_isolated(run, "claude", Some("unrelated"), &f.parent.workspace_path, &new_marker).is_err());
+    f.manager.finish(run);
+    assert!(f.manager.prepare_isolated(run, "claude", Some("unrelated"), &f.parent.workspace_path, &old_marker).is_err());
+    f.manager.prepare_isolated(run, "claude", Some("unrelated"), &f.parent.workspace_path, &new_marker).unwrap();
+    assert!(!f.manager.inner.lock().runs.get(run).unwrap().retired);
+}
+
+fn launch_marker() -> Arc<std::sync::atomic::AtomicBool> {
+    Arc::new(std::sync::atomic::AtomicBool::new(false))
+}
+
+fn durable_session(f: &Fixture, id: &str) -> Option<String> {
+    f.manager.db.0.lock()
+        .query_row("SELECT session_id FROM leader_branches WHERE id=?1", [id], |row| row.get(0))
+        .unwrap()
+}
+
+// The reader validates, then claims the registry alias, then commits. Between
+// those steps the child's identity is not yet in its branch.
+#[test]
+fn managed_first_binding_fences_isolated_launch_and_retirement_before_commit() {
+    let f = basic();
+    let (id, run) = spawn(&f, "one");
+    f.manager.bind_session(&run, "codex", "child-new").unwrap();
+    assert!(branch(&f, &id).session_id.is_none(), "identity attributed before the alias claim");
+    let ws = f.parent.workspace_path.clone();
+    assert!(f.manager.prepare_isolated("plugin-race", "codex", Some("child-new"), &ws, &launch_marker()).is_err());
+    f.manager.prepare_isolated("plugin-fresh", "codex", None, &ws, &launch_marker()).unwrap();
+    assert!(f.manager.bind_session("plugin-fresh", "codex", "child-new").is_err());
+    assert!(f.manager.begin_retirement("codex", "child-new").is_err());
+    f.manager.processes.insert("gui-resume".into(), reservation("gui-resume"));
+    assert!(f.manager.prepare("gui-resume", "codex", Some("child-new"), &ws, None).is_err());
+}
+
+#[test]
+fn concurrent_children_cannot_reserve_one_first_identity() {
+    let f = basic();
+    let (_, first) = spawn(&f, "a");
+    let (second_id, second) = spawn(&f, "b");
+    f.manager.bind_session(&first, "codex", "same-session").unwrap();
+    assert!(f.manager.bind_session(&second, "codex", "same-session").is_err());
+    f.manager.commit_binding(&first, "codex", "same-session");
+    assert!(f.manager.bind_session(&second, "codex", "same-session").is_err());
+    assert!(branch(&f, &second_id).session_id.is_none());
+}
+
+#[test]
+fn managed_binding_commits_durably_only_after_the_alias_claim() {
+    let f = basic();
+    let (id, run) = spawn(&f, "one");
+    assert_eq!(f.manager.bind_session(&run, "codex", "child-new").unwrap(), SessionBinding::Adopt);
+    // Mismatched or foreign commits cannot attribute an identity.
+    f.manager.commit_binding(&run, "codex", "other-session");
+    f.manager.commit_binding("someone-else", "codex", "child-new");
+    assert!(branch(&f, &id).session_id.is_none());
+    f.manager.commit_binding(&run, "codex", "child-new");
+    assert_eq!(branch(&f, &id).session_id.as_deref(), Some("child-new"));
+    assert_eq!(durable_session(&f, &id).as_deref(), Some("child-new"));
+    assert!(f.manager.inner.lock().pending_bindings.is_empty());
+    let event = observe(&f, &run, "child-new", "session", json!("child-new"), 1);
+    assert!(event["leader"].get("identityRejected").is_none());
+    assert_eq!(branch(&f, &id).state, "running");
+    let error = f.manager
+        .prepare_isolated("plugin-late", "codex", Some("child-new"), &f.parent.workspace_path, &launch_marker())
+        .unwrap_err();
+    assert!(error.contains("managed"), "{error}");
+}
+
+#[test]
+fn failed_alias_claim_releases_the_reservation_without_attribution() {
+    let f = basic();
+    let (id, run) = spawn(&f, "one");
+    f.manager.bind_session(&run, "codex", "foreign-session").unwrap();
+    f.manager.release_binding(&run, "codex", "foreign-session");
+    // A commit after release (or a replay) is not an ownership claim.
+    f.manager.commit_binding(&run, "codex", "foreign-session");
+    assert!(branch(&f, &id).session_id.is_none());
+    assert!(durable_session(&f, &id).is_none());
+    assert!(f.manager.inner.lock().runs.get(&run).unwrap().session_id.is_none());
+    assert!(f.manager.begin_retirement("codex", "foreign-session").is_ok());
+}
+
+#[test]
+fn pending_isolated_binding_fences_managed_identity_until_released_or_finished() {
+    let f = basic();
+    let (_, run) = spawn(&f, "one");
+    let ws = f.parent.workspace_path.clone();
+    f.manager.prepare_isolated("plugin-fresh", "codex", None, &ws, &launch_marker()).unwrap();
+    f.manager.bind_session("plugin-fresh", "codex", "contested").unwrap();
+    assert!(f.manager.bind_session(&run, "codex", "contested").is_err());
+    assert!(f.manager.ensure_no_isolated_run(&f.manager.inner.lock(), "codex", "contested").is_err());
+    f.manager.release_binding("plugin-fresh", "codex", "contested");
+    assert!(f.manager.ensure_no_isolated_run(&f.manager.inner.lock(), "codex", "contested").is_ok());
+    f.manager.bind_session("plugin-fresh", "codex", "contested-again").unwrap();
+    f.manager.finish("plugin-fresh");
+    assert!(f.manager.inner.lock().pending_bindings.is_empty());
+    assert!(f.manager.begin_retirement("codex", "contested-again").is_ok());
+}
+
+async fn wait_for_state(f: &Fixture, id: &str, state: &str) {
+    for _ in 0..200 {
+        if branch(f, id).state == state {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("branch never reached {state}");
+}
+
+fn recording_fixture() -> (Fixture, Arc<Mutex<Vec<String>>>) {
+    let deleted = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&deleted);
+    let f = fixture(Arc::new(move |_, _, session| {
+        seen.lock().push(session.to_string());
+        Ok(())
+    }));
+    (f, deleted)
+}
+
+#[tokio::test]
+async fn reclaim_deletes_only_identities_the_child_actually_claimed() {
+    let (f, deleted) = recording_fixture();
+    let (failed, failed_run) = spawn(&f, "failed-claim");
+    f.manager.bind_session(&failed_run, "codex", "foreign-session").unwrap();
+    f.manager.release_binding(&failed_run, "codex", "foreign-session");
+    f.manager.finish(&failed_run);
+    let (claimed, claimed_run) = spawn(&f, "claimed");
+    f.manager.bind_session(&claimed_run, "codex", "child-claimed").unwrap();
+    f.manager.commit_binding(&claimed_run, "codex", "child-claimed");
+    f.manager.finish(&claimed_run);
+    f.manager.reclaim(&f.parent, &failed).await.unwrap();
+    f.manager.reclaim(&f.parent, &claimed).await.unwrap();
+    assert_eq!(*deleted.lock(), vec!["child-claimed".to_string()]);
+}
+
+#[tokio::test]
+async fn identity_claimed_while_reclaim_waits_is_still_cleaned_up() {
+    let (f, deleted) = recording_fixture();
+    let (id, run) = spawn(&f, "one");
+    f.manager.bind_session(&run, "codex", "child-late").unwrap();
+    let manager = Arc::clone(&f.manager);
+    let parent = f.parent.clone();
+    let branch_id = id.clone();
+    let reclaim = tokio::spawn(async move { manager.reclaim(&parent, &branch_id).await });
+    wait_for_state(&f, &id, "reclaiming").await;
+    f.manager.commit_binding(&run, "codex", "child-late");
+    f.manager.finish(&run);
+    let reclaimed = reclaim.await.unwrap().unwrap();
+    assert_eq!(reclaimed.state, "reclaimed");
+    assert_eq!(*deleted.lock(), vec!["child-late".to_string()]);
+}
+
+#[tokio::test]
+async fn first_identity_after_reclaim_began_is_recorded_only_for_cleanup() {
+    let (f, deleted) = recording_fixture();
+    let (id, run) = spawn(&f, "one");
+    let manager = Arc::clone(&f.manager);
+    let parent = f.parent.clone();
+    let branch_id = id.clone();
+    let reclaim = tokio::spawn(async move { manager.reclaim(&parent, &branch_id).await });
+    wait_for_state(&f, &id, "reclaiming").await;
+    assert_eq!(f.manager.bind_session(&run, "codex", "child-cleanup").unwrap(), SessionBinding::CleanupOnly);
+    // Never adopted: events and acknowledgements still see an inactive run.
+    assert!(f.manager.check_binding(&f.manager.inner.lock(), &run, "codex", "child-cleanup").is_err());
+    f.manager.commit_binding(&run, "codex", "child-cleanup");
+    f.manager.finish(&run);
+    reclaim.await.unwrap().unwrap();
+    assert_eq!(*deleted.lock(), vec!["child-cleanup".to_string()]);
+    // A tombstone accepts no further identity.
+    assert!(f.manager.bind_session(&run, "codex", "after-tombstone").is_err());
+}
+
+#[test]
 fn overlapping_managed_gui_send_is_fenced_until_real_retirement() {
     let f = basic();
     let (id, run) = spawn(&f, "one");

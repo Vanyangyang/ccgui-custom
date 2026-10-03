@@ -111,7 +111,7 @@ export function SessionSearchPalette({
         ? repo.label.toLocaleLowerCase().includes(normalized)
         : false;
       for (const thread of repo.threads) {
-        if (!thread.id) continue;
+        if (!thread.id || thread.selectable === false) continue;
         if (
           normalized &&
           !repoHit &&

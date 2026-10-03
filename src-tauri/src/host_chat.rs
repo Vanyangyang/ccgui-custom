@@ -722,6 +722,12 @@ pub(crate) fn revoke_run(run_id: &str) {
 
 pub fn finish_run(run_id: &str) {
     crate::leader::finish_run(run_id);
+    abandon_launch(run_id);
+}
+
+/// Relay-side retirement only: for a launch that never registered with the
+/// Leader ledger, whose entry for this id may still belong to an earlier run.
+pub(crate) fn abandon_launch(run_id: &str) {
     if let Some(relay) = MANAGER.get() {
         relay.retire_process(run_id);
     }

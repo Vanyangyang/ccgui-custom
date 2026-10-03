@@ -378,6 +378,10 @@ struct Run {
     workspace_path: String,
     permission: String,
     branch_id: Option<String>,
+    // Launch bookkeeping never grants an isolated agent a Leader caller capability.
+    leader_eligible: bool,
+    // Keep a resumed identity fenced even if the engine announces another id.
+    isolated_resume_session: Option<String>,
     launch_pending: bool,
     retired: bool,
     last_seq: HashMap<String, u64>,
@@ -390,6 +394,9 @@ struct Inner {
     branches: HashMap<String, BranchRecord>,
     requests: HashMap<RequestKey, Request>,
     runs: HashMap<String, Run>,
+    // run id -> (engine, native session) validated but not yet committed:
+    // the reader still has to claim the registry alias. Every fence sees it.
+    pending_bindings: HashMap<String, (String, String)>,
     retiring: HashSet<(String, String)>,
     shutdown: bool,
 }
@@ -587,6 +594,8 @@ impl LeaderManager {
                             workspace_path: b.workspace_path.clone(),
                             permission: permission.clone(),
                             branch_id: Some(b.id.clone()),
+                            leader_eligible: true,
+                            isolated_resume_session: None,
                             launch_pending: false,
                             retired: true,
                             last_seq: HashMap::new(),
@@ -765,6 +774,7 @@ impl LeaderManager {
             .get(&caller.run_id)
             .ok_or("Caller has no trusted local run")?;
         if run.retired
+            || !run.leader_eligible
             || run.engine != caller.engine
             || run.session_id.as_deref() != Some(&caller.session_id)
             || run.workspace_path != caller.workspace_path
@@ -947,6 +957,8 @@ impl LeaderManager {
                 workspace_path: parent.workspace_path.clone(),
                 permission: permission.into(),
                 branch_id: Some(id.clone()),
+                leader_eligible: true,
+                isolated_resume_session: None,
                 launch_pending: true,
                 retired: false,
                 last_seq: HashMap::new(),
@@ -1028,6 +1040,8 @@ impl LeaderManager {
                 workspace_path: branch.workspace_path.clone(),
                 permission: permission.into(),
                 branch_id: Some(branch.id.clone()),
+                leader_eligible: true,
+                isolated_resume_session: None,
                 launch_pending: true,
                 retired: false,
                 last_seq: HashMap::new(),
@@ -1201,6 +1215,34 @@ pub fn init(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Install a real coordinator over hermetic fixture state. Reclamation reports
+/// transcript deletion to `delete` instead of touching history files. The
+/// coordinator is process-global: run each caller in its own `--exact` child.
+#[cfg(feature = "test-harness")]
+#[doc(hidden)]
+pub fn install_test_coordinator(
+    state: &crate::AppState,
+    delete: Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>,
+) -> Result<(), String> {
+    let manager = LeaderManager::with_services(
+        Arc::clone(&state.db),
+        Arc::clone(&state.processes),
+        state.emitters.clone(),
+        Arc::new(now_ms),
+        Arc::new(move |_: &Db, engine: &str, session: &str| delete(engine, session)),
+    )?;
+    MANAGER
+        .set(Arc::new(manager))
+        .map_err(|_| "Leader coordinator already initialized".to_string())
+}
+
+/// Ledger view for hermetic fixtures: whether the run id is retired.
+#[cfg(feature = "test-harness")]
+#[doc(hidden)]
+pub fn test_run_retired(run_id: &str) -> Option<bool> {
+    MANAGER.get()?.inner.lock().runs.get(run_id).map(|run| run.retired)
+}
+
 fn manager() -> Result<&'static Arc<LeaderManager>, String> {
     MANAGER
         .get()
@@ -1307,7 +1349,132 @@ pub fn prepare_run(
     manager.prepare(run_id, engine, session_id, workspace_path, permission)
 }
 
+/// Independent sinks and constrained/remote sends own no Leader capability,
+/// but their launch must share the coordinator's retirement and identity fence.
+pub fn prepare_isolated_run(
+    db: &Db,
+    run_id: &str,
+    engine: &str,
+    session_id: Option<&str>,
+    workspace_path: &str,
+    launch_marker: &Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    if !matches!(engine, "claude" | "codex") {
+        return Ok(());
+    }
+    if let Some(manager) = MANAGER.get() {
+        return manager.prepare_isolated(run_id, engine, session_id, workspace_path, launch_marker);
+    }
+    // Fail closed against the durable ledger before the live coordinator is
+    // installed (also used by hermetic send-path fixtures).
+    ensure_schema(db)?;
+    if let Some(session) = session_id {
+        let managed: bool = db.0.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM leader_roles WHERE engine=?1 AND session_id=?2 AND enabled=1)
+             OR EXISTS(SELECT 1 FROM leader_branches WHERE engine=?1 AND session_id=?2)
+             OR EXISTS(SELECT 1 FROM leader_branches WHERE parent_engine=?1 AND parent_session_id=?2 AND state!='reclaimed')",
+            params![engine, session], |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        if managed {
+            return Err("An isolated agent cannot resume a managed Leader chat".into());
+        }
+    }
+    Ok(())
+}
+
+/// A native identity another live run has validated but not yet claimed.
+fn pending_claim(inner: &Inner, engine: &str, session: &str, except_run: &str) -> bool {
+    inner
+        .pending_bindings
+        .iter()
+        .any(|(run, (e, s))| run != except_run && e == engine && s == session)
+}
+
 impl LeaderManager {
+    fn isolated_identity_available(
+        &self,
+        inner: &Inner,
+        run_id: &str,
+        engine: &str,
+        session: Option<&str>,
+    ) -> Result<(), String> {
+        if inner.shutdown {
+            return Err("Leader coordinator is shutting down".into());
+        }
+        let Some(session) = session else { return Ok(()); };
+        if inner.retiring.contains(&(engine.into(), session.into())) {
+            return Err("This chat is being archived or deleted".into());
+        }
+        if pending_claim(inner, engine, session, run_id) {
+            return Err("Another run is still binding this native session".into());
+        }
+        // Native session identity is global to an engine; a workspace alias
+        // must not bypass ownership, including reclaimed child tombstones.
+        let managed = inner.leaders.keys().any(|(e, s, _)| e == engine && s == session)
+            || inner.branches.values().any(|record| {
+                let branch = &record.branch;
+                (branch.engine == engine && branch.session_id.as_deref() == Some(session))
+                    || (branch.parent_engine == engine && branch.parent_session_id == session
+                        && branch.state != "reclaimed")
+            });
+        if managed {
+            return Err("An isolated agent cannot resume a managed Leader chat".into());
+        }
+        Ok(())
+    }
+
+    fn ensure_no_isolated_run(&self, inner: &Inner, engine: &str, session: &str) -> Result<(), String> {
+        let pending = inner.pending_bindings.iter().any(|(id, (e, s))| {
+            e == engine && s == session
+                && inner.runs.get(id).is_some_and(|run| !run.leader_eligible)
+        });
+        if pending || inner.runs.iter().any(|(id, run)| {
+            !run.leader_eligible && run.engine == engine
+                && (run.session_id.as_deref() == Some(session)
+                    || run.isolated_resume_session.as_deref() == Some(session))
+                && !run.retired && (run.launch_pending || self.processes.get(id).is_some())
+        }) {
+            return Err("Stop isolated agent runs before enabling or binding a managed Leader chat".into());
+        }
+        Ok(())
+    }
+
+    fn prepare_isolated(
+        &self,
+        run_id: &str,
+        engine: &str,
+        session_id: Option<&str>,
+        workspace_path: &str,
+        launch_marker: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
+        let mut inner = self.inner.lock();
+        self.isolated_identity_available(&inner, run_id, engine, session_id)?;
+        if let Some(entry) = self.processes.get(run_id) {
+            if entry.pid != 0 || entry.child.is_some() || !Arc::ptr_eq(&entry.killed, launch_marker) {
+                return Err("Isolated launch does not own its new run reservation".into());
+            }
+        }
+        if let Some(run) = inner.runs.get(run_id) {
+            // Independent clients may retry a completed request id. Preserve
+            // that behavior without ever reusing a trusted/managed run id.
+            // Registry removal precedes old finish(). Until the ledger says
+            // retired, that old finish may still arrive and must not retire a retry.
+            if run.leader_eligible || !run.retired {
+                return Err("Run identity was already registered with different details or retired".into());
+            }
+        }
+        inner.runs.insert(run_id.into(), Run {
+            engine: engine.into(), session_id: session_id.map(str::to_string),
+            workspace_path: workspace_path.into(), permission: "auto".into(), branch_id: None,
+            leader_eligible: false, isolated_resume_session: session_id.map(str::to_string),
+            launch_pending: true, retired: false, last_seq: HashMap::new(),
+        });
+        if inner.runs.len() > 2048 {
+            inner.runs.retain(|_, run| !run.retired || run.branch_id.is_some());
+        }
+        Ok(())
+    }
+
     fn prepare(
         &self,
         run_id: &str,
@@ -1327,6 +1494,16 @@ impl LeaderManager {
             .is_some_and(|session| inner.retiring.contains(&(engine.into(), session.into())))
         {
             return Err("This chat is being archived or deleted".into());
+        }
+        // Until commit, a child's first identity is not yet in its branch:
+        // a GUI resume would otherwise slip past the managed-branch lookup.
+        if session_id.is_some_and(|session| {
+            inner.pending_bindings.iter().any(|(id, (e, s))| {
+                id != run_id && e == engine && s == session
+                    && inner.runs.get(id).is_some_and(|run| run.branch_id.is_some())
+            })
+        }) {
+            return Err("A managed child is still binding this native session".into());
         }
         let registered = inner.runs.get(run_id).and_then(|r| r.branch_id.clone());
         let branch_id = registered.or_else(|| {
@@ -1371,6 +1548,7 @@ impl LeaderManager {
         }
         if let Some(existing) = inner.runs.get(run_id) {
             if existing.retired
+                || !existing.leader_eligible
                 || existing.engine != engine
                 || existing.workspace_path != workspace_path
                 || existing.session_id.as_deref() != session_id
@@ -1388,6 +1566,8 @@ impl LeaderManager {
                 workspace_path: workspace_path.into(),
                 permission: permission.into(),
                 branch_id: branch_id.clone(),
+                leader_eligible: true,
+                isolated_resume_session: None,
                 launch_pending: true,
                 retired: false,
                 last_seq: HashMap::new(),
@@ -1441,20 +1621,121 @@ pub fn observe_event(event: &mut Value) {
     }
 }
 
-pub fn validate_session_binding(
+/// How a reader may use a native identity that passed validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionBinding {
+    /// Adopt and announce the identity.
+    Adopt,
+    /// A child's first identity arrived after its reclamation began. Record it
+    /// so the reclaim deletes that transcript, but never adopt or announce it.
+    CleanupOnly,
+}
+
+const INACTIVE_MANAGED_BINDING: &str = "Native session binding does not match an active managed run";
+
+/// Validate and reserve a native identity before the reader claims its
+/// registry alias. The reader must follow with commit_session_binding once it
+/// owns the alias, or release_session_binding when that claim fails.
+pub fn reserve_session_binding(
     run_id: &str,
     engine: &str,
     session_id: &str,
-) -> Result<(), String> {
+) -> Result<SessionBinding, String> {
+    match MANAGER.get() {
+        Some(manager) => manager.bind_session(run_id, engine, session_id),
+        None => Ok(SessionBinding::Adopt),
+    }
+}
+
+pub fn commit_session_binding(run_id: &str, engine: &str, session_id: &str) {
     if let Some(manager) = MANAGER.get() {
-        let inner = manager.inner.lock();
-        manager.check_binding(&inner, run_id, engine, session_id)
-    } else {
-        Ok(())
+        manager.commit_binding(run_id, engine, session_id);
+    }
+}
+
+pub fn release_session_binding(run_id: &str, engine: &str, session_id: &str) {
+    if let Some(manager) = MANAGER.get() {
+        manager.release_binding(run_id, engine, session_id);
     }
 }
 
 impl LeaderManager {
+    fn bind_session(
+        &self,
+        run_id: &str,
+        engine: &str,
+        session: &str,
+    ) -> Result<SessionBinding, String> {
+        let mut inner = self.inner.lock();
+        let binding = self.binding_decision(&inner, run_id, engine, session)?;
+        // Ordinary chats publish identity through observe(). A child's first
+        // identity and every isolated identity stay reserved until the reader
+        // owns the registry alias, so no fence sees a gap before the commit.
+        let reserve = inner.runs.get(run_id).is_some_and(|run| {
+            (run.branch_id.is_some() || !run.leader_eligible)
+                && run.session_id.as_deref() != Some(session)
+        });
+        if reserve {
+            inner
+                .pending_bindings
+                .insert(run_id.into(), (engine.into(), session.into()));
+        }
+        Ok(binding)
+    }
+
+    fn commit_binding(&self, run_id: &str, engine: &str, session: &str) {
+        let mut inner = self.inner.lock();
+        let reserved = inner
+            .pending_bindings
+            .get(run_id)
+            .is_some_and(|(e, s)| e == engine && s == session);
+        if !reserved {
+            return;
+        }
+        inner.pending_bindings.remove(run_id);
+        let Some(run) = inner.runs.get_mut(run_id) else {
+            return;
+        };
+        // Isolated sinks never call observe(); this is their identity record.
+        run.session_id = Some(session.into());
+        let Some(id) = run.branch_id.clone() else {
+            return;
+        };
+        let now = (self.clock)();
+        let mut changed = false;
+        if let Some(record) = inner.branches.get_mut(&id) {
+            // The run owns this alias now. A concurrent reclaim still records
+            // it so cleanup removes the child's transcript; a failed claim never
+            // reaches this point, so reclaim cannot delete another run's chat.
+            if record.branch.run_id.as_deref() == Some(run_id)
+                && record.branch.session_id.is_none()
+                && record.branch.state != "reclaimed"
+            {
+                record.branch.session_id = Some(session.into());
+                record.branch.updated_at = now;
+                record.dirty = true;
+                // A failed write stays dirty for the next checkpoint.
+                let _ = self.save(record);
+                changed = true;
+            }
+        }
+        drop(inner);
+        if changed {
+            self.emit();
+        }
+    }
+
+    fn release_binding(&self, run_id: &str, engine: &str, session: &str) {
+        let mut inner = self.inner.lock();
+        if inner
+            .pending_bindings
+            .get(run_id)
+            .is_some_and(|(e, s)| e == engine && s == session)
+        {
+            inner.pending_bindings.remove(run_id);
+        }
+    }
+
     fn check_binding(
         &self,
         inner: &Inner,
@@ -1462,26 +1743,52 @@ impl LeaderManager {
         engine: &str,
         session: &str,
     ) -> Result<(), String> {
+        match self.binding_decision(inner, run_id, engine, session)? {
+            SessionBinding::Adopt => Ok(()),
+            SessionBinding::CleanupOnly => Err(INACTIVE_MANAGED_BINDING.into()),
+        }
+    }
+
+    fn binding_decision(
+        &self,
+        inner: &Inner,
+        run_id: &str,
+        engine: &str,
+        session: &str,
+    ) -> Result<SessionBinding, String> {
         let Some(run) = inner.runs.get(run_id) else {
-            return Ok(());
+            return self
+                .isolated_identity_available(inner, run_id, engine, Some(session))
+                .map(|_| SessionBinding::Adopt);
         };
+        if !run.leader_eligible {
+            if run.retired || run.engine != engine {
+                return Err("Native session binding does not match an active isolated run".into());
+            }
+            return self
+                .isolated_identity_available(inner, run_id, engine, Some(session))
+                .map(|_| SessionBinding::Adopt);
+        }
         let Some(id) = &run.branch_id else {
-            return Ok(());
+            return Ok(SessionBinding::Adopt);
         };
         text_limit(session, "native session_id", 256)?;
         let record = inner.branches.get(id).ok_or("Managed branch is missing")?;
+        let cleanup = record.branch.state == "reclaiming"
+            && record.branch.session_id.is_none()
+            && record.branch.run_id.as_deref() == Some(run_id);
         if run.engine != engine
             || record.branch.engine != engine
             || run.retired
-            || fenced(&record.branch.state)
+            || (fenced(&record.branch.state) && !cleanup)
         {
-            return Err("Native session binding does not match an active managed run".into());
+            return Err(INACTIVE_MANAGED_BINDING.into());
         }
         if let Some(expected) = &record.branch.session_id {
             if expected != session {
                 return Err("Engine changed this branch's native session identity".into());
             }
-            return Ok(());
+            return Ok(SessionBinding::Adopt);
         }
         let owned = inner
             .leaders
@@ -1495,13 +1802,15 @@ impl LeaderManager {
             })
             || inner.branches.values().any(|other| {
                 other.branch.parent_engine == engine && other.branch.parent_session_id == session
-            });
+            })
+            || pending_claim(inner, engine, session, run_id);
         if owned {
             return Err(
                 "Engine announced a session owned by another chat; child identity was not rebound"
                     .into(),
             );
         }
+        self.ensure_no_isolated_run(inner, engine, session)?;
         let conn = self.db.0.lock();
         let known: bool = conn
             .query_row(
@@ -1514,7 +1823,11 @@ impl LeaderManager {
         if known {
             return Err("Engine announced an existing saved or archived chat; child identity was not rebound".into());
         }
-        Ok(())
+        Ok(if cleanup {
+            SessionBinding::CleanupOnly
+        } else {
+            SessionBinding::Adopt
+        })
     }
 }
 
@@ -1795,6 +2108,7 @@ impl LeaderManager {
 
     fn finish(&self, run_id: &str) {
         let mut inner = self.inner.lock();
+        inner.pending_bindings.remove(run_id);
         let Some(run) = inner.runs.get_mut(run_id) else {
             return;
         };
@@ -1851,6 +2165,9 @@ pub fn leader_set_mode(
     validate_parent(&state.db, &parent, false)?;
     let manager = manager()?;
     let mut inner = manager.inner.lock();
+    if enabled {
+        manager.ensure_no_isolated_run(&inner, &engine, &session_id)?;
+    }
     if inner
         .retiring
         .contains(&(engine.clone(), session_id.clone()))
@@ -1943,9 +2260,14 @@ impl LeaderManager {
             return Err("This chat is already being archived or deleted".into());
         }
         ensure_unmanaged(&self.db, engine, session_id)?;
-        if inner.runs.iter().any(|(id, run)| {
+        let pending = inner
+            .pending_bindings
+            .values()
+            .any(|(e, s)| e == engine && s == session_id);
+        if pending || inner.runs.iter().any(|(id, run)| {
             run.engine == engine
-                && run.session_id.as_deref() == Some(session_id)
+                && (run.session_id.as_deref() == Some(session_id)
+                    || run.isolated_resume_session.as_deref() == Some(session_id))
                 && !run.retired
                 && (run.launch_pending || self.processes.get(id).is_some())
         }) {

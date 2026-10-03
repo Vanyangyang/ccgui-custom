@@ -139,6 +139,20 @@ it("lists sessions newest-first on open and jumps on click", async () => {
   expect(onClose).toHaveBeenCalled();
 });
 
+it("omits unopenable pending branches but keeps native sessions and drafts selectable", async () => {
+  const list: AiChatRepo[] = [{ id: "leader-ws", label: "workspace", threads: [
+    { id: "leader-branch:pending", label: "pending branch", time: "", selectable: false },
+    { id: "codex/native-child", label: "native child", time: "" },
+    { id: "new:claude:/ws", label: "draft chat", time: "", isDraft: true },
+  ] }];
+  const { onThreadSelect } = await render(true, vi.fn(), list);
+  expect(options().map(el => el.textContent)).toEqual(["native childworkspace", "draft chatworkspace"]);
+  await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", cancelable: true })));
+  expect(onThreadSelect).toHaveBeenCalledWith("codex/native-child");
+  await type("pending branch");
+  expect(options()).toEqual([]);
+});
+
 it("filters by session title, not by unrelated content", async () => {
   await render(true);
   await type("流水线");

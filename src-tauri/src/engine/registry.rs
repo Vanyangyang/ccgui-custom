@@ -199,17 +199,27 @@ impl ProcessRegistry {
     /// route), and a moving rekey closed exactly that path — the user hit
     /// Stop, the by-run-id lookup found nothing, and the CLI kept streaming.
     /// `kill` de-duplicates by pid: hitting both keys kills the tree once.
-    /// A colliding target key belongs to another live run — never overwrite.
-    pub(crate) fn rekey(&self, from: &str, to: String) {
+    /// A colliding target key belongs to another live run — never overwrite,
+    /// and report it: the caller must not claim an identity it does not own.
+    pub(crate) fn rekey(&self, from: &str, to: String) -> Result<(), String> {
         if from == to {
-            return;
+            return Ok(());
         }
-        if let Ok(mut map) = self.0.lock() {
-            if map.contains_key(&to) {
-                return;
-            }
-            if let Some(entry) = map.get(from).cloned() {
+        let mut map = self
+            .0
+            .lock()
+            .map_err(|_| "process registry is unavailable".to_string())?;
+        // A run whose entries were already drained has no alias left to claim.
+        let Some(entry) = map.get(from).cloned() else {
+            return Ok(());
+        };
+        match map.get(&to) {
+            // The same child already keyed there (a preassigned resume alias).
+            Some(existing) if existing.run_id == entry.run_id && existing.pid == entry.pid => Ok(()),
+            Some(_) => Err("Engine announced a native session owned by another live run".into()),
+            None => {
                 map.insert(to, entry);
+                Ok(())
             }
         }
     }
@@ -501,7 +511,7 @@ mod registry_tests {
         registry.insert("run-1".to_string(), entry);
 
         // Simulate the engine adopting the native session id mid-run.
-        registry.rekey("run-1", "session-9".to_string());
+        registry.rekey("run-1", "session-9".to_string()).unwrap();
 
         // Both keys route to the same pid; killing by the RUN id (the
         // fallback route when the session announcement never arrived) must
@@ -520,6 +530,37 @@ mod registry_tests {
         registry.remove_if_pid("session-9", pid);
         registry.remove_if_pid("run-1", pid);
         assert_eq!(registry.len(), 0);
+    }
+
+    fn virtual_entry(run_id: &str, pid: u32) -> ChildEntry {
+        ChildEntry {
+            child: None,
+            pid,
+            run_id: run_id.to_string(),
+            killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reader_abort: Arc::new(std::sync::OnceLock::new()),
+            stdin: None,
+            questions: Arc::new(Mutex::new(HashMap::new())),
+            plans: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// A colliding session key belongs to another live run. The claim fails
+    /// visibly and leaves that run's route intact; the run's own alias (or a
+    /// drained run) is not a collision.
+    #[test]
+    fn rekey_reports_a_collision_without_touching_the_owner() {
+        let registry = ProcessRegistry::default();
+        registry.insert("owner-run".into(), virtual_entry("owner-run", 7));
+        registry.insert_alias("shared-session".into(), virtual_entry("owner-run", 7));
+        registry.insert("late-run".into(), virtual_entry("late-run", 8));
+        assert!(registry.rekey("late-run", "shared-session".into()).is_err());
+        assert_eq!(registry.get("shared-session").unwrap().run_id, "owner-run");
+        assert!(registry.rekey("owner-run", "shared-session".into()).is_ok());
+        assert!(registry.rekey("late-run", "late-session".into()).is_ok());
+        assert_eq!(registry.get("late-session").unwrap().run_id, "late-run");
+        assert!(registry.rekey("drained-run", "other-session".into()).is_ok());
+        assert!(registry.get("other-session").is_none());
     }
 
     /// A resumed session is registered under its preassigned id at spawn:
