@@ -29,6 +29,18 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.11",
+    date: "2026-10-03",
+    content: {
+      zh: `定制维护版
+- **子聊天完成提示归父级汇报**：Leader 管理的 Claude / Codex 子聊天进程携带子级标记，本机 Spellcast 据此跳过子聊天的完成气泡；包括父级派出的运行、子聊天页签发送和批准计划后的续跑。
+- 根会话与普通聊天清除继承的子级标记，保留原有完成提示。包含 protected.10 的订阅信息恢复修复。`,
+      en: `Maintained custom build
+- **Parent-reported child completion**: managed Claude / Codex child processes carry a child marker so local Spellcast skips their completion bubbles, including parent-dispatched runs, turns sent from child tabs and approved-plan resumes.
+- Root and ordinary chats clear inherited child markers and retain their completion notices. Includes the subscription restoration fix from protected.10.`,
+    },
+  },
+  {
     version: "1.1.1+protected.10",
     date: "2026-10-03",
     content: {
