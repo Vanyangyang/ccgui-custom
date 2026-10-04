@@ -3325,15 +3325,31 @@ mod retry_lifecycle_tests {
             seen,
             [
                 "delta@run-linger",
+                "throughput@run-linger",
                 "done@run-linger",
                 // Announced by the linger check, before the subagent reports.
                 "session@run-linger-c1",
                 "delta@run-linger-c1",
+                "throughput@run-linger-c1",
                 "done@run-linger-c1",
             ],
             "{events:#?}"
         );
+        assert_result_throughput(&events, &[("run-linger", 1), ("run-linger-c1", 1)]);
         assert_eq!(registry.0.lock().unwrap().len(), 0, "the run and its continuation alias drain");
+    }
+
+    fn assert_result_throughput(events: &[Value], expected: &[(&str, u64)]) {
+        let reports: Vec<_> = events.iter().filter(|e| e["kind"] == "throughput").collect();
+        assert_eq!(reports.len(), expected.len(), "{events:#?}");
+        for (report, (run_id, output_tokens)) in reports.iter().zip(expected) {
+            assert_eq!(report["runId"], *run_id);
+            assert_eq!(report["data"]["outputTokens"], *output_tokens);
+            // These fixtures omit duration and request stream boundaries: never
+            // manufacture a rate from process lifetime or the previous turn.
+            assert!(report["data"]["elapsedMs"].is_null(), "{report}");
+            assert!(report["data"]["generation"].is_null(), "{report}");
+        }
     }
 
     fn claude_state_line(state: &str) -> Value {
@@ -3457,11 +3473,13 @@ mod retry_lifecycle_tests {
             [
                 "activity@run-native",
                 "delta@run-native",
+                "throughput@run-native",
                 "turn_complete@run-native",
                 "done@run-native",
             ],
             "{events:#?}"
         );
+        assert_result_throughput(&events, &[("run-native", 3)]);
     }
 
     /// After the final Done claude starts and answers another turn on its own
@@ -3493,14 +3511,17 @@ mod retry_lifecycle_tests {
             [
                 "activity@run-native",
                 "delta@run-native",
+                "throughput@run-native",
                 "turn_complete@run-native",
                 "done@run-native",
                 "session@run-native-c1",
                 "delta@run-native-c1",
+                "throughput@run-native-c1",
                 "done@run-native-c1",
             ],
             "{events:#?}"
         );
+        assert_result_throughput(&events, &[("run-native", 3), ("run-native-c1", 7)]);
         let late = events.last().unwrap();
         assert_eq!(late["kind"], "done");
         assert_eq!(late["data"]["usage"]["output_tokens"], 7, "{late}");
