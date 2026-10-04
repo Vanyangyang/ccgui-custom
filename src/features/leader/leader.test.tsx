@@ -91,6 +91,36 @@ describe("Leader sidebar tree", () => {
     expect(archive).toBeTruthy(); expect(menu.textContent).not.toContain("chat.archiveSession");
     await act(async () => archive.click()); expect(useLeaderStore.getState().managing).toEqual(parent);
   });
+  it("offers whole-group deletion at the root without deleting before management confirmation", async () => {
+    const complete = { ...snapshot(), branches: snapshot().branches.map((b) => ({ ...b, state: "completed" as const })) };
+    useLeaderStore.setState({ snapshot: complete }); vi.mocked(invoke).mockResolvedValue(complete);
+    const actions = vi.fn();
+    await act(async () => root.render(<><ThreadContextMenu menu={{ x: 0, y: 0, threadId: "claude/root" }} onClose={() => {}} onThreadAction={actions} /><LeaderManagementHost /></>));
+    const menu = document.body.querySelector('[role="menu"]')!;
+    const remove = [...menu.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "leader.deleteGroup")!;
+    expect(remove).toBeTruthy(); expect(remove.disabled).toBe(false);
+    await act(async () => remove.click());
+    expect(useLeaderStore.getState().managing).toEqual(parent);
+    expect(actions).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalledWith("leader_group_action", expect.anything());
+    const management = document.body.querySelector('[role="dialog"]')!;
+    const confirmEntry = [...management.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "leader.deleteGroup")!;
+    await act(async () => confirmEntry.click());
+    const confirmation = [...document.body.querySelectorAll('[role="dialog"]')].find((d) => d.textContent?.includes("leader.deleteGroupConfirm"))!;
+    expect(confirmation.textContent).toContain("leader.deleteGroupConfirm:root:2");
+    expect(invoke).not.toHaveBeenCalledWith("leader_group_action", expect.anything());
+    await act(async () => [...confirmation.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "common.cancel")!.click());
+    expect(document.body.textContent).not.toContain("leader.deleteGroupConfirm");
+    expect(invoke).not.toHaveBeenCalledWith("leader_group_action", expect.anything());
+    await act(async () => useLeaderStore.setState({ busy: true }));
+    expect(remove.disabled).toBe(true);
+  });
+  it.each(["codex/child", "claude/grandchild"])("does not expose root group deletion from child %s", async (threadId) => {
+    await act(async () => root.render(<ThreadContextMenu menu={{ x: 0, y: 0, threadId }} onClose={() => {}} onThreadAction={vi.fn()} />));
+    const menu = document.body.querySelector('[role="menu"]')!;
+    expect(menu.textContent).not.toContain("leader.deleteGroup");
+    expect(menu.textContent).not.toContain("chat.deleteSession");
+  });
   it("groups recursive mixed-engine children once and paginates whole roots", () => {
     const grouped = groupLeaderThreads(rows(), snapshot(), "/branches");
     expect(grouped).toHaveLength(1);

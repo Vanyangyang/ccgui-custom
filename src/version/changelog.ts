@@ -29,6 +29,18 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.19",
+    date: "2026-10-04",
+    content: {
+      zh: `定制维护版
+- **任务组删除入口**：Leader 根会话右键补上红色「删除整个任务组」，进入现有管理面板后明确确认。保留整组空闲检查，子会话不能单独删除或拆散任务树。
+- **包含上一版改动**：包含 protected.18 的自动命名、标题生成建议及 Leader 调度说明；自动命名默认关闭。`,
+      en: `Maintained custom build
+- **Task group deletion entry**: the Leader root context menu now includes a red “Delete entire task group” entry, opening existing management for explicit confirmation. Whole-group idle checks remain; child conversations cannot delete or split the task tree.
+- **Previous changes included**: includes protected.18 automatic naming, title suggestions and Leader coordination guidance; automatic naming remains off by default.`,
+    },
+  },
+  {
     version: "1.1.1+protected.18",
     date: "2026-10-04",
     content: {

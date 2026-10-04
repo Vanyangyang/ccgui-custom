@@ -193,7 +193,12 @@ export function ThreadContextMenu({
       title: isLeader && children.length ? t("leader.disableBlocked") : undefined,
       onSelect: () => { void useLeaderStore.getState().setMode(identity, !isLeader).catch(() => useLeaderStore.setState({ managing: identity })); } });
     if (isLeader || children.length || branch) leaderEntries.push({ id: "leader-manage", icon: null, label: t("leader.manage"), onSelect: () => manageLeader(identity) });
-    if (!branch && (isLeader || children.length)) leaderEntries.push({ id: "leader-archive-group", icon: <Archive className="size-4" aria-hidden />, label: t("leader.archiveGroup"), disabled: busy, onSelect: () => manageLeader(identity) });
+    if (!branch && (isLeader || children.length)) {
+      leaderEntries.push({ id: "leader-archive-group", icon: <Archive className="size-4" aria-hidden />, label: t("leader.archiveGroup"), disabled: busy, onSelect: () => manageLeader(identity) });
+      // Whole-group actions share the management view, where activity checks
+      // and an explicit permanent-delete confirmation protect the task tree.
+      leaderEntries.push({ id: "leader-delete-group", icon: <Trash2 className="size-4" aria-hidden />, label: t("leader.deleteGroup"), danger: true, disabled: busy, onSelect: () => manageLeader(identity) });
+    }
   }
 
   const hostSections = buildHostSections({
