@@ -29,6 +29,16 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.21",
+    date: "2026-10-05",
+    content: {
+      zh: `定制维护版
+- **重复启动不再误报失败**：已有窗口恢复后，若 Windows 拒绝切换焦点，只闪烁任务栏提醒并正常结束重复进程，不再显示「启动受阻」。单实例锁、退出与重启交接保护保持有效；真实锁检查或窗口恢复失败仍明确报错。`,
+      en: `Maintained custom build
+- **No false launch failure on repeated starts**: after restoring the existing window, a Windows foreground denial now flashes its taskbar button and ends the duplicate process normally. Ownership, exit and restart handoff remain protected; actual lock or restoration failures still show an error.`,
+    },
+  },
+  {
     version: "1.1.1+protected.20",
     date: "2026-10-05",
     content: {

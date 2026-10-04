@@ -21,9 +21,9 @@ use windows::{
         },
         System::Threading::{CreateMutexW, GetCurrentProcessId, ReleaseMutex, WaitForSingleObject},
         UI::WindowsAndMessaging::{
-            AllowSetForegroundWindow, EnumWindows, GetForegroundWindow, GetPropW,
-            GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, RemovePropW,
-            SetForegroundWindow, SetPropW, ShowWindowAsync, SW_RESTORE, SW_SHOW,
+            EnumWindows, FlashWindowEx, GetForegroundWindow, GetPropW, GetWindowThreadProcessId,
+            IsIconic, IsWindow, IsWindowVisible, RemovePropW, SetForegroundWindow, SetPropW,
+            ShowWindowAsync, FLASHWINFO, FLASHW_TRAY, SW_RESTORE, SW_SHOW,
         },
     },
 };
@@ -358,6 +358,75 @@ fn activate_window(
     pid: u32,
     remaining: Duration,
 ) -> Result<(), String> {
+    activate_window_with_focus(
+        window,
+        property,
+        pid,
+        remaining,
+        request_foreground,
+        flash_attention,
+    )
+    .map(|_| ())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusOutcome {
+    Focused,
+    AttentionRequested,
+}
+
+fn request_foreground(window: HWND) -> bool {
+    unsafe {
+        let _ = SetForegroundWindow(window);
+        let focused = GetForegroundWindow() == window;
+        if !focused {
+            eprintln!("single-instance foreground focus unavailable; requesting taskbar attention");
+        }
+        focused
+    }
+}
+
+fn flash_attention(window: HWND) {
+    let info = FLASHWINFO {
+        cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+        hwnd: window,
+        dwFlags: FLASHW_TRAY,
+        uCount: 3,
+        dwTimeout: 0,
+    };
+    // The BOOL reports the previous active state, not whether this request succeeded.
+    unsafe {
+        let _ = FlashWindowEx(&info);
+    }
+}
+
+fn focus_or_attention(
+    window: HWND,
+    request: impl FnOnce(HWND) -> bool,
+    attention: impl FnOnce(HWND),
+    still_published: impl FnOnce(HWND) -> bool,
+) -> Result<FocusOutcome, String> {
+    if request(window) {
+        Ok(FocusOutcome::Focused)
+    } else {
+        if !still_published(window) {
+            return Err(
+                "single-instance main window was withdrawn before taskbar attention".into(),
+            );
+        }
+        attention(window);
+        Ok(FocusOutcome::AttentionRequested)
+    }
+}
+
+fn activate_window_with_focus(
+    window: HWND,
+    property: &[u16],
+    pid: u32,
+    remaining: Duration,
+    request: impl FnOnce(HWND) -> bool,
+    attention: impl FnOnce(HWND),
+) -> Result<FocusOutcome, String> {
     let restore_deadline = Instant::now() + remaining.min(RESTORE_TIMEOUT);
     unsafe {
         if !matches_window(window, property, pid) {
@@ -394,22 +463,16 @@ fn activate_window(
                 "single-instance main window was withdrawn before foreground activation".into(),
             );
         }
-        if GetForegroundWindow() != window {
-            AllowSetForegroundWindow(pid).map_err(|error| {
-                format!("single-instance AllowSetForegroundWindow failed: {error}; the existing window was restored")
-            })?;
-        }
-        SetLastError(ERROR_SUCCESS);
-        if !SetForegroundWindow(window).as_bool() && GetForegroundWindow() != window {
-            return Err(format!("single-instance foreground activation was denied (Win32 error {}); the existing instance is still running", GetLastError().0));
-        }
+        let outcome = focus_or_attention(window, request, attention, |window| {
+            matches_window(window, property, pid)
+        })?;
         if !matches_window(window, property, pid) {
             return Err(
                 "single-instance main window was withdrawn after foreground activation".into(),
             );
         }
+        Ok(outcome)
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -675,18 +738,55 @@ mod tests {
     }
 
     #[test]
-    fn denied_activation_does_not_transfer_ownership_or_report_secondary_success() {
+    fn failed_restoration_does_not_transfer_ownership_or_report_secondary_success() {
         let profile = Profile::new();
         let mut child = Fixture::start(&profile, "window");
         let mut contender = open_gate(&profile_key(&profile.0).unwrap()).unwrap();
         fs::write(profile.0.join("publish"), b"").unwrap();
         let error = wait_for_owner(&mut contender, Duration::from_secs(3), |_, _, _, _| {
-            Err("foreground denied by test".to_owned())
+            Err("restoration failed by test".to_owned())
         })
         .unwrap_err();
-        assert_eq!(error, "foreground denied by test");
+        assert_eq!(error, "restoration failed by test");
         assert!(!contender.owned);
         child.finish(&profile);
+    }
+
+    #[test]
+    fn denied_focus_requests_attention_once_and_returns_secondary_with_owner_unchanged() {
+        let profile = Profile::new();
+        let mut child = Fixture::start(&profile, "window");
+        let mut contender = open_gate(&profile_key(&profile.0).unwrap()).unwrap();
+        fs::write(profile.0.join("publish"), b"").unwrap();
+        let focus_requests = std::cell::Cell::new(0);
+        let attention_requests = std::cell::Cell::new(0);
+        assert!(!wait_for_owner(
+            &mut contender,
+            Duration::from_secs(3),
+            |window, property, pid, remaining| {
+                let outcome = activate_window_with_focus(
+                    window,
+                    property,
+                    pid,
+                    remaining,
+                    |_| {
+                        focus_requests.set(focus_requests.get() + 1);
+                        false
+                    },
+                    |_| attention_requests.set(attention_requests.get() + 1),
+                )?;
+                assert_eq!(outcome, FocusOutcome::AttentionRequested);
+                Ok(())
+            }
+        )
+        .unwrap());
+        assert_eq!(focus_requests.get(), 1);
+        assert_eq!(attention_requests.get(), 1);
+        assert!(!try_ownership(&mut contender).unwrap());
+        let window = find_window(&contender.marker.property).unwrap().unwrap();
+        assert!(unsafe { IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool() });
+        child.finish(&profile);
+        assert!(try_ownership(&mut contender).unwrap());
     }
 
     #[test]
@@ -741,25 +841,37 @@ mod tests {
         fs::write(profile.0.join("publish"), b"").unwrap();
         let release_path = profile.0.join("release");
         let mut releaser = None;
-        assert!(
-            wait_for_owner(&mut contender, Duration::from_secs(3), |_, _, _, _| {
-                fs::write(profile.0.join("withdraw"), b"").unwrap();
-                child.wait_for_file(&profile, "withdrawn");
-                let release_path = release_path.clone();
-                releaser = Some(thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(100));
-                    fs::write(release_path, b"").unwrap();
-                }));
-                Err("window retired during activation".to_owned())
-            })
-            .unwrap()
-        );
+        assert!(wait_for_owner(
+            &mut contender,
+            Duration::from_secs(3),
+            |window, property, pid, remaining| {
+                activate_window_with_focus(
+                    window,
+                    property,
+                    pid,
+                    remaining,
+                    |_| {
+                        fs::write(profile.0.join("withdraw"), b"").unwrap();
+                        child.wait_for_file(&profile, "withdrawn");
+                        let release_path = release_path.clone();
+                        releaser = Some(thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(100));
+                            fs::write(release_path, b"").unwrap();
+                        }));
+                        false
+                    },
+                    |_| panic!("retired window must not receive taskbar attention"),
+                )
+                .map(|_| ())
+            }
+        )
+        .unwrap());
         releaser.unwrap().join().unwrap();
         assert!(child.0.wait().unwrap().success());
     }
 
-    /// Uses real Win32 windows and a child message pump. Focus denial is a reported
-    /// desktop-policy outcome; restoration/state preservation must still succeed.
+    /// Uses real Win32 windows and a child message pump. Reports foreground focus
+    /// or taskbar-attention fallback separately; restoration must succeed in both cases.
     #[test]
     fn real_activation_restores_minimized_and_preserves_maximized_windows() {
         for mode in ["ui-minimized", "ui-maximized"] {
@@ -773,22 +885,32 @@ mod tests {
             } else {
                 assert!(unsafe { IsZoomed(window).as_bool() });
             }
-            let result = wait_for_owner(&mut contender, Duration::from_secs(3), activate_window);
+            let mut focus_outcome = None;
+            let secondary = wait_for_owner(
+                &mut contender,
+                Duration::from_secs(3),
+                |window, property, pid, remaining| {
+                    focus_outcome = Some(activate_window_with_focus(
+                        window,
+                        property,
+                        pid,
+                        remaining,
+                        request_foreground,
+                        flash_attention,
+                    )?);
+                    Ok(())
+                },
+            )
+            .unwrap();
             assert!(unsafe { IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool() });
             if mode == "ui-maximized" {
                 assert!(unsafe { IsZoomed(window).as_bool() });
             }
-            match result {
-                Ok(secondary) => assert!(!secondary, "a live owner must keep ownership"),
-                Err(error) => {
-                    assert!(
-                        error.contains("AllowSetForegroundWindow failed")
-                            || error.contains("foreground activation was denied"),
-                        "unexpected native activation error: {error}"
-                    );
-                    eprintln!("{mode}: restored display state; desktop rejected focus: {error}");
-                }
-            }
+            assert!(!secondary, "a live owner must keep ownership");
+            eprintln!(
+                "{mode}: display state verified; focus outcome: {:?}",
+                focus_outcome.unwrap()
+            );
             assert!(!contender.owned);
             child.finish(&profile);
         }
