@@ -160,6 +160,24 @@ describe("ordered tool batches", () => {
     expect(store.getState().streamingByKey[KEY]).toBe(true);
     expect(runRouting.get("run-first")).toBe(KEY);
     expect(set).toHaveBeenCalledTimes(3);
+    expect(store.getState().bySession[KEY].throughput).toBeNull();
+  });
+
+  it("creates TPS state only for a real sample and retains the tool history reference", () => {
+    const row: Message = { seq: 1, role: "tool", text: "Read", ts: null, args: {}, result: "ok" };
+    const { store, deps, changed } = setup([row]);
+    const before = store.getState();
+    handleEngineEvents([tool("Read", { patch: true, result: "ok" })], deps);
+    expect(store.getState()).toBe(before);
+    expect(changed).not.toHaveBeenCalled();
+    handleEngineEvents([{ ...event("throughput", {
+      version: 1, source: "codex_app_server", status: "running",
+      outputTokens: 10, elapsedMs: 1000, generation: null, generationReason: "tools",
+    }), seq: 2 }], deps);
+    expect(store.getState().bySession[KEY].throughput?.sample?.outputTokens).toBe(10);
+    expect(store.getState().bySession[KEY].messages).toBe(before.bySession[KEY].messages);
+    expect(store.getState().bySession[KEY].streaming).toBe(true);
+    expect(changed).toHaveBeenCalledTimes(1);
   });
 
   it("preserves oldest empty args and latest substring result matching", () => {

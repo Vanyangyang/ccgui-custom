@@ -1481,7 +1481,9 @@ function adoptObservedRun(
   deps: EngineEventDeps,
 ) {
   const cur = deps.get().bySession[key];
-  if (cur?.throughput?.runId !== event.runId) {
+  // Ordinary content/tool batches must not allocate telemetry or add a store
+  // write. The first actual sample creates it; only clear an existing old run.
+  if (cur?.throughput && cur.throughput.runId !== event.runId) {
     patchSession(deps.set, key, { throughput: startThroughput(event.runId) });
   }
   if (event.engine === "claude" && cur?.nativeTaskRunId !== event.runId) {
