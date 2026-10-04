@@ -1,4 +1,7 @@
+import nativeStartup from "./native-startup.json";
+
 export const zh = {
+  startup: nativeStartup.zh,
   leader: {
     draftUnavailable: "Leader 草稿需要桌面应用中的已注册本地工作区，以及 Claude 或 Codex。请检查工作区后重试。",
     desktopOnly: "Leader 管理仅支持桌面应用。", parentOnly: "只有直属父会话可以管理此分支。",
@@ -552,6 +555,7 @@ export const zh = {
     titlebarMac: "仿 Mac（三色按钮）",
     titlebarRestartHint: "仅 Windows 生效；切换后需重启应用",
     restartNow: "立即重启",
+    restartFailed: "重启失败：{{error}}",
     sidebarThreadLimit: "每个工作区显示的会话数",
     uiZoom: "界面缩放",
     uiZoomDesc: "与状态栏 ± 按钮和缩放快捷键同步",

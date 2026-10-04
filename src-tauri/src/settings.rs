@@ -1282,6 +1282,15 @@ pub fn set_window_theme(app: tauri::AppHandle, dark: bool) -> Result<(), String>
 
 /// 立即重启应用。用于「标题栏样式」这类在启动时按设置建窗、只能重启生效的选项。
 #[tauri::command]
-pub fn restart_app(app: tauri::AppHandle) {
+pub fn restart_app(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        // The old process keeps ownership until it actually exits, but must
+        // no longer advertise a window for its replacement to activate.
+        crate::startup::withdraw_instance_marker(&app)?;
+        app.request_restart();
+        Ok(())
+    }
+    #[cfg(not(windows))]
     app.restart();
 }

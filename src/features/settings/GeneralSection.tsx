@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Key, KeyboardEvent } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -69,6 +69,8 @@ function useGeneralSettingsState() {
   const [fontBusy, setFontBusy] = useState<FontField | null>(null);
   // 窗口当前是否有系统装饰（isDecorated）；null = 还没读回来。
   const [decorated, setDecorated] = useState<boolean | null>(null);
+  const [restartPending, setRestartPending] = useState(false);
+  const restartInFlight = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -136,6 +138,27 @@ function useGeneralSettingsState() {
     const titlebar = String(key);
     setSettings({ ...settings, titlebar });
     void save({ titlebar });
+  };
+
+  const onRestart = async () => {
+    // State disables the rendered button; the ref also covers clicks before
+    // React commits that disabled state.
+    if (restartInFlight.current) return;
+    restartInFlight.current = true;
+    setRestartPending(true);
+    setError(null);
+    try {
+      await ipc.restartApp();
+    } catch (e) {
+      setError(
+        t("settings.restartFailed", {
+          error: e instanceof Error ? e.message : String(e),
+        }),
+      );
+    } finally {
+      restartInFlight.current = false;
+      setRestartPending(false);
+    }
   };
 
   const onLanguageChange = (key: Key | null) => {
@@ -245,9 +268,11 @@ function useGeneralSettingsState() {
     error,
     limitText,
     decorated,
+    restartPending,
     fontBusy,
     onThemeChange,
     onTitlebarChange,
+    onRestart,
     onLanguageChange,
     onThreadLimitChange,
     commitThreadLimitText,
@@ -266,9 +291,11 @@ function AppearanceCard({
   settings,
   limitText,
   decorated,
+  restartPending,
   fontBusy,
   onThemeChange,
   onTitlebarChange,
+  onRestart,
   onLanguageChange,
   onFontModeChange,
   onFontFilePick,
@@ -279,9 +306,11 @@ function AppearanceCard({
   settings: AppSettings;
   limitText: string | null;
   decorated: boolean | null;
+  restartPending: boolean;
   fontBusy: FontField | null;
   onThemeChange: (key: Key | null) => void;
   onTitlebarChange: (key: Key | null) => void;
+  onRestart: () => Promise<void>;
   onLanguageChange: (key: Key | null) => void;
   onFontModeChange: (field: FontField, value: string) => void;
   onFontFilePick: (field: FontField) => Promise<boolean>;
@@ -326,9 +355,11 @@ function AppearanceCard({
                 size="small"
                 variant="ghost"
                 disabled={
-                  decorated === null || (settings.titlebar === "native") === decorated
+                  restartPending ||
+                  decorated === null ||
+                  (settings.titlebar === "native") === decorated
                 }
-                onClick={() => void ipc.restartApp()}
+                onClick={() => void onRestart()}
               >
                 {t("settings.restartNow")}
               </Button>
@@ -598,8 +629,10 @@ export function GeneralSection() {
     error,
     limitText,
     decorated,
+    restartPending,
     onThemeChange,
     onTitlebarChange,
+    onRestart,
     onLanguageChange,
     onThreadLimitChange,
     commitThreadLimitText,
@@ -628,9 +661,11 @@ export function GeneralSection() {
           settings={settings}
           limitText={limitText}
           decorated={decorated}
+          restartPending={restartPending}
           fontBusy={fontBusy}
           onThemeChange={onThemeChange}
           onTitlebarChange={onTitlebarChange}
+          onRestart={onRestart}
           onLanguageChange={onLanguageChange}
           onFontModeChange={onFontModeChange}
           onFontFilePick={onFontFilePick}

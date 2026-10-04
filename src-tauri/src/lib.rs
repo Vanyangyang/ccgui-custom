@@ -41,6 +41,9 @@ pub mod relay;
 pub mod settings;
 pub mod skills_hub;
 pub mod slash_commands;
+mod startup;
+#[cfg(windows)]
+mod single_instance;
 pub mod terminal;
 pub mod updater;
 pub mod usage;
@@ -74,26 +77,46 @@ pub struct AppState {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let mode = match startup::mode(std::env::args_os()) {
+        Ok(mode) => mode,
+        Err(error) => { eprintln!("[startup] {error}"); std::process::exit(2); }
+    };
     // The CLI's per-run chat MCP child only relays to its owning desktop.
     // It must not initialize another GUI, scan history, or emit stdout logs.
-    if std::env::args().any(|arg| arg == "--host-chat-mcp") {
+    if mode == startup::Mode::HostChatMcp {
         if let Err(error) = host_chat::serve_stdio() {
             eprintln!("[host-chat] MCP server exited: {error}");
             std::process::exit(1);
         }
         return;
     }
-    paths::ensure_dirs().expect("failed to create app home");
     // MCP server mode: engine CLIs spawn this binary as a computer-use MCP
     // child process (`--mcp-config`). stdout is the protocol channel, so no
     // Tauri runtime — and nothing that prints to stdout — may start here.
-    if std::env::args().any(|arg| arg == "--computer-use-mcp") {
+    if mode == startup::Mode::ComputerUseMcp {
+        paths::ensure_dirs().expect("failed to create app home");
         if let Err(error) = computer_use::mcp::serve_stdio() {
             eprintln!("[computer-use] MCP server exited: {error}");
             std::process::exit(1);
         }
         return;
     }
+    // Hold ownership on this main thread until the event loop has returned.
+    // Service children above remain independent; a duplicate GUI stops before
+    // sweeping files, importing configuration or starting any app services.
+    #[cfg(windows)]
+    let gui_instance = match single_instance::Gate::acquire(&paths::app_home()) {
+        Ok(single_instance::Outcome::Primary(guard)) => guard,
+        Ok(single_instance::Outcome::Secondary) => return,
+        Err(error) => {
+            eprintln!("[single-instance] {error}");
+            startup::show_single_instance_error(&error);
+            std::process::exit(1);
+        }
+    };
+    #[cfg(windows)]
+    let window_marker = gui_instance.window_marker();
+    paths::ensure_dirs().expect("failed to create app home");
     engine::images::sweep_pasted_images();
     // Restore workspace .omp/mcp.json files left injected by a crash
     // (computer use writes them per send and restores on run exit).
@@ -132,7 +155,7 @@ pub fn run() {
                 })
                 .build(),
         )
-        .setup(|app| {
+        .setup(move |app| {
             let db = Arc::new(db::Db::open().expect("failed to open app db"));
             // Sweep per-send credential staging left behind by a crash.
             engine::sweep_staging_dirs();
@@ -304,9 +327,21 @@ pub fn run() {
                     window_builder = window_builder.shadow(true);
                 }
             }
-            window_builder
+            let _main_window = window_builder
                 .build()
                 .expect("failed to create main window");
+            #[cfg(windows)]
+            {
+                let publication = _main_window
+                    .hwnd()
+                    .map_err(|error| format!("single-instance main-window handle unavailable: {error}"))
+                    .and_then(|window| window_marker.attach_window(window));
+                if let Err(error) = publication {
+                    startup::show_single_instance_error(&error);
+                    return Err(error.into());
+                }
+                app.manage(window_marker.clone());
+            }
             // Cmd+Q / AppleScript `quit` bypass both the window X's
             // CloseRequested and Tauri's ExitRequested on macOS; without
             // this hook one stray quit kills every live engine run with no
@@ -324,6 +359,10 @@ pub fn run() {
                 // must destroy it before the app can exit.
                 if window.label() != "main" {
                     return;
+                }
+                #[cfg(windows)]
+                if let Err(error) = startup::withdraw_instance_marker(window.app_handle()) {
+                    eprintln!("[single-instance] window retirement failed: {error}");
                 }
                 host_chat::shutdown();
                 leader::shutdown();
@@ -587,6 +626,10 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                #[cfg(windows)]
+                if let Err(error) = startup::withdraw_instance_marker(app) {
+                    eprintln!("[single-instance] exit retirement failed: {error}");
+                }
                 if let Some(metrics) = app.try_state::<metrics::MetricsState>() {
                     metrics.stop();
                 }

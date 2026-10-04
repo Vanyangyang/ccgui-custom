@@ -1,6 +1,8 @@
 import type { Messages } from "./zh";
+import nativeStartup from "./native-startup.json";
 
 export const en: Messages = {
+  startup: nativeStartup.en,
   leader: {
     draftUnavailable: "This Leader draft requires a registered local workspace and Claude or Codex in the desktop app. Check the workspace and retry.",
     desktopOnly: "Leader management is available in the desktop app only.", parentOnly: "Only the direct parent may manage this branch.",
@@ -569,6 +571,7 @@ export const en: Messages = {
     titlebarMac: "Mac-style (traffic lights)",
     titlebarRestartHint: "Windows only; restart the app to apply",
     restartNow: "Restart now",
+    restartFailed: "Could not restart: {{error}}",
     sidebarThreadLimit: "Sessions shown per workspace",
     uiZoom: "Interface zoom",
     uiZoomDesc: "Syncs with the status bar ± buttons and zoom shortcuts",

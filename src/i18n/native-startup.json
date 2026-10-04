@@ -1,0 +1,10 @@
+{
+  "zh": {
+    "singleInstanceErrorTitle": "CC GUI 启动受阻",
+    "singleInstanceError": "单实例检查或已有窗口激活失败，本次启动无法继续。请查看原因并重试。\n\n{{error}}"
+  },
+  "en": {
+    "singleInstanceErrorTitle": "CC GUI could not start",
+    "singleInstanceError": "The single-instance check or activation of the existing window failed. This launch cannot continue. Review the cause and retry.\n\n{{error}}"
+  }
+}

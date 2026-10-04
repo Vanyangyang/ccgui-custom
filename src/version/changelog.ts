@@ -29,6 +29,20 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.20",
+    date: "2026-10-05",
+    content: {
+      zh: `定制维护版
+- **Windows 单实例保护**：同一应用数据目录仅允许一个桌面实例；重复打开会等待已有窗口准备好，再恢复并聚焦它。检查先于清理、扫描和后台初始化，锁由系统管理，退出或崩溃后可重新启动。
+- **完整启动边界**：内部聊天与电脑操控 MCP 服务仍可独立运行；应用重启会先撤下旧窗口标记，防止新进程被误当成重复启动。系统拒绝激活或启动检查失败时显示明确错误，并阻止第二个窗口初始化。
+- **重启失败反馈**：设置页重启请求期间禁用重复点击，请求失败时保留设置并允许重试。`,
+      en: `Maintained custom build
+- **Windows single-instance protection**: only one desktop instance may own the same application data directory. Repeated launches wait for the existing window, then restore and focus it. Ownership is checked before cleanup, scanning and background initialization; OS-managed locking permits relaunch after exit or a crash.
+- **Startup boundaries**: chat and computer-use MCP services remain independent. Restart retires the old window marker so the replacement is not mistaken for a duplicate. Failed activation or ownership checks show a clear error and block a second GUI from initializing.
+- **Restart failure feedback**: settings disable repeated restart clicks while pending, retain settings when the request fails and allow retry.`,
+    },
+  },
+  {
     version: "1.1.1+protected.19",
     date: "2026-10-04",
     content: {
