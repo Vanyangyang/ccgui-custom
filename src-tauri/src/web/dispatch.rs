@@ -746,6 +746,10 @@ pub(super) async fn dispatch(
                 a.title,
             ))
         }
+        "suggest_session_title" => {
+            let a: EngineSessionArgs = parse_args(&raw)?;
+            ser(crate::auto_title::suggest_session_title(app.state(), a.engine, a.session_id).await)
+        }
         "remember_session_model" => {
             let a: RememberModelArgs = parse_args(&raw)?;
             ser(crate::history::reader::remember_session_model(

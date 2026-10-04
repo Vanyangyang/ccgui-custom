@@ -3,6 +3,7 @@
 //! listen_any. Run: cargo test --features test-harness --test send_path
 
 use ccgui_next_lib::config::ConfigStore;
+use ccgui_next_lib::auto_title::test_support as title_origins;
 use ccgui_next_lib::db::Db;
 use ccgui_next_lib::engine::{self, ProcessRegistry};
 use ccgui_next_lib::engine::isolated_send_test_support::Source;
@@ -50,6 +51,17 @@ fn leader_marks(fixture: &TestHarness) -> Vec<String> {
 }
 
 fn write_fake_cli(fixture: &TestHarness, name: &str, hang: bool) -> std::path::PathBuf {
+    write_fake_cli_with_origin_gate(fixture, name, hang, false)
+}
+
+/// Holds the first protocol event and the final process exit independently,
+/// allowing assertions while the actual reader's origin registration is live.
+fn write_fake_cli_with_origin_gate(
+    fixture: &TestHarness,
+    name: &str,
+    hang: bool,
+    origin_gate: bool,
+) -> std::path::PathBuf {
     let lines: Vec<Value> = if name == "omp" {
         vec![
             serde_json::json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"ok"}}),
@@ -78,10 +90,16 @@ fn write_fake_cli(fixture: &TestHarness, name: &str, hang: bool) -> std::path::P
         } else {
             script.push_str("[IO.File]::WriteAllText('claude-args.json', (ConvertTo-Json -Compress -InputObject @($args)))\r\n$roleIndex = [Array]::IndexOf([string[]]$args, '--append-system-prompt-file')\r\n$roleText = if ($roleIndex -ge 0) { [IO.File]::ReadAllText($args[$roleIndex + 1]) } else { '' }\r\n[IO.File]::WriteAllText('claude-system.txt', $roleText)\r\n$firstTask = [Console]::In.ReadLine()\r\n[IO.File]::AppendAllText('claude-tasks.ndjson', $firstTask + [Environment]::NewLine)\r\n");
         }
+        if origin_gate {
+            script.push_str("while (!(Test-Path 'origin-first-release')) { Start-Sleep -Milliseconds 10 }\r\n");
+        }
         for line in &lines {
             script.push_str(&format!("[Console]::Out.WriteLine('{}')\r\n", line));
         }
         script.push_str("[Console]::Out.Flush()\r\n");
+        if origin_gate {
+            script.push_str("while (!(Test-Path 'origin-exit-release')) { Start-Sleep -Milliseconds 10 }\r\n");
+        }
         if hang {
             script.push_str("Start-Sleep -Seconds 60\r\n");
         }
@@ -99,8 +117,14 @@ fn write_fake_cli(fixture: &TestHarness, name: &str, hang: bool) -> std::path::P
         } else {
             script.push_str("printf '%s\\n' \"$@\" > claude-args.json\nrolefile=''\nwhile [ \"$#\" -gt 0 ]; do\ncase \"$1\" in --append-system-prompt-file) shift; rolefile=\"$1\";; esac\nshift\ndone\nif [ -n \"$rolefile\" ]; then cat \"$rolefile\" > claude-system.txt; else : > claude-system.txt; fi\nread -r line\nprintf '%s\\n' \"$line\" >> claude-tasks.ndjson\n");
         }
+        if origin_gate {
+            script.push_str("while [ ! -f origin-first-release ]; do sleep 0.01; done\n");
+        }
         for line in &lines {
             script.push_str(&format!("printf '%s\\n' '{}'\n", line));
+        }
+        if origin_gate {
+            script.push_str("while [ ! -f origin-exit-release ]; do sleep 0.01; done\n");
         }
         if hang {
             script.push_str("sleep 60\n");
@@ -1159,6 +1183,128 @@ async fn send_message_streams_events_end_to_end() {
         .lock()
         .unwrap()
         .is_empty());
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn auto_title_origin_local_send_adopts_native_identity_and_retires_after_exit() {
+    let fixture = TestHarness::new().unwrap();
+    write_fake_cli_with_origin_gate(&fixture, "claude", false, true);
+    let workspace = fixture.root().join("ws");
+    let workspace_path = workspace.to_string_lossy().to_string();
+    let (app, events) = build_app(&fixture);
+    let state = app.state::<AppState>();
+    register_root_workspace(state.inner(), &workspace_path);
+    assert_ne!(
+        ccgui_next_lib::settings::read_settings().unwrap_or_default().auto_title_enabled,
+        Some(true),
+        "this regression must not enable model-backed naming"
+    );
+    let run = "title-origin-local";
+    assert!(title_origins::snapshot(run).is_none());
+    let result = engine::send_message(
+        state, "claude".into(), workspace_path.clone(), None, "fixture turn".into(),
+        None, None, None, None, None, Some(run.into()), None,
+    ).await.unwrap();
+    assert_eq!(result.run_id, run);
+
+    // The CLI has not emitted its first protocol frame. A fresh GUI send
+    // must already be admitted, without mistaking its run id for a session.
+    let registered = title_origins::snapshot(run).expect("local send did not register its source");
+    assert_eq!(registered.engine, "claude");
+    assert_eq!(registered.workspace_path, workspace_path);
+    assert_eq!(registered.session_id, None);
+    assert!(!registered.killed && !registered.interrupted);
+    std::fs::write(workspace.join("origin-first-release"), b"release").unwrap();
+    wait_until("local source successful result", || {
+        events.lock().unwrap().iter().any(|event| event["runId"] == run && event["kind"] == "done")
+    }).await;
+    assert_fixture_started(&fixture, "claude");
+    let adopted = title_origins::snapshot(run).expect("source retired before the real reader exited");
+    assert_eq!(adopted.session_id.as_deref(), Some("fake-session-123"));
+    assert!(!adopted.killed && !adopted.interrupted);
+    {
+        let collected = events.lock().unwrap();
+        let emitted: Vec<_> = collected.iter().filter(|event| event["runId"] == run).collect();
+        assert!(emitted.iter().all(|event| event["sourceRunId"] == run && event["engine"] == adopted.engine));
+        let session = emitted.iter().find(|event| event["kind"] == "session").unwrap();
+        assert_eq!(session["data"], "fake-session-123");
+        let done = emitted.iter().find(|event| event["kind"] == "done").unwrap();
+        assert_eq!(done["sessionId"].as_str(), adopted.session_id.as_deref());
+        assert_eq!(done["data"]["usage"]["output_tokens"], 5);
+        assert_ne!(done["data"]["interrupted"], true);
+        assert!(!emitted.iter().any(|event| event["kind"] == "error"));
+    }
+    assert!(!app.state::<AppState>().processes.0.lock().unwrap().is_empty());
+    std::fs::write(workspace.join("origin-exit-release"), b"release").unwrap();
+    wait_for_settlement(&app, &events).await;
+    wait_until("local source retirement", || title_origins::snapshot(run).is_none()).await;
+    let title_rows: i64 = app.state::<AppState>().db.0.lock()
+        .query_row("SELECT COUNT(*) FROM session_auto_titles", [], |row| row.get(0)).unwrap();
+    assert_eq!(title_rows, 0, "disabled naming must not persist a title");
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn auto_title_origin_isolated_sends_never_register_even_in_a_local_workspace() {
+    let fixture = TestHarness::new().unwrap();
+    write_fake_cli_with_origin_gate(&fixture, "claude", false, true);
+    let workspace = fixture.root().join("ws");
+    let workspace_path = workspace.to_string_lossy().to_string();
+    let (app, chat_events) = build_app(&fixture);
+    register_root_workspace(app.state::<AppState>().inner(), &workspace_path);
+    assert_ne!(
+        ccgui_next_lib::settings::read_settings().unwrap_or_default().auto_title_enabled,
+        Some(true)
+    );
+    for (source, event_name) in [
+        (Source::Plugin, ccgui_next_lib::event_sink::PLUGIN_AGENT_EVENT_NAME),
+        (Source::Mission, ccgui_next_lib::event_sink::MISSION_AGENT_EVENT_NAME),
+        (Source::ConstrainedChat, ENGINE_EVENT_NAME),
+    ] {
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured = Arc::clone(&events);
+        let listener = app.listen_any(event_name, move |event| {
+            if let Ok(batch) = serde_json::from_str::<Vec<Value>>(event.payload()) {
+                captured.lock().unwrap().extend(batch);
+            }
+        });
+        let run = format!("title-origin-isolated-{source:?}");
+        assert!(title_origins::snapshot(&run).is_none());
+        engine::isolated_send_test_support::send(
+            app.state::<AppState>().inner(), source, "claude".into(),
+            workspace_path.clone(), None, run.clone(),
+        ).await.unwrap();
+        assert!(title_origins::snapshot(&run).is_none(), "isolated launch gained a title source: {source:?}");
+        std::fs::write(workspace.join("origin-first-release"), b"release").unwrap();
+        wait_until("isolated source successful result", || {
+            events.lock().unwrap().iter().any(|event| event["runId"] == run && event["kind"] == "done")
+        }).await;
+        assert!(title_origins::snapshot(&run).is_none(), "native identity admitted an isolated source: {source:?}");
+        {
+            let collected = events.lock().unwrap();
+            let session = collected.iter().find(|event| event["runId"] == run && event["kind"] == "session").unwrap();
+            assert_eq!(session["data"], "fake-session-123");
+            let done = collected.iter().find(|event| event["runId"] == run && event["kind"] == "done").unwrap();
+            assert_eq!(done["sourceRunId"], run);
+            assert_eq!(done["sessionId"], "fake-session-123");
+            assert_eq!(done["data"]["usage"]["output_tokens"], 5);
+            assert_ne!(done["data"]["interrupted"], true);
+        }
+        if matches!(source, Source::Plugin | Source::Mission) {
+            assert!(chat_events.lock().unwrap().is_empty());
+        }
+        assert!(!app.state::<AppState>().processes.0.lock().unwrap().is_empty());
+        std::fs::write(workspace.join("origin-exit-release"), b"release").unwrap();
+        wait_for_settlement(&app, &events).await;
+        assert!(title_origins::snapshot(&run).is_none());
+        app.unlisten(listener);
+        std::fs::remove_file(workspace.join("origin-first-release")).unwrap();
+        std::fs::remove_file(workspace.join("origin-exit-release")).unwrap();
+    }
+    let title_rows: i64 = app.state::<AppState>().db.0.lock()
+        .query_row("SELECT COUNT(*) FROM session_auto_titles", [], |row| row.get(0)).unwrap();
+    assert_eq!(title_rows, 0);
 }
 
 #[tokio::test]

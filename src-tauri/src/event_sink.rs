@@ -144,6 +144,7 @@ impl EventSink {
     pub fn push(self: &Arc<Self>, mut event: Value) {
         if self.name == ENGINE_EVENT_NAME {
             crate::leader::observe_event(&mut event);
+            crate::auto_title::observe_event(&event);
         }
         let Ok(json) = serde_json::to_string(&event) else {
             return;

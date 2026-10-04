@@ -186,6 +186,18 @@ function useGeneralSettingsState() {
     useChatStore.getState().setThinkingAutoCollapse(autoCollapse);
     void save({ thinkingAutoCollapse: autoCollapse });
   };
+  // Only the host reads these (after each turn), so no store mirror.
+  const onAutoTitleEnabledChange = (autoTitleEnabled: boolean) => {
+    if (!settings) return;
+    setSettings({ ...settings, autoTitleEnabled });
+    void save({ autoTitleEnabled });
+  };
+  const onAutoTitleModelChange = (key: Key | null) => {
+    if (!settings || key == null) return;
+    const autoTitleModel = String(key);
+    setSettings({ ...settings, autoTitleModel });
+    void save({ autoTitleModel });
+  };
   /** Font mode commits (默认 / 系统 / 自定义): apply to the document root at
    *  once (bootstrap re-reads the mirror on the next launch) and persist.
    *  Entering 自定义 with an uploaded file re-applies that file right away;
@@ -242,6 +254,8 @@ function useGeneralSettingsState() {
     onThreadLimitKeyDown,
     onSendShortcutChange,
     onThinkingAutoCollapseChange,
+    onAutoTitleEnabledChange,
+    onAutoTitleModelChange,
     onFontModeChange,
     onFontFilePick,
   };
@@ -487,18 +501,23 @@ function fileName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 }
 
-/** Behavior card: composer send shortcut, thinking auto-collapse, prompt
- *  history. */
+/** Behavior card: composer send shortcut, thinking auto-collapse, session
+ *  auto-naming, prompt history. */
 function BehaviorCard({
   settings,
   onSendShortcutChange,
   onThinkingAutoCollapseChange,
+  onAutoTitleEnabledChange,
+  onAutoTitleModelChange,
 }: {
   settings: AppSettings;
   onSendShortcutChange: (key: Key | null) => void;
   onThinkingAutoCollapseChange: (autoCollapse: boolean) => void;
+  onAutoTitleEnabledChange: (enabled: boolean) => void;
+  onAutoTitleModelChange: (key: Key | null) => void;
 }) {
   const { t } = useTranslation();
+  const autoTitleEnabled = settings.autoTitleEnabled ?? false;
   return (
     <div className="flex w-full flex-col gap-2">
       <SettingsSectionLabel>{t("settings.behavior")}</SettingsSectionLabel>
@@ -533,6 +552,37 @@ function BehaviorCard({
             onChange={onThinkingAutoCollapseChange}
           />
         </SettingsRow>
+
+        <SettingsRow
+          anchor="autoTitle"
+          label={t("settings.autoTitle")}
+          description={t("settings.autoTitleDesc")}
+        >
+          <Switch
+            size="sm"
+            aria-label={t("settings.autoTitle")}
+            isSelected={autoTitleEnabled}
+            onChange={onAutoTitleEnabledChange}
+          />
+        </SettingsRow>
+        {/* Disabled rather than hidden while off: the row stays put (no layout
+            jump on toggle) and settings search can always land on it. */}
+        <SettingsRow
+          anchor="autoTitleModel"
+          label={t("settings.autoTitleModel")}
+          description={t("settings.autoTitleModelDesc")}
+        >
+          <Select
+            aria-label={t("settings.autoTitleModel")}
+            isDisabled={!autoTitleEnabled}
+            selectedKey={settings.autoTitleModel || "sonnet"}
+            onSelectionChange={onAutoTitleModelChange}
+            triggerClassName={SELECT_TRIGGER}
+          >
+            <SelectItem id="sonnet">{t("settings.autoTitleModelSonnet")}</SelectItem>
+            <SelectItem id="haiku">{t("settings.autoTitleModelHaiku")}</SelectItem>
+          </Select>
+        </SettingsRow>
         <PromptHistoryToggleRow />
       </SettingsCard>
     </div>
@@ -556,6 +606,8 @@ export function GeneralSection() {
     onThreadLimitKeyDown,
     onSendShortcutChange,
     onThinkingAutoCollapseChange,
+    onAutoTitleEnabledChange,
+    onAutoTitleModelChange,
     fontBusy,
     onFontModeChange,
     onFontFilePick,
@@ -592,6 +644,8 @@ export function GeneralSection() {
           settings={settings}
           onSendShortcutChange={onSendShortcutChange}
           onThinkingAutoCollapseChange={onThinkingAutoCollapseChange}
+          onAutoTitleEnabledChange={onAutoTitleEnabledChange}
+          onAutoTitleModelChange={onAutoTitleModelChange}
         />
       )}
       {settings && <PromptHistoryManager />}

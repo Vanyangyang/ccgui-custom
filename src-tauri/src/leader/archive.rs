@@ -124,8 +124,9 @@ fn session_meta(
     fallback: Option<&LeaderBranch>,
 ) -> Result<SessionMeta, String> {
     let saved: Option<SessionMeta> = conn.query_row(
-        "SELECT s.workspace_path,s.file_path,s.file_size,s.file_mtime_ms,s.title,s.preview,s.created_at,s.updated_at,s.message_count,s.pinned,s.custom_title,
+        "SELECT s.workspace_path,s.file_path,s.file_size,s.file_mtime_ms,COALESCE(at.title,s.title),s.preview,s.created_at,s.updated_at,s.message_count,s.pinned,s.custom_title,
           m.model,e.effort,p.provider_id FROM sessions s
+          LEFT JOIN session_auto_titles at ON at.engine=s.engine AND at.session_id=s.session_id
           LEFT JOIN session_models m ON m.engine=s.engine AND m.session_id=s.session_id
           LEFT JOIN session_efforts e ON e.engine=s.engine AND e.session_id=s.session_id
           LEFT JOIN session_providers p ON p.engine=s.engine AND p.session_id=s.session_id

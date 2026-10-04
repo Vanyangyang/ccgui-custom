@@ -1,0 +1,646 @@
+//! One-shot, isolated Claude completion for host features (auto_title).
+//!
+//! Same binary, channel env and channel settings overlay as a chat send, so
+//! routing, auth and the user's proxy settings apply exactly as they do to a
+//! conversation. Everything a conversation carries beyond that is switched
+//! off: no session file (it would surface as a sidebar row and trigger its
+//! own naming), no hooks (user SessionStart hooks would run and inject their
+//! context on every call), no MCP servers, skills or tools. The answer comes
+//! back through `--json-schema` structured output.
+
+use super::{claude_channel, command_for_binary, BuiltCommand};
+use serde_json::{Map, Value};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+/// Stdout cap: a structured answer is a few hundred bytes; anything far past
+/// that is not an answer worth parsing.
+const MAX_OUTPUT: usize = 256 * 1024;
+const MAX_STDERR: usize = 64 * 1024;
+
+/// Lives outside the runner's await so aborting the caller removes its own
+/// channel credentials just as a normal return does.
+struct StagedFiles(Vec<PathBuf>);
+
+impl Drop for StagedFiles {
+    fn drop(&mut self) {
+        super::cleanup_staged_files(&self.0);
+    }
+}
+
+pub(crate) struct ClaudeSideCall<'a> {
+    pub system_prompt: &'a str,
+    /// Written to stdin as the single user message.
+    pub input: &'a str,
+    pub json_schema: &'a Value,
+    /// Selector as the chat picker spells it ("sonnet", "haiku", a full id).
+    pub model: &'a str,
+    pub effort: &'a str,
+    pub timeout: Duration,
+}
+
+#[derive(Debug)]
+pub(crate) struct SideCallOutput {
+    pub structured: Value,
+    // Preserved as call metadata; separate naming accounting is not enabled.
+    #[allow(dead_code)]
+    pub usage: Option<Value>,
+}
+
+/// Failure classes callers map onto their own user-facing codes. Output is
+/// never logged: stderr may echo prompt content or channel credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SideCallError {
+    /// Claude is disabled in 设置 → CLI, or its channel cannot be resolved.
+    Unavailable,
+    Timeout,
+    /// The CLI ran but produced no usable structured result.
+    BadOutput,
+    Failed,
+}
+
+pub(crate) async fn claude_structured(
+    call: ClaudeSideCall<'_>,
+) -> Result<SideCallOutput, SideCallError> {
+    let (built, cwd) = build(&call)?;
+    run_built(built, &cwd, call.input, call.timeout).await
+}
+
+async fn run_built(
+    mut built: BuiltCommand,
+    cwd: &Path,
+    input: &str,
+    timeout: Duration,
+) -> Result<SideCallOutput, SideCallError> {
+    let _cleanup = StagedFiles(std::mem::take(&mut built.cleanup_files));
+    run(built.command, cwd, input, timeout).await
+}
+
+fn build(call: &ClaudeSideCall<'_>) -> Result<(BuiltCommand, std::path::PathBuf), SideCallError> {
+    let unavailable = |stage: &str, error: String| {
+        eprintln!("[side-call] claude {stage}: {error}");
+        SideCallError::Unavailable
+    };
+    crate::config::ensure_engine_enabled("claude").map_err(|e| unavailable("disabled", e))?;
+    let provider =
+        crate::config::resolve_provider("claude", None).map_err(|e| unavailable("channel", e))?;
+    let channel_env = provider
+        .as_ref()
+        .map(|p| crate::provider_files::channel_env("claude", p))
+        .transpose()
+        .map_err(|e| unavailable("channel env", e))?
+        .unwrap_or_default();
+    let settings = crate::settings::read_settings().unwrap_or_default();
+    let bin = super::engine_bin(&settings, "claude");
+    let model = claude_channel::resolve_model(Some(call.model), provider.as_ref(), &channel_env);
+
+    let mut command = isolated_command(&bin, call, model.as_deref());
+    for (key, value) in &channel_env {
+        command.env(key, value);
+    }
+    let mut built = BuiltCommand {
+        command,
+        stdin_payload: None,
+        keep_stdin_open: false,
+        cleanup_files: Vec::new(),
+        mcp_restore: None,
+        preassigned_session_id: None,
+    };
+    let mut host_settings = Map::new();
+    host_settings.insert("disableAllHooks".into(), Value::Bool(true));
+    match provider.as_ref() {
+        Some(provider) => claude_channel::apply_side_call(
+            &mut built,
+            provider,
+            &channel_env,
+            model.as_deref(),
+            &host_settings,
+        )
+        .map_err(|e| {
+            super::cleanup_staged_files(&built.cleanup_files);
+            unavailable("channel overlay", e)
+        })?,
+        None => {
+            built
+                .command
+                .arg("--settings")
+                .arg(Value::Object(host_settings).to_string());
+        }
+    }
+    // An empty private directory: no project CLAUDE.md, no project settings
+    // or auto-memory from whichever workspace the session belongs to.
+    let cwd = crate::paths::app_home().join("side-call");
+    std::fs::create_dir_all(&cwd).map_err(|e| {
+        super::cleanup_staged_files(&built.cleanup_files);
+        unavailable("cwd", e.to_string())
+    })?;
+    Ok((built, cwd))
+}
+
+fn isolated_command(
+    bin: &str,
+    call: &ClaudeSideCall<'_>,
+    model: Option<&str>,
+) -> tokio::process::Command {
+    let mut command = command_for_binary(bin);
+    command.args([
+        "-p",
+        "--output-format",
+        "json",
+        "--no-session-persistence",
+        "--strict-mcp-config",
+        "--mcp-config",
+        r#"{"mcpServers":{}}"#,
+        "--disable-slash-commands",
+        "--tools",
+        "",
+        "--effort",
+        call.effort,
+        "--system-prompt",
+        call.system_prompt,
+        "--json-schema",
+    ]);
+    command.arg(call.json_schema.to_string());
+    if let Some(model) = model {
+        command.arg("--model").arg(model);
+    }
+    command.env("CLAUDE_CODE_EFFORT_LEVEL", call.effort);
+    command
+}
+
+/// The tree and root are owned together, including when a future is dropped
+/// while writing stdin or reading a pipe. No reader tasks outlive this guard.
+struct ProcessGuard {
+    child: tokio::process::Child,
+    #[cfg(unix)]
+    pid: Option<u32>,
+    #[cfg(windows)]
+    job: Option<std::sync::Arc<super::job::KillOnCloseJob>>,
+}
+
+impl ProcessGuard {
+    fn new(child: tokio::process::Child) -> Self {
+        Self {
+            #[cfg(unix)]
+            pid: child.id(),
+            #[cfg(windows)]
+            job: super::job::assign_kill_on_close(&child),
+            child,
+        }
+    }
+
+    fn stop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.pid.take() {
+            super::kill_process_group(pid);
+        }
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            drop(job);
+        } else if let Some(pid) = self.child.id() {
+            // The job can be refused by an enclosing host job. Keep the
+            // existing tree-walk fallback while the root is still alive.
+            super::kill_process_group(pid);
+        }
+        let _ = self.child.start_kill();
+    }
+}
+
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+async fn read_capped(
+    mut pipe: impl AsyncRead + Unpin,
+    cap: usize,
+) -> Result<Vec<u8>, SideCallError> {
+    let mut collected = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = pipe
+            .read(&mut chunk)
+            .await
+            .map_err(|_| SideCallError::Failed)?;
+        if read == 0 {
+            return Ok(collected);
+        }
+        if read > cap - collected.len() {
+            return Err(SideCallError::BadOutput);
+        }
+        collected.extend_from_slice(&chunk[..read]);
+    }
+}
+
+async fn run(
+    mut command: tokio::process::Command,
+    cwd: &Path,
+    input: &str,
+    timeout: Duration,
+) -> Result<SideCallOutput, SideCallError> {
+    command
+        .current_dir(cwd)
+        .env("PATH", super::resolve::cli_search_path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    super::hide_console(&mut command);
+    let child = command.spawn().map_err(|e| {
+        eprintln!("[side-call] claude spawn failed: {e}");
+        SideCallError::Unavailable
+    })?;
+    let mut process = ProcessGuard::new(child);
+    let mut stdin = process.child.stdin.take().ok_or(SideCallError::Failed)?;
+    let stdout = process.child.stdout.take().ok_or(SideCallError::Failed)?;
+    let stderr = process.child.stderr.take().ok_or(SideCallError::Failed)?;
+    let collected = tokio::time::timeout(timeout, async {
+        // Poll writes and both readers together: a CLI can emit diagnostics
+        // before accepting stdin, and neither pipe may fill and deadlock it.
+        tokio::try_join!(
+            async {
+                stdin
+                    .write_all(input.as_bytes())
+                    .await
+                    .map_err(|_| SideCallError::Failed)?;
+                drop(stdin);
+                Ok::<(), SideCallError>(())
+            },
+            read_capped(stdout, MAX_OUTPUT),
+            read_capped(stderr, MAX_STDERR),
+            async {
+                process
+                    .child
+                    .wait()
+                    .await
+                    .map_err(|_| SideCallError::Failed)
+            },
+        )
+    })
+    .await;
+    let (_, stdout, stderr, status) = match collected {
+        Ok(Ok(output)) => output,
+        error => {
+            process.stop();
+            // Reap the killed root before returning; Drop is the backstop if
+            // the caller aborts during this final wait as well.
+            let _ = tokio::time::timeout(Duration::from_secs(2), process.child.wait()).await;
+            return Err(match error {
+                Err(_) => SideCallError::Timeout,
+                Ok(Err(error)) => error,
+                Ok(Ok(_)) => unreachable!(),
+            });
+        }
+    };
+    if !status.success() {
+        eprintln!(
+            "[side-call] claude exited {status} (stderr {} bytes)",
+            stderr.len()
+        );
+        return Err(SideCallError::Failed);
+    }
+    let parsed = parse_result(&stdout);
+    if parsed.is_err() {
+        // Exit status and the stderr length only: stderr may quote the prompt.
+        eprintln!(
+            "[side-call] claude exited {} without a structured result (stderr {} bytes)",
+            status,
+            stderr.len()
+        );
+    }
+    parsed
+}
+
+/// `--output-format json` prints one result object; its `structured_output`
+/// is the schema-validated answer.
+fn parse_result(stdout: &[u8]) -> Result<SideCallOutput, SideCallError> {
+    let text = String::from_utf8_lossy(stdout);
+    let value: Value = text
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .ok_or(SideCallError::BadOutput)?;
+    if value.get("type").and_then(Value::as_str) != Some("result")
+        || value.get("is_error").and_then(Value::as_bool) == Some(true)
+        || value.get("subtype").and_then(Value::as_str) != Some("success")
+    {
+        return Err(SideCallError::Failed);
+    }
+    let structured = value
+        .get("structured_output")
+        .filter(|v| v.is_object())
+        .cloned()
+        .ok_or(SideCallError::BadOutput)?;
+    Ok(SideCallOutput {
+        structured,
+        usage: value.get("usage").cloned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    const FIXTURE: &str = "engine::side_call::tests::fake_claude_process";
+
+    struct FixtureDir(PathBuf);
+
+    impl FixtureDir {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("ccgui-side-call-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn built(&self, mode: &str) -> (BuiltCommand, PathBuf, PathBuf) {
+            let staged = self.0.join("private-channel.json");
+            let unrelated = self.0.join("another-call.json");
+            std::fs::write(&staged, b"fake channel credential").unwrap();
+            std::fs::write(&unrelated, b"another call owns this").unwrap();
+            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", FIXTURE, "--ignored", "--nocapture"])
+                .env("CCGUI_SIDE_CALL_FIXTURE", &self.0)
+                .env("CCGUI_SIDE_CALL_MODE", mode);
+            (
+                BuiltCommand {
+                    command,
+                    stdin_payload: None,
+                    keep_stdin_open: false,
+                    cleanup_files: vec![staged.clone()],
+                    mcp_restore: None,
+                    preassigned_session_id: None,
+                },
+                staged,
+                unrelated,
+            )
+        }
+    }
+
+    impl Drop for FixtureDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Runs only as a fake CLI subprocess. It never reads application config,
+    /// credentials, transcripts or a real model. Long-lived modes deliberately
+    /// keep a descendant alive to verify the production tree cleanup too.
+    #[test]
+    #[ignore = "fake CLI subprocess for side-call regressions"]
+    fn fake_claude_process() {
+        let Some(dir) = std::env::var_os("CCGUI_SIDE_CALL_FIXTURE") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let mode = std::env::var("CCGUI_SIDE_CALL_MODE").unwrap();
+        if mode == "descendant" {
+            std::fs::write(dir.join("descendant.pid"), std::process::id().to_string()).unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        std::fs::write(dir.join("root.pid"), std::process::id().to_string()).unwrap();
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input).unwrap();
+        if matches!(
+            mode.as_str(),
+            "hang" | "oversized_stdout" | "oversized_stderr"
+        ) {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", FIXTURE, "--ignored", "--nocapture"])
+                .env("CCGUI_SIDE_CALL_MODE", "descendant")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(0x08000000);
+            }
+            let _descendant = command.spawn().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !dir.join("descendant.pid").exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "descendant startup timed out"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if mode == "oversized_stdout" {
+                std::io::stdout()
+                    .write_all(&vec![b'x'; MAX_OUTPUT + 1])
+                    .unwrap();
+                std::io::stdout().flush().unwrap();
+            } else if mode == "oversized_stderr" {
+                std::io::stderr()
+                    .write_all(&vec![b'x'; MAX_STDERR + 1])
+                    .unwrap();
+                std::io::stderr().flush().unwrap();
+            }
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        if mode == "success" || mode == "nonzero" {
+            println!(
+                "\n{}",
+                serde_json::json!({
+                    "type": "result", "subtype": "success", "is_error": false,
+                    "structured_output": { "action": "keep", "title": "fixture" }
+                })
+            );
+            std::io::stdout().flush().unwrap();
+            if mode == "nonzero" {
+                std::process::exit(7);
+            }
+        } else {
+            println!("\ninvalid result");
+        }
+    }
+
+    async fn wait_for_tree(dir: &Path) -> Vec<u32> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let pids: Option<Vec<u32>> = ["root.pid", "descendant.pid"]
+                .iter()
+                .map(|name| std::fs::read_to_string(dir.join(name)).ok()?.parse().ok())
+                .collect();
+            if let Some(pids) = pids {
+                return pids;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fake CLI tree did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn assert_tree_stopped(pids: &[u32]) {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+        let pids: Vec<_> = pids.iter().copied().map(Pid::from_u32).collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut system = System::new();
+        loop {
+            system.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&pids),
+                true,
+                ProcessRefreshKind::nothing(),
+            );
+            if pids.iter().all(|pid| system.process(*pid).is_none()) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fake CLI process survived: {pids:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[test]
+    fn command_disables_conversation_features_and_preserves_schema_and_model() {
+        let schema =
+            serde_json::json!({"type": "object", "properties": {"title": {"type": "string"}}});
+        for model in ["sonnet", "haiku", "relay-sonnet"] {
+            let call = ClaudeSideCall {
+                system_prompt: "fixture system prompt",
+                input: "fixture input",
+                json_schema: &schema,
+                model,
+                effort: "low",
+                timeout: Duration::from_secs(5),
+            };
+            let command = isolated_command("fixture-claude", &call, Some(model));
+            let args: Vec<_> = command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            for flag in [
+                "-p",
+                "--no-session-persistence",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+            ] {
+                assert!(args.iter().any(|arg| arg == flag), "missing {flag}");
+            }
+            let value =
+                |flag: &str| args[args.iter().position(|arg| arg == flag).unwrap() + 1].as_str();
+            assert_eq!(value("--output-format"), "json");
+            assert_eq!(value("--mcp-config"), r#"{"mcpServers":{}}"#);
+            assert_eq!(value("--tools"), "");
+            assert_eq!(value("--json-schema"), schema.to_string());
+            assert_eq!(value("--model"), model);
+            assert_eq!(value("--effort"), "low");
+            assert_eq!(value("--system-prompt"), call.system_prompt);
+            assert!(!args.iter().any(|arg| arg.contains("dangerously")
+                || arg == "--resume"
+                || arg == "--session-id"));
+            assert!(!args.iter().any(|arg| arg == call.input));
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_and_failed_calls_remove_only_their_staged_file() {
+        for (mode, error) in [
+            ("success", None),
+            ("bad", Some(SideCallError::BadOutput)),
+            ("nonzero", Some(SideCallError::Failed)),
+        ] {
+            let dir = FixtureDir::new();
+            let (built, staged, unrelated) = dir.built(mode);
+            let result = run_built(built, &dir.0, "fixture input", Duration::from_secs(10)).await;
+            assert_eq!(result.as_ref().err().copied(), error);
+            if mode == "success" {
+                assert_eq!(result.unwrap().structured["title"], "fixture");
+            }
+            assert!(!staged.exists());
+            assert!(unrelated.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_failure_removes_the_staged_file() {
+        let dir = FixtureDir::new();
+        let (mut built, staged, unrelated) = dir.built("success");
+        built.command = tokio::process::Command::new(dir.0.join("nonexistent-cli"));
+        assert_eq!(
+            run_built(built, &dir.0, "fixture", Duration::from_secs(1))
+                .await
+                .unwrap_err(),
+            SideCallError::Unavailable
+        );
+        assert!(!staged.exists());
+        assert!(unrelated.exists());
+    }
+
+    #[tokio::test]
+    async fn oversized_stdout_and_stderr_stop_the_tree_before_the_timeout() {
+        for mode in ["oversized_stdout", "oversized_stderr"] {
+            let dir = FixtureDir::new();
+            let (built, staged, unrelated) = dir.built(mode);
+            let result = run_built(built, &dir.0, "fixture", Duration::from_secs(10)).await;
+            assert_eq!(result.unwrap_err(), SideCallError::BadOutput);
+            let pids = wait_for_tree(&dir.0).await;
+            assert_tree_stopped(&pids).await;
+            assert!(!staged.exists());
+            assert!(unrelated.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn timeout_removes_credentials_and_stops_the_tree() {
+        let dir = FixtureDir::new();
+        let (built, staged, unrelated) = dir.built("hang");
+        let result = run_built(built, &dir.0, "fixture", Duration::from_secs(2)).await;
+        assert_eq!(result.unwrap_err(), SideCallError::Timeout);
+        let pids = wait_for_tree(&dir.0).await;
+        assert_tree_stopped(&pids).await;
+        assert!(!staged.exists());
+        assert!(unrelated.exists());
+    }
+
+    #[tokio::test]
+    async fn abort_removes_credentials_and_stops_the_tree() {
+        let dir = FixtureDir::new();
+        let (built, staged, unrelated) = dir.built("hang");
+        let cwd = dir.0.clone();
+        let task = tokio::spawn(async move {
+            run_built(built, &cwd, "fixture", Duration::from_secs(30)).await
+        });
+        let pids = wait_for_tree(&dir.0).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_tree_stopped(&pids).await;
+        assert!(!staged.exists());
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn parses_the_structured_answer_of_a_successful_result() {
+        let out = br#"{"type":"result","subtype":"success","is_error":false,"structured_output":{"action":"keep","title":"t","reason":"r"},"usage":{"output_tokens":3}}"#;
+        let parsed = parse_result(out).unwrap();
+        assert_eq!(parsed.structured["action"], "keep");
+        assert_eq!(parsed.usage.unwrap()["output_tokens"], 3);
+    }
+
+    #[test]
+    fn errors_and_missing_structure_are_not_answers() {
+        let error = br#"{"type":"result","subtype":"error_during_execution","is_error":true}"#;
+        assert_eq!(parse_result(error).unwrap_err(), SideCallError::Failed);
+        let plain = br#"{"type":"result","subtype":"success","is_error":false,"result":"hi"}"#;
+        assert_eq!(parse_result(plain).unwrap_err(), SideCallError::BadOutput);
+        assert_eq!(
+            parse_result(b"not json").unwrap_err(),
+            SideCallError::BadOutput
+        );
+    }
+}

@@ -6,6 +6,7 @@ import { WorktreeCreateDialog } from "@/features/worktree/WorktreeCreateDialog";
 import { DeleteWorktreeDialog } from "@/features/worktree/DeleteWorktreeDialog";
 import { useTerminalStore } from "@/features/terminal/store";
 import { worktreeMetaOf, type SessionMeta } from "@/lib/ipc";
+import { RenameSessionDialog } from "./RenameSessionDialog";
 import { useChatStore } from "./store";
 
 /** Modal dialogs owned by the chat page. */
@@ -51,14 +52,15 @@ export function ChatPageDialogs({
   return (
     <>
       {dialog?.kind === "rename" && (
-        <PromptDialog
-          title={t("chat.renameSession")}
-          initial={dialog.session.customTitle || dialog.session.title}
-          onSubmit={(title) => {
-            onClose();
-            void renameSession(dialog.session.engine, dialog.session.sessionId, title);
-          }}
-          onCancel={onClose}
+        <RenameSessionDialog
+          // A rename opened for another session starts fresh (draft,
+          // in-flight suggestion) instead of inheriting this one's state.
+          key={`${dialog.session.engine}:${dialog.session.sessionId}`}
+          session={dialog.session}
+          onRename={(title) =>
+            void renameSession(dialog.session.engine, dialog.session.sessionId, title)
+          }
+          onClose={onClose}
         />
       )}
       {dialog?.kind === "delete" && (

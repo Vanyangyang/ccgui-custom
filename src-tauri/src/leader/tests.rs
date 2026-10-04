@@ -46,7 +46,8 @@ fn fixture_with_engine(delete: Arc<Delete>, engine: &str) -> Fixture {
         CREATE TABLE session_archives(engine TEXT,session_id TEXT,workspace_path TEXT NOT NULL DEFAULT '',snapshot_json TEXT NOT NULL DEFAULT '{}',archived_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(engine,session_id));
         CREATE TABLE session_models(engine TEXT,session_id TEXT,model TEXT);
         CREATE TABLE session_efforts(engine TEXT,session_id TEXT,effort TEXT);
-        CREATE TABLE session_providers(engine TEXT,session_id TEXT,provider_id TEXT);",
+        CREATE TABLE session_providers(engine TEXT,session_id TEXT,provider_id TEXT);
+        CREATE TABLE session_auto_titles(engine TEXT,session_id TEXT,title TEXT);",
     )
     .unwrap();
     let db = Arc::new(Db(Mutex::new(conn)));

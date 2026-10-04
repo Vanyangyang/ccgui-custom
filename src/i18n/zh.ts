@@ -179,6 +179,18 @@ export const zh = {
     archiveSession: "归档会话",
     archiveRunning: "请先停止正在运行的会话，再归档。",
     renameSession: "重命名会话",
+    renameSessionHint: "留空并确认会清除手动标题，改回自动标题（没有时显示首条消息）。",
+    generateTitle: "生成标题",
+    titleSuggestionFilled: "已填入建议标题，确认后保存为手动标题。",
+    titleAlreadyFits: "当前标题已合适，无需修改。",
+    suggestTitleError: {
+      engine_disabled: "Claude 引擎未启用或不可用，无法生成标题。",
+      not_found: "找不到这个会话的记录，请稍后再试。",
+      no_content: "会话还没有可用于命名的内容。",
+      timeout: "生成标题超时，请重试。",
+      invalid_output: "生成的标题格式不符合要求，请重试。",
+      failed: "生成标题失败，请重试。",
+    },
     copySessionId: "复制 ID",
     loadEarlier: "加载更早的消息",
     searchPlaceholder: "搜索对话内容",
@@ -623,6 +635,13 @@ export const zh = {
     thinkingAutoCollapse: "思考结束后自动收起",
     thinkingAutoCollapseDesc:
       "关闭后，思考结束时思考过程保持展开（界面不再跳动），可点击标题手动收起",
+    autoTitle: "自动命名会话",
+    autoTitleDesc:
+      "每轮回复结束后在后台调用 Claude 根据最近的对话生成标题，会消耗 Claude 额度；手动改过的标题不会被覆盖",
+    autoTitleModel: "命名模型",
+    autoTitleModelDesc: "用于自动命名的 Claude 模型；开启自动命名后可选",
+    autoTitleModelSonnet: "Sonnet（默认）",
+    autoTitleModelHaiku: "Haiku",
     promptHistory: "历史输入补全",
     promptHistoryDesc:
       "输入时按 Tab 接受历史补全建议；输入框为空时按 ↑↓ 翻阅历史",

@@ -93,6 +93,20 @@ const generalEntries: SettingsSearchEntry[] = [
   },
   {
     page: "general",
+    anchor: "autoTitle",
+    labelKey: "settings.autoTitle",
+    sectionKey: "settings.behavior",
+    keywords: ["title", "rename", "标题", "命名"],
+  },
+  {
+    page: "general",
+    anchor: "autoTitleModel",
+    labelKey: "settings.autoTitleModel",
+    sectionKey: "settings.behavior",
+    keywords: ["title", "sonnet", "haiku", "标题"],
+  },
+  {
+    page: "general",
     anchor: "promptHistory",
     labelKey: "settings.promptHistory",
     sectionKey: "settings.behavior",

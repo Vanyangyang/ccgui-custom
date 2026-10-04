@@ -183,6 +183,19 @@ export const en: Messages = {
     archiveSession: "Archive session",
     archiveRunning: "Stop the running session before archiving it.",
     renameSession: "Rename session",
+    renameSessionHint:
+      "Confirm an empty name to clear the manual title and fall back to the auto title (or the first message when there is none).",
+    generateTitle: "Generate title",
+    titleSuggestionFilled: "Suggested title filled in. Confirm to save it as a manual title.",
+    titleAlreadyFits: "The current title already fits.",
+    suggestTitleError: {
+      engine_disabled: "The Claude engine is disabled or unavailable, so no title can be generated.",
+      not_found: "This session's record could not be found. Try again shortly.",
+      no_content: "This session has nothing to name yet.",
+      timeout: "Generating the title timed out. Try again.",
+      invalid_output: "The generated title was not in the expected format. Try again.",
+      failed: "Could not generate a title. Try again.",
+    },
     copySessionId: "Copy ID",
     loadEarlier: "Load earlier messages",
     searchPlaceholder: "Search conversation",
@@ -647,6 +660,13 @@ export const en: Messages = {
     thinkingAutoCollapse: "Fold thinking when it finishes",
     thinkingAutoCollapseDesc:
       "Turn off to keep the thinking process expanded after thinking settles (no layout jump); click the header to fold it manually",
+    autoTitle: "Auto-name sessions",
+    autoTitleDesc:
+      "After each reply, Claude names the session from the recent conversation in the background. This uses your Claude quota; titles you set by hand are never overwritten",
+    autoTitleModel: "Naming model",
+    autoTitleModelDesc: "Claude model used for auto-naming; available once auto-naming is on",
+    autoTitleModelSonnet: "Sonnet (default)",
+    autoTitleModelHaiku: "Haiku",
     promptHistory: "History completion",
     promptHistoryDesc:
       "Tab accepts a history suggestion while typing; ↑↓ recall history when the input is empty",

@@ -17,11 +17,11 @@ pub struct SessionPage {
 
 /// Lock the db, run a parameterless query, and collect rows through `map_row`.
 fn query_rows<T>(
-    state: &crate::AppState,
+    db: &crate::db::Db,
     sql: &str,
     map_row: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
 ) -> Result<Vec<T>, String> {
-    let conn = state.db.0.lock();
+    let conn = db.0.lock();
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], map_row).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
@@ -49,12 +49,19 @@ fn mutate_sessions(
 
 #[tauri::command]
 pub fn list_sessions(state: tauri::State<'_, crate::AppState>) -> Result<Vec<SessionMeta>, String> {
+    list_sessions_from(&state.db)
+}
+
+/// Displayed title: the user's custom_title is sent separately; `title` is
+/// the model-written auto title when there is one, else the scanner's.
+pub(crate) fn list_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>, String> {
     query_rows(
-        &state,
+        db,
         "SELECT s.engine, s.session_id, s.workspace_path, s.file_path, s.file_size, s.file_mtime_ms,
-                s.title, s.preview, s.created_at, s.updated_at, s.message_count, s.pinned, s.custom_title,
+                COALESCE(at.title, s.title), s.preview, s.created_at, s.updated_at, s.message_count, s.pinned, s.custom_title,
                 m.model, e.effort, p.provider_id
          FROM sessions s
+         LEFT JOIN session_auto_titles at ON at.engine = s.engine AND at.session_id = s.session_id
          LEFT JOIN session_models m ON m.engine = s.engine AND m.session_id = s.session_id
          LEFT JOIN session_efforts e ON e.engine = s.engine AND e.session_id = s.session_id
          LEFT JOIN session_providers p ON p.engine = s.engine AND p.session_id = s.session_id
@@ -1093,7 +1100,7 @@ pub struct Workspace {
 #[tauri::command]
 pub fn list_workspaces(state: tauri::State<'_, crate::AppState>) -> Result<Vec<Workspace>, String> {
     query_rows(
-        &state,
+        &state.db,
         "SELECT id, path, name, last_opened_at, sort_order, group_id, kind, parent_id, meta FROM workspaces
          ORDER BY sort_order IS NULL, sort_order, COALESCE(last_opened_at, 0) DESC",
         |r| {

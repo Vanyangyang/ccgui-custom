@@ -1,4 +1,5 @@
 pub mod agent_catalog;
+pub mod auto_title;
 pub mod agents;
 pub mod browser;
 pub mod cc_switch;
@@ -188,6 +189,7 @@ pub fn run() {
             // Clone what the initial scan needs before state moves into manage.
             let scan_db = Arc::clone(&state.db);
             let scan_sink = Arc::clone(&state.sink);
+            auto_title::init(Arc::clone(&state.db), Arc::clone(&state.sink));
             app.manage(state);
             // Provider commands inject State<'_, ConfigStore> directly (not
             // via AppState), so the store must be managed as its own type —
@@ -458,6 +460,7 @@ pub fn run() {
             history::reader::delete_remote_session,
             history::reader::pin_session,
             history::reader::rename_session,
+            auto_title::suggest_session_title,
             history::reader::remember_session_model,
             history::reader::remember_session_effort,
             history::reader::remember_session_provider,

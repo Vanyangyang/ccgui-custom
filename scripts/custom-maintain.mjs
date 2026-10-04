@@ -82,6 +82,8 @@ async function check() {
     // Keep all tests and their existing deadlines; only reduce contention.
     await run('vitest', process.execPath, ['node_modules/vitest/vitest.mjs', 'run', '--maxWorkers', '2'], ROOT, env, log);
     await run('native Claude and quota', 'cargo', ['test', '--quiet', 'claude', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
+    await run('native auto title', 'cargo', ['test', '--quiet', 'auto_title', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
+    await run('native isolated title calls', 'cargo', ['test', '--quiet', 'engine::side_call::tests', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
     await run('native host chat', 'cargo', ['test', '--quiet', 'host_chat', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
     await run('native Codex', 'cargo', ['test', '--quiet', 'engine::codex', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
     await run('native plugin boundaries', 'cargo', ['test', '--quiet', 'plugin_caps', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
@@ -89,7 +91,7 @@ async function check() {
     await run('native history archive and deletion', 'cargo', ['test', '--quiet', 'history::reader::', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
     await run('native isolated send path', 'cargo', ['test', '--quiet', '--features', 'test-harness', '--test', 'send_path'], path.join(ROOT, 'src-tauri'), env, log);
     git(['diff', '--check']);
-    recordVerification(production, checkedHead, ['maintenance safety', 'privacy boundary', 'types', 'vitest', 'native quota', 'native host chat', 'native Codex', 'native plugin boundaries', 'native Leader', 'native history archive and deletion', 'native isolated send path', 'diff']);
+    recordVerification(production, checkedHead, ['maintenance safety', 'privacy boundary', 'types', 'vitest', 'native quota', 'native auto title', 'native isolated title calls', 'native host chat', 'native Codex', 'native plugin boundaries', 'native Leader', 'native history archive and deletion', 'native isolated send path', 'diff']);
     console.log(JSON.stringify({ passed: true, log: filename }));
   } finally { log.end(); }
 }

@@ -34,6 +34,7 @@ pub mod plan_review;
 pub mod qoder;
 mod qoder_session;
 mod reader;
+pub(crate) mod side_call;
 mod registry;
 pub mod resolve;
 pub mod wsl_transport;
@@ -1089,6 +1090,9 @@ async fn send_reserved(
         && wsl_tp.is_none()
         && allowed_tools.is_none()
         && Arc::ptr_eq(&sink, &state.sink);
+    let local_title_source = wsl_tp.is_none() && allowed_tools.is_none()
+        && Arc::ptr_eq(&sink, &state.sink)
+        && crate::auto_title::origin::local_workspace(&state.db, &workspace_path);
     if root_on_start && (!ordinary_local_chat || session_id.is_some()) {
         return Err("First-turn Leader selection requires an ordinary fresh local chat".into());
     }
@@ -1164,6 +1168,11 @@ async fn send_reserved(
                 return Err(error);
             }
         }
+    }
+    if local_title_source {
+        crate::auto_title::origin::register_run(
+            &run_id, &engine, &workspace_path, launch.req.session_id.as_deref(), &killed,
+        );
     }
     mark_leader_child(&mut launch.built.command, &run_id);
     // Host-stream engines drive their own transport: no child process — the

@@ -180,6 +180,14 @@ pub struct AppSettings {
     /// Last screen position of the pet overlay, in logical desktop pixels.
     #[serde(default)]
     pub pet_position: Option<PetPosition>,
+    /// Name sessions in the background after each completed reply
+    /// (auto_title). Off by default: every evaluation is a Claude request.
+    /// None (also an explicit null from the frontend) = off.
+    #[serde(default)]
+    pub auto_title_enabled: Option<bool>,
+    /// Claude model selector for naming; None = "sonnet".
+    #[serde(default)]
+    pub auto_title_model: Option<String>,
     /// Per-engine binary overrides. flatten keeps the legacy flat shape
     /// (`"claudeBin": …`) the frontend depends on; keys stay camelCase and
     /// unknown extra fields round-trip untouched.
@@ -361,6 +369,8 @@ impl Default for AppSettings {
             pet_id: default_pet_id(),
             pet_scale: default_pet_scale(),
             pet_position: None,
+            auto_title_enabled: None,
+            auto_title_model: None,
             bin_overrides: HashMap::new(),
         }
     }

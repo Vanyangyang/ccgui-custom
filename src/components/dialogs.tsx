@@ -101,19 +101,22 @@ export function PromptDialog({
 }: PromptDialogProps) {
   const { t } = useTranslation();
   const [value, setValue] = useState(initial);
-  const inputRef = useRef<HTMLInputElement>(null);
+  // Reached through the field shell: on React 18 a `ref` prop on the base
+  // Input is dropped before it gets there, `groupRef` is not.
+  const fieldRef = useRef<HTMLDivElement>(null);
 
   // The field (not the first button) takes the initial focus, selected so a
   // rename can be typed over directly.
   useEffect(() => {
-    inputRef.current?.focus();
-    inputRef.current?.select();
+    const field = fieldRef.current?.querySelector("input");
+    field?.focus();
+    field?.select();
   }, []);
 
   const trimmed = value.trim();
 
   return (
-    <ModalShell onClose={onCancel}>
+    <ModalShell label={title} onClose={onCancel}>
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -122,7 +125,7 @@ export function PromptDialog({
         className="flex flex-col gap-3"
       >
         <Input
-          ref={inputRef}
+          groupRef={fieldRef}
           label={title}
           hint={hint}
           placeholder={placeholder}

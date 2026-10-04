@@ -656,6 +656,25 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             updated_at INTEGER NOT NULL,
             PRIMARY KEY(engine, session_id)
         );
+        -- Model-written session title (auto_title). Apart from `sessions` so
+        -- scanner upserts never touch it; listings show custom_title, then
+        -- this title, then the scanner's first-message title. title is NULL
+        -- while the namer has only ever kept the existing title. The basis
+        -- columns record what the last evaluation saw, so an unchanged
+        -- conversation is never sent to the model twice.
+        CREATE TABLE IF NOT EXISTS session_auto_titles(
+            engine TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            title TEXT,
+            fingerprint TEXT NOT NULL,
+            user_turns INTEGER NOT NULL,
+            ack_skips INTEGER NOT NULL DEFAULT 0,
+            policy_version INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY(engine, session_id),
+            FOREIGN KEY(engine, session_id)
+                REFERENCES sessions(engine, session_id) ON DELETE CASCADE
+        );
         -- Prompts this app handed to Codex Desktop for a thread it holds
         -- (engine::codex_desktop), as SHA-256 only. Desktop records them as a
         -- tool output, as it does other tools' deliveries; only these read

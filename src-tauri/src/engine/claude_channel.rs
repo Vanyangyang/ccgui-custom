@@ -88,12 +88,43 @@ pub(super) fn apply(
 /// (see provider_files).
 const PASSTHROUGH_SETTINGS_KEYS: &[&str] = &["model", "alwaysThinkingEnabled"];
 
+/// Channel overlay for a host side call (engine::side_call): the same staged
+/// file as a send, plus host-owned keys such as `disableAllHooks`. The CLI
+/// takes a single --settings, so these keys must ride the channel's file.
+pub(super) fn apply_side_call(
+    built: &mut BuiltCommand,
+    provider: &Value,
+    env: &HashMap<String, String>,
+    model: Option<&str>,
+    extra: &Map<String, Value>,
+) -> Result<(), String> {
+    stage_with(
+        built,
+        provider,
+        env,
+        model,
+        &crate::paths::app_home().join("claude-staging"),
+        extra,
+    )
+}
+
 fn stage(
     built: &mut BuiltCommand,
     provider: &Value,
     env: &HashMap<String, String>,
     model: Option<&str>,
     directory: &Path,
+) -> Result<(), String> {
+    stage_with(built, provider, env, model, directory, &Map::new())
+}
+
+fn stage_with(
+    built: &mut BuiltCommand,
+    provider: &Value,
+    env: &HashMap<String, String>,
+    model: Option<&str>,
+    directory: &Path,
+    extra: &Map<String, Value>,
 ) -> Result<(), String> {
     let mut settings = Map::new();
     if let Some(source) = provider.get("settingsConfig").and_then(Value::as_object) {
@@ -130,6 +161,9 @@ fn stage(
     // Mask any native apiKeyHelper (a shell command the CLI runs) so channel
     // auth wins; the channel's own helper is dropped by the whitelist above.
     settings.insert("apiKeyHelper".into(), Value::String(String::new()));
+    for (key, value) in extra {
+        settings.insert(key.clone(), value.clone());
+    }
     let content =
         serde_json::to_vec(&settings).map_err(|_| "Cannot serialize Claude channel settings")?;
     std::fs::create_dir_all(directory)

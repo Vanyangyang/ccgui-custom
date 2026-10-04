@@ -49,6 +49,23 @@ export interface SessionMeta {
   provider?: string | null;
 }
 
+/** `suggest_session_title` result. `changed: false` = the model judged the
+ *  displayed title fine; `title` then echoes it. */
+export interface SuggestedSessionTitle {
+  title: string;
+  changed: boolean;
+}
+
+/** Error strings `suggest_session_title` rejects with; anything else counts
+ *  as "failed". */
+export type SuggestTitleErrorCode =
+  | "engine_disabled"
+  | "not_found"
+  | "no_content"
+  | "timeout"
+  | "invalid_output"
+  | "failed";
+
 export type TodoStatus = "pending" | "active" | "complete" | "blocked" | "dropped";
 
 export interface TodoItem {
@@ -495,6 +512,12 @@ export interface AppSettings {
   /** Thinking-process row behavior once its thinking settles: true/absent =
    *  auto-fold (default), false = stay expanded until the user folds it. */
   thinkingAutoCollapse?: boolean | null;
+  /** Auto-name sessions after each turn with a background Claude call
+   *  (设置 → 通用 → 行为); null/absent = off. A manual customTitle is never
+   *  overwritten. */
+  autoTitleEnabled?: boolean | null;
+  /** Model for that call: "sonnet" | "haiku"; null/absent = "sonnet". */
+  autoTitleModel?: string | null;
   /** Beta entry points (设置 → 其他 → 内测功能): feature id -> enabled.
    *  Missing/false = the entry stays hidden (default off). */
   betaFeatures?: Record<string, boolean> | null;
@@ -1275,8 +1298,15 @@ export const ipc = {
     invoke<void>("delete_remote_session", { workspacePath, engine, remotePath }),
   pinSession: (engine: string, sessionId: string, pinned: boolean) =>
     invoke<void>("pin_session", { engine, sessionId, pinned }),
+  /** Empty `title` clears the manual title, handing the session back to the
+   *  auto title (or its first-message title). */
   renameSession: (engine: string, sessionId: string, title: string) =>
     invoke<void>("rename_session", { engine, sessionId, title }),
+  /** One-off title suggestion for the rename dialog (~3–10 s). Does not save
+   *  a title; history indexing may refresh. Ignores the auto-title switch and manual-title lock.
+   *  Rejects with a `SuggestTitleErrorCode` string. */
+  suggestSessionTitle: (engine: string, sessionId: string) =>
+    invoke<SuggestedSessionTitle>("suggest_session_title", { engine, sessionId }),
   /** Remember the model id this session ran ("provider/model", as the picker
    * spells it) — the engine's own transcript keeps only the bare name, so
    * this is what survives a restart or another client. */

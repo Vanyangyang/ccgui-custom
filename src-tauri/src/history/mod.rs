@@ -368,7 +368,7 @@ pub(crate) fn clean_user_turn(text: &str) -> String {
     unwrap_user_turn(rest)
 }
 
-fn strip_title_noise(text: &str) -> String {
+pub(crate) fn strip_title_noise(text: &str) -> String {
     // Remove every `<file …>…</file>` envelope; an unterminated one loses
     // just its opening tag (truncated content is still user-visible text).
     let mut out = String::with_capacity(text.len());

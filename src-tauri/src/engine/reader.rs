@@ -167,6 +167,9 @@ pub(crate) struct TurnState {
     /// so the UI shows them as a new turn instead of dropping them.
     pub(crate) continuation: Option<String>,
     continuations: u32,
+    // Native launch id, distinct from UI continuation turn ids. Provenance is
+    // emitted by this host, never read from a CLI's event payload.
+    source_run_id: Option<String>,
     /// When the current turn reported Done; arms the linger check.
     done_at: Option<Instant>,
     tasks: Vec<NativeTask>,
@@ -193,6 +196,7 @@ impl TurnState {
             gen_ms: 0,
             continuation: None,
             continuations: 0,
+            source_run_id: None,
             done_at: None,
             tasks: Vec::new(),
             expects_native_settle: false,
@@ -262,6 +266,10 @@ impl TurnState {
             // report the host could not time; consumers fall back to
             // consecutive-report timing in that case.
             payload["genMs"] = Value::from(gen_ms);
+        }
+        if let Some(source_run_id) = &self.source_run_id {
+            // The original launch stays the source of continuation events.
+            payload["sourceRunId"] = serde_json::json!(source_run_id);
         }
         sink.push(payload);
     }
@@ -440,6 +448,7 @@ impl TurnCore {
             return false;
         }
         crate::host_chat::adopt_session(&self.run_id, id);
+        crate::auto_title::origin::adopt_session(&self.run_id, &self.engine_id, id);
         if announce {
             let run_id = self.current_run_id(state);
             state.push(
@@ -454,6 +463,7 @@ impl TurnCore {
     }
 
     pub(crate) fn dispatch_event(&self, state: &mut TurnState, event: EngineEvent) {
+        state.source_run_id = Some(self.run_id.clone());
         // Terminal state is monotonic, even if a CLI or its usage tail emits
         // more data before exiting: no late retry/content/warn event may
         // revive a settled run. The one exception is SessionId — a done that
@@ -1354,7 +1364,7 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
                 &run_id,
                 &ctx.core.engine_id,
                 "done",
-                serde_json::json!({ "usage": null }),
+                serde_json::json!({ "usage": null, "interrupted": true }),
             );
         } else if failed || !state.saw_any_output || state.attempt_error.is_some() || unfinished_tasks || state.expects_native_settle {
             let mut message = state.attempt_error.take().unwrap_or_else(|| {

@@ -29,6 +29,22 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.18",
+    date: "2026-10-04",
+    content: {
+      zh: `定制维护版
+- **会话自动命名**：设置 → 通用 → 行为可开启，默认关闭。普通本地聊天及 Leader 子聊天回复结束后，隔离调用 Claude Sonnet 生成「emoji 对象｜目标」标题，也可选择 Haiku；会消耗 Claude 额度。
+- **标题保护与生成建议**：手动标题优先并锁定自动命名；会话归档、内容变化、中断或并发重名时丢弃不适用的结果。重命名弹窗可生成建议，确认后才保存；请求期间继续编辑会保留你的草稿，留空可清除手动标题。
+- **隔离与输入反馈**：命名调用不保存会话，关闭 hooks、MCP、技能和工具；取消时清理临时文件，输出有界。通用输入弹窗恢复初始聚焦与全选。
+- **Leader 调度说明**：复杂任务先说明分工，独立可追踪工作优先派到 Leader 子聊天，主级保留关键判断、必要实现、集成与验收。`,
+      en: `Maintained custom build
+- **Automatic conversation titles**: enable under Settings → General → Behavior; off by default. After local chat and Leader child replies, an isolated Claude Sonnet call generates an “emoji object｜goal” title; Haiku is also available. Naming consumes Claude usage.
+- **Title protection and suggestions**: manual titles take precedence and lock automatic naming. Results are discarded when archival, content changes, interruption or concurrent duplicates invalidate them. Generate a suggestion in the rename dialog and confirm to save; edits made during generation are retained, and clearing the field removes a manual title.
+- **Isolation and input feedback**: naming does not save a conversation and disables hooks, MCP, skills and tools. Cancellation cleans temporary files, and output is bounded. Generic input dialogs regain initial focus and selection.
+- **Leader coordination guidance**: explain substantial task division, prefer tracked Leader children for independent work, and retain core judgment, necessary implementation, integration and acceptance in the parent.`,
+    },
+  },
+  {
     version: "1.1.1+protected.17",
     date: "2026-10-04",
     content: {

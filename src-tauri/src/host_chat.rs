@@ -721,6 +721,7 @@ pub(crate) fn revoke_run(run_id: &str) {
 }
 
 pub fn finish_run(run_id: &str) {
+    crate::auto_title::origin::finish_run(run_id);
     crate::leader::finish_run(run_id);
     abandon_launch(run_id);
 }

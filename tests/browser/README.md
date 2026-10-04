@@ -1,5 +1,22 @@
 # Chat streaming regression
 
+Open `/tests/browser/auto-title.html` for manual QA of the real GeneralSection
+auto-naming switch/model selector and RenameSessionDialog. All Tauri IPC and
+localStorage are mocked in document-local memory; no real settings, models,
+transcripts or native app are used. Switch 中文/English with the top buttons;
+`?lang=en` starts in English. The **320 px preview** button (or `?width=320`)
+opens an isolated iframe with a real 320 px viewport and its own mock state.
+Select Changed title / Keep current title / Timeout failure before opening the
+rename dialog. With the five-second delay, click Generate and edit while it
+runs: the draft, caret and focus must remain after every late outcome, with no
+old success/error note; Generate becomes available again. With no intervening
+edit, inspect filled-and-selected / unchanged / error feedback. Confirm alone
+increments `renameWrites`; unchanged confirmation and Cancel leave it unchanged.
+Open with a manual title, clear and confirm to remove the mock lock. The real
+settings rows start off/Sonnet; enable and pick Haiku, then inspect the mock
+settings readout and IPC log. This fixture does not verify native persistence
+or real model behavior.
+
 Open `/tests/browser/leader-draft.html` (`?engine=codex` or `?lang=en`) for
 the real draft sidebar/menu/composer/store. Right-click the unsent chat to
 enable Leader, then submit the first task; the fixture records which native
