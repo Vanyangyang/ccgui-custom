@@ -100,6 +100,218 @@ fn basic() -> Fixture {
     fixture(Arc::new(|_, _, _| Ok(())))
 }
 
+struct FirstRootWorkspace(std::path::PathBuf);
+impl Drop for FirstRootWorkspace {
+    fn drop(&mut self) { let _ = std::fs::remove_dir(&self.0); }
+}
+
+fn first_root(f: &Fixture, run_id: &str) -> (FirstRootWorkspace, Caller) {
+    first_root_with_saved(f, run_id, &[])
+}
+
+fn first_root_with_saved(f: &Fixture, run_id: &str, saved: &[&str]) -> (FirstRootWorkspace, Caller) {
+    let path = std::env::temp_dir().join(format!("ccgui-first-root-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&path).unwrap();
+    let workspace = path.to_string_lossy().to_string();
+    f.manager.db.0.lock().execute("INSERT INTO workspaces(id,path) VALUES(?1,?2)",
+        params![uuid::Uuid::new_v4().to_string(), workspace]).unwrap();
+    for session in saved {
+        f.manager.db.0.lock().execute("INSERT INTO sessions(engine,session_id,workspace_path) VALUES('claude',?1,?2)",
+            params![session, workspace]).unwrap();
+    }
+    let entry = reservation(run_id);
+    let marker = Arc::clone(&entry.killed);
+    f.manager.processes.insert(run_id.into(), entry);
+    assert_eq!(f.manager.prepare_first_root(run_id, "claude", &workspace, Some("manual"), &marker).unwrap(), role(false));
+    (FirstRootWorkspace(path), Caller {
+        run_id: run_id.into(), engine: "claude".into(), session_id: "genuine-first-root".into(), workspace_path: workspace,
+    })
+}
+
+#[test]
+fn first_root_binds_transactionally_and_preserves_same_run_guidance() {
+    let f = basic();
+    let (_workspace, caller) = first_root(&f, "first-root");
+    assert!(f.manager.authorize(&f.manager.inner.lock(), &caller).is_err());
+    assert_eq!(f.manager.prepare(&caller.run_id, "claude", None, &caller.workspace_path, Some("manual")).unwrap(), Some(role(false)));
+    assert!(f.manager.inner.lock().runs[&caller.run_id].root_on_start);
+    f.manager.bind_session(&caller.run_id, "claude", &caller.session_id).unwrap();
+    assert!(f.manager.prepare("competing-gui-resume", "claude", Some(&caller.session_id), &caller.workspace_path, None).is_err(),
+        "a root's pending first identity fences other GUI resumes");
+    assert!(f.manager.commit_binding(&caller.run_id, "claude", &caller.session_id).is_err(), "alias ownership is mandatory");
+    f.manager.processes.rekey(&caller.run_id, caller.session_id.clone()).unwrap();
+    f.manager.commit_binding(&caller.run_id, "claude", &caller.session_id).unwrap();
+    let (parent, permission) = f.manager.authorize(&f.manager.inner.lock(), &caller).unwrap();
+    assert_eq!(permission, "manual");
+    assert!(validate_parent(&f.manager.db, &parent, false).is_err());
+    validate_parent(&f.manager.db, &parent, true).unwrap();
+    assert!(f.manager.inner.lock().verified_new_roots.contains_key(&key(&parent)));
+    assert!(f.manager.bind_session(&caller.run_id, "claude", "changed-id").is_err());
+    assert_eq!(f.manager.db.0.lock().query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(f.manager.db.0.lock().query_row("SELECT enabled FROM leader_roles WHERE session_id=?1", [&caller.session_id], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    let restarted = LeaderManager::with_services(Arc::clone(&f.manager.db), Arc::clone(&f.manager.processes),
+        f.emitter.clone(), Arc::new(now_ms), Arc::new(|_, _, _| Ok(()))).unwrap();
+    assert!(restarted.inner.lock().verified_new_roots.is_empty());
+    assert!(restarted.inner.lock().leaders.contains_key(&key(&parent)));
+    f.manager.db.0.lock().execute("INSERT INTO sessions(engine,session_id,workspace_path) VALUES(?1,?2,?3)",
+        params![parent.engine, parent.session_id, "different-workspace"]).unwrap();
+    assert!(validate_parent(&f.manager.db, &parent, true).is_err(), "provenance never bypasses a real wrong-workspace row");
+    f.manager.checkpoint().unwrap();
+    assert!(f.manager.inner.lock().verified_new_roots.is_empty());
+}
+
+#[test]
+fn first_root_has_no_partial_role_after_storage_failure_or_stop() {
+    let f = basic();
+    let (_workspace, caller) = first_root(&f, "first-root-failure");
+    f.manager.bind_session(&caller.run_id, "claude", &caller.session_id).unwrap();
+    f.manager.processes.rekey(&caller.run_id, caller.session_id.clone()).unwrap();
+    f.manager.db.0.lock().execute_batch("CREATE TRIGGER fail_first_role BEFORE INSERT ON leader_roles BEGIN SELECT RAISE(ABORT, 'fixture role failure'); END;").unwrap();
+    assert!(f.manager.commit_binding(&caller.run_id, "claude", &caller.session_id).unwrap_err().contains("fixture role failure"));
+    {
+        let inner = f.manager.inner.lock();
+        assert!(inner.runs[&caller.run_id].session_id.is_none());
+        assert!(inner.verified_new_roots.is_empty());
+        assert!(!inner.leaders.contains_key(&key(&identity("claude", &caller.session_id, &caller.workspace_path))));
+    }
+    f.manager.finish(&caller.run_id);
+    assert!(f.manager.inner.lock().pending_bindings.is_empty());
+    assert!(!f.manager.inner.lock().runs[&caller.run_id].root_on_start);
+    assert!(f.manager.bind_session(&caller.run_id, "claude", &caller.session_id).is_err());
+    f.manager.db.0.lock().execute_batch("DROP TRIGGER fail_first_role").unwrap();
+    let (_retry_workspace, retry) = first_root(&f, "first-root-retry");
+    f.manager.processes.get(&retry.run_id).unwrap().killed.store(true, Ordering::SeqCst);
+    assert!(f.manager.bind_session(&retry.run_id, "claude", &retry.session_id).unwrap_err().contains("stopped"));
+    f.manager.finish(&retry.run_id);
+    assert!(f.manager.authorize(&f.manager.inner.lock(), &retry).is_err());
+}
+
+#[test]
+fn first_root_rejects_foreign_saved_roles_pending_and_isolated_identity() {
+    let f = basic();
+    let (_workspace, caller) = first_root(&f, "first-root-foreign");
+    let db = f.manager.db.0.lock();
+    db.execute("INSERT INTO sessions(engine,session_id,workspace_path) VALUES('claude','saved','foreign')", []).unwrap();
+    db.execute("INSERT INTO session_archives(engine,session_id) VALUES('claude','archived')", []).unwrap();
+    db.execute("INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES('claude','disabled','foreign',0)", []).unwrap();
+    drop(db);
+    for foreign in ["parent-session", "saved", "archived", "disabled"] {
+        assert!(f.manager.bind_session(&caller.run_id, "claude", foreign).is_err(), "accepted {foreign}");
+    }
+    let isolated = reservation("isolated-owner");
+    let marker = Arc::clone(&isolated.killed);
+    f.manager.processes.insert("isolated-owner".into(), isolated);
+    f.manager.prepare_isolated("isolated-owner", "claude", Some("isolated-owned"), "foreign", &marker).unwrap();
+    assert!(f.manager.bind_session(&caller.run_id, "claude", "isolated-owned").is_err());
+    f.manager.bind_session("isolated-owner", "claude", "pending-owned").unwrap();
+    assert!(f.manager.bind_session(&caller.run_id, "claude", "pending-owned").is_err());
+    assert!(f.manager.bind_session(&caller.run_id, "codex", "wrong-engine").is_err());
+    let mut child_args = args("owned-child-for-root");
+    child_args.engine = "claude".into();
+    let Reservation::Start((child_id, child_run)) = f.manager.reserve_spawn(&f.caller, &f.parent,
+        "manual", &child_args, encoded(&child_args).unwrap(), None, None).unwrap() else { panic!("new child was replayed"); };
+    f.manager.processes.insert(child_run.clone(), reservation(&child_run));
+    f.manager.bind_session(&child_run, "claude", "owned-child-tombstone").unwrap();
+    f.manager.commit_binding(&child_run, "claude", "owned-child-tombstone").unwrap();
+    f.manager.inner.lock().branches.get_mut(&child_id).unwrap().branch.state = "reclaimed".into();
+    assert!(f.manager.bind_session(&caller.run_id, "claude", "owned-child-tombstone").is_err());
+    let ordinary = reservation("ordinary-draft");
+    let marker = Arc::clone(&ordinary.killed);
+    f.manager.processes.insert("ordinary-draft".into(), ordinary);
+    assert_eq!(f.manager.prepare("ordinary-draft", "claude", None, &caller.workspace_path, None).unwrap(), None);
+    assert!(f.manager.prepare_first_root("ordinary-draft", "claude", &caller.workspace_path, None, &marker).is_err());
+    assert!(!f.manager.inner.lock().runs["ordinary-draft"].root_on_start);
+}
+
+#[test]
+fn first_root_saved_baseline_allows_only_new_exact_workspace_rows() {
+    let f = basic();
+    f.manager.db.0.lock().execute("INSERT INTO session_archives(engine,session_id) VALUES('claude','old-archive')", []).unwrap();
+    let (_workspace, caller) = first_root_with_saved(&f, "first-root-scan-race", &["old-saved"]);
+    f.manager.prepare(&caller.run_id, "claude", None, &caller.workspace_path, None).unwrap();
+    f.manager.db.0.lock().execute_batch("DELETE FROM sessions WHERE session_id='old-saved'; DELETE FROM session_archives WHERE session_id='old-archive';").unwrap();
+    for prior in ["old-saved", "old-archive"] {
+        assert!(f.manager.bind_session(&caller.run_id, "claude", prior).unwrap_err().contains("before this launch"));
+    }
+    f.manager.db.0.lock().execute("INSERT INTO sessions(engine,session_id,workspace_path) VALUES('claude',?1,?2)",
+        params![caller.session_id, caller.workspace_path]).unwrap();
+    f.manager.bind_session(&caller.run_id, "claude", &caller.session_id).unwrap();
+    f.manager.processes.rekey(&caller.run_id, caller.session_id.clone()).unwrap();
+    f.manager.commit_binding(&caller.run_id, "claude", &caller.session_id).unwrap();
+    assert!(f.manager.inner.lock().runs[&caller.run_id].root_saved_baseline.is_none());
+    f.manager.authorize(&f.manager.inner.lock(), &caller).unwrap();
+    let (_later_workspace, later) = first_root(&f, "first-root-commit-interleave");
+    let later_session = "fresh-at-reserve-new-at-commit";
+    f.manager.bind_session(&later.run_id, "claude", later_session).unwrap();
+    f.manager.db.0.lock().execute("INSERT INTO sessions(engine,session_id,workspace_path) VALUES('claude',?1,?2)",
+        params![later_session, later.workspace_path]).unwrap();
+    f.manager.processes.rekey(&later.run_id, later_session.into()).unwrap();
+    f.manager.commit_binding(&later.run_id, "claude", later_session).unwrap();
+    assert!(f.manager.inner.lock().runs[&later.run_id].root_saved_baseline.is_none());
+}
+
+#[test]
+fn first_root_new_cache_rows_do_not_bypass_archive_or_other_run_ownership() {
+    let f = basic();
+    let (_workspace, caller) = first_root(&f, "first-root-new-foreign");
+    let conn = f.manager.db.0.lock();
+    conn.execute("INSERT INTO sessions(engine,session_id,workspace_path) VALUES('claude','new-wrong-workspace','foreign')", []).unwrap();
+    conn.execute("INSERT INTO session_archives(engine,session_id) VALUES('claude','newly-archived')", []).unwrap();
+    conn.execute("INSERT INTO sessions(engine,session_id,workspace_path) VALUES('claude','new-other-run',?1)", [&caller.workspace_path]).unwrap();
+    drop(conn);
+    assert!(f.manager.bind_session(&caller.run_id, "claude", "new-wrong-workspace").is_err());
+    assert!(f.manager.bind_session(&caller.run_id, "claude", "newly-archived").is_err());
+    f.manager.prepare("another-admitted-run", "claude", Some("new-other-run"), &caller.workspace_path, None).unwrap();
+    f.manager.finish("another-admitted-run");
+    assert!(f.manager.bind_session(&caller.run_id, "claude", "new-other-run").is_err(), "a retired admitted run still owns its announced identity");
+    assert!(f.manager.inner.lock().leaders.keys().all(|(_, id, _)| id != "new-other-run"));
+    f.manager.bind_session(&caller.run_id, "claude", "archived-after-reserve").unwrap();
+    f.manager.processes.rekey(&caller.run_id, "archived-after-reserve".into()).unwrap();
+    f.manager.db.0.lock().execute("INSERT INTO session_archives(engine,session_id) VALUES('claude','archived-after-reserve')", []).unwrap();
+    assert!(f.manager.commit_binding(&caller.run_id, "claude", "archived-after-reserve").is_err());
+    f.manager.finish(&caller.run_id);
+    assert!(f.manager.inner.lock().runs[&caller.run_id].root_saved_baseline.is_none());
+}
+
+#[test]
+fn resumed_enabled_roots_reject_native_identity_changes_without_new_grants() {
+    let f = basic();
+    assert!(f.manager.inner.lock().runs[&f.caller.run_id].root_identity_bound);
+    assert!(f.manager.bind_session(&f.caller.run_id, "claude", "foreign-changed-root").is_err());
+    f.manager.bind_session(&f.caller.run_id, "claude", &f.caller.session_id).unwrap();
+    assert!(!f.manager.inner.lock().runs[&f.caller.run_id].root_on_start);
+    assert!(f.manager.inner.lock().runs[&f.caller.run_id].root_saved_baseline.is_none());
+}
+
+#[test]
+fn pending_first_root_keeps_foreign_claims_after_retired_run_pruning() {
+    let f = basic();
+    f.manager.prepare("owner-before-root", "claude", Some("known-owner-before-launch"), &f.parent.workspace_path, None).unwrap();
+    f.manager.finish("owner-before-root");
+    let (_workspace, caller) = first_root(&f, "root-waits-through-pruning");
+    f.manager.prepare("foreign-retired-owner", "claude", Some("post-baseline-foreign"), &caller.workspace_path, None).unwrap();
+    f.manager.finish("foreign-retired-owner");
+    {
+        let mut inner = f.manager.inner.lock();
+        let retired = inner.runs["foreign-retired-owner"].clone();
+        for index in 0..2050 {
+            inner.runs.insert(format!("retired-pruning-fixture-{index}"), retired.clone());
+        }
+    }
+    // Exercise the real size-triggered pruning path, rather than removing
+    // the original owner records directly in the test.
+    f.manager.prepare("triggers-ordinary-prune", "claude", None, &caller.workspace_path, None).unwrap();
+    assert!(!f.manager.inner.lock().runs.contains_key("foreign-retired-owner"));
+    assert!(!f.manager.inner.lock().runs.contains_key("owner-before-root"));
+    f.manager.db.0.lock().execute("INSERT INTO sessions(engine,session_id,workspace_path) VALUES('claude','post-baseline-foreign',?1)", [&caller.workspace_path]).unwrap();
+    for foreign in ["known-owner-before-launch", "post-baseline-foreign"] {
+        assert!(f.manager.bind_session(&caller.run_id, "claude", foreign).is_err(), "accepted pruned foreign ownership for {foreign}");
+    }
+    f.manager.finish(&caller.run_id);
+    assert!(f.manager.inner.lock().runs[&caller.run_id].root_foreign_claims.is_none());
+    assert!(f.manager.inner.lock().runs[&caller.run_id].root_saved_baseline.is_none());
+}
+
 fn args(request_id: &str) -> SpawnArgs {
     SpawnArgs {
         request_id: request_id.into(),
@@ -1380,7 +1592,7 @@ fn concurrent_children_cannot_reserve_one_first_identity() {
         .manager
         .bind_session(&second, "codex", "same-session")
         .is_err());
-    f.manager.commit_binding(&first, "codex", "same-session");
+    f.manager.commit_binding(&first, "codex", "same-session").unwrap();
     assert!(f
         .manager
         .bind_session(&second, "codex", "same-session")
@@ -1397,11 +1609,11 @@ fn managed_binding_commits_durably_only_after_the_alias_claim() {
         SessionBinding::Adopt
     );
     // Mismatched or foreign commits cannot attribute an identity.
-    f.manager.commit_binding(&run, "codex", "other-session");
+    f.manager.commit_binding(&run, "codex", "other-session").unwrap();
     f.manager
-        .commit_binding("someone-else", "codex", "child-new");
+        .commit_binding("someone-else", "codex", "child-new").unwrap();
     assert!(branch(&f, &id).session_id.is_none());
-    f.manager.commit_binding(&run, "codex", "child-new");
+    f.manager.commit_binding(&run, "codex", "child-new").unwrap();
     assert_eq!(branch(&f, &id).session_id.as_deref(), Some("child-new"));
     assert_eq!(durable_session(&f, &id).as_deref(), Some("child-new"));
     assert!(f.manager.inner.lock().pending_bindings.is_empty());
@@ -1430,7 +1642,7 @@ fn failed_alias_claim_releases_the_reservation_without_attribution() {
         .unwrap();
     f.manager.release_binding(&run, "codex", "foreign-session");
     // A commit after release (or a replay) is not an ownership claim.
-    f.manager.commit_binding(&run, "codex", "foreign-session");
+    f.manager.commit_binding(&run, "codex", "foreign-session").unwrap();
     assert!(branch(&f, &id).session_id.is_none());
     assert!(durable_session(&f, &id).is_none());
     assert!(f
@@ -1516,7 +1728,7 @@ async fn reclaim_deletes_only_identities_the_child_actually_claimed() {
         .bind_session(&claimed_run, "codex", "child-claimed")
         .unwrap();
     f.manager
-        .commit_binding(&claimed_run, "codex", "child-claimed");
+        .commit_binding(&claimed_run, "codex", "child-claimed").unwrap();
     f.manager.finish(&claimed_run);
     f.manager.reclaim(&f.parent, &failed).await.unwrap();
     f.manager.reclaim(&f.parent, &claimed).await.unwrap();
@@ -1533,7 +1745,7 @@ async fn identity_claimed_while_reclaim_waits_is_still_cleaned_up() {
     let branch_id = id.clone();
     let reclaim = tokio::spawn(async move { manager.reclaim(&parent, &branch_id).await });
     wait_for_state(&f, &id, "reclaiming").await;
-    f.manager.commit_binding(&run, "codex", "child-late");
+    f.manager.commit_binding(&run, "codex", "child-late").unwrap();
     f.manager.finish(&run);
     let reclaimed = reclaim.await.unwrap().unwrap();
     assert_eq!(reclaimed.state, "reclaimed");
@@ -1560,7 +1772,7 @@ async fn first_identity_after_reclaim_began_is_recorded_only_for_cleanup() {
         .manager
         .check_binding(&f.manager.inner.lock(), &run, "codex", "child-cleanup")
         .is_err());
-    f.manager.commit_binding(&run, "codex", "child-cleanup");
+    f.manager.commit_binding(&run, "codex", "child-cleanup").unwrap();
     f.manager.finish(&run);
     reclaim.await.unwrap().unwrap();
     assert_eq!(*deleted.lock(), vec!["child-cleanup".to_string()]);

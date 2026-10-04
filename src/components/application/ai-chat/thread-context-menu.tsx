@@ -15,7 +15,8 @@ import {
 import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import type { ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 import { openSessionBeside, sessionFromThreadId } from "@/features/chat/split/store";
-import { useChatStore } from "@/features/chat/store";
+import { parseDraftSessionKey, useChatStore } from "@/features/chat/store";
+import { canStartDraftLeader } from "@/features/leader/draft";
 import { useLeaderStore, manageLeader } from "@/features/leader/store";
 import { isDirectChild, sameIdentity } from "@/features/leader/types";
 import { parentOfBranch } from "@/features/leader/tree";
@@ -164,6 +165,10 @@ export function ThreadContextMenu({
   const { t } = useTranslation();
   const pluginDefs = useRegistry(sessionMenuRegistry);
   const isDraft = menu.threadId.startsWith("new:") || menu.threadId.startsWith("leader-branch:");
+  const draft = parseDraftSessionKey(menu.threadId);
+  const draftState = useChatStore((s) => s.bySession[menu.threadId]);
+  const draftEligible = useChatStore((s) => !!draft && canStartDraftLeader(draft.engine, draft.workspacePath, s.workspaces) &&
+    s.openTabs.some((tab) => tab.sessionId === null && tab.engine === draft.engine && tab.workspacePath === draft.workspacePath));
   const snapshot = useLeaderStore((s) => s.snapshot);
   const busy = useLeaderStore((s) => s.busy);
   const meta = useChatStore((s) => s.sessions.find((m) => `${m.engine}/${m.sessionId}` === menu.threadId));
@@ -174,6 +179,11 @@ export function ThreadContextMenu({
   const children = identity ? snapshot.branches.filter((b) => isDirectChild(b, identity)) : [];
   const isLeader = identity ? snapshot.leaders.some((p) => sameIdentity(p, identity)) : false;
   const leaderEntries: MenuEntry[] = [];
+  if (draft && draftEligible) leaderEntries.push({ id: "leader-mode", icon: null,
+    label: t(draftState?.leaderOnStart ? "leader.disable" : "leader.enable"),
+    disabled: !!(draftState?.loading || draftState?.streaming || draftState?.draftLaunching),
+    onSelect: () => useChatStore.getState().setDraftLeader(draft.engine, draft.workspacePath, !draftState?.leaderOnStart),
+  });
   if (branch) leaderEntries.push({ id: "leader-parent", icon: null, label: t("leader.goParent"), onSelect: () => {
     const parent = parentOfBranch(branch);
     void useChatStore.getState().selectSession(parent.engine, parent.sessionId, parent.workspacePath);

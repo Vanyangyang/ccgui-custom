@@ -298,7 +298,7 @@ export const ChatConversation = memo(function ChatConversation({
   // array is subscribed inside SessionTimeline so stream deltas re-render
   // only that subtree — never the composer, queue bar, or status bar here.
   const streaming = useChatStore((s) =>
-    key ? (s.bySession[key]?.streaming ?? false) : false,
+    key ? !!(s.bySession[key]?.streaming || s.bySession[key]?.draftLaunching) : false,
   );
   const sessionError = useChatStore((s) =>
     key ? (s.bySession[key]?.error ?? null) : null,
@@ -373,6 +373,7 @@ export const ChatConversation = memo(function ChatConversation({
     imageError,
     removeImage,
     clearImages,
+    captureImageSubmission,
     pasteImages,
     importImageFiles,
     dismissImageError,
@@ -458,6 +459,7 @@ export const ChatConversation = memo(function ChatConversation({
     streaming,
     images,
     clearImages,
+    captureImageSubmission,
     importImageFiles,
     supportsImages,
     composerInputRef,

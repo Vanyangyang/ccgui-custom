@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ipc } from "@/lib/ipc";
 import { fileName } from "@/features/files/store";
@@ -36,6 +36,8 @@ export interface ComposerImages {
   imageError: string | null;
   removeImage: (path: string) => void;
   clearImages: () => void;
+  /** Capture attachment identities now; acceptance removes only those entries. */
+  captureImageSubmission: (paths: readonly string[]) => () => void;
   pasteImages: (files: File[]) => void;
   importImageFiles: (paths: string[], supported: boolean) => void;
   dismissImageError: () => void;
@@ -43,12 +45,29 @@ export interface ComposerImages {
 
 export function useComposerImages(): ComposerImages {
   const { t } = useTranslation();
-  const [images, setImages] = useState<string[]>([]);
+  const [attachments, setAttachments] = useState<{ path: string }[]>([]);
+  const images = useMemo(() => attachments.map((entry) => entry.path), [attachments]);
   const [previews, setPreviews] = useState<Record<string, AttachmentPreview>>({});
   const [imageError, setImageError] = useState<string | null>(null);
+  useEffect(() => {
+    const present = new Set(images);
+    setPreviews((prev) => {
+      const removed = Object.keys(prev).filter((path) => !present.has(path));
+      if (!removed.length) return prev;
+      const next = { ...prev }; for (const path of removed) delete next[path];
+      return next;
+    });
+  }, [images]);
+  const captureImageSubmission = useCallback((paths: readonly string[]) => {
+    const submitted = new Set(attachments.filter((entry) => paths.includes(entry.path)));
+    return () => setAttachments((prev) => {
+      const next = prev.filter((entry) => !submitted.has(entry));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [attachments]);
   /** Drop one attachment and its preview. */
   const removeImage = useCallback((path: string) => {
-    setImages((prev) => prev.filter((p) => p !== path));
+    setAttachments((prev) => prev.filter((entry) => entry.path !== path));
     setPreviews((prev) => {
       if (!(path in prev)) return prev;
       const next = { ...prev };
@@ -58,7 +77,7 @@ export function useComposerImages(): ComposerImages {
   }, []);
   /** Clear all attachments (on submit). */
   const clearImages = useCallback(() => {
-    setImages([]);
+    setAttachments([]);
     setPreviews((prev) => (Object.keys(prev).length > 0 ? {} : prev));
   }, []);
   /** Dismiss the paste-error banner without clearing attachments. */
@@ -102,7 +121,7 @@ export function useComposerImages(): ComposerImages {
           ipc
             .savePastedImage(base64, ext)
             .then((path) => {
-              setImages((prev) => [...prev, path]);
+              setAttachments((prev) => [...prev, { path }]);
               loadPreview(path, name);
             })
             .catch((err) => {
@@ -129,10 +148,10 @@ export function useComposerImages(): ComposerImages {
       ipc
         .importAttachments(paths)
         .then((imported) => {
-          setImages((prev) => {
-            const seen = new Set(prev);
+          setAttachments((prev) => {
+            const seen = new Set(prev.map((entry) => entry.path));
             const added = imported.filter((p) => !seen.has(p));
-            return added.length > 0 ? [...prev, ...added] : prev;
+            return added.length > 0 ? [...prev, ...added.map((path) => ({ path }))] : prev;
           });
           for (const path of imported) {
             loadPreview(path, fileName(path));
@@ -150,6 +169,7 @@ export function useComposerImages(): ComposerImages {
     imageError,
     removeImage,
     clearImages,
+    captureImageSubmission,
     pasteImages,
     importImageFiles,
     dismissImageError,

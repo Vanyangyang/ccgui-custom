@@ -1162,7 +1162,12 @@ export const ipc = {
     /** 电脑操控: hand the agent the app's screenshot/input driver for this
      *  turn (see features/chat/computer-use.ts). */
     computerUse?: boolean;
-  }) => invoke<SendResult>("send_message", args),
+    /** Explicit local draft opt-in; native validates fresh session and caller authority. */
+    leaderOnStart?: boolean;
+  }) => {
+    const { leaderOnStart, ...payload } = args;
+    return invoke<SendResult>(leaderOnStart ? "send_leader_message" : "send_message", payload);
+  },
   interruptSession: (sessionId: string) =>
     invoke<boolean>("interrupt_session", { sessionId }),
   /** Hand a user message to a live Claude CLI that is idle while background

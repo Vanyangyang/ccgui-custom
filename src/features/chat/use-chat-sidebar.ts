@@ -20,6 +20,7 @@ import { useLeaderStore, manageLeader } from "@/features/leader/store";
 import { groupLeaderThreads } from "@/features/leader/tree";
 import { isManagedLeaderSession } from "@/features/leader/event-state";
 import { sameIdentity } from "@/features/leader/types";
+import { canStartDraftLeader } from "@/features/leader/draft";
 
 /** Sidebar data and actions: the workspace/thread repo list plus thread
  * selection, pin/rename/delete dispatch, workspace add/remove/reorder, and
@@ -41,6 +42,10 @@ export function useChatSidebar({
 }) {
   const { t, i18n } = useTranslation();
   const leaderSnapshot = useLeaderStore((s) => s.snapshot);
+  const draftLeaderKeys = useChatStore(useShallow((s) => s.openTabs.filter((tab) => tab.sessionId === null &&
+    canStartDraftLeader(tab.engine, tab.workspacePath, s.workspaces) &&
+    s.bySession[sessionKey(tab.engine, null, tab.workspacePath)]?.leaderOnStart)
+    .map((tab) => sessionKey(tab.engine, null, tab.workspacePath))));
   const { active, openTabs, workspaces, sessions, threadLimit, workspaceGroups, workspaceAliases, archivedWorkspaces, unseen } = useChatStore(
     useShallow((s) => ({
       active: s.active,
@@ -138,6 +143,7 @@ export function useChatSidebar({
                 engine: tab.engine,
                 time: "",
                 isDraft: true,
+                isLeader: draftLeaderKeys.includes(sessionKey(tab.engine, null, tab.workspacePath)),
               },
             ];
           }),
@@ -161,7 +167,7 @@ export function useChatSidebar({
       };
     };
     return parentWorkspaces.map((w, index) => buildRepo(w, index === 0));
-  }, [parentWorkspaces, childrenByParent, workspaceAliases, sessions, openTabs, threadLimit, threadStreaming, threadRetrying, unseen, i18n.language, uiHooks, t, leaderSnapshot]);
+  }, [parentWorkspaces, childrenByParent, workspaceAliases, sessions, openTabs, threadLimit, threadStreaming, threadRetrying, unseen, i18n.language, uiHooks, t, leaderSnapshot, draftLeaderKeys]);
   // 工作区二级分类: bucket repos by their workspace's group assignment.
   // Ungrouped repos come first (no header), then groups in settings order.
   // Empty groups stay in the tree — the sidebar renders them like populated

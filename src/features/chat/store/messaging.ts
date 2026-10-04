@@ -1,4 +1,5 @@
 import { ipc } from "@/lib/ipc";
+import { canStartDraftLeader } from "@/features/leader/draft";
 import { errorText } from "@/lib/errors";
 import { newId } from "@/lib/id";
 import i18n from "@/lib/i18n";
@@ -168,6 +169,38 @@ export function createMessagingActions(
     options?: SendOptions,
     live?: LiveDelivery,
   ) {
+    if (tab.sessionId !== null || live || (!prompt.trim() && !images.length)) {
+      return sendPreparedPrompt(tab, prompt, images, options, live);
+    }
+    const key = sessionKey(tab.engine, null, tab.workspacePath);
+    const draft = get().bySession[key];
+    if (draft?.loading || draft?.streaming || draft?.draftLaunching) return;
+    const leaderOnStart = draft?.leaderOnStart === true;
+    if (leaderOnStart && !canStartDraftLeader(tab.engine, tab.workspacePath, get().workspaces)) {
+      patchSession(set, key, { error: i18n.t("leader.draftUnavailable") });
+      return;
+    }
+    const draftLaunch = { id: newId(), invoked: false };
+    patchSession(set, key, { draftLaunching: draftLaunch.id, interrupted: false });
+    try {
+      await sendPreparedPrompt(tab, prompt, images, options, live, leaderOnStart, draftLaunch);
+    } finally {
+      if (get().bySession[key]?.draftLaunching === draftLaunch.id) {
+        patchSession(set, key, { draftLaunching: undefined });
+        if (draftLaunch.invoked && !get().bySession[key]?.interrupted) drainQueue(key);
+      }
+    }
+  }
+
+  async function sendPreparedPrompt(
+    tab: ActiveSession,
+    prompt: string,
+    images: string[],
+    options?: SendOptions,
+    live?: LiveDelivery,
+    leaderOnStart = false,
+    draftLaunch?: { id: string; invoked: boolean },
+  ) {
     if (!prompt.trim() && images.length === 0) return;
     const typedPrompt = prompt;
     const assertHostIdle = () => {
@@ -232,6 +265,14 @@ export function createMessagingActions(
     }
     const engine = tab.engine;
     const key = sessionKey(engine, tab.sessionId, tab.workspacePath);
+    // Closing or retargeting during agent resolution cancels this first launch.
+    if (tab.sessionId === null && !get().openTabs.some((t) =>
+      t.engine === engine && t.sessionId === null && t.workspacePath === tab.workspacePath)) return;
+    if (draftLaunch && (get().bySession[key]?.draftLaunching !== draftLaunch.id || get().bySession[key]?.interrupted)) return;
+    if (leaderOnStart && !canStartDraftLeader(engine, tab.workspacePath, get().workspaces)) {
+      patchSession(set, key, { error: i18n.t("leader.draftUnavailable") });
+      return;
+    }
     // Computer use asks for the driver; engines without an MCP-mount path
     // would run the prompt text-only while the user believes the machine is
     // under agent control. Refuse loudly instead of downgrading silently.
@@ -344,6 +385,7 @@ export function createMessagingActions(
       },
     );
     // Refresh independently: a slow history read must not delay sending or Stop.
+    options?.onCommitted?.();
     void get().refreshSessionUsage(key);
     settleOrphanedRuns(set, routeRun(requestedRunId, key));
     if (agentResolveError) {
@@ -360,6 +402,7 @@ export function createMessagingActions(
       : undefined;
     if (nativeLaunch) pendingNativeLaunches.set(requestedRunId, nativeLaunch);
     try {
+      if (draftLaunch) draftLaunch.invoked = true;
       const result = await ipc.sendMessage({
         runId: requestedRunId,
         engine,
@@ -372,6 +415,7 @@ export function createMessagingActions(
         permission,
         providerId: provider,
         computerUse: options?.computerUse === true,
+        ...(leaderOnStart ? { leaderOnStart: true } : {}),
       });
       if (nativeLaunch) {
         nativeLaunch.runId = result.runId;
@@ -424,7 +468,7 @@ export function createMessagingActions(
         set((s) => {
           const bySession = { ...s.bySession };
           if (bySession[key]) {
-            bySession[newKey] = bySession[key];
+            bySession[newKey] = { ...bySession[key], leaderOnStart: undefined, draftLaunching: undefined };
             if (newKey !== key) delete bySession[key];
           }
           // Stamp only the tab that owns this run; blanketing every pending
@@ -453,8 +497,11 @@ export function createMessagingActions(
             s.active.workspacePath === tab.workspacePath
               ? { ...s.active, sessionId: result.sessionId, effort: undefined }
               : s.active;
+          const drafts = { ...s.drafts };
+          if (key in drafts) { drafts[newKey] = drafts[key]; delete drafts[key]; }
           return {
             bySession,
+            drafts,
             openTabs,
             active,
             streamingByKey: moveStreamingFlag(s.streamingByKey, key, newKey),
@@ -561,7 +608,7 @@ export function createMessagingActions(
   function drainQueue(key: string) {
     const s = get();
     const session = s.bySession[key];
-    if (!session || session.streaming || session.queue.length === 0) return;
+    if (!session || session.streaming || session.draftLaunching || session.queue.length === 0) return;
     const tab = s.openTabs.find(
       (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
     );
@@ -963,6 +1010,10 @@ export function createMessagingActions(
 
   /** 按会话 key 停止，并取消仍在准备中的发送。 */
   async function interruptByKey(key: string) {
+    if (get().bySession[key]?.draftLaunching && !get().bySession[key]?.streaming) {
+      patchSession(set, key, { interrupted: true, queueParked: true, draftLaunching: undefined });
+      return;
+    }
     for (const preparation of preparingLive) {
       if (preparation.key === key) preparation.stopped = true;
     }
@@ -1208,6 +1259,10 @@ export function createMessagingActions(
       if (!tab || (!text.trim() && images.length === 0)) return;
       const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
       const session = get().bySession[key];
+      if (session?.draftLaunching && !session.streaming) {
+        enqueueExplicit(tab, text, images, options);
+        return;
+      }
       // The turn ended between the composer's look and this call: nothing is
       // left to queue behind, so it is an ordinary send.
       if (!session?.streaming) {

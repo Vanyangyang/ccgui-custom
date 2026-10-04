@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
@@ -22,6 +22,7 @@ export function useComposerActions({
   streaming,
   images,
   clearImages,
+  captureImageSubmission,
   importImageFiles,
   supportsImages,
   composerInputRef,
@@ -30,11 +31,18 @@ export function useComposerActions({
   streaming: boolean;
   images: string[];
   clearImages: () => void;
+  captureImageSubmission: (paths: readonly string[]) => () => void;
   importImageFiles: (paths: string[], supported: boolean) => void;
   supportsImages: boolean;
   composerInputRef: React.RefObject<ComposerInputHandle | null>;
 }) {
   const { t } = useTranslation();
+  const source = useRef({ key: sessionKey, mounted: true });
+  useLayoutEffect(() => { source.current.key = sessionKey; }, [sessionKey]);
+  useEffect(() => {
+    source.current.mounted = true;
+    return () => { source.current.mounted = false; };
+  }, []);
   const pendingMention = useChatStore((s) => s.pendingMention);
   const engines = useChatStore((s) => s.engines);
   const {
@@ -62,6 +70,22 @@ export function useComposerActions({
   const submit = useCallback(
     (value: string) => {
       if (!active || (!value.trim() && images.length === 0)) return;
+      const dispatch = (prompt: string, computerUse = false) => {
+        if (active.sessionId === null && !streaming) {
+          const clearSubmittedImages = captureImageSubmission(images);
+          void send(prompt, images, { computerUse, onCommitted: () => {
+            const current = useChatStore.getState();
+            if (!current.openTabs.some((tab) => toSessionKey(tab.engine, tab.sessionId, tab.workspacePath) === sessionKey)) return;
+            if (current.drafts[sessionKey] === value) setDraft(sessionKey, "");
+            if (!source.current.mounted || source.current.key !== sessionKey) return;
+            clearSubmittedImages();
+          } }, active);
+          return;
+        }
+        setDraft(sessionKey, ""); clearImages();
+        if (streaming) void sendWhileBusy(prompt, images, computerUse ? { computerUse: true } : undefined, active);
+        else void send(prompt, images, computerUse ? { computerUse: true } : undefined, active);
+      };
       // App commands resolve BEFORE the draft is cleared: a computer-use
       // send this session cannot honor leaves the user's text and
       // attachments in place to fix.
@@ -81,47 +105,38 @@ export function useComposerActions({
           return;
         }
         recordPrompt(value);
-        setDraft(sessionKey, "");
-        clearImages();
         // The task rides the queue with its flag, so a drained turn still
         // drives the machine instead of silently running text-only (a live CLI
         // never takes it: sendWhileBusy keeps computer use out of that path).
-        if (streaming) {
-          void sendWhileBusy(appCommand.arg, images, { computerUse: true }, active);
-          return;
-        }
-        void send(appCommand.arg, images, { computerUse: true }, active);
+        dispatch(appCommand.arg, true);
         return;
       }
       recordPrompt(value);
-      setDraft(sessionKey, "");
-      clearImages();
       // App-level commands ("/new", "/compact", "/mcp") never reach the
       // engine — headless/protocol launches can't interpret them. A
       // user-defined catalog command of the same name takes precedence
       // (parseAppCommand).
       if (appCommand?.command === "new") {
+        setDraft(sessionKey, ""); clearImages();
         startNewChat(active.workspacePath);
         return;
       }
       if (appCommand?.command === "compact" && active.sessionId && !streaming) {
+        setDraft(sessionKey, ""); clearImages();
         void compactContext(sessionKey);
         return;
       }
       if (appCommand?.command === "mcp") {
+        setDraft(sessionKey, ""); clearImages();
         useMcpPanel.getState().openPanel();
         return;
       }
       // A turn is in flight: the store hands the message to a Claude CLI that
       // is idle with background tasks running, or parks it in the session's
       // queue and drains it FIFO when the turn ends.
-      if (streaming) {
-        void sendWhileBusy(value, images, undefined, active);
-        return;
-      }
-      void send(value, images, undefined, active);
+      dispatch(value);
     },
-    [active, images, streaming, sessionKey, setDraft, clearImages, send, sendWhileBusy, startNewChat, compactContext, engines, setSessionError, t],
+    [active, images, streaming, sessionKey, setDraft, clearImages, captureImageSubmission, send, sendWhileBusy, startNewChat, compactContext, engines, setSessionError, t],
   );
 
   // 文件树「+」的 pendingMention 是全局信号：分屏时只有当前聚焦那一栏（就是

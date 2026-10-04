@@ -478,6 +478,8 @@ function onSession(
       [newKey]: {
         ...cur,
         ...prev,
+        leaderOnStart: undefined,
+        draftLaunching: undefined,
         messages,
         usage: cur?.usage ?? prev.usage,
         nativeTasks: cur?.nativeTasks ?? prev.nativeTasks,

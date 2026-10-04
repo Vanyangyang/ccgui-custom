@@ -1,5 +1,12 @@
 # Chat streaming regression
 
+Open `/tests/browser/leader-draft.html` (`?engine=codex` or `?lang=en`) for
+the real draft sidebar/menu/composer/store. Right-click the unsent chat to
+enable Leader, then submit the first task; the fixture records which native
+entry was selected and adopts a simulated real SID. Controls exercise delayed
+Agent preparation, Stop, failed launch and completion. All IPC is mocked:
+no model, history file, real workspace or actual Leader permission is touched.
+
 Open `/tests/browser/leader-tree.html` for the real sidebar tree, thread menus
 and parent-bound Leader management dialog with mixed Claude/Codex branches,
 recursive grandchildren, expiry, approval waits, completed results and a

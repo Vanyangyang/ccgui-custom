@@ -697,6 +697,61 @@ pub async fn send_message(
     )
     .await
 }
+
+/// First-turn Leader selection is a native main-window action. It is never
+/// reachable through the public send helper, MCP, plugins, or web dispatch.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn send_leader_message(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, crate::AppState>,
+    engine: String,
+    workspace_path: String,
+    session_id: Option<String>,
+    prompt: String,
+    image_paths: Option<Vec<String>>,
+    model: Option<String>,
+    effort: Option<String>,
+    permission: Option<String>,
+    provider_id: Option<String>,
+    run_id: Option<String>,
+    computer_use: Option<bool>,
+) -> Result<SendResult, String> {
+    send_leader_message_inner(
+        &state, window.label(), engine, workspace_path, session_id, prompt,
+        image_paths, model, effort, permission, provider_id, run_id, computer_use,
+    ).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_leader_message_inner(
+    state: &crate::AppState,
+    window_label: &str,
+    engine: String,
+    workspace_path: String,
+    session_id: Option<String>,
+    prompt: String,
+    image_paths: Option<Vec<String>>,
+    model: Option<String>,
+    effort: Option<String>,
+    permission: Option<String>,
+    provider_id: Option<String>,
+    run_id: Option<String>,
+    computer_use: Option<bool>,
+) -> Result<SendResult, String> {
+    if window_label != "main" {
+        return Err("Leader controls are available only in the main local window".into());
+    }
+    if session_id.is_some() {
+        return Err("First-turn Leader selection requires a fresh chat".into());
+    }
+    crate::leader::validate_first_root_workspace(&state.db, &engine, &workspace_path)?;
+    send_message_inner_with_sink(
+        state, Arc::clone(&state.sink), engine, workspace_path, None, prompt,
+        image_paths, model, effort, permission, provider_id, run_id, computer_use,
+        None, true,
+    ).await
+}
 /// Body of the `send_message` command, taking the state directly: integration
 /// tests drive the real spawn/read pipeline without a Tauri app (the mock
 /// runtime links the GUI crates into the test exe, which then cannot load
@@ -737,6 +792,7 @@ pub(crate) async fn plugin_agent_send(
         Some(run_id),
         None,
         allowed_tools,
+        false,
     )
     .await
 }
@@ -796,6 +852,7 @@ pub(crate) async fn mission_agent_send(
         Some(run_id),
         None,
         allowed_tools,
+        false,
     )
     .await
 }
@@ -823,9 +880,28 @@ pub mod isolated_send_test_support {
             Source::ConstrainedChat => send_message_inner_with_sink(
                 state, Arc::clone(&state.sink), engine, workspace, session, "fixture".into(),
                 None, None, None, None, None, Some(run), None, Some(vec!["Read".into()]),
+                false,
             ).await,
         }
     }
+}
+
+/// Exercise the same native command validation without a real WebviewWindow.
+/// Test-only; absent from production and every external dispatcher.
+#[cfg(feature = "test-harness")]
+#[doc(hidden)]
+pub async fn first_root_test_send(
+    state: &crate::AppState,
+    window_label: &str,
+    engine: String,
+    workspace: String,
+    session: Option<String>,
+    run: String,
+) -> Result<SendResult, String> {
+    send_leader_message_inner(
+        state, window_label, engine, workspace, session, "first root task".into(),
+        None, None, None, None, None, Some(run), None,
+    ).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -858,6 +934,7 @@ pub async fn send_message_inner(
         run_id,
         computer_use,
         None,
+        false,
     )
     .await
 }
@@ -878,6 +955,7 @@ async fn send_message_inner_with_sink(
     run_id: Option<String>,
     computer_use: Option<bool>,
     allowed_tools: Option<Vec<String>>,
+    root_on_start: bool,
 ) -> Result<SendResult, String> {
     let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if run_id.is_empty()
@@ -946,6 +1024,7 @@ async fn send_message_inner_with_sink(
         reader_abort,
         computer_use,
         allowed_tools,
+        root_on_start,
         &reservation.leader_registered,
     )
     .await;
@@ -999,6 +1078,7 @@ async fn send_reserved(
     reader_abort: Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
     computer_use: Option<bool>,
     allowed_tools: Option<Vec<String>>,
+    root_on_start: bool,
     leader_registered: &std::sync::atomic::AtomicBool,
 ) -> Result<SendResult, String> {
     // WSL 远程工作区:引擎进程经 ssh 在发行版内执行(见 wsl_transport)。
@@ -1009,6 +1089,9 @@ async fn send_reserved(
         && wsl_tp.is_none()
         && allowed_tools.is_none()
         && Arc::ptr_eq(&sink, &state.sink);
+    if root_on_start && (!ordinary_local_chat || session_id.is_some()) {
+        return Err("First-turn Leader selection requires an ordinary fresh local chat".into());
+    }
     let session_id = session_id.filter(|session| !session.trim().is_empty());
     if !ordinary_local_chat {
         crate::leader::prepare_isolated_run(
@@ -1047,14 +1130,21 @@ async fn send_reserved(
         host_chat_server.as_ref(),
     )?;
     if ordinary_local_chat {
-        let instructions = crate::leader::prepare_run(
+        let instructions = if root_on_start {
+            crate::leader::prepare_first_root_run(
+                &state.db, &run_id, &engine, &workspace_path,
+                launch.req.permission.as_deref(), &killed,
+            ).map(Some)
+        } else {
+            crate::leader::prepare_run(
             &state.db,
             &run_id,
             &engine,
             launch.req.session_id.as_deref(),
             &workspace_path,
             launch.req.permission.as_deref(),
-        );
+            )
+        };
         if instructions.is_ok() {
             leader_registered.store(true, std::sync::atomic::Ordering::SeqCst);
         }

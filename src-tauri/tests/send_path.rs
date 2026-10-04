@@ -76,7 +76,7 @@ fn write_fake_cli(fixture: &TestHarness, name: &str, hang: bool) -> std::path::P
         if name == "omp" {
             script.push_str("[IO.File]::WriteAllLines('omp-args.txt', [string[]]$args)\r\n");
         } else {
-            script.push_str("$null = [Console]::In.ReadLine()\r\n");
+            script.push_str("[IO.File]::WriteAllText('claude-args.json', (ConvertTo-Json -Compress -InputObject @($args)))\r\n$roleIndex = [Array]::IndexOf([string[]]$args, '--append-system-prompt-file')\r\n$roleText = if ($roleIndex -ge 0) { [IO.File]::ReadAllText($args[$roleIndex + 1]) } else { '' }\r\n[IO.File]::WriteAllText('claude-system.txt', $roleText)\r\n$firstTask = [Console]::In.ReadLine()\r\n[IO.File]::AppendAllText('claude-tasks.ndjson', $firstTask + [Environment]::NewLine)\r\n");
         }
         for line in &lines {
             script.push_str(&format!("[Console]::Out.WriteLine('{}')\r\n", line));
@@ -97,7 +97,7 @@ fn write_fake_cli(fixture: &TestHarness, name: &str, hang: bool) -> std::path::P
         if name == "omp" {
             script.push_str("printf '%s\\n' \"$@\" > omp-args.txt\n");
         } else {
-            script.push_str("read -r line\n");
+            script.push_str("printf '%s\\n' \"$@\" > claude-args.json\nrolefile=''\nwhile [ \"$#\" -gt 0 ]; do\ncase \"$1\" in --append-system-prompt-file) shift; rolefile=\"$1\";; esac\nshift\ndone\nif [ -n \"$rolefile\" ]; then cat \"$rolefile\" > claude-system.txt; else : > claude-system.txt; fi\nread -r line\nprintf '%s\\n' \"$line\" >> claude-tasks.ndjson\n");
         }
         for line in &lines {
             script.push_str(&format!("printf '%s\\n' '{}'\n", line));
@@ -149,17 +149,18 @@ fn write_fake_codex_responses(fixture: &TestHarness, extra: Vec<(&str, Vec<Value
             serde_json::json!({"method":"turn/completed","params":{"turn":{"id":"fake-codex-turn","status":"completed"}}}),
         ]),
     ];
+    responses.retain(|(method, _)| !extra.iter().any(|(override_method, _)| method == override_method));
     responses.extend(extra);
     let mark = record_leader_mark(&leader_marks_path(fixture), "codex");
     #[cfg(windows)]
     let (path, mut script) = (
         fixture.root().join("bin/codex.ps1"),
-        format!("{mark}while ($null -ne ($line = [Console]::In.ReadLine())) {{\r\n$frame = $line | ConvertFrom-Json\r\nswitch ($frame.method) {{\r\n"),
+        format!("{mark}while ($null -ne ($line = [Console]::In.ReadLine())) {{\r\n[IO.File]::AppendAllText('codex-requests.ndjson', $line + [Environment]::NewLine)\r\n$frame = $line | ConvertFrom-Json\r\nswitch ($frame.method) {{\r\n"),
     );
     #[cfg(unix)]
     let (path, mut script) = (
         fixture.root().join("bin/codex"),
-        format!("#!/bin/sh\n{mark}while IFS= read -r line; do\nid=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\ncase \"$line\" in\n"),
+        format!("#!/bin/sh\n{mark}while IFS= read -r line; do\nprintf '%s\\n' \"$line\" >> codex-requests.ndjson\nid=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\ncase \"$line\" in\n"),
     );
     for (method, frames) in responses {
         #[cfg(windows)]
@@ -524,6 +525,302 @@ fn routed_entry(run_id: &str, pid: u32) -> engine::ChildEntry {
 
 fn retired(run: &str) -> Option<bool> {
     ccgui_next_lib::leader::test_run_retired(run)
+}
+
+fn register_root_workspace(state: &AppState, workspace: &str) {
+    state.db.0.lock().execute("INSERT INTO workspaces(id,path,name) VALUES('first-root-ws',?1,'ws')", [workspace]).unwrap();
+}
+
+fn fake_requests(fixture: &TestHarness) -> Vec<Value> {
+    std::fs::read_to_string(fixture.root().join("ws/codex-requests.ndjson"))
+        .unwrap_or_default().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+fn claude_args(fixture: &TestHarness) -> String {
+    let raw = std::fs::read_to_string(fixture.root().join("ws/claude-args.json")).unwrap();
+    #[cfg(windows)]
+    { serde_json::from_str::<Vec<String>>(&raw).unwrap().join("\n") }
+    #[cfg(unix)]
+    { raw }
+}
+
+fn live_codex(fixture: &TestHarness) {
+    write_fake_codex_responses(fixture, vec![
+        ("thread/resume", vec![serde_json::json!({"id":REPLY_ID,"result":{"thread":{"id":"fake-codex-thread"}}})]),
+        ("turn/start", vec![serde_json::json!({"id":REPLY_ID,"result":{"turn":{"id":"fake-codex-turn"}}}),
+            serde_json::json!({"method":"item/agentMessage/delta","params":{"delta":"first root still running"}})]),
+    ]);
+}
+
+async fn first_root_live_case(name: &str, root_engine: &str) {
+    if !in_coordinator_child(name) { return; }
+    let fixture = TestHarness::new().unwrap();
+    if root_engine == "claude" {
+        write_fake_cli(&fixture, "claude", true);
+        write_fake_codex_app_server(&fixture);
+    } else {
+        write_fake_cli(&fixture, "claude", false);
+        live_codex(&fixture);
+    }
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, events) = build_app(&fixture);
+    let state = app.state::<AppState>();
+    register_root_workspace(state.inner(), &workspace);
+    install_recording_coordinator(state.inner());
+    let run = "enabled-first-root";
+    let session = if root_engine == "claude" { "fake-hang-1" } else { "fake-codex-thread" };
+    let sent = engine::first_root_test_send(state.inner(), "main", root_engine.into(), workspace.clone(), None, run.into()).await.unwrap();
+    assert!(sent.session_id.is_none());
+    wait_until("first genuine root identity", || count(&events, run, &["session"]) == 1).await;
+    assert_eq!(count(&events, run, &["error", "done"]), 0);
+    let caller = ccgui_next_lib::leader::Caller {
+        run_id: run.into(), engine: root_engine.into(), session_id: session.into(), workspace_path: workspace.clone(),
+    };
+    let list = ccgui_next_lib::leader::dispatch(state.inner(), caller.clone(), "leader_list", serde_json::json!({})).await.unwrap();
+    assert_eq!(list["branches"].as_array().unwrap().len(), 0);
+    assert_eq!(state.db.0.lock().query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    if root_engine == "claude" {
+        let args = claude_args(&fixture);
+        let instructions = std::fs::read_to_string(fixture.root().join("ws/claude-system.txt")).unwrap();
+        assert!(args.contains("append-system-prompt-file") && instructions.contains("You are this chat's Leader"), "missing initial root system guidance: {args}");
+        let tasks = std::fs::read_to_string(fixture.root().join("ws/claude-tasks.ndjson")).unwrap();
+        assert_eq!(tasks.lines().count(), 1);
+        assert!(tasks.contains("first root task"));
+    } else {
+        wait_until("Codex first task", || fake_requests(&fixture).iter().any(|frame| frame["method"] == "turn/start")).await;
+        let requests = fake_requests(&fixture);
+        let thread = requests.iter().find(|frame| frame["method"] == "thread/start").unwrap();
+        assert!(thread["params"]["developerInstructions"].as_str().unwrap().contains("You are this chat's Leader"));
+        assert_eq!(requests.iter().filter(|frame| frame["method"] == "turn/start").count(), 1);
+        assert!(requests.iter().find(|frame| frame["method"] == "turn/start").unwrap().to_string().contains("first root task"));
+    }
+    let child = ccgui_next_lib::leader::dispatch(state.inner(), caller.clone(), "leader_spawn", serde_json::json!({
+        "request_id":"first-child", "engine":if root_engine == "claude" { "codex" } else { "claude" },
+        "title":"Child on first turn", "task":"Report a bounded result", "ttl_seconds":60,
+    })).await.unwrap();
+    assert!(child["branch"]["id"].is_string(), "{child}");
+    assert_eq!(count(&events, run, &["error", "done"]), 0, "root must remain live during spawn");
+    let processes = Arc::clone(&state.processes);
+    assert!(tokio::task::spawn_blocking(move || processes.kill(run)).await.unwrap());
+    wait_until("first root retirement", || retired(run) == Some(true)).await;
+    // The genuine role survives, and memory provenance supports the next
+    // trusted active turn even while the fake CLI has not created history.
+    let followup = "root-followup-before-index";
+    engine::send_message_inner(state.inner(), root_engine.into(), workspace.clone(), Some(session.into()),
+        "follow-up".into(), None, None, None, None, None, Some(followup.into()), None).await.unwrap();
+    wait_until("follow-up task accepted", || {
+        if root_engine == "claude" {
+            std::fs::read_to_string(fixture.root().join("ws/claude-tasks.ndjson"))
+                .unwrap_or_default().lines().count() >= 2
+        } else {
+            fake_requests(&fixture).iter().filter(|frame| frame["method"] == "turn/start").count() >= 2
+        }
+    }).await;
+    let next_caller = ccgui_next_lib::leader::Caller { run_id: followup.into(), ..caller };
+    ccgui_next_lib::leader::dispatch(state.inner(), next_caller, "leader_list", serde_json::json!({})).await.unwrap();
+    let processes = Arc::clone(&state.processes);
+    tokio::task::spawn_blocking(move || processes.kill(followup)).await.unwrap();
+    wait_until("follow-up retirement", || retired(followup) == Some(true)).await;
+}
+
+#[tokio::test]
+async fn first_root_claude_guidance_and_tools_before_indexing() {
+    first_root_live_case("first_root_claude_guidance_and_tools_before_indexing", "claude").await;
+}
+
+#[tokio::test]
+async fn first_root_codex_guidance_and_tools_before_indexing() {
+    first_root_live_case("first_root_codex_guidance_and_tools_before_indexing", "codex").await;
+}
+
+async fn first_root_rejection_case(name: &str, engine_name: &str, failure: &str) {
+    if !in_coordinator_child(name) { return; }
+    let fixture = TestHarness::new().unwrap();
+    if engine_name == "claude" { write_fake_cli(&fixture, "claude", true); }
+    else { live_codex(&fixture); }
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, events) = build_app(&fixture);
+    let state = app.state::<AppState>();
+    register_root_workspace(state.inner(), &workspace);
+    install_recording_coordinator(state.inner());
+    let session = if engine_name == "claude" { "fake-hang-1" } else { "fake-codex-thread" };
+    if failure == "storage" {
+        state.db.0.lock().execute_batch("CREATE TRIGGER fail_first_role BEFORE INSERT ON leader_roles BEGIN SELECT RAISE(ABORT, 'fixture first role failure'); END;").unwrap();
+    } else {
+        state.processes.0.lock().unwrap().insert(session.into(), routed_entry("foreign-alias-owner", 0));
+    }
+    let run = "rejected-first-root";
+    engine::first_root_test_send(state.inner(), "main", engine_name.into(), workspace.clone(), None, run.into()).await.unwrap();
+    wait_until("first-root rejection", || count(&events, run, &["error"]) == 1).await;
+    wait_until("rejected-root retirement", || retired(run) == Some(true)).await;
+    assert_eq!(count(&events, run, &["session", "done"]), 0, "no partial session grant");
+    assert_eq!(state.db.0.lock().query_row("SELECT COUNT(*) FROM leader_roles", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    if engine_name == "codex" {
+        assert_eq!(fake_requests(&fixture).iter().filter(|frame| frame["method"] == "turn/start").count(), 0, "rejected native identity must precede the first model task");
+    }
+    if failure == "storage" { state.db.0.lock().execute_batch("DROP TRIGGER fail_first_role").unwrap(); }
+    else { state.processes.0.lock().unwrap().remove(session); }
+    engine::first_root_test_send(state.inner(), "main", engine_name.into(), workspace, None, "fresh-root-retry".into()).await.unwrap();
+    wait_until("fresh draft retry identity", || count(&events, "fresh-root-retry", &["session"]) == 1).await;
+    assert_eq!(state.db.0.lock().query_row("SELECT COUNT(*) FROM leader_roles", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn first_root_codex_storage_failure_stops_before_model_and_retries() {
+    first_root_rejection_case("first_root_codex_storage_failure_stops_before_model_and_retries", "codex", "storage").await;
+}
+
+#[tokio::test]
+async fn first_root_codex_alias_collision_stops_before_model_and_retries() {
+    first_root_rejection_case("first_root_codex_alias_collision_stops_before_model_and_retries", "codex", "alias").await;
+}
+
+#[tokio::test]
+async fn first_root_claude_storage_failure_revokes_and_retries() {
+    first_root_rejection_case("first_root_claude_storage_failure_revokes_and_retries", "claude", "storage").await;
+}
+
+#[tokio::test]
+async fn first_root_claude_alias_collision_revokes_and_retries() {
+    first_root_rejection_case("first_root_claude_alias_collision_revokes_and_retries", "claude", "alias").await;
+}
+
+#[tokio::test]
+async fn first_root_command_rejects_nonmain_resumed_remote_and_unregistered() {
+    if !in_coordinator_child("first_root_command_rejects_nonmain_resumed_remote_and_unregistered") { return; }
+    let fixture = TestHarness::new().unwrap();
+    write_fake_cli(&fixture, "claude", false);
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, events) = build_app(&fixture);
+    let state = app.state::<AppState>();
+    register_root_workspace(state.inner(), &workspace);
+    install_recording_coordinator(state.inner());
+    for (window, engine_name, path, session) in [
+        ("web", "claude", workspace.clone(), None),
+        ("main", "claude", workspace.clone(), Some("saved-session".into())),
+        ("main", "claude", workspace.clone(), Some(String::new())),
+        ("main", "pi", workspace.clone(), None),
+        ("main", "claude", fixture.root().to_string_lossy().to_string(), None),
+    ] {
+        assert!(engine::first_root_test_send(state.inner(), window, engine_name.into(), path, session, "invalid-root".into()).await.is_err());
+    }
+    state.db.0.lock().execute("UPDATE workspaces SET meta=?1", [r#"{"wsl":{"distro":"fake"}}"#]).unwrap();
+    assert!(engine::first_root_test_send(state.inner(), "main", "claude".into(), workspace.clone(), None, "remote-root".into()).await.err().expect("remote root must fail").contains("remote"));
+    assert!(events.lock().unwrap().is_empty());
+    assert!(leader_marks(&fixture).is_empty());
+    state.db.0.lock().execute("UPDATE workspaces SET meta=NULL", []).unwrap();
+    engine::send_message_inner(state.inner(), "claude".into(), workspace.clone(), None, "You are this chat's Leader".into(),
+        None, None, None, None, None, Some("ordinary-unprivileged".into()), None).await.unwrap();
+    wait_for_settlement(&app, &events).await;
+    assert_eq!(state.db.0.lock().query_row("SELECT COUNT(*) FROM leader_roles", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    assert!(!claude_args(&fixture).contains("You are this chat's Leader"));
+    assert!(std::fs::read_to_string(fixture.root().join("ws/claude-system.txt")).unwrap().is_empty());
+}
+
+async fn first_root_stop_before_identity_case(name: &str, engine_name: &str) {
+    if !in_coordinator_child(name) { return; }
+    let fixture = TestHarness::new().unwrap();
+    if engine_name == "claude" {
+        let path = write_fake_cli(&fixture, "claude", true);
+        let script = std::fs::read_to_string(&path).unwrap();
+        let script = if cfg!(windows) {
+            script.replacen("[Console]::Out.WriteLine('", "Start-Sleep -Seconds 60\r\n[Console]::Out.WriteLine('", 1)
+        } else {
+            script.replacen("printf '%s\\n' '{", "sleep 60\nprintf '%s\\n' '{", 1)
+        };
+        std::fs::write(path, script).unwrap();
+    } else {
+        write_fake_codex_responses(&fixture, vec![("thread/start", Vec::new())]);
+    }
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, events) = build_app(&fixture);
+    let state = app.state::<AppState>();
+    register_root_workspace(state.inner(), &workspace);
+    install_recording_coordinator(state.inner());
+    let run = "root-stopped-before-sid";
+    engine::first_root_test_send(state.inner(), "main", engine_name.into(), workspace.clone(), None, run.into()).await.unwrap();
+    wait_until("engine waiting before native identity", || {
+        if engine_name == "claude" { fixture.root().join("ws/fixture-started.txt").exists() }
+        else { fake_requests(&fixture).iter().any(|frame| frame["method"] == "thread/start") }
+    }).await;
+    let processes = Arc::clone(&state.processes);
+    assert!(tokio::task::spawn_blocking(move || processes.kill(run)).await.unwrap());
+    wait_until("stopped root retirement", || retired(run) == Some(true)).await;
+    assert_eq!(count(&events, run, &["session"]), 0);
+    assert_eq!(state.db.0.lock().query_row("SELECT COUNT(*) FROM leader_roles", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    if engine_name == "claude" { write_fake_cli(&fixture, "claude", true); }
+    else {
+        assert_eq!(fake_requests(&fixture).iter().filter(|frame| frame["method"] == "turn/start").count(), 0);
+        live_codex(&fixture);
+    }
+    engine::first_root_test_send(state.inner(), "main", engine_name.into(), workspace, None, "retry-after-no-sid".into()).await.unwrap();
+    wait_until("fresh retry after Stop before SID", || count(&events, "retry-after-no-sid", &["session"]) == 1).await;
+}
+
+#[tokio::test]
+async fn first_root_claude_stop_before_identity_keeps_fresh_retry() {
+    first_root_stop_before_identity_case("first_root_claude_stop_before_identity_keeps_fresh_retry", "claude").await;
+}
+
+#[tokio::test]
+async fn first_root_codex_stop_before_identity_keeps_fresh_retry() {
+    first_root_stop_before_identity_case("first_root_codex_stop_before_identity_keeps_fresh_retry", "codex").await;
+}
+
+#[tokio::test]
+async fn first_root_real_scanner_indexes_own_transcript_before_native_header() {
+    if !in_coordinator_child("first_root_real_scanner_indexes_own_transcript_before_native_header") { return; }
+    let fixture = TestHarness::new().unwrap();
+    let cli = write_fake_cli(&fixture, "claude", true);
+    let script = std::fs::read_to_string(&cli).unwrap();
+    let script = if cfg!(windows) {
+        script.replacen("[Console]::Out.WriteLine('",
+            "while (-not (Test-Path -LiteralPath 'release-native-id')) { Start-Sleep -Milliseconds 20 }\r\n[Console]::Out.WriteLine('", 1)
+    } else {
+        script.replacen("printf '%s\\n' '{", "while [ ! -f release-native-id ]; do sleep 0.02; done\nprintf '%s\\n' '{", 1)
+    };
+    std::fs::write(cli, script).unwrap();
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, events) = build_app(&fixture);
+    let state = app.state::<AppState>();
+    register_root_workspace(state.inner(), &workspace);
+    install_recording_coordinator(state.inner());
+    let run = "root-before-scanner-header";
+    engine::first_root_test_send(state.inner(), "main", "claude".into(), workspace.clone(), None, run.into()).await.unwrap();
+    wait_until("fake CLI first task before native header", || {
+        std::fs::read_to_string(fixture.root().join("ws/claude-tasks.ndjson"))
+            .unwrap_or_default().lines().count() == 1
+    }).await;
+    let session = "fake-hang-1";
+    let native_dir = fixture.root().join(".claude/projects")
+        .join(ccgui_next_lib::history::claude_encode_project_path(&workspace));
+    std::fs::create_dir_all(&native_dir).unwrap();
+    let native_file = native_dir.join(format!("{session}.jsonl"));
+    std::fs::write(&native_file, format!("{}\n", serde_json::json!({
+        "type":"user", "sessionId":session, "cwd":workspace,
+        "timestamp":"2026-10-04T00:00:00.000Z", "message":{"role":"user","content":"first root task"},
+    }))).unwrap();
+    let report = ccgui_next_lib::history::scanner::scan_with(&state.db, || {}).unwrap();
+    assert_eq!(report.reparsed, 1);
+    let indexed_workspace: String = state.db.0.lock().query_row(
+        "SELECT workspace_path FROM sessions WHERE engine='claude' AND session_id=?1", [session], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(indexed_workspace, workspace);
+    assert_eq!(count(&events, run, &["session"]), 0, "scanner must win this interleave");
+    state.db.0.lock().execute("UPDATE sessions SET custom_title='preserve-native-cache-row' WHERE engine='claude' AND session_id=?1", [session]).unwrap();
+    std::fs::write(fixture.root().join("ws/release-native-id"), "release").unwrap();
+    wait_until("root identity after real history scan", || count(&events, run, &["session"]) == 1).await;
+    assert_eq!(count(&events, run, &["error"]), 0);
+    ccgui_next_lib::leader::dispatch(state.inner(), ccgui_next_lib::leader::Caller {
+        run_id: run.into(), engine:"claude".into(), session_id:session.into(), workspace_path:workspace,
+    }, "leader_list", serde_json::json!({})).await.unwrap();
+    let retained: (String, String) = state.db.0.lock().query_row(
+        "SELECT file_path,custom_title FROM sessions WHERE engine='claude' AND session_id=?1", [session], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(retained, (native_file.to_string_lossy().to_string(), "preserve-native-cache-row".into()));
+    let processes = Arc::clone(&state.processes);
+    tokio::task::spawn_blocking(move || processes.kill(run)).await.unwrap();
+    wait_until("scanner-race root retirement", || retired(run) == Some(true)).await;
 }
 
 /// A client may reuse a completed isolated run id. The engine inserts the new

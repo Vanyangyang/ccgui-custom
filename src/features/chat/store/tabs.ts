@@ -6,7 +6,8 @@ import {
   sessionKey,
   type ActiveSession,
 } from "./persistence";
-import { moveRetryingFlag, moveStreamingFlag } from "./stream";
+import { EMPTY_SESSION, moveRetryingFlag, moveStreamingFlag } from "./stream";
+import { canStartDraftLeader } from "@/features/leader/draft";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { getConversationModeState } from "@/features/plugins/conversation/state";
 import type { ChatStore } from "./types";
@@ -67,7 +68,7 @@ export function createTabActions(
 ): TabHelpers &
   Pick<
     ChatStore,
-    "startNewChat" | "closeTab" | "focusTab" | "moveTab" | "setActiveEngine"
+    "startNewChat" | "setDraftLeader" | "closeTab" | "focusTab" | "moveTab" | "setActiveEngine"
   > {
   const { set, get } = deps;
 
@@ -148,7 +149,10 @@ export function createTabActions(
     );
     if (idx < 0) return;
     const openTabs = s.openTabs.filter((_, i) => i !== idx);
-    set({ openTabs });
+    const key = sessionKey(engine, sessionId, workspacePath);
+    set({ openTabs, ...(sessionId === null && s.bySession[key] ? {
+      bySession: { ...s.bySession, [key]: { ...s.bySession[key], leaderOnStart: undefined, draftLaunching: undefined } },
+    } : {}) });
     rememberClosedTab(sessionKey(engine, sessionId, workspacePath));
     if (s.active && sameTab(s.active, engine, sessionId, workspacePath)) {
       activateTab(openTabs[Math.min(idx, openTabs.length - 1)] ?? null);
@@ -177,6 +181,17 @@ export function createTabActions(
     forgetClosedTab,
     forgetClosedTabs,
 
+    setDraftLeader: (engine, workspacePath, enabled) => {
+      set((s) => {
+        const key = sessionKey(engine, null, workspacePath);
+        const session = s.bySession[key] ?? EMPTY_SESSION;
+        if (!canStartDraftLeader(engine, workspacePath, s.workspaces) ||
+          !s.openTabs.some((t) => sameTab(t, engine, null, workspacePath)) ||
+          session.loading || session.streaming || session.draftLaunching) return {};
+        return { bySession: { ...s.bySession, [key]: { ...session, leaderOnStart: enabled || undefined } } };
+      });
+    },
+
     startNewChat: (workspacePath) => {
       // One pending chat per workspace+engine: re-focus it instead of
       // piling up empty "new" tabs.
@@ -194,7 +209,11 @@ export function createTabActions(
         };
         const openTabs = existing ? s.openTabs : [...s.openTabs, tab];
         persistTabs(openTabs, tab);
-        return { openTabs, active: tab };
+        const key = sessionKey(tab.engine, null, workspacePath);
+        const session = s.bySession[key];
+        return { openTabs, active: tab, ...(session && !session.streaming && !session.draftLaunching ? {
+          bySession: { ...s.bySession, [key]: { ...session, leaderOnStart: undefined } },
+        } : {}) };
       });
     },
 
@@ -240,7 +259,9 @@ export function createTabActions(
         beforeActive.engine !== engine &&
         !before.bySession[
           sessionKey(beforeActive.engine, null, beforeActive.workspacePath)
-        ]?.streaming;
+        ]?.streaming && !before.bySession[
+          sessionKey(beforeActive.engine, null, beforeActive.workspacePath)
+        ]?.draftLaunching;
       set((s) => {
         const active = s.active;
         // A pending (never-sent) tab has no backend session yet, so it
@@ -253,7 +274,7 @@ export function createTabActions(
         const oldKey = sessionKey(active.engine, null, active.workspacePath);
         // First turn still in flight (native id not yet assigned): event
         // routing is keyed to the old engine, so leave the tab untouched.
-        if (s.bySession[oldKey]?.streaming) return { activeEngine: engine };
+        if (s.bySession[oldKey]?.streaming || s.bySession[oldKey]?.draftLaunching) return { activeEngine: engine };
         const newKey = sessionKey(engine, null, active.workspacePath);
         const existing = s.openTabs.find(
           (t) =>
@@ -271,7 +292,7 @@ export function createTabActions(
         const bySession = { ...s.bySession };
         const drafts = { ...s.drafts };
         if (bySession[oldKey] && !bySession[newKey])
-          bySession[newKey] = bySession[oldKey];
+          bySession[newKey] = { ...bySession[oldKey], leaderOnStart: undefined };
         delete bySession[oldKey];
         if (drafts[oldKey] !== undefined && drafts[newKey] === undefined) {
           drafts[newKey] = drafts[oldKey];

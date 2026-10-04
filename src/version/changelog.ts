@@ -29,6 +29,20 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.16",
+    date: "2026-10-04",
+    content: {
+      zh: `定制维护版
+- **新对话可先开启 Leader**：本机 Claude / Codex 的空白新对话右键可启用或停用 Leader，侧栏显示标记；第一条正式任务即可派发，无需先发占位消息。
+- **首轮授权绑定真实会话**：发送前提供角色说明，校验实际会话身份并保存授权后再开放 Leader 工具；权限和身份失败会明确报错，不改成普通聊天执行。
+- **草稿与取消保持隔离**：选择只属于当前草稿，关闭、新建或切换引擎时清除；准备发送可以停止，失败保留未提交的内容供重试。整组归档与用户确认删除沿用上一版。`,
+      en: `Maintained custom build
+- **Enable Leader before a new chat starts**: local Claude and Codex drafts offer Enable/Disable Leader in their context menu and show a sidebar badge. The first real task can delegate without a placeholder message.
+- **Bind first-turn authorization to the real chat**: role guidance is supplied before execution, and Leader tools become available only after native identity validation and authorization persistence. Permission or identity failures remain explicit instead of falling back to ordinary execution.
+- **Isolate drafts and cancellation**: the selection belongs only to the current draft and clears on close, a fresh chat or an engine change. Preparation can be stopped, and unsubmitted content remains available for retry. Whole-group archival and user-confirmed deletion remain as in the previous release.`,
+    },
+  },
+  {
     version: "1.1.1+protected.15",
     date: "2026-10-04",
     content: {

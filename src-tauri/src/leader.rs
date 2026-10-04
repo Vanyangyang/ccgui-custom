@@ -407,6 +407,17 @@ struct Run {
     branch_id: Option<String>,
     // Launch bookkeeping never grants an isolated agent a Leader caller capability.
     leader_eligible: bool,
+    // Main-window first-turn intent belongs to this reserved run only. A
+    // durable role is created only after the reader owns a genuine native id.
+    root_on_start: bool,
+    // First-bound and resumed enabled roots may never change native identity.
+    root_identity_bound: bool,
+    // Captured before this fresh process can write native history. Keep a
+    // scanner's newly indexed own row distinct from already saved identities.
+    root_saved_baseline: Option<Arc<HashSet<String>>>,
+    // Other admitted/reserved native identities seen while this root awaits
+    // its first id. Preserve them through ordinary retired-run pruning.
+    root_foreign_claims: Option<HashSet<String>>,
     // Keep a resumed identity fenced even if the engine announces another id.
     isolated_resume_session: Option<String>,
     launch_pending: bool,
@@ -421,6 +432,10 @@ struct Inner {
     branches: HashMap<String, BranchRecord>,
     requests: HashMap<RequestKey, Request>,
     runs: HashMap<String, Run>,
+    // Successful native first-root binding is exact-workspace provenance for
+    // the history scan gap. It is bounded, memory-only, and never reconstructed
+    // from durable roles on restart.
+    verified_new_roots: HashMap<IdentityKey, i64>,
     // run id -> (engine, native session) validated but not yet committed:
     // the reader still has to claim the registry alias. Every fence sees it.
     pending_bindings: HashMap<String, (String, String)>,
@@ -662,6 +677,10 @@ impl LeaderManager {
                             permission: permission.clone(),
                             branch_id: Some(b.id.clone()),
                             leader_eligible: true,
+                            root_on_start: false,
+                            root_identity_bound: false,
+                            root_saved_baseline: None,
+                            root_foreign_claims: None,
                             isolated_resume_session: None,
                             launch_pending: false,
                             retired: true,
@@ -772,6 +791,7 @@ impl LeaderManager {
         {
             let mut inner = self.inner.lock();
             let conn = self.db.0.lock();
+            prune_verified_roots(&mut inner, &conn)?;
             for record in inner.branches.values_mut() {
                 let expired = now >= record.branch.deadline_at;
                 if expired != record.branch.expired {
@@ -861,7 +881,9 @@ impl LeaderManager {
             || run.engine != caller.engine
             || run.session_id.as_deref() != Some(&caller.session_id)
             || run.workspace_path != caller.workspace_path
-            || self.processes.get(&caller.run_id).is_none()
+            || self.processes.get(&caller.run_id).is_none_or(|entry| {
+                entry.killed.load(std::sync::atomic::Ordering::SeqCst)
+            })
         {
             return Err("Caller does not match an active trusted local chat".into());
         }
@@ -1042,6 +1064,10 @@ impl LeaderManager {
                 permission: permission.into(),
                 branch_id: Some(id.clone()),
                 leader_eligible: true,
+                root_on_start: false,
+                root_identity_bound: false,
+                root_saved_baseline: None,
+                root_foreign_claims: None,
                 isolated_resume_session: None,
                 launch_pending: true,
                 retired: false,
@@ -1127,12 +1153,19 @@ impl LeaderManager {
                 permission: permission.into(),
                 branch_id: Some(branch.id.clone()),
                 leader_eligible: true,
+                root_on_start: false,
+                root_identity_bound: false,
+                root_saved_baseline: None,
+                root_foreign_claims: None,
                 isolated_resume_session: None,
                 launch_pending: true,
                 retired: false,
                 last_seq: HashMap::new(),
             },
         );
+        if let Some(session) = branch.session_id.as_deref() {
+            record_pending_root_foreign_claim(&mut inner, &run_id, &branch.engine, session);
+        }
         inner.branches.insert(branch.id.clone(), record);
         inner
             .requests
@@ -1400,6 +1433,25 @@ fn validate_workspace(db: &Db, workspace: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn validate_first_root_workspace(
+    db: &Db, engine: &str, workspace: &str,
+) -> Result<(), String> {
+    supported(engine)?;
+    validate_workspace(db, workspace)
+}
+
+pub(crate) fn prepare_first_root_run(
+    db: &Db,
+    run_id: &str,
+    engine: &str,
+    workspace: &str,
+    permission: Option<&str>,
+    launch_marker: &Arc<std::sync::atomic::AtomicBool>,
+) -> Result<String, String> {
+    validate_first_root_workspace(db, engine, workspace)?;
+    manager()?.prepare_first_root(run_id, engine, workspace, permission, launch_marker)
+}
+
 fn validate_parent(db: &Db, parent: &LeaderIdentity, managed: bool) -> Result<(), String> {
     supported(&parent.engine)?;
     text_limit(&parent.session_id, "session_id", 256)?;
@@ -1425,7 +1477,7 @@ fn validate_parent(db: &Db, parent: &LeaderIdentity, managed: bool) -> Result<()
         .map_err(|e| e.to_string())?;
     match workspace {
         Some(path) if path == parent.workspace_path => Ok(()),
-        None if managed => Ok(()), // Managed first turn may precede history scan.
+        None if managed => Ok(()), // Managed child or verified new root before history scan.
         _ => Err("Parent chat is not a saved chat in this exact workspace".into()),
     }
 }
@@ -1518,6 +1570,16 @@ fn pending_claim(inner: &Inner, engine: &str, session: &str, except_run: &str) -
         .pending_bindings
         .iter()
         .any(|(run, (e, s))| run != except_run && e == engine && s == session)
+}
+
+fn record_pending_root_foreign_claim(inner: &mut Inner, owner: &str, engine: &str, session: &str) {
+    for (run_id, run) in &mut inner.runs {
+        if run_id != owner && run.root_on_start && !run.retired && run.engine == engine {
+            if let Some(claims) = &mut run.root_foreign_claims {
+                claims.insert(session.into());
+            }
+        }
+    }
 }
 
 impl LeaderManager {
@@ -1624,18 +1686,81 @@ impl LeaderManager {
                 permission: "auto".into(),
                 branch_id: None,
                 leader_eligible: false,
+                root_on_start: false,
+                root_identity_bound: false,
+                root_saved_baseline: None,
+                root_foreign_claims: None,
                 isolated_resume_session: session_id.map(str::to_string),
                 launch_pending: true,
                 retired: false,
                 last_seq: HashMap::new(),
             },
         );
+        if let Some(session) = session_id {
+            record_pending_root_foreign_claim(&mut inner, run_id, engine, session);
+        }
         if inner.runs.len() > 2048 {
             inner
                 .runs
                 .retain(|_, run| !run.retired || run.branch_id.is_some());
         }
         Ok(())
+    }
+
+    fn prepare_first_root(
+        &self,
+        run_id: &str,
+        engine: &str,
+        workspace: &str,
+        permission: Option<&str>,
+        launch_marker: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<String, String> {
+        supported(engine)?;
+        let mut inner = self.inner.lock();
+        if inner.shutdown {
+            return Err("Leader coordinator is shutting down".into());
+        }
+        let entry = self.processes.get(run_id)
+            .ok_or("First-turn Leader launch has no owned run reservation")?;
+        if entry.pid != 0 || entry.child.is_some()
+            || !Arc::ptr_eq(&entry.killed, launch_marker)
+            || entry.killed.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("First-turn Leader launch does not own an active new run reservation".into());
+        }
+        if inner.runs.contains_key(run_id) {
+            return Err("First-turn Leader run identity was already registered".into());
+        }
+        let permission = permission.unwrap_or("auto");
+        if !matches!(permission, "auto" | "manual" | "plan" | "bypass") {
+            return Err("Unknown trusted launch permission".into());
+        }
+        let baseline = {
+            let conn = self.db.0.lock();
+            let mut query = conn.prepare(
+                "SELECT session_id FROM sessions WHERE engine=?1
+                 UNION SELECT session_id FROM session_archives WHERE engine=?1",
+            ).map_err(|e| e.to_string())?;
+            let rows = query.query_map([engine], |row| row.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<HashSet<_>, _>>().map_err(|e| e.to_string())?
+        };
+        let foreign_claims = inner.runs.values().filter(|run| run.engine == engine)
+            .flat_map(|run| run.session_id.iter().chain(run.isolated_resume_session.iter()))
+            .chain(inner.pending_bindings.values().filter(|(e, _)| e == engine).map(|(_, session)| session))
+            .cloned().collect();
+        inner.runs.insert(run_id.into(), Run {
+            engine: engine.into(), session_id: None, workspace_path: workspace.into(),
+            permission: permission.into(), branch_id: None, leader_eligible: true,
+            root_on_start: true, root_identity_bound: false,
+            root_saved_baseline: Some(Arc::new(baseline)),
+            root_foreign_claims: Some(foreign_claims), isolated_resume_session: None,
+            launch_pending: true, retired: false, last_seq: HashMap::new(),
+        });
+        if inner.runs.len() > 2048 {
+            inner.runs.retain(|_, run| !run.retired || run.branch_id.is_some());
+        }
+        Ok(role(false))
     }
 
     fn prepare(
@@ -1683,10 +1808,10 @@ impl LeaderManager {
                     && inner
                         .runs
                         .get(id)
-                        .is_some_and(|run| run.branch_id.is_some())
+                        .is_some_and(|run| run.branch_id.is_some() || run.root_on_start)
             })
         }) {
-            return Err("A managed child is still binding this native session".into());
+            return Err("A managed chat is still binding this native session".into());
         }
         let registered = inner.runs.get(run_id).and_then(|r| r.branch_id.clone());
         let branch_id = registered.or_else(|| {
@@ -1741,6 +1866,12 @@ impl LeaderManager {
                 );
             }
         }
+        let root_on_start = inner.runs.get(run_id).is_some_and(|run| run.root_on_start);
+        let root_identity_bound = inner.runs.get(run_id).is_some_and(|run| run.root_identity_bound)
+            || (enabled && branch_id.is_none() && session_id.is_some());
+        let root_saved_baseline = inner.runs.get(run_id).and_then(|run| run.root_saved_baseline.clone());
+        let root_foreign_claims = inner.runs.get(run_id).and_then(|run| run.root_foreign_claims.clone());
+        enabled |= root_on_start;
         inner.runs.insert(
             run_id.into(),
             Run {
@@ -1750,12 +1881,19 @@ impl LeaderManager {
                 permission: permission.into(),
                 branch_id: branch_id.clone(),
                 leader_eligible: true,
+                root_on_start,
+                root_identity_bound,
+                root_saved_baseline,
+                root_foreign_claims,
                 isolated_resume_session: None,
                 launch_pending: true,
                 retired: false,
                 last_seq: HashMap::new(),
             },
         );
+        if let Some(session) = session_id {
+            record_pending_root_foreign_claim(&mut inner, run_id, engine, session);
+        }
         if let Some(id) = branch_id {
             let record = inner
                 .branches
@@ -1831,15 +1969,35 @@ pub fn reserve_session_binding(
     }
 }
 
-pub fn commit_session_binding(run_id: &str, engine: &str, session_id: &str) {
+pub fn commit_session_binding(run_id: &str, engine: &str, session_id: &str) -> Result<(), String> {
     if let Some(manager) = MANAGER.get() {
-        manager.commit_binding(run_id, engine, session_id);
+        return manager.commit_binding(run_id, engine, session_id);
     }
+    Ok(())
 }
 
 pub fn release_session_binding(run_id: &str, engine: &str, session_id: &str) {
     if let Some(manager) = MANAGER.get() {
         manager.release_binding(run_id, engine, session_id);
+    }
+}
+
+/// A failed first identity must never be retried by a late engine frame under
+/// the original intent. The user may launch a new fresh draft attempt instead.
+pub fn reject_first_root_binding(run_id: &str) {
+    if let Some(manager) = MANAGER.get() {
+        let mut inner = manager.inner.lock();
+        if inner.runs.get(run_id).is_some_and(|run| run.root_on_start) {
+            inner.pending_bindings.remove(run_id);
+            if let Some(run) = inner.runs.get_mut(run_id) {
+                run.root_on_start = false;
+                run.root_saved_baseline = None;
+                run.root_foreign_claims = None;
+                run.leader_eligible = false;
+                run.retired = true;
+                run.launch_pending = false;
+            }
+        }
     }
 }
 
@@ -1852,11 +2010,12 @@ impl LeaderManager {
     ) -> Result<SessionBinding, String> {
         let mut inner = self.inner.lock();
         let binding = self.binding_decision(&inner, run_id, engine, session)?;
+        record_pending_root_foreign_claim(&mut inner, run_id, engine, session);
         // Ordinary chats publish identity through observe(). A child's first
         // identity and every isolated identity stay reserved until the reader
         // owns the registry alias, so no fence sees a gap before the commit.
         let reserve = inner.runs.get(run_id).is_some_and(|run| {
-            (run.branch_id.is_some() || !run.leader_eligible)
+            (run.branch_id.is_some() || !run.leader_eligible || run.root_on_start)
                 && run.session_id.as_deref() != Some(session)
         });
         if reserve {
@@ -1867,23 +2026,65 @@ impl LeaderManager {
         Ok(binding)
     }
 
-    fn commit_binding(&self, run_id: &str, engine: &str, session: &str) {
+    fn commit_binding(&self, run_id: &str, engine: &str, session: &str) -> Result<(), String> {
         let mut inner = self.inner.lock();
         let reserved = inner
             .pending_bindings
             .get(run_id)
             .is_some_and(|(e, s)| e == engine && s == session);
         if !reserved {
-            return;
+            if inner.runs.get(run_id).is_some_and(|run| run.root_on_start) {
+                return Err("First-turn Leader native identity was not reserved".into());
+            }
+            return Ok(());
+        }
+        if inner.runs.get(run_id).is_some_and(|run| run.root_on_start) {
+            self.binding_decision(&inner, run_id, engine, session)?;
+            let run = inner.runs.get(run_id).ok_or("First-turn Leader run is missing")?;
+            let alias = self.processes.get(session)
+                .ok_or("First-turn Leader native identity has no owned registry alias")?;
+            if alias.run_id != run_id || alias.killed.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("First-turn Leader native identity has no active owned registry alias".into());
+            }
+            validate_first_root_workspace(&self.db, engine, &run.workspace_path)?;
+            let parent = identity(engine, session, &run.workspace_path);
+            let mut conn = self.db.0.lock();
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            ensure_first_root_identity(&tx, run, engine, session)?;
+            tx.execute(
+                "INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES(?1,?2,?3,1)",
+                params![engine, session, parent.workspace_path],
+            ).map_err(|e| format!("Unable to persist first-turn Leader role: {e}"))?;
+            tx.commit().map_err(|e| format!("Unable to persist first-turn Leader role: {e}"))?;
+            drop(conn);
+            inner.pending_bindings.remove(run_id);
+            if inner.verified_new_roots.len() >= 2048 {
+                if let Some(oldest) = inner.verified_new_roots.iter()
+                    .min_by_key(|(_, stamp)| *stamp).map(|(id, _)| id.clone())
+                {
+                    inner.verified_new_roots.remove(&oldest);
+                }
+            }
+            inner.verified_new_roots.insert(key(&parent), (self.clock)());
+            inner.leaders.insert(key(&parent), parent);
+            let run = inner.runs.get_mut(run_id).ok_or("First-turn Leader run is missing")?;
+            run.session_id = Some(session.into());
+            run.root_on_start = false;
+            run.root_identity_bound = true;
+            run.root_saved_baseline = None;
+            run.root_foreign_claims = None;
+            drop(inner);
+            self.emit();
+            return Ok(());
         }
         inner.pending_bindings.remove(run_id);
         let Some(run) = inner.runs.get_mut(run_id) else {
-            return;
+            return Ok(());
         };
         // Isolated sinks never call observe(); this is their identity record.
         run.session_id = Some(session.into());
         let Some(id) = run.branch_id.clone() else {
-            return;
+            return Ok(());
         };
         let now = (self.clock)();
         let mut changed = false;
@@ -1907,6 +2108,7 @@ impl LeaderManager {
         if changed {
             self.emit();
         }
+        Ok(())
     }
 
     fn release_binding(&self, run_id: &str, engine: &str, session: &str) {
@@ -1954,6 +2156,47 @@ impl LeaderManager {
                 .isolated_identity_available(inner, run_id, engine, Some(session))
                 .map(|_| SessionBinding::Adopt);
         };
+        if run.root_on_start || run.root_identity_bound {
+            if inner.shutdown || run.retired || run.engine != engine
+                || !run.leader_eligible || run.branch_id.is_some()
+            {
+                return Err("Native session binding does not match an active first-turn Leader run".into());
+            }
+            let entry = self.processes.get(run_id)
+                .ok_or("First-turn Leader run is no longer active")?;
+            if entry.killed.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("First-turn Leader run was stopped before native identity binding".into());
+            }
+            text_limit(session, "native session_id", 256)?;
+            if let Some(expected) = run.session_id.as_deref() {
+                return if expected == session {
+                    Ok(SessionBinding::Adopt)
+                } else {
+                    Err("Engine changed this Leader root's native session identity".into())
+                };
+            }
+            if inner.retiring.contains(&(engine.into(), session.into()))
+                || inner.leaders.keys().chain(inner.disabled.iter())
+                    .any(|(e, s, _)| e == engine && s == session)
+                || inner.branches.values().any(|record| {
+                    (record.branch.engine == engine && record.branch.session_id.as_deref() == Some(session))
+                        || (record.branch.parent_engine == engine && record.branch.parent_session_id == session)
+                })
+                || pending_claim(inner, engine, session, run_id)
+                || run.root_foreign_claims.as_ref().is_some_and(|claims| claims.contains(session))
+                || inner.runs.iter().any(|(id, other)| {
+                    id != run_id && other.engine == engine
+                        && (other.session_id.as_deref() == Some(session)
+                            || other.isolated_resume_session.as_deref() == Some(session))
+                })
+            {
+                return Err("Engine announced a session owned by another chat; Leader root identity was not bound".into());
+            }
+            self.ensure_no_isolated_run(inner, engine, session)?;
+            validate_first_root_workspace(&self.db, engine, &run.workspace_path)?;
+            ensure_first_root_identity(&self.db.0.lock(), run, engine, session)?;
+            return Ok(SessionBinding::Adopt);
+        }
         if !run.leader_eligible {
             if run.retired || run.engine != engine {
                 return Err("Native session binding does not match an active isolated run".into());
@@ -2022,6 +2265,51 @@ impl LeaderManager {
             SessionBinding::Adopt
         })
     }
+}
+
+fn ensure_first_root_identity(conn: &rusqlite::Connection, run: &Run, engine: &str, session: &str) -> Result<(), String> {
+    let baseline = run.root_saved_baseline.as_ref()
+        .ok_or("First-turn Leader saved-identity baseline is unavailable")?;
+    if baseline.contains(session) {
+        return Err("Engine announced a chat saved or archived before this launch; Leader root identity was not bound".into());
+    }
+    let known: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_archives WHERE engine=?1 AND session_id=?2)
+         OR EXISTS(SELECT 1 FROM leader_roles WHERE engine=?1 AND session_id=?2)
+         OR EXISTS(SELECT 1 FROM leader_branches WHERE engine=?1 AND session_id=?2)
+         OR EXISTS(SELECT 1 FROM leader_branches WHERE parent_engine=?1 AND parent_session_id=?2)",
+        params![engine, session], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if known {
+        return Err("Engine announced an existing saved, archived, or owned chat; Leader root identity was not bound".into());
+    }
+    let indexed_workspace: Option<String> = conn.query_row(
+        "SELECT workspace_path FROM sessions WHERE engine=?1 AND session_id=?2",
+        params![engine, session], |row| row.get(0),
+    ).optional().map_err(|e| e.to_string())?;
+    if indexed_workspace.is_some_and(|workspace| workspace != run.workspace_path) {
+        return Err("Engine announced a newly indexed chat in another workspace; Leader root identity was not bound".into());
+    }
+    Ok(())
+}
+
+fn prune_verified_roots(inner: &mut Inner, conn: &rusqlite::Connection) -> Result<(), String> {
+    let mut remove = Vec::new();
+    for (engine, session, workspace) in inner.verified_new_roots.keys() {
+        let indexed_or_forgotten: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE engine=?1 AND session_id=?2)
+             OR EXISTS(SELECT 1 FROM session_archives WHERE engine=?1 AND session_id=?2)
+             OR NOT EXISTS(SELECT 1 FROM leader_roles WHERE engine=?1 AND session_id=?2 AND workspace_path=?3 AND enabled=1)",
+            params![engine, session, workspace], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if indexed_or_forgotten {
+            remove.push((engine.clone(), session.clone(), workspace.clone()));
+        }
+    }
+    for id in remove {
+        inner.verified_new_roots.remove(&id);
+    }
+    Ok(())
 }
 
 fn append_bounded(target: &mut String, text: &str, truncated: &mut bool) {
@@ -2144,6 +2432,9 @@ impl LeaderManager {
         run.launch_pending = false;
         if let Some(session) = &session {
             run.session_id = Some(session.clone());
+        }
+        if let Some(session) = session.as_deref() {
+            record_pending_root_foreign_claim(&mut inner, &base, &engine, session);
         }
         let Some(id) = branch_id else {
             return;
@@ -2307,6 +2598,12 @@ impl LeaderManager {
         };
         run.retired = true;
         run.launch_pending = false;
+        if run.root_on_start {
+            run.leader_eligible = false;
+        }
+        run.root_on_start = false;
+        run.root_saved_baseline = None;
+        run.root_foreign_claims = None;
         let branch_id = run.branch_id.clone();
         if let Some(id) = branch_id {
             if let Some(record) = inner.branches.get_mut(&id) {
@@ -2593,6 +2890,7 @@ pub fn forget_session(db: &Db, engine: &str, session_id: &str) -> Result<(), Str
         inner
             .disabled
             .retain(|(e, s, _)| e != engine || s != session_id);
+        inner.verified_new_roots.retain(|(e, s, _), _| e != engine || s != session_id);
         drop(inner);
         manager.emit();
     }
@@ -2863,6 +3161,7 @@ impl LeaderManager {
         if let Some(parent) = removed_identity {
             inner.leaders.remove(&key(&parent));
             inner.disabled.remove(&key(&parent));
+            inner.verified_new_roots.remove(&key(&parent));
         }
         Ok(())
     }
@@ -3048,12 +3347,13 @@ pub async fn dispatch(
         let inner = manager.inner.lock();
         manager.authorize(&inner, &caller)?
     };
-    let managed = manager
-        .inner
-        .lock()
-        .runs
-        .get(&caller.run_id)
-        .is_some_and(|r| r.branch_id.is_some());
+    let managed = {
+        let mut inner = manager.inner.lock();
+        prune_verified_roots(&mut inner, &state.db.0.lock())?;
+        inner.runs.get(&caller.run_id).is_some_and(|run| {
+            run.branch_id.is_some() || inner.verified_new_roots.contains_key(&key(&parent))
+        })
+    };
     validate_parent(&state.db, &parent, managed)?;
     match method {
         "leader_spawn" => {

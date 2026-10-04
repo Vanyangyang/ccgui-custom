@@ -415,6 +415,7 @@ pub fn run() {
             plugins::market::plugin_check_updates,
             // engine
             engine::send_message,
+            engine::send_leader_message,
             engine::interrupt_session,
             engine::interrupt_turn,
             engine::send_follow_up,

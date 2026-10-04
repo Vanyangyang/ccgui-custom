@@ -56,6 +56,7 @@ function Probe() {
     streaming,
     images: [],
     clearImages: () => {},
+    captureImageSubmission: () => () => {},
     importImageFiles: () => {},
     supportsImages: true,
     composerInputRef: { current: null },

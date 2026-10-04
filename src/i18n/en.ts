@@ -2,6 +2,7 @@ import type { Messages } from "./zh";
 
 export const en: Messages = {
   leader: {
+    draftUnavailable: "This Leader draft requires a registered local workspace and Claude or Codex in the desktop app. Check the workspace and retry.",
     desktopOnly: "Leader management is available in the desktop app only.", parentOnly: "Only the direct parent may manage this branch.",
     badge: "Leader", enable: "Enable Leader", disable: "Disable Leader", manage: "Manage branches", goParent: "Go to parent conversation",
     disableBlocked: "Leader cannot be disabled while children exist. Manage the whole task group from its root conversation.",

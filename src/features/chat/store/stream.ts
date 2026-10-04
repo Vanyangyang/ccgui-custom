@@ -37,6 +37,10 @@ export interface HandoffState {
 export type QueueMoveDirection = "up" | "down";
 
 export interface SessionState {
+  /** Manual, unsent draft intent. Native session role is authoritative after adoption. */
+  leaderOnStart?: boolean;
+  /** A draft's first send is preparing or awaiting native launch. */
+  draftLaunching?: string;
   messages: Message[];
   /** Older delegation metadata kept outside the paginated message window. */
   subagentHistory: Message[];

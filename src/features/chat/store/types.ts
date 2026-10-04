@@ -22,6 +22,8 @@ export type PlanReviewRespondResult =
 
 /** Per-send options carried from the composer to the spawn request. */
 export interface SendOptions {
+  /** Internal composer acceptance: user row is committed, before native launch. */
+  onCommitted?: () => void;
   /** 电脑操控: mount the app's computer-use driver (screenshot/input MCP
    *  server + virtual pointer overlay) for this turn. Engines that cannot
    *  mount it are refused before the send (see computer-use.ts). */
@@ -136,6 +138,7 @@ export interface ChatStore {
     toIndex: number,
   ) => void;
   startNewChat: (workspacePath: string) => void;
+  setDraftLeader: (engine: string, workspacePath: string, enabled: boolean) => void;
   setActiveEngine: (engine: string) => void;
   setPermission: (permission: ComposerPermission) => void;
   setEffort: (engine: string, effort: EffortLevel) => Promise<void>;

@@ -403,6 +403,7 @@ impl TurnCore {
         let binding = match reservation {
             Ok(binding) => binding,
             Err(error) => {
+                crate::leader::reject_first_root_binding(&self.run_id);
                 crate::host_chat::revoke_run(&self.run_id);
                 self.dispatch_event(state, EngineEvent::Error(error));
                 return false;
@@ -410,11 +411,23 @@ impl TurnCore {
         };
         if let Err(error) = self.registry.rekey(&self.run_id, id.to_string()) {
             crate::leader::release_session_binding(&self.run_id, &self.engine_id, id);
+            crate::leader::reject_first_root_binding(&self.run_id);
             crate::host_chat::revoke_run(&self.run_id);
             self.dispatch_event(state, EngineEvent::Error(error));
             return false;
         }
-        crate::leader::commit_session_binding(&self.run_id, &self.engine_id, id);
+        if let Err(error) = crate::leader::commit_session_binding(&self.run_id, &self.engine_id, id) {
+            // Claim succeeded, but a root role transaction failed. Release only
+            // our own alias; publish no session or caller capability.
+            if let Some(entry) = self.registry.get(&self.run_id) {
+                self.registry.remove_if_pid(id, entry.pid);
+            }
+            crate::leader::release_session_binding(&self.run_id, &self.engine_id, id);
+            crate::leader::reject_first_root_binding(&self.run_id);
+            crate::host_chat::revoke_run(&self.run_id);
+            self.dispatch_event(state, EngineEvent::Error(error));
+            return false;
+        }
         // The alias is ours now; settle must drain it under this key.
         state.native_session_id = Some(id.to_string());
         if binding == crate::leader::SessionBinding::CleanupOnly {
@@ -549,6 +562,7 @@ impl TurnCore {
                 )
             }
             EngineEvent::Error(error) => {
+                crate::leader::reject_first_root_binding(&self.run_id);
                 self.settle_tasks(state, "unknown");
                 state.gen_end();
                 state.saw_error = true;

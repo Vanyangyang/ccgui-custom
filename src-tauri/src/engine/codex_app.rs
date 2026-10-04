@@ -1732,6 +1732,12 @@ async fn handshake_and_start(
         .or_else(|| req.session_id.clone())
         .ok_or_else(|| format!("{method} returned no thread id"))?;
     core.dispatch_event(state, EngineEvent::SessionId(thread_id.clone()));
+    // Identity adoption includes the first-root role transaction. A rejected
+    // id must stop before the first model task; the reader's tree kill is
+    // asynchronous and cannot serve as this authorization boundary.
+    if state.saw_error || killed.load(Ordering::SeqCst) {
+        return Err("Codex native session identity was rejected or the launch was stopped".into());
+    }
     let thread_model = result.get("model").and_then(Value::as_str).map(str::to_string);
     if let Some(model) = thread_model.as_deref() {
         core.dispatch_event(state, EngineEvent::Model(model.to_string()));

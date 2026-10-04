@@ -1,5 +1,6 @@
 export const zh = {
   leader: {
+    draftUnavailable: "Leader 草稿需要桌面应用中的已注册本地工作区，以及 Claude 或 Codex。请检查工作区后重试。",
     desktopOnly: "Leader 管理仅支持桌面应用。", parentOnly: "只有直属父会话可以管理此分支。",
     badge: "Leader", enable: "启用 Leader", disable: "停用 Leader", manage: "管理分支", goParent: "前往父会话",
     disableBlocked: "有子分支时不能停用 Leader；可在根会话管理整个任务组。",
