@@ -209,8 +209,8 @@ function ThreadItem({
             />
           )}
           {label}
-          {isLeader && <span className="ml-1 text-caption-2-medium">{t("leader.badge")}</span>}
         </span>
+        {isLeader && <span className="shrink-0 text-caption-2-medium text-text-tertiary">{t("leader.badge")}</span>}
       </button>
       {id && selectable && (
         <ThreadHoverActions id={id} pinned={pinned} isDraft={isDraft} protectedFromDeletion={protectedFromDeletion} onAction={onAction} />

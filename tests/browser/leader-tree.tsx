@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "../../src/index.css";
-import "../../src/lib/i18n";
+import i18n from "../../src/lib/i18n";
 import { AiChatSidebar } from "../../src/components/application/ai-chat/ai-chat-sidebar";
 import { useChatStore } from "../../src/features/chat/store";
 import { optimisticMeta } from "../../src/features/chat/store/engine-events";
@@ -15,6 +15,12 @@ import type { LeaderBranch, LeaderSnapshot } from "../../src/features/leader/typ
 
 declare global { interface Window { __LEADER_FIXTURE__: LeaderSnapshot; __LEADER_FIXTURE_FAIL__: boolean } }
 const parent = { engine: "claude", sessionId: "fixture-leader", workspacePath: "G:/fixture" };
+const params = new URLSearchParams(window.location.search);
+void i18n.changeLanguage(params.get("lang") === "en" ? "en" : "zh");
+const sidebarWidth = params.get("width") === "260" ? 260 : 320;
+const parentTitle = params.has("long-title")
+  ? "leader模式现在能正常派发吗？验证共享工作区、等待结果与回收后的侧栏状态 🚀"
+  : "Leader：并行处理当前项目";
 const makeBranch = (id: string, engine: string, title: string, state: LeaderBranch["state"], overrides: Partial<LeaderBranch> = {}): LeaderBranch => ({
   id, engine, sessionId: `session-${id}`, parentEngine: parent.engine, parentSessionId: parent.sessionId, workspacePath: parent.workspacePath,
   title, task: `审查 ${title}，将结果返回父会话。`, model: null, effort: "high", runId: `run-${id}`, state,
@@ -29,11 +35,14 @@ const initial: LeaderSnapshot = { leaders: [parent], branches: [
   makeBranch("grandchild", "claude", "子分支委派的后代任务", "completed", { parentEngine: "codex", parentSessionId: "session-analysis", result: "后代结果交给直属父会话。" }),
   makeBranch("starting", "codex", "正在创建真实子会话", "starting", { sessionId: null }),
 ] };
+if (params.get("scenario") === "reclaimed") {
+  initial.branches = initial.branches.map(branch => ({ ...branch, state: "reclaimed" }));
+}
 window.__LEADER_FIXTURE__ = structuredClone(initial);
 window.__LEADER_FIXTURE_FAIL__ = false;
 useLeaderStore.setState({ snapshot: initial });
-useChatStore.setState({ sessions: [optimisticMeta(parent.engine, parent.sessionId, parent.workspacePath, "Leader：并行处理当前项目"),
-  ...initial.branches.filter(b => b.sessionId).map(b => optimisticMeta(b.engine, b.sessionId!, b.workspacePath, b.title))],
+useChatStore.setState({ sessions: [optimisticMeta(parent.engine, parent.sessionId, parent.workspacePath, parentTitle),
+  ...initial.branches.filter(b => b.sessionId && b.state !== "reclaimed").map(b => optimisticMeta(b.engine, b.sessionId!, b.workspacePath, b.title))],
   active: parent, openTabs: [parent], bySession: {} });
 
 function Fixture() {
@@ -46,7 +55,7 @@ function Fixture() {
   }], [sessions, snapshot]);
   useEffect(() => startLeaderRuntime(), []);
   return <div className="flex h-screen bg-background-primary-default text-text-primary">
-    <AiChatSidebar repos={repos} width={320} activeThreadId={selected} onThreadSelect={setSelected} onThreadAction={() => {}} />
+    <AiChatSidebar repos={repos} width={sidebarWidth} activeThreadId={selected} onThreadSelect={setSelected} onThreadAction={() => {}} />
     <main className="flex flex-col gap-4 p-8">
       <h1 className="text-xl font-semibold">Leader 真实组件夹具</h1>
       <p>包含 Claude / Codex、孙分支、等待审批、到期、已完成及尚无原生 ID 的状态。</p>

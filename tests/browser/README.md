@@ -7,6 +7,10 @@ starting branch without a native ID. Select the grandchild to reveal ancestors;
 renew, stop and reclaim through the direct parent. The checkbox simulates a
 reclaim failure and verifies that the branch stays available for retry.
 This uses mocked native IPC and no real models or transcript deletion.
+Add `?long-title=1&width=260` to check that the Leader badge stays visible
+beside a truncated title, including while row hover actions are shown.
+Add `&scenario=reclaimed` for an enabled parent whose children were all reclaimed:
+the badge remains and there is no child disclosure. Add `&lang=en` for English.
 
 Open `/tests/browser/quota-status.html` (add `?lang=en` for English) for the real
 composer status bar and Claude quota trigger at 768, 480 and 320 px. Synthetic
