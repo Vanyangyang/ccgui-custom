@@ -159,6 +159,37 @@ describe("timeline search within bounded process history", () => {
     expect(container.textContent).toContain("Background work started");
   });
 
+  it.each(["waiting", "running"] as const)("shows an unconfirmed stop and restores native %s without losing the reply", async (nativeActivity) => {
+    const messages: Message[] = [
+      { seq: 1, role: "user", text: "Build", ts: null },
+      { seq: 2, role: "assistant", text: "已生成的回复内容🙂", ts: null, live: false },
+    ];
+    const render = async (interruptRequestedAt: number | null) => {
+      await act(async () => root.render(<MessageTimeline
+        session={{ ...EMPTY_SESSION, streaming: true, nativeActivity, interruptRequestedAt, messages }}
+        streaming onLoadEarlier={() => {}} workspacePath="/ws"
+      />));
+    };
+    const status = () => container.querySelector('[role="status"]')!;
+    const activeLabel = i18n.t(nativeActivity === "waiting" ? "chat.nativeWaiting" : "chat.thinking");
+
+    await render(null);
+    expect(status().textContent).toContain(activeLabel);
+    expect(container.textContent).toContain(messages[1].text);
+
+    await render(1);
+    expect(status().textContent).toContain(i18n.t("chat.stopping"));
+    expect(status().textContent).toContain(i18n.t("chat.stoppingAttention"));
+    expect(status().textContent).not.toContain(activeLabel);
+    expect(container.textContent).toContain(messages[1].text);
+
+    await render(null);
+    expect(status().textContent).toContain(activeLabel);
+    expect(status().textContent).not.toContain(i18n.t("chat.stopping"));
+    expect(status().textContent).not.toContain(i18n.t("chat.stoppingAttention"));
+    expect(container.textContent).toContain(messages[1].text);
+  });
+
   it("maps occurrences rather than item counts after matches in an earlier row", async () => {
     await renderTimeline(true);
     await search("目标🙂");

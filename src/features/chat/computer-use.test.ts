@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type EngineInfo } from "@/lib/ipc";
+import { runRouting } from "./store/stream";
+import { handleEngineEvents } from "./store/engine-events";
+import type { EngineEventPayload } from "@/lib/events";
 
 /**
  * 电脑操控 (computer use) send path: the `/ccgui-cua <task>` flag has to
@@ -10,8 +13,9 @@ import { ipc, type EngineInfo } from "@/lib/ipc";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
-    sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
+    sendMessage: vi.fn(async (args: { runId?: string }) => ({ runId: args.runId ?? "run-1", sessionId: null })),
     interruptSession: vi.fn(async () => true),
+    interruptTurn: vi.fn(async () => true),
     computerUseSetActive: vi.fn(async () => {}),
     rememberSessionModel: vi.fn(async () => {}),
     rememberSessionEffort: vi.fn(async () => {}),
@@ -61,8 +65,8 @@ describe("engineSupportsComputerUse", () => {
 
 describe("computer-use sends", () => {
   beforeEach(() => {
-    vi.mocked(ipc.sendMessage).mockClear();
-    vi.mocked(ipc.computerUseSetActive).mockClear();
+    vi.clearAllMocks();
+    runRouting.clear();
     useChatStore.setState({
       engines: [engine("omp", true)],
       active: { engine: "omp", sessionId: "s-1", workspacePath: WS },
@@ -126,11 +130,11 @@ describe("computer-use sends", () => {
   it("disarms Esc-to-stop when the turn settles", async () => {
     await useChatStore.getState().send("打开计算器", [], { computerUse: true });
     vi.mocked(ipc.computerUseSetActive).mockClear();
-    const { handleEngineEvents } = await import("./store/engine-events");
+    const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
     handleEngineEvents(
       [
         {
-          runId: "run-1",
+          runId,
           sessionId: "s-1",
           engine: "omp",
           seq: 2,
@@ -147,5 +151,75 @@ describe("computer-use sends", () => {
       },
     );
     expect(vi.mocked(ipc.computerUseSetActive)).toHaveBeenCalledWith(false);
+  });
+
+  it.each(["running", "waiting", "requires_action"] as const)("natively interrupts a Claude computer-use run in %s and disarms Esc only on real done", async (nativeActivity) => {
+    const tab = { engine: "claude", sessionId: "s-1", workspacePath: WS };
+    const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+    useChatStore.setState({
+      engines: [engine("claude", true)],
+      active: tab,
+      openTabs: [tab],
+      activeEngine: "claude",
+    });
+    await useChatStore.getState().send("打开计算器", [], { computerUse: true });
+    expect(ipc.computerUseSetActive).toHaveBeenCalledTimes(1);
+    expect(ipc.computerUseSetActive).toHaveBeenCalledWith(true);
+    const runId = useChatStore.getState().bySession[key].nativeTaskRunId!;
+    expect(runRouting.get(runId)).toBe(key);
+    useChatStore.setState((s) => ({
+      bySession: {
+        ...s.bySession,
+        [key]: {
+          ...s.bySession[key],
+          nativeActivity,
+          messages: [
+            ...s.bySession[key].messages,
+            { seq: 2, role: "assistant", text: "正在打开计算器🙂", ts: null, live: true },
+          ],
+          queue: [{ id: "next", text: "继续", images: [], queuedAt: 0 }],
+        },
+      },
+    }));
+    vi.mocked(ipc.computerUseSetActive).mockClear();
+    await useChatStore.getState().interrupt();
+
+    expect(ipc.interruptTurn).toHaveBeenCalledTimes(1);
+    expect(ipc.interruptTurn).toHaveBeenCalledWith(runId);
+    expect(ipc.interruptSession).not.toHaveBeenCalled();
+    expect(ipc.computerUseSetActive).not.toHaveBeenCalled();
+    expect(runRouting.get(runId)).toBe(key);
+    expect(useChatStore.getState().bySession[key]).toMatchObject({
+      streaming: true,
+      interrupted: false,
+      activeComputerUse: true,
+      queueParked: true,
+    });
+    expect(useChatStore.getState().bySession[key].messages.at(-1)).toMatchObject({ text: "正在打开计算器🙂", live: true });
+
+    const drainQueue = vi.fn();
+    const emit = (kind: EngineEventPayload["kind"]) => handleEngineEvents([
+      { runId, sessionId: "s-1", engine: "claude", seq: kind === "done" ? 4 : 3, kind, data: { usage: null, interrupted: true } },
+    ], {
+      set: useChatStore.setState,
+      get: useChatStore.getState,
+      drainQueue,
+      markUnseenIfBackground: () => {},
+      upsertSessionMeta: () => {},
+    });
+    emit("turn_complete");
+    expect(ipc.computerUseSetActive).not.toHaveBeenCalled();
+    expect(runRouting.get(runId)).toBe(key);
+    expect(useChatStore.getState().bySession[key].streaming).toBe(true);
+    expect(useChatStore.getState().bySession[key].messages.at(-1)).toMatchObject({ text: "正在打开计算器🙂", live: false });
+
+    emit("done");
+    expect(ipc.computerUseSetActive).toHaveBeenCalledTimes(1);
+    expect(ipc.computerUseSetActive).toHaveBeenCalledWith(false);
+    expect(runRouting.has(runId)).toBe(false);
+    expect(useChatStore.getState().bySession[key].streaming).toBe(false);
+    expect(useChatStore.getState().bySession[key].queue).toHaveLength(1);
+    expect(drainQueue).not.toHaveBeenCalled();
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
   });
 });

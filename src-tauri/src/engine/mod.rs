@@ -1470,10 +1470,9 @@ pub(crate) async fn send_follow_up_inner(
 }
 
 /// Body of `interrupt_turn`: write the native interrupt to a live claude
-/// CLI. `Ok(false)` — nothing live, or the frame could not be delivered —
-/// tells the caller to fall back to `interrupt_session` (kill): a Stop must
-/// never silently do nothing, so a pipe failure is reported on stderr and
-/// escalated the same way instead of surfacing as a second failure mode.
+/// CLI. `Ok(false)` means no live process can accept the frame. A write
+/// failure or timeout is `Err`, so the caller can surface it and retry while
+/// leaving the process and its background tasks alive.
 pub(crate) async fn interrupt_turn_inner(
     registry: &ProcessRegistry,
     key: &str,
@@ -1484,7 +1483,8 @@ pub(crate) async fn interrupt_turn_inner(
 /// How long Stop waits for the interrupt frame to reach the pipe. Normally
 /// milliseconds; it only runs out when the CLI stopped reading stdin (a
 /// multi-MB follow-up still blocked in the pipe holds the writer), and Stop
-/// must stay responsive then: the caller kills instead.
+/// must stay responsive then. A timeout reports an error without killing
+/// the CLI; an already queued atomic write may still complete later.
 const INTERRUPT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 async fn interrupt_turn_within(
@@ -1499,14 +1499,8 @@ async fn interrupt_turn_within(
     match tokio::time::timeout(limit, entry.write_frame(&frame)).await {
         Ok(Ok(())) => Ok(true),
         Ok(Err(error)) if error.is_unavailable() => Ok(false),
-        Ok(Err(error)) => {
-            eprintln!("[engine] interrupt_turn for {key} not delivered: {error}");
-            Ok(false)
-        }
-        Err(_) => {
-            eprintln!("[engine] interrupt_turn for {key} timed out: the CLI is not reading stdin");
-            Ok(false)
-        }
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("native interrupt timed out while waiting to write to the session's stdin".to_string()),
     }
 }
 
@@ -1534,9 +1528,10 @@ pub async fn send_follow_up(
     .await
 }
 
-/// Interrupt only the current native response (Esc): the process and its
-/// background tasks stay alive. Run id or session id, like
-/// `interrupt_session`; `Ok(false)` = fall back to `interrupt_session`.
+/// Interrupt only the current native response (Stop/Esc): the process and
+/// its background tasks stay alive. Accepts a run id or session id;
+/// `Ok(false)` means no live process can accept input, while `Err` is a
+/// delivery failure that the caller should surface for retry.
 #[tauri::command]
 pub async fn interrupt_turn(
     state: tauri::State<'_, crate::AppState>,

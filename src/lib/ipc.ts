@@ -1178,8 +1178,8 @@ export const ipc = {
     imagePaths: string[] | null;
   }) => invoke<boolean>("send_follow_up", args),
   /** Native Esc: interrupt only the reply in flight; the CLI process and its
-   *  background tasks live on. false = nothing live to interrupt, so the
-   *  caller falls back to interruptSession (which kills the process tree). */
+   *  background tasks live on. false = no live input channel; a rejection is
+   *  a write failure/timeout. Neither result authorizes killing the process. */
   interruptTurn: (sessionId: string) =>
     invoke<boolean>("interrupt_turn", { sessionId }),
   // 电脑操控 (computer use)

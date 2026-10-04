@@ -280,6 +280,9 @@ export const en: Messages = {
     archivedWorkspaces: "Archived ({{count}})",
     selectSession: "Select or start a session",
     thinking: "Responding",
+    stopping: "Stopping",
+    stoppingAttention: "Stop hasn't been confirmed. If it stays unresponsive, click Stop again after 5 seconds to retry.",
+    interruptFailed: "Failed to send the stop request; stopping has not been confirmed. Click Stop again to retry: {{error}}",
     retrying: "Retrying {{attempt}}/{{max}}",
     retryingNoMax: "Retrying {{attempt}}",
     // Codex Desktop holds the thread, so it runs the turn; this only shows progress.

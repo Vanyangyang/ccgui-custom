@@ -2,7 +2,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EngineEventPayload } from "@/lib/events";
 import { ipc } from "@/lib/ipc";
 import { sessionKey, useChatStore } from "./store";
-import { EMPTY_SESSION } from "./store/stream";
+import { EMPTY_SESSION, runRouting } from "./store/stream";
 
 /** Captured by the mocked listener so a test can settle a turn the way the
  *  backend does: through the store's real wiring, queue drain included. */
@@ -16,6 +16,7 @@ vi.mock("@/lib/ipc", () => ({
     listEngines: vi.fn(async () => []),
     sendMessage: vi.fn(async () => ({ runId: `queued-run-${++runCounter}`, sessionId: null })),
     interruptSession: vi.fn(async () => true),
+    interruptTurn: vi.fn(async () => true),
     rememberSessionModel: vi.fn(async () => {}),
     loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null })),
     getAppSettings: vi.fn(async () => ({})),
@@ -78,17 +79,25 @@ describe("queued messages after a turn settles", () => {
     runId = `queue-run-${++runCounter}`;
     vi.clearAllMocks();
     localStorage.clear();
+    runRouting.clear();
+    runRouting.set(runId, KEY);
     useChatStore.setState({
       active: TAB,
       activeEngine: "claude",
       openTabs: [TAB],
       models: { claude: "claude-sonnet-4" },
+      streamingByKey: { [KEY]: true },
       bySession: {
         [KEY]: {
           ...EMPTY_SESSION,
           streaming: true,
           turnStartedAt: Date.now(),
-          messages: [{ seq: 1, role: "user", text: "hi", ts: null }],
+          nativeTaskRunId: runId,
+          nativeActivity: "running",
+          messages: [
+            { seq: 1, role: "user", text: "hi", ts: null },
+            { seq: 2, role: "assistant", text: "已生成的回复🙂", ts: null, live: true },
+          ],
           queue: [{ id: "q-1", text: "继续", images: [], queuedAt: 0 }],
         },
       },
@@ -124,9 +133,7 @@ describe("queued messages after a turn settles", () => {
     expect(queueOf()).toHaveLength(1);
   });
 
-  /** Jumping the queue: the chosen row goes first, and the turn in flight is
-   *  stopped because an engine takes one prompt at a time. */
-  it("sends the chosen row now and stops the running turn", async () => {
+  it("moves the chosen row first, natively interrupts Claude and sends only after the real done", async () => {
     useChatStore.setState((s) => ({
       bySession: {
         ...s.bySession,
@@ -140,13 +147,60 @@ describe("queued messages after a turn settles", () => {
       },
     }));
 
+    vi.mocked(ipc.interruptTurn).mockImplementationOnce(async () => {
+      expect(queueOf().map((item) => item.id)).toEqual(["q-2", "q-1"]);
+      return true;
+    });
     await useChatStore.getState().sendQueuedNow("q-2");
 
-    expect(ipc.interruptSession).toHaveBeenCalled();
+    expect(ipc.interruptTurn).toHaveBeenCalledTimes(1);
+    expect(ipc.interruptTurn).toHaveBeenCalledWith(runId);
+    expect(ipc.interruptSession).not.toHaveBeenCalled();
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+    expect(queueOf().map((item) => item.text)).toEqual(["再看一遍", "继续"]);
+    expect(runRouting.get(runId)).toBe(KEY);
+    expect(useChatStore.getState().bySession[KEY]).toMatchObject({
+      streaming: true,
+      interrupted: false,
+      queueParked: false,
+      messages: [
+        { text: "hi" },
+        { text: "已生成的回复🙂", live: true },
+      ],
+    });
+    expect(useChatStore.getState().bySession[KEY].interruptRequestedAt).toEqual(expect.any(Number));
+
+    await settle("done");
+
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
     expect(ipc.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ prompt: "再看一遍" }),
     );
     expect(queueOf().map((item) => item.text)).toEqual(["继续"]);
+  });
+
+  it.each(["omp", "codex"])("keeps the process-stop path when sending a queued %s row now", async (engine) => {
+    const tab = { engine, sessionId: "s-1", workspacePath: WS };
+    const key = sessionKey(engine, tab.sessionId, WS);
+    const session = useChatStore.getState().bySession[KEY];
+    runRouting.clear();
+    runRouting.set(runId, key);
+    useChatStore.setState({
+      active: tab,
+      activeEngine: engine,
+      openTabs: [tab],
+      streamingByKey: { [key]: true },
+      bySession: { [key]: session },
+    });
+
+    await useChatStore.getState().sendQueuedNow("q-1");
+
+    expect(ipc.interruptTurn).not.toHaveBeenCalled();
+    expect(ipc.interruptSession).toHaveBeenCalledWith(tab.sessionId);
+    expect(ipc.interruptSession).toHaveBeenCalledWith(runId);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+    expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ engine, prompt: "继续" }));
+    expect(queueOf(key)).toEqual([]);
   });
 
   it("sends without stopping when no turn is running", async () => {
@@ -157,6 +211,7 @@ describe("queued messages after a turn settles", () => {
     await useChatStore.getState().sendQueuedNow("q-1");
 
     expect(ipc.interruptSession).not.toHaveBeenCalled();
+    expect(ipc.interruptTurn).not.toHaveBeenCalled();
     expect(ipc.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ prompt: "继续" }),
     );

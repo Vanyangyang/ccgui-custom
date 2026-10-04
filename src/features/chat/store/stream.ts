@@ -66,9 +66,8 @@ export interface SessionState {
   queueParked?: boolean;
   /** When Stop interrupted the current reply and the CLI has not yet ended it. */
   interruptRequestedAt?: number | null;
-  /** When Stop last interrupted this run's reply. Unlike interruptRequestedAt
-   *  the CLI's acknowledgement does not clear it: a second Stop right behind it
-   *  is a double click on a run that already idles, not a request to kill. */
+  /** When Stop last interrupted this run's reply. Kept after acknowledgement
+   *  to coalesce a second click on a CLI that already idles. */
   lastInterruptAt?: number | null;
   /** Epoch ms when the current streaming turn began; drives the tail
    * indicator's elapsed timer so it survives the indicator's unmount/remount

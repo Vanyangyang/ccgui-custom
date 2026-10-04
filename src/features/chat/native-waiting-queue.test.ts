@@ -17,8 +17,8 @@ import { clearSelectedAgent, selectSelectedAgent } from "@/features/agents/selec
  *  后台任务」): while a native run idles with background tasks still running, a
  *  typed message goes straight into the live CLI (as the native CLI takes it);
  *  a message typed while a reply generates queues and is released at the idle
- *  boundary; Stop interrupts only a generating reply while tasks run and kills
- *  the run in every other state. The run's final done/error still drains what
+ *  boundary; every Claude Stop uses native interrupt without killing the run.
+ *  The run's final done/error still drains what
  *  could not go in. */
 
 let deliver: ((events: EngineEventPayload[]) => void) | null = null;
@@ -624,10 +624,12 @@ describe("native run waiting for background tasks", () => {
         expect(vi.mocked(ipc.sendFollowUp).mock.calls[0][0].prompt.startsWith("queued row")).toBe(true);
       });
 
-      it("stays queued behind a Stop that killed the run meanwhile", async () => {
+      it("stays queued behind a Stop that interrupted while the agent was resolving", async () => {
         const resolve = await releaseWhileResolving();
         await state().interrupt(TAB);
-        expect(session()).toMatchObject({ streaming: false, interrupted: true });
+        expect(session()).toMatchObject({ streaming: true, interrupted: false, queueParked: true });
+        expect(ipc.interruptTurn).toHaveBeenCalledWith(RUN);
+        expect(ipc.interruptSession).not.toHaveBeenCalled();
 
         resolve();
         await vi.waitFor(() => expect(queueTexts()).toEqual(["queued row"]));
@@ -637,6 +639,39 @@ describe("native run waiting for background tasks", () => {
         expect(ipc.sendFollowUp).not.toHaveBeenCalled();
         expect(queueTexts()).toEqual(["queued row"]);
       });
+
+      it("accepts a waiting interrupt acknowledgement while live preparation still holds its delivery guard", async () => {
+        const resolve = await releaseWhileResolving();
+        await state().interrupt(TAB);
+        expect(session().interruptRequestedAt).not.toBeNull();
+        emit(event("activity", { state: "waiting" }));
+        const pendingInterrupt = session().interruptRequestedAt;
+        resolve();
+        await vi.waitFor(() => expect(queueTexts()).toEqual(["queued row"]));
+        expect(pendingInterrupt).toBeNull();
+        expect(session()).toMatchObject({ interruptRequestedAt: null, queueParked: true, followUpAt: null });
+        expect(ipc.sendFollowUp).not.toHaveBeenCalled();
+        expect(ipc.sendMessage).not.toHaveBeenCalled();
+      });
+    });
+
+    it.each([false, true])("keeps a composer message queued when Stop arrives during agent preparation, done=%s", async (done) => {
+      selectSelectedAgent(WS, "s-1", { id: "built-in-1", name: "Reviewer", icon: "🧐", source: "builtIn" });
+      await launch();
+      enterWaiting();
+      let resolveAgent!: (agent: never) => void;
+      vi.mocked(ipc.resolveEnabledBuiltInAgent).mockImplementationOnce(() => new Promise((resolve) => { resolveAgent = resolve as never; }));
+      const sending = state().sendWhileBusy("cancelled while preparing", [], undefined, TAB);
+      await flush();
+      await state().interrupt(TAB);
+      if (done) emit(event("done", { usage: null }));
+      resolveAgent({ name: "Reviewer", prompt: "Review carefully." } as never);
+      await sending;
+      expect(ipc.sendFollowUp).not.toHaveBeenCalled();
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
+      expect(queueTexts()).toEqual(["cancelled while preparing"]);
+      expect(userTexts().some((text) => text.startsWith("cancelled while preparing"))).toBe(false);
     });
 
     it("lifts a Stop's park when an explicit send falls back to the queue after its agent block was resolved", async () => {
@@ -1067,7 +1102,7 @@ describe("native run waiting for background tasks", () => {
       expect(queueTexts()).toEqual([]);
     });
 
-    it("kills the run, then sends the row, when the live CLI cannot take it", async () => {
+    it("interrupts without killing when the queued row needs a new launch", async () => {
       await launch();
       state().queueMessage("drive it", [], { computerUse: true }, TAB);
       enterWaiting();
@@ -1075,14 +1110,20 @@ describe("native run waiting for background tasks", () => {
 
       await state().sendQueuedNow(id);
 
-      // Killing the run's process tree is what ends its background tasks.
-      expect(ipc.interruptSession).toHaveBeenCalledWith(RUN);
+      expect(ipc.interruptTurn).toHaveBeenCalledWith(RUN);
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
       expect(ipc.sendFollowUp).not.toHaveBeenCalled();
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(queueTexts()).toEqual(["drive it"]);
+      emit(event("activity", { state: "waiting" }));
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      emit(event("done", { usage: null }));
+      await flush();
       expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ prompt: "drive it" }));
       expect(queueTexts()).toEqual([]);
     });
 
-    it("kills the run when the interrupt was not accepted", async () => {
+    it("settles an unavailable run locally and sends the row without a kill", async () => {
       await launch();
       generating();
       state().queueMessage("then deploy", [], undefined, TAB);
@@ -1091,8 +1132,67 @@ describe("native run waiting for background tasks", () => {
       await state().sendQueuedNow(session().queue[0].id);
 
       expect(ipc.interruptTurn).toHaveBeenCalledTimes(1);
-      expect(ipc.interruptSession).toHaveBeenCalledWith(RUN);
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
       expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ prompt: "then deploy" }));
+    });
+
+    it.each<[string, () => void]>([
+      ["launch settings changed", () => useChatStore.setState({ openTabs: [{ ...TAB, model: "haiku" }] })],
+      ["launch settings unknown", () => setSession({ liveLaunch: undefined })],
+      ["a directory was granted", () => setSession({ liveLaunch: { ...session().liveLaunch!, grantedSinceLaunch: true } })],
+      ["a previous live delivery failed", () => setSession({ queue: session().queue.map((item) => ({ ...item, noLive: true })) })],
+    ])("can interrupt when %s prevents delivering a follow-up", async (_name, arrange) => {
+      await launch();
+      generating();
+      state().queueMessage("then deploy", [], undefined, TAB);
+      arrange();
+
+      await state().sendQueuedNow(session().queue[0].id);
+
+      expect(ipc.interruptTurn).toHaveBeenCalledWith(RUN);
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
+      emit(event("turn_complete", { usage: null, interrupted: true }), event("activity", { state: "waiting" }));
+      expect(ipc.sendFollowUp).not.toHaveBeenCalled();
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(queueTexts()).toEqual(["then deploy"]);
+      emit(event("done", { usage: null }));
+      await flush();
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ prompt: "then deploy" }));
+    });
+
+    it("interrupts startup before any native activity and waits for the final done", async () => {
+      await launch();
+      expect(session().nativeActivity).toBeNull();
+      state().queueMessage("then deploy", [], undefined, TAB);
+
+      await state().sendQueuedNow(session().queue[0].id);
+
+      expect(ipc.interruptTurn).toHaveBeenCalledWith(RUN);
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      emit(event("activity", { state: "running" }));
+      expect(session().interruptRequestedAt).not.toBeNull();
+      emit(event("turn_complete", { usage: null, interrupted: true }), event("done", { usage: null }));
+      await flush();
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ prompt: "then deploy" }));
+    });
+
+    it("keeps the row queued on write failure, then resends only interrupt on a later click", async () => {
+      await launch();
+      state().queueMessage("then deploy", [], undefined, TAB);
+      vi.mocked(ipc.interruptTurn).mockRejectedValueOnce(new Error("stdin timeout"));
+      const id = session().queue[0].id;
+      await state().sendQueuedNow(id);
+      expect(session().error).toContain("stdin timeout");
+      expect(session().streaming).toBe(true);
+      setSession({ interruptRequestedAt: Date.now() - INTERRUPT_GRACE_MS - 1 });
+      await state().sendQueuedNow(id);
+      expect(ipc.interruptTurn).toHaveBeenCalledTimes(2);
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(queueTexts()).toEqual(["then deploy"]);
     });
   });
 
@@ -1138,14 +1238,14 @@ describe("native run waiting for background tasks", () => {
       expect(queueTexts()).toEqual(["later"]);
     });
 
-    it("kills a computer-use run: its driver and global Esc hotkey live as long as the process", async () => {
+    it("uses native interrupt for a Claude computer-use run too", async () => {
       await launch();
       generating();
       setSession({ activeComputerUse: true });
       await state().interrupt(TAB);
-      expect(ipc.interruptTurn).not.toHaveBeenCalled();
-      expect(ipc.interruptSession).toHaveBeenCalledWith(RUN);
-      expect(session()).toMatchObject({ streaming: false, interrupted: true });
+      expect(ipc.interruptTurn).toHaveBeenCalledWith(RUN);
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
+      expect(session()).toMatchObject({ streaming: true, interrupted: false, queueParked: true });
     });
 
     it("also interrupts a reply while a task is paused", async () => {
@@ -1169,6 +1269,7 @@ describe("native run waiting for background tasks", () => {
     });
 
     it.each<[string, () => void]>([
+      ["startup with no native activity", () => {}],
       ["a waiting CLI (idle, tasks running)", () => enterWaiting()],
       ["a reply with no background task", () => emit(event("activity", { state: "running" }), event("delta", "Thinking"))],
       [
@@ -1183,7 +1284,7 @@ describe("native run waiting for background tasks", () => {
         "a CLI waiting on the user",
         () => emit(event("tasks", { tasks: [task] }), event("activity", { state: "requires_action" })),
       ],
-    ])("kills the run and parks the queue for %s, exactly as before", async (_name, arrange) => {
+    ])("uses native interrupt and parks the queue for %s", async (_name, arrange) => {
       await launch();
       arrange();
       state().queueMessage("later", [], undefined, TAB);
@@ -1191,29 +1292,44 @@ describe("native run waiting for background tasks", () => {
       await state().interrupt(TAB);
       await flush();
 
-      expect(ipc.interruptTurn).not.toHaveBeenCalled();
-      expect(ipc.interruptSession).toHaveBeenCalledWith(RUN);
-      expect(session()).toMatchObject({ streaming: false, interrupted: true, queueParked: false, followUpAt: null });
+      expect(ipc.interruptTurn).toHaveBeenCalledWith(RUN);
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
+      expect(session()).toMatchObject({ streaming: true, interrupted: false, queueParked: true, followUpAt: null });
       expect(ipc.sendMessage).not.toHaveBeenCalled();
       expect(queueTexts()).toEqual(["later"]);
     });
 
-    it.each<[string, () => void]>([
-      ["answers false", () => vi.mocked(ipc.interruptTurn).mockResolvedValueOnce(false)],
-      ["fails", () => vi.mocked(ipc.interruptTurn).mockRejectedValueOnce(new Error("no channel"))],
-    ])("falls back to the kill when the interrupt %s", async (_name, arrange) => {
+    it("settles a missing live process without issuing any kill", async () => {
       await launch();
       generating();
-      arrange();
+      state().queueMessage("later", [], undefined, TAB);
+      vi.mocked(ipc.interruptTurn).mockResolvedValueOnce(false);
 
       await state().interrupt(TAB);
 
       expect(ipc.interruptTurn).toHaveBeenCalledTimes(1);
-      expect(ipc.interruptSession).toHaveBeenCalledWith(RUN);
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
       expect(session()).toMatchObject({ streaming: false, interrupted: true, queueParked: false, interruptRequestedAt: null });
+      expect(queueTexts()).toEqual(["later"]);
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(runRouting.has(RUN)).toBe(false);
     });
 
-    it("treats a double click as one interrupt, and escalates to the kill when the CLI ignored it", async () => {
+    it("keeps waiting for confirmation on write failure and allows native retry", async () => {
+      await launch();
+      generating();
+      vi.mocked(ipc.interruptTurn).mockRejectedValueOnce(new Error("no channel"));
+      await state().interrupt(TAB);
+      expect(session()).toMatchObject({ streaming: true, interrupted: false, queueParked: true });
+      expect(session().error).toContain("no channel");
+      expect(session().interruptRequestedAt).not.toBeNull();
+      setSession({ interruptRequestedAt: Date.now() - INTERRUPT_GRACE_MS - 1 });
+      await state().interrupt(TAB);
+      expect(ipc.interruptTurn).toHaveBeenCalledTimes(2);
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
+    });
+
+    it("treats a double click as one interrupt, and resends when the CLI ignored it", async () => {
       await launch();
       generating();
       await state().interrupt(TAB);
@@ -1224,9 +1340,10 @@ describe("native run waiting for background tasks", () => {
 
       setSession({ interruptRequestedAt: Date.now() - INTERRUPT_GRACE_MS - 1 });
       await state().interrupt(TAB);
-      expect(ipc.interruptTurn).toHaveBeenCalledTimes(1);
-      expect(ipc.interruptSession).toHaveBeenCalledWith(RUN);
-      expect(session()).toMatchObject({ streaming: false, interrupted: true, interruptRequestedAt: null });
+      expect(ipc.interruptTurn).toHaveBeenCalledTimes(2);
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
+      expect(session()).toMatchObject({ streaming: true, interrupted: false });
+      expect(session().interruptRequestedAt).not.toBeNull();
     });
 
     it("starts a fresh interrupt for a later reply once the earlier one was acknowledged", async () => {
@@ -1251,15 +1368,15 @@ describe("native run waiting for background tasks", () => {
       expect(session().interruptRequestedAt).toBeNull();
     });
 
-    it("a kill clears the per-run state so it cannot leak into the next run", async () => {
+    it("a final done clears the per-run state so it cannot leak into the next run", async () => {
       await launch();
       enterWaiting();
       setSession({ followUpAt: Date.now(), queueParked: true, interruptRequestedAt: Date.now(), lastInterruptAt: Date.now() - INTERRUPT_DEBOUNCE_MS - 1 });
 
-      await state().interrupt(TAB);
+      emit(event("done", { usage: null }));
 
       expect(session()).toMatchObject({
-        interrupted: true,
+        interrupted: false,
         followUpAt: null,
         queueParked: false,
         interruptRequestedAt: null,
@@ -1292,15 +1409,17 @@ describe("native run waiting for background tasks", () => {
         expect(session().nativeTasks?.[0].status).toBe("completed");
       });
 
-      it("kills the run when it is a deliberate Stop after the debounce window", async () => {
+      it("sends native interrupt when it is a deliberate Stop after the debounce window", async () => {
         await stopAndAcknowledge();
         setSession({ lastInterruptAt: Date.now() - INTERRUPT_DEBOUNCE_MS - 1 });
 
         await state().interrupt(TAB);
 
-        expect(ipc.interruptTurn).toHaveBeenCalledTimes(1);
-        expect(ipc.interruptSession).toHaveBeenCalledWith(RUN);
-        expect(session()).toMatchObject({ streaming: false, interrupted: true, lastInterruptAt: null });
+        expect(ipc.interruptTurn).toHaveBeenCalledTimes(2);
+        expect(ipc.interruptSession).not.toHaveBeenCalled();
+        expect(session()).toMatchObject({ streaming: true, interrupted: false });
+        emit(event("activity", { state: "waiting" }));
+        expect(session().interruptRequestedAt).toBeNull();
       });
 
       it("still interrupts a new reply that starts inside the window", async () => {
@@ -1333,7 +1452,7 @@ describe("native run waiting for background tasks", () => {
 
         expect(session().nativeActivity).toBe("running");
         expect(queueTexts()).toEqual(["earlier row", "go on"]);
-        // The send lifts the park; the interrupt escalation clock keeps running.
+        // The send lifts the park; the interrupt is still awaiting confirmation.
         expect(session().queueParked).toBe(false);
         expect(session().interruptRequestedAt).not.toBeNull();
         expect(ipc.sendFollowUp).not.toHaveBeenCalled();
@@ -1419,7 +1538,7 @@ describe("native run waiting for background tasks", () => {
         expect(assistantRows()[0]).toMatchObject({ text: "Partial reply and a last sentence.", live: false });
       });
 
-      it("is not lost when the CLI ignores the interrupt and Stop escalates to the kill", async () => {
+      it("keeps late text in the same reply while an ignored interrupt is retried", async () => {
         await launch();
         generating();
         flushPendingStreams(useChatStore.setState);
@@ -1429,11 +1548,162 @@ describe("native run waiting for background tasks", () => {
 
         await state().interrupt(TAB);
 
-        expect(ipc.interruptSession).toHaveBeenCalledWith(RUN);
-        expect(session()).toMatchObject({ streaming: false, interrupted: true });
+        expect(ipc.interruptSession).not.toHaveBeenCalled();
+        expect(ipc.interruptTurn).toHaveBeenCalledTimes(2);
+        expect(session()).toMatchObject({ streaming: true, interrupted: false });
+        emit(event("turn_complete", { usage: null, interrupted: true }));
         expect(assistantRows()).toHaveLength(1);
         expect(assistantRows()[0]).toMatchObject({ text: "Partial reply and more", live: false });
       });
+    });
+  });
+
+  describe("interrupt while send_message is registering the child", () => {
+    it("does not let an idle Stop settle a new run started in the same tick", async () => {
+      await launch();
+      emit(event("done", { usage: null }));
+      const stopping = state().interrupt(TAB);
+      const sending = state().send("new reply", [], undefined, TAB);
+      await Promise.all([stopping, sending]);
+      expect(session()).toMatchObject({ streaming: true, interrupted: false, error: null });
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
+      expect(ipc.interruptTurn).not.toHaveBeenCalled();
+    });
+
+    it("does not let an old send_message failure settle a replacement run", async () => {
+      let fail!: (error: Error) => void;
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+      const sending = state().send("old reply", [], undefined, TAB);
+      await flush();
+      emit(event("activity", { state: "running" }, "replacement-run"));
+      state().queueMessage("third reply", [], undefined, TAB);
+      fail(new Error("old launch failed"));
+      await sending;
+      expect(session()).toMatchObject({ nativeTaskRunId: "replacement-run", streaming: true, interrupted: false, error: null });
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      expect(queueTexts()).toEqual(["third reply"]);
+      expect(runRouting.get("replacement-run")).toBe(KEY);
+    });
+
+    it.each([true, false])("can stop the next reply before the previous interrupt IPC returns %s", async (oldResult) => {
+      await launch();
+      generating();
+      let completeFirst!: (accepted: boolean) => void;
+      vi.mocked(ipc.interruptTurn).mockImplementationOnce(() => new Promise((resolve) => { completeFirst = resolve; }));
+      const firstStop = state().interrupt(TAB);
+      emit(event("turn_complete", { usage: null, interrupted: true }), event("activity", { state: "waiting" }));
+      await state().sendWhileBusy("next reply", [], undefined, TAB);
+      const nextStop = state().interrupt(TAB);
+      await nextStop;
+      completeFirst(oldResult);
+      await firstStop;
+      expect(ipc.interruptTurn).toHaveBeenCalledTimes(2);
+      expect(session()).toMatchObject({ streaming: true, interrupted: false, queueParked: true });
+      expect(session().interruptRequestedAt).not.toBeNull();
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
+    });
+
+    it.each(["Stop", "Send Now"] as const)("retries %s after a pre-spawn false reply without killing", async (action) => {
+      let registered!: (result: { runId: string; sessionId: null }) => void;
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(() => new Promise((resolve) => { registered = resolve; }));
+      const sending = state().send("build", [], undefined, TAB);
+      await flush();
+      RUN = vi.mocked(ipc.sendMessage).mock.calls.at(-1)![0].runId!;
+      state().queueMessage("later", [], undefined, TAB);
+      vi.mocked(ipc.interruptTurn).mockResolvedValueOnce(false);
+
+      if (action === "Stop") await state().interrupt(TAB);
+      else await state().sendQueuedNow(session().queue[0].id);
+
+      expect(ipc.interruptTurn).toHaveBeenCalledTimes(1);
+      expect(session()).toMatchObject({ streaming: true, interrupted: false, queueParked: action === "Stop" });
+      expect(session().interruptRequestedAt).not.toBeNull();
+      registered({ runId: RUN, sessionId: null });
+      await sending;
+      expect(ipc.interruptTurn).toHaveBeenCalledTimes(2);
+      expect(ipc.interruptTurn).toHaveBeenLastCalledWith(RUN);
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
+      emit(event("activity", { state: "running" }));
+      expect(session().interruptRequestedAt).not.toBeNull();
+      emit(event("turn_complete", { usage: null, interrupted: true }), event("done", { usage: null }));
+      await flush();
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(action === "Stop" ? 1 : 2);
+      expect(queueTexts()).toEqual(action === "Stop" ? ["later"] : []);
+    });
+
+    it("retries a false interrupt reply that arrives after registration", async () => {
+      let registered!: (result: { runId: string; sessionId: null }) => void;
+      let unavailable!: (accepted: boolean) => void;
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(() => new Promise((resolve) => { registered = resolve; }));
+      const sending = state().send("build", [], undefined, TAB);
+      await flush();
+      RUN = vi.mocked(ipc.sendMessage).mock.calls.at(-1)![0].runId!;
+      vi.mocked(ipc.interruptTurn).mockImplementationOnce(() => new Promise((resolve) => { unavailable = resolve; }));
+      const stopping = state().interrupt(TAB);
+      registered({ runId: RUN, sessionId: null });
+      await sending;
+      unavailable(false);
+      await stopping;
+      expect(ipc.interruptTurn).toHaveBeenCalledTimes(2);
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
+      expect(session()).toMatchObject({ streaming: true, interrupted: false, queueParked: true });
+    });
+
+    it.each([false, true])("follows session adoption when registration chooses a different run id: %s", async (announceFirst) => {
+      const pendingTab = { ...TAB, sessionId: null };
+      const pendingKey = sessionKey("claude", null, WS);
+      useChatStore.setState({ active: pendingTab, openTabs: [pendingTab], bySession: {} });
+      let registered!: (result: { runId: string; sessionId: string }) => void;
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(() => new Promise((resolve) => { registered = resolve; }));
+      const sending = state().send("build", [], undefined, pendingTab);
+      await flush();
+      RUN = vi.mocked(ipc.sendMessage).mock.calls.at(-1)![0].runId!;
+      vi.mocked(ipc.interruptTurn).mockResolvedValueOnce(false);
+      await state().interrupt(pendingTab);
+      if (announceFirst) emit(event("session", "s-1"));
+      const actualRun = announceFirst ? RUN : "backend-chosen-run";
+      registered({ runId: actualRun, sessionId: "s-1" });
+      await sending;
+      expect(state().bySession[pendingKey]).toBeUndefined();
+      expect(runRouting.get(actualRun)).toBe(KEY);
+      expect(ipc.interruptTurn).toHaveBeenLastCalledWith(actualRun);
+      expect(ipc.interruptTurn).toHaveBeenCalledTimes(2);
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
+      expect(session()).toMatchObject({ nativeTaskRunId: actualRun, streaming: true, interrupted: false, queueParked: true });
+    });
+
+    it.each(["false", "error"] as const)("ignores a late %s interrupt result once a newer run owns the session", async (reply) => {
+      await launch();
+      let finish!: () => void;
+      vi.mocked(ipc.interruptTurn).mockImplementationOnce(() => new Promise((resolve, reject) => {
+        finish = () => reply === "false" ? resolve(false) : reject(new Error("old write failed"));
+      }));
+      const stopping = state().interrupt(TAB);
+      state().queueMessage("next", [], undefined, TAB);
+      await state().sendQueuedNow(session().queue[0].id);
+      emit(event("done", { usage: null }));
+      await flush();
+      const nextRun = session().nativeTaskRunId;
+      expect(nextRun).not.toBe(RUN);
+      finish();
+      await stopping;
+      expect(session()).toMatchObject({ nativeTaskRunId: nextRun, streaming: true, interrupted: false, error: null });
+      expect(ipc.interruptTurn).toHaveBeenCalledTimes(1);
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
+      expect(runRouting.get(nextRun!)).toBe(KEY);
+    });
+
+    it("does not repeat an accepted interrupt just because registration was still pending", async () => {
+      let registered!: (result: { runId: string; sessionId: null }) => void;
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(() => new Promise((resolve) => { registered = resolve; }));
+      const sending = state().send("build", [], undefined, TAB);
+      await flush();
+      RUN = vi.mocked(ipc.sendMessage).mock.calls.at(-1)![0].runId!;
+      await state().interrupt(TAB);
+      registered({ runId: RUN, sessionId: null });
+      await sending;
+      expect(ipc.interruptTurn).toHaveBeenCalledTimes(1);
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
     });
   });
 

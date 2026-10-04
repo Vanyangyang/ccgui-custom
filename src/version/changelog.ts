@@ -33,8 +33,14 @@ export const CHANGELOG_DATA: ChangelogEntry[] = [
     date: "2026-10-04",
     content: {
       zh: `定制维护版
+- **Claude 停止遵循原生打断**：停止、电脑操控 Esc 和排队行「发送」只打断回复，不杀进程；覆盖启动中、无后台任务、等待后台任务和等待用户操作。启动前的停止会在进程登记后补发，不再因强杀留下无法继续的空会话。
+- **未确认停止时明确等待并允许重试**：保持「正在停止」提示，5 秒后再次点击重发原生打断；管道失败或超时显示原因，不自动升级终止。排队消息在合适的空闲边界或最终运行结束后发送。
+- **CLI 错误保留原文**：失败消息缺少 result 时显示 errors 中的具体原因。此次不自动恢复已有空会话，也不新增强制结束入口。
 - **后台调查期间也能继续对话**：后台子代理仍在做模型调用时，CLI 自身会一直报「运行中」、直到全部结束才报空闲；现在主回复一结束就按「等待后台任务」处理，追问直接发给运行中的会话，子代理的权限提示和状态翻转不再把界面拉回「响应中」。`,
       en: `Maintained custom build
+- **Claude Stop uses native interruption**: Stop, computer-use Esc, and queued Send interrupt the reply without killing the process, including startup, replies without background tasks, background waiting, and user-action prompts. A Stop before registration is resent once the child is registered, preventing forced termination from leaving an empty, unresumable session.
+- **Pending stops remain visible and retryable**: keep showing Stopping until confirmed; click again after five seconds to resend native interruption. Pipe failures and timeouts show their cause without escalating to process termination. Queued messages wait for an eligible idle boundary or final run completion.
+- **Keep the CLI's error details**: when a failed result omits result text, show its errors list. Existing empty sessions are not automatically recovered, and no force-end control is added.
 - **Keep chatting during a background investigation**: while a background subagent is busy with model calls the CLI itself reports "running" until everything ends and only then idle; the run now counts as waiting for background tasks as soon as the main reply ends, a follow-up goes straight to the running session, and a subagent's permission prompts and state flips no longer pull the UI back to "responding".`,
     },
   },

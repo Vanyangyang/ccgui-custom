@@ -265,6 +265,9 @@ export const zh = {
     archivedWorkspaces: "已归档 ({{count}})",
     selectSession: "选择或新建一个会话开始",
     thinking: "响应中",
+    stopping: "正在停止",
+    stoppingAttention: "停止尚未确认。若持续无响应，可在 5 秒后再次点击停止重试。",
+    interruptFailed: "发送停止请求失败，停止尚未确认。可再次点击停止重试：{{error}}",
     retrying: "重试中 {{attempt}}/{{max}}",
     retryingNoMax: "重试中 {{attempt}}",
     // Codex Desktop 占用线程时，这一轮交给它执行；此处只显示进度。

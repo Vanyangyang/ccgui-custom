@@ -65,9 +65,13 @@ pub(crate) fn spawn_stdin_writer(
     }
     let keep = Arc::new(TokioMutex::new(child.stdin.take()));
     if let Some(payload) = payload {
-        let handle = Arc::clone(&keep);
+        // Reserve the first frame before publishing stdin to the registry:
+        // an immediate interrupt must queue behind the initial user payload,
+        // even when its writer task is scheduled before this one.
+        let mut guard = Arc::clone(&keep)
+            .try_lock_owned()
+            .expect("the newly created stdin mutex must be unlocked");
         tokio::spawn(async move {
-            let mut guard = handle.lock().await;
             if let Some(stdin) = guard.as_mut() {
                 let _ = stdin.write_all(payload.as_bytes()).await;
                 let _ = stdin.write_all(b"\n").await;

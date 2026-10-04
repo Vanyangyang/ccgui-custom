@@ -63,6 +63,7 @@ import {
   isInterruptEcho,
   liveFollowUpBlocker,
   shouldInterruptTurn,
+  usesNativeInterrupt,
 } from "./live-follow-up";
 import type { ChatStore } from "./types";
 import type {
@@ -149,6 +150,11 @@ export function createMessagingActions(
   markUnseenIfBackground: (key: string) => void;
 } {
   const { set, get, loadHistoryPage, subscribe } = deps;
+  // Stop can arrive before send_message registers the child. A false reply
+  // then means "not yet"; retry once when that exact launch is registered.
+  const pendingNativeLaunches = new Map<string, { runId: string; ready: boolean; retryInterrupt: boolean }>();
+  const interruptsInFlight = new Map<string, { at: number }>();
+  const preparingLive = new Set<{ key: string; stopped: boolean }>();
 
   /**
    * Send a prompt to a specific tab. Unlike the public `send` action this is
@@ -192,6 +198,8 @@ export function createMessagingActions(
       // drop the stale pin, surface the session error banner, and still
       // send the bare text.
       if (selectedAgent.source === "builtIn") {
+        const preparation = live ? { key: sessionKey(tab.engine, tab.sessionId, tab.workspacePath), stopped: false } : undefined;
+        if (preparation) preparingLive.add(preparation);
         try {
           const resolved = await ipc.resolveEnabledBuiltInAgent(selectedAgent.id);
           prompt += buildAgentBlock({
@@ -202,6 +210,17 @@ export function createMessagingActions(
         } catch {
           clearSelectedAgent(tab.workspacePath, tab.sessionId);
           agentResolveError = i18n.t("chat.agentUnavailable");
+        } finally {
+          if (preparation) preparingLive.delete(preparation);
+        }
+        // A Stop during this await cancels the prepared delivery even if the
+        // run's final done already cleared its per-run parking flags.
+        if (preparation?.stopped) {
+          patchSession(set, preparation.key, { followUpAt: null });
+          requeueFirst(preparation.key, live!.item ?? {
+            id: newId(), text: typedPrompt, images, queuedAt: Date.now(), computerUse: options?.computerUse,
+          });
+          return;
         }
       } else if (selectedAgent.prompt) {
         prompt += buildAgentBlock({
@@ -336,6 +355,10 @@ export function createMessagingActions(
       // failed spawn), so the system-wide hotkey never outlives the run.
       void ipc.computerUseSetActive?.(true)?.catch(() => {});
     }
+    const nativeLaunch = engine === "claude"
+      ? { runId: requestedRunId, ready: false, retryInterrupt: false }
+      : undefined;
+    if (nativeLaunch) pendingNativeLaunches.set(requestedRunId, nativeLaunch);
     try {
       const result = await ipc.sendMessage({
         runId: requestedRunId,
@@ -350,6 +373,11 @@ export function createMessagingActions(
         providerId: provider,
         computerUse: options?.computerUse === true,
       });
+      if (nativeLaunch) {
+        nativeLaunch.runId = result.runId;
+        nativeLaunch.ready = true;
+        pendingNativeLaunches.delete(requestedRunId);
+      }
       options?.onRunStarted?.(result);
       // Older backends choose their own id. Retire the provisional route.
       if (result.runId !== requestedRunId) {
@@ -462,7 +490,10 @@ export function createMessagingActions(
         result.sessionId && !tab.sessionId
           ? sessionKey(engine, result.sessionId, tab.workspacePath)
           : key);
-      if (get().bySession[liveKey]?.interrupted) {
+      if (result.runId !== requestedRunId && get().bySession[liveKey]?.nativeTaskRunId === requestedRunId) {
+        patchSession(set, liveKey, { nativeTaskRunId: result.runId });
+      }
+      if (get().bySession[liveKey]?.interrupted && !usesNativeInterrupt(liveKey)) {
         patchSession(set, liveKey, { settledRunIds: rememberSettledRun(get().bySession[liveKey], result.runId) });
         runRouting.delete(result.runId);
         untrackRun(result.runId);
@@ -473,12 +504,25 @@ export function createMessagingActions(
             ? [ipc.interruptSession(result.sessionId).catch(() => false)]
             : []),
         ]);
+      } else if (nativeLaunch?.retryInterrupt && get().bySession[liveKey]?.nativeTaskRunId === result.runId &&
+        shouldInterruptTurn(get().bySession[liveKey], liveKey)) {
+        await interruptReplyOnly(liveKey, get().bySession[liveKey]?.queueParked === true, true);
       }
     } catch (error) {
-      const failedKey = runRouting.get(requestedRunId) ?? key;
+      const failedKey = runRouting.get(requestedRunId) ?? Object.keys(get().bySession).find(
+        (candidate) => get().bySession[candidate]?.nativeTaskRunId === requestedRunId,
+      ) ?? key;
       runRouting.delete(requestedRunId);
       untrackRun(requestedRunId);
       dropRunUsage(requestedRunId);
+      const failed = get().bySession[failedKey];
+      if (engine === "claude" && (!failed || failed.nativeTaskRunId !== requestedRunId ||
+        failed.settledRunIds?.includes(requestedRunId))) {
+        // A native event already settled/replaced this launch. Its late IPC
+        // error must not clear the new run or drain a second process into it.
+        if (options?.requestedRunId) throw error;
+        return;
+      }
       if (options?.computerUse) {
         void ipc.computerUseSetActive?.(false)?.catch(() => {});
       }
@@ -497,6 +541,8 @@ export function createMessagingActions(
       void get().refreshSessionUsage(failedKey);
       if (!get().bySession[failedKey]?.interrupted) drainQueue(failedKey);
       if (options?.requestedRunId) throw error;
+    } finally {
+      pendingNativeLaunches.delete(requestedRunId);
     }
   }
 
@@ -639,8 +685,8 @@ export function createMessagingActions(
    *  state: left parked, nothing would ever send this message (the release
    *  refuses while parked and the final done keeps a parked queue), so it would
    *  sit behind a run that has long ended. The interrupt that may still be
-   *  winding down (interruptRequestedAt) stays: it is the escalation clock of a
-   *  CLI that ignores it. The queue is released at the next idle boundary, FIFO
+   *  winding down (interruptRequestedAt) stays until the CLI ends the reply.
+   *  The queue is released at the next idle boundary, FIFO
    *  and one item per boundary, or right now when the CLI already idles (a head
    *  the live path can take). */
   function enqueueExplicit(
@@ -676,7 +722,8 @@ export function createMessagingActions(
     // whoever it came from and let the ordinary rules decide.
     const cur = get().bySession[key];
     const runId = cur?.nativeTaskRunId;
-    if (!cur || !runId || liveFollowUpBlocker(get(), tab, cur, { computerUse: options?.computerUse === true })) {
+    if (!cur || !runId || (live.origin === "queue" && cur.queueParked) ||
+      liveFollowUpBlocker(get(), tab, cur, { computerUse: options?.computerUse === true })) {
       patchSession(set, key, { followUpAt: null });
       if (live.origin === "queue" && live.item) {
         requeueFirst(key, live.item);
@@ -785,10 +832,9 @@ export function createMessagingActions(
       // would have shown twice is taken back first.
       rollback();
       const item = live.item ?? { id: newId(), text: typedPrompt, images, queuedAt: Date.now() };
-      if (get().bySession[key]?.interrupted) {
-        // The user pressed Stop meanwhile and that kill is what closed stdin:
-        // sending now would start the run they just stopped. The text waits in
-        // the parked queue instead.
+      if (get().bySession[key]?.interrupted || get().bySession[key]?.queueParked) {
+        // Stop may have interrupted the reply while the write was pending.
+        // A failed delivery must not launch the turn the user just stopped.
         requeueFirst(key, item);
         return;
       }
@@ -808,28 +854,18 @@ export function createMessagingActions(
     }
   }
 
-  /** Native Esc: interrupt only the reply the CLI is generating while its
-   *  background tasks run, so the tasks survive. Returns whether Stop is
-   *  handled; false hands over to the kill path (every other state, a CLI that
-   *  has nothing to interrupt, or an interrupt that was ignored). The run stays
-   *  live, so `interrupted` (which makes every later event of the run get
-   *  dropped) is deliberately not set.
-   *
-   *  The partial reply is NOT sealed here: the CLI can still flush deltas
-   *  between the IPC and its acknowledgement, and sealing now would render them
-   *  as a second assistant bubble. The interrupted turn_complete seals it like
-   *  any response (onDone); an interrupt the CLI ignores ends in the kill path,
-   *  which settles the rows itself (settleStopped). */
-  async function interruptReplyOnly(key: string, park: boolean): Promise<boolean> {
+  /** Native Esc never escalates to a process kill. Keep routing and partial
+   *  output until the CLI ends the reply; a write is not an acknowledgement.
+   *  A later click resends an ignored request, and an IPC failure stays visible. */
+  async function interruptReplyOnly(key: string, park: boolean, afterSpawn = false): Promise<boolean> {
     const session = get().bySession[key];
     if (!shouldInterruptTurn(session, key)) return false;
     const runId = session!.nativeTaskRunId!;
+    // Stop also parks a queue whose Send Now already requested an interrupt.
+    if (park) patchSession(set, key, { queueParked: true });
     const requestedAt = session!.interruptRequestedAt;
-    // A first interrupt is still waiting for the CLI to end the reply. Inside
-    // the grace window a second Stop is a double click and must not escalate
-    // to the kill; past it the CLI ignored the interrupt and Stop is the only
-    // way out, so the kill path runs.
-    if (requestedAt != null) return Date.now() - requestedAt < INTERRUPT_GRACE_MS;
+    if (requestedAt != null && interruptsInFlight.get(runId)?.at === requestedAt) return true;
+    if (!afterSpawn && requestedAt != null && Date.now() - requestedAt < INTERRUPT_GRACE_MS) return true;
     // Park before the IPC: a final done racing the call must not drain the
     // queue behind the user's Stop.
     const requested = Date.now();
@@ -838,15 +874,51 @@ export function createMessagingActions(
       lastInterruptAt: requested,
       ...(park ? { queueParked: true } : {}),
     });
-    let accepted = false;
+    const launch = pendingNativeLaunches.get(runId);
+    const request = { at: requested };
+    // Session adoption and a completed/newer run may race the IPC response.
+    // Always apply its result to its own still-live run, never a captured key.
+    const ownerKey = () => {
+      const currentRun = launch?.ready ? launch.runId : runId;
+      const routed = runRouting.get(currentRun);
+      const current = routed ? get().bySession[routed] : undefined;
+      return interruptsInFlight.get(runId) === request && routed && current?.streaming && !current.interrupted &&
+        current.nativeTaskRunId === currentRun && current.interruptRequestedAt === requested
+        ? routed : undefined;
+    };
+    interruptsInFlight.set(runId, request);
     try {
-      accepted = (await ipc.interruptTurn?.(runId)) === true;
-    } catch {
-      // Same as "nothing live": Stop must always end the run one way or another.
-    }
-    if (!accepted) {
-      patchSession(set, key, { interruptRequestedAt: null, lastInterruptAt: null });
-      return false;
+      const accepted = await ipc.interruptTurn(runId);
+      if (accepted) return true;
+      const currentKey = ownerKey();
+      if (!currentKey) return true;
+      if (launch && !launch.ready) {
+        launch.retryInterrupt = true;
+      } else if (launch?.ready) {
+        // Registration won the race against this false reply. Readdress the
+        // registered child once (including an older backend's chosen run id).
+        interruptsInFlight.delete(runId);
+        await interruptReplyOnly(currentKey, get().bySession[currentKey]?.queueParked === true, true);
+      } else {
+        // The backend confirmed there is no live input channel. Settle locally;
+        // there is nothing to kill. Send Now may now drain, Stop remains parked.
+        const currentRun = get().bySession[currentKey]!.nativeTaskRunId!;
+        const parked = get().bySession[currentKey]?.queueParked === true;
+        settleStopped(currentKey);
+        patchSession(set, currentKey, {
+          settledRunIds: rememberSettledRun(get().bySession[currentKey], currentRun),
+          interrupted: parked,
+        });
+        runRouting.delete(currentRun);
+        untrackRun(currentRun);
+        dropRunUsage(currentRun);
+        if (!parked) drainQueue(currentKey);
+      }
+    } catch (error) {
+      const currentKey = ownerKey();
+      if (currentKey) patchSession(set, currentKey, { error: i18n.t("chat.interruptFailed", { error: errorText(error) }) });
+    } finally {
+      if (interruptsInFlight.get(runId) === request) interruptsInFlight.delete(runId);
     }
     return true;
   }
@@ -870,8 +942,8 @@ export function createMessagingActions(
             messages,
             streaming: false,
             interrupted: true,
-            // The kill ended the process: no interrupt is pending, no delivery
-            // in flight; `interrupted` is what parks the queue now.
+            // The run is retired: no interrupt or delivery remains pending;
+            // `interrupted` is what parks the queue now.
             followUpAt: null,
             queueParked: false,
             interruptRequestedAt: null,
@@ -889,16 +961,25 @@ export function createMessagingActions(
     });
   }
 
-  /** 按会话 key 中断：公共 `interrupt(target)` 与队列「立即发送」共用。
-   *  key 而不是会话对象，是因为后台会话的排队项只有 key。 */
+  /** 按会话 key 停止，并取消仍在准备中的发送。 */
   async function interruptByKey(key: string) {
+    for (const preparation of preparingLive) {
+      if (preparation.key === key) preparation.stopped = true;
+    }
     // Right behind a Stop whose interrupt the CLI already acknowledged (it acks
     // and idles within milliseconds): a double click, not a request to end the
     // tasks that Stop preserved.
-    if (isInterruptEcho(get().bySession[key])) return;
-    // Background tasks run and the CLI is mid-reply: Stop ends the reply, not
-    // the process (and with it the tasks), like Esc in the native CLI.
-    if (await interruptReplyOnly(key, true)) return;
+    if (isInterruptEcho(get().bySession[key])) {
+      patchSession(set, key, { queueParked: true });
+      return;
+    }
+    if (usesNativeInterrupt(key)) {
+      // Inspect before yielding: an idle Stop must not settle a new send that
+      // starts in the microtask while an ineligible helper returns false.
+      if (shouldInterruptTurn(get().bySession[key], key)) await interruptReplyOnly(key, true);
+      else if (get().bySession[key]?.streaming) settleStopped(key);
+      return;
+    }
     await killByKey(key);
   }
 
@@ -1229,22 +1310,9 @@ export function createMessagingActions(
       // one only has its reply interrupted (the tasks survive) and the row
       // leaves at the idle boundary that follows.
       if (running && releaseQueuedLive(targetKey, id)) return;
-      if (running && !item.noLive) {
-        const tab = get().openTabs.find(
-          (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === targetKey,
-        );
-        const next = get().bySession[targetKey];
-        if (
-          tab &&
-          !liveFollowUpBlocker(get(), tab, next, {
-            computerUse: item.computerUse === true,
-            activity: "running",
-          }) &&
-          (await interruptReplyOnly(targetKey, false))
-        ) {
-          return;
-        }
-      }
+      // Launch settings, grants and noLive govern message delivery, not Esc.
+      if (running && await interruptReplyOnly(targetKey, false)) return;
+      if (running && usesNativeInterrupt(targetKey)) return;
       if (running) await killByKey(targetKey);
       drainQueue(targetKey);
     },

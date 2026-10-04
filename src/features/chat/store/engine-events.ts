@@ -1663,15 +1663,25 @@ export function handleEngineEvents(
           // is that same cycle, not a CLI that is idle again, and must not undo
           // the optimistic "running" or release a second item. Any real work of
           // the CLI reports running/requires_action first, which lifts the guard.
-          if (activity === "waiting" && followUpGuardActive(deps.get().bySession[key])) break;
-          // Any activity change also ends an interrupt that never produced a
-          // response boundary (the reply had already ended when it arrived).
+          const current = deps.get().bySession[key];
+          if (activity === "waiting" && followUpGuardActive(current)) {
+            // A queued delivery can still be resolving its agent block while
+            // the CLI itself remains idle. Its guard must not swallow the
+            // waiting ACK of a Stop that cancelled that preparation.
+            if (current?.nativeActivity === "waiting" && current.interruptRequestedAt != null) {
+              patchSession(deps.set, key, { interruptRequestedAt: null });
+            }
+            break;
+          }
+          // Only an idle boundary confirms that an interrupted reply ended.
+          // Startup can report running/requires_action after Stop was sent;
+          // those events must not forget the still-pending request.
           patchSession(
             deps.set,
             key,
             activity === "waiting"
               ? { nativeActivity: activity, interruptRequestedAt: null }
-              : { nativeActivity: activity, interruptRequestedAt: null, followUpAt: null },
+              : { nativeActivity: activity, followUpAt: null },
           );
           setNativeBackgroundActive(event.runId, activity === "requires_action" || Boolean(deps.get().bySession[key]?.nativeTasks?.some((task) => task.status === "running" && !task.ambient)));
           // The CLI idles with background tasks still running: the next queued

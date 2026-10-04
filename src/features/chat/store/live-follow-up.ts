@@ -14,8 +14,8 @@ import type { ChatStore } from "./types";
  * Talking to a Claude CLI that is still alive while its background tasks run.
  * The native CLI takes a typed message the moment its reply ends; CC GUI used to
  * queue it until every task finished. These are the rules that decide when a
- * message may go straight into the live process (and when Stop may interrupt just
- * the reply instead of killing the process tree and its tasks).
+ * message may go straight into the live process. Stop uses native interrupt
+ * regardless of whether the process can accept a direct follow-up.
  */
 
 /** What the live CLI process was launched with. The CLI fixes all four at
@@ -54,18 +54,13 @@ export function runsEffort(launch: LiveLaunch, effort: string | null): boolean {
  *  round trip; 10s is generous and bounded. */
 export const FOLLOW_UP_GUARD_MS = 10_000;
 
-/** After Stop interrupted a reply, the CLI normally ends it within a second.
- *  A second Stop inside this window is a double click and changes nothing;
- *  past it the interrupt is considered ignored and Stop kills the run. */
+/** Coalesce repeated clicks while the CLI handles an interrupt. After this
+ *  window another click resends the native request; it never escalates to kill. */
 export const INTERRUPT_GRACE_MS = 5_000;
 
-/** The real CLI acknowledges an interrupt and idles within ~5ms, so a double
- *  click's second Stop usually finds the run already waiting with nothing left
- *  to interrupt, and would kill the background tasks the first Stop kept. A Stop
- *  that follows the interrupt within this window is an echo of that click and is
- *  ignored. 1s covers a double click and a held key's first repeats yet is far
- *  below the 5s escalation and below a person's decision time: a deliberate
- *  second Stop that is meant to end the tasks still kills. */
+/** The CLI can acknowledge and idle before a double click's second Stop.
+ *  Coalesce that click for 1s; a later deliberate Stop sends another native
+ *  interrupt. A new reply is immediately eligible for its own Stop. */
 export const INTERRUPT_DEBOUNCE_MS = 1_000;
 
 /** True while a delivered follow-up has not yet been confirmed by the CLI.
@@ -136,7 +131,7 @@ export function liveFollowUpBlocker(
   if (!runId || runRouting.get(runId) !== sessionKey(tab.engine, tab.sessionId, tab.workspacePath)) {
     return "no-live-run";
   }
-  // `interrupted` means the process was killed: its events are being dropped.
+  // The run was retired locally: its events are being dropped.
   if (session.interrupted) return "killed";
   if (session.nativeActivity !== (options.activity ?? "waiting")) return "activity";
   // The driver is mounted at launch; a plain follow-up would run in a process
@@ -160,9 +155,8 @@ export function liveFollowUpBlocker(
   return null;
 }
 
-/** A Stop that arrives right behind the interrupt it repeats: the CLI already
- *  ended the reply and idles, so there is nothing left to interrupt and killing
- *  the process would take the background tasks the first Stop preserved. */
+/** Coalesce a Stop right behind the one the CLI already acknowledged while
+ *  idle; background work is not a second reply to interrupt. */
 export function isInterruptEcho(
   session: SessionState | undefined,
   now = Date.now(),
@@ -178,29 +172,22 @@ export function isInterruptEcho(
   );
 }
 
-/** A non-ambient background task is still running (or paused): the situation
- *  where killing the process would cost the user work. */
-export function hasBackgroundWork(session: Pick<SessionState, "nativeTasks"> | undefined): boolean {
-  return !!session?.nativeTasks?.some(
-    (task) => !task.ambient && (task.status === "running" || task.status === "paused"),
-  );
+/** Every live Claude state uses native interrupt, including startup before the
+ *  first activity report, idle background waiting and permission prompts.
+ *  Computer-use Esc follows this same contract; the driver and hotkey remain
+ *  scoped to the live run and are cleaned up when that run actually ends. */
+export function usesNativeInterrupt(key: string): boolean {
+  return key.startsWith("claude/") || key.startsWith("new:claude:");
 }
 
-/** Stop interrupts only the reply when the CLI is generating one while
- *  background tasks run; in every other state Stop kills the run as before.
- *  A computer-use run is always killed: its driver stays mounted and its global
- *  Esc hotkey stays armed for as long as the process lives, and Stop is that
- *  run's escape hatch. */
 export function shouldInterruptTurn(session: SessionState | undefined, key: string): boolean {
   const runId = session?.nativeTaskRunId;
   return (
     !!session &&
+    usesNativeInterrupt(key) &&
     !!runId &&
     runRouting.get(runId) === key &&
     session.streaming &&
-    !session.interrupted &&
-    session.nativeActivity === "running" &&
-    !session.activeComputerUse &&
-    hasBackgroundWork(session)
+    !session.interrupted
   );
 }

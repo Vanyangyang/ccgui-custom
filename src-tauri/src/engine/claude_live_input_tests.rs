@@ -4,6 +4,7 @@
 //! into a foreign, closed or dying pipe.
 use super::{
     interrupt_turn_inner, interrupt_turn_within,
+    reader::spawn_stdin_writer,
     registry::{ChildEntry, ProcessRegistry},
     send_follow_up_inner,
 };
@@ -16,6 +17,7 @@ use std::{
     sync::{atomic::Ordering, Arc, Mutex},
     time::Duration,
 };
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex as TokioMutex;
 
 // 1x1 red PNG (same fixture as images.rs).
@@ -68,6 +70,10 @@ impl Harness {
     /// Registers the fixture under its run id ("run-1") and a session alias
     /// ("session-1"), like a real claude run (both keys share one stdin).
     fn spawn(mode: &str, delay_ms: u64) -> Self {
+        Self::spawn_with_payload(mode, delay_ms, None)
+    }
+
+    fn spawn_with_payload(mode: &str, delay_ms: u64, payload: Option<String>) -> Self {
         let dir = std::env::temp_dir().join(format!("ccgui-live-input-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let sink = dir.join("stdin-sink.ndjson");
@@ -90,7 +96,8 @@ impl Harness {
         command.creation_flags(0x0800_0000);
         let mut child = command.spawn().unwrap();
         let pid = child.id().unwrap();
-        let stdin: SharedStdin = Arc::new(TokioMutex::new(child.stdin.take()));
+        let stdin = spawn_stdin_writer(&mut child, payload, true)
+            .expect("the interactive fixture must retain its stdin");
         let child = Arc::new(TokioMutex::new(child));
         let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let registry = ProcessRegistry::default();
@@ -151,6 +158,32 @@ impl Drop for Harness {
 
 fn parse(line: &str) -> Value {
     serde_json::from_str(line).unwrap_or_else(|e| panic!("not one intact JSON frame ({e}): {line:.200}"))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_initial_user_payload_precedes_an_immediate_native_interrupt() {
+    let user = json!({
+        "type": "user",
+        "message": { "role": "user", "content": [{ "type": "text", "text": "initial prompt 中文 🧪" }] },
+    });
+    let h = Harness::spawn_with_payload("sink", 0, Some(user.to_string()));
+    // Acquire the published mutex before any newly spawned task is polled,
+    // modeling an interrupt reaching a just-registered run immediately.
+    {
+        let mut guard = h.stdin.lock().await;
+        let stdin = guard.as_mut().expect("stdin must still be open");
+        let frame = format!("{}\n", super::interrupt_frame());
+        stdin.write_all(frame.as_bytes()).await.unwrap();
+        stdin.flush().await.unwrap();
+    }
+    // Let the scheduled initial writer run before asking the sink for EOF.
+    tokio::task::yield_now().await;
+    assert!(!h.killed.load(Ordering::SeqCst));
+    assert!(h.child.lock().await.try_wait().unwrap().is_none());
+    let lines = h.finish().await;
+    assert_eq!(lines.len(), 2, "both intact frames must reach the live process");
+    assert_eq!(parse(&lines[0]), user, "the launch prompt must be the first frame");
+    assert_eq!(parse(&lines[1])["request"], json!({ "subtype": "interrupt" }));
 }
 
 #[tokio::test]
@@ -360,6 +393,33 @@ async fn interrupt_answers_false_when_nothing_live() {
     assert!(h.finish().await.is_empty());
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn interrupt_write_failure_surfaces_and_leaves_the_run_alive() {
+    use std::os::windows::io::OwnedHandle;
+
+    let h = Harness::spawn("sink", 0);
+    let denied_path = h.workspace().join("read-only-input");
+    std::fs::write(&denied_path, "fixture").unwrap();
+    // A valid read-only handle produces an actual non-broken-pipe write
+    // error. Keep the CLI's real stdin open so its process remains alive.
+    let denied_handle: OwnedHandle = std::fs::File::open(&denied_path).unwrap().into();
+    let denied_stdin = tokio::process::ChildStdin::from_std(denied_handle.into()).unwrap();
+    let original_stdin = h.stdin.lock().await.replace(denied_stdin);
+    let interrupted = interrupt_turn_inner(&h.registry, "run-1").await;
+    assert!(
+        matches!(&interrupted, Err(error) if error.contains("write to the session's stdin")),
+        "a live process write failure must remain an error: {interrupted:?}"
+    );
+    assert!(!h.killed.load(Ordering::SeqCst));
+    assert!(h.child.lock().await.try_wait().unwrap().is_none());
+    *h.stdin.lock().await = original_stdin;
+    assert!(interrupt_turn_inner(&h.registry, "run-1").await.unwrap());
+    let lines = h.finish().await;
+    assert_eq!(lines.len(), 1, "the retry must deliver one native interrupt");
+    assert_eq!(parse(&lines[0])["request"], json!({ "subtype": "interrupt" }));
+}
+
 /// A follow-up, a question answer and an interrupt racing on one stdin must
 /// each arrive as its own intact line: the writer mutex spans the whole
 /// frame, so a multi-chunk message cannot be interleaved with a small one.
@@ -402,7 +462,7 @@ async fn concurrent_frames_never_interleave() {
 }
 
 /// Stop must not hang behind a stalled pipe: a CLI that stopped reading while
-/// a multi-MB follow-up still blocks the writer gets the kill fallback.
+/// a multi-MB follow-up still blocks the writer reports a retryable error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interrupt_does_not_wait_forever_behind_a_stalled_pipe() {
     let h = Harness::spawn("sink", 2500);
@@ -415,12 +475,17 @@ async fn interrupt_does_not_wait_forever_behind_a_stalled_pipe() {
     assert!(in_flight.is_err(), "the follow-up must still be blocked in the pipe");
     let started = std::time::Instant::now();
     let interrupted = interrupt_turn_within(&h.registry, "run-1", Duration::from_millis(300)).await;
-    assert_eq!(interrupted, Ok(false), "{interrupted:?}");
+    assert!(
+        matches!(&interrupted, Err(error) if error.contains("timed out") && error.contains("stdin")),
+        "a stalled live process must remain an error: {interrupted:?}"
+    );
     assert!(
         started.elapsed() < Duration::from_millis(1800),
         "Stop waited {:?} behind the stalled pipe",
         started.elapsed()
     );
+    assert!(!h.killed.load(Ordering::SeqCst), "a timeout must not kill the CLI");
+    assert!(h.child.lock().await.try_wait().unwrap().is_none());
     // The CLI recovers: the follow-up arrives whole (nothing was torn).
     let lines = h.finish().await;
     assert_eq!(parse(&lines[0])["message"]["content"][0]["text"], big.as_str());

@@ -549,6 +549,7 @@ export const MessageTimeline = memo(function MessageTimeline({
 
   // A turn handed to Codex Desktop runs with Desktop's own settings.
   const handoff = session.handoff ?? null;
+  const stopping = session.interruptRequestedAt != null;
 
   const activeModel = useMemo(() => {
     if (handoff) return handoff.model;
@@ -660,20 +661,24 @@ export const MessageTimeline = memo(function MessageTimeline({
                   <AgentThinking
                     variant="wave"
                     label={
-                      handoff
-                        ? t(`chat.handoff.${handoff.stage}`)
-                        : session.compaction
-                          ? t("chat.compactingContext")
-                          : session.nativeActivity === "waiting"
-                            ? t("chat.nativeWaiting")
-                            : session.nativeActivity === "requires_action"
-                              ? t("chat.nativeRequiresAction")
-                              : t("chat.thinking")
+                      stopping
+                        ? t("chat.stopping")
+                        : handoff
+                          ? t(`chat.handoff.${handoff.stage}`)
+                          : session.compaction
+                            ? t("chat.compactingContext")
+                            : session.nativeActivity === "waiting"
+                              ? t("chat.nativeWaiting")
+                              : session.nativeActivity === "requires_action"
+                                ? t("chat.nativeRequiresAction")
+                                : t("chat.thinking")
                     }
                     attention={
                       handoff?.stage === "approval" || handoff?.stage === "input"
                         ? t("chat.handoff.attention")
-                        : null
+                        : stopping
+                          ? t("chat.stoppingAttention")
+                          : null
                     }
                     className="py-2"
                     startedAt={session.turnStartedAt ?? undefined}
