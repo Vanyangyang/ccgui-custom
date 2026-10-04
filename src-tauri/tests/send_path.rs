@@ -459,10 +459,16 @@ fn in_coordinator_child(name: &str) -> bool {
 fn install_recording_coordinator(state: &AppState) -> Arc<Mutex<Vec<String>>> {
     let deleted = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&deleted);
+    let fixture_db = Arc::clone(&state.db);
     ccgui_next_lib::leader::install_test_coordinator(
         state,
         Arc::new(move |engine: &str, session: &str| {
             seen.lock().unwrap().push(format!("{engine}/{session}"));
+            // Simulate the production deletion's cache removal in this fake
+            // database; no native transcript or real HOME is touched.
+            let conn = fixture_db.0.lock();
+            conn.execute("DELETE FROM session_archives WHERE engine=?1 AND session_id=?2", [engine, session]).map_err(|e| e.to_string())?;
+            conn.execute("DELETE FROM sessions WHERE engine=?1 AND session_id=?2", [engine, session]).map_err(|e| e.to_string())?;
             Ok(())
         }),
     )
@@ -619,9 +625,9 @@ async fn coordinator_rejected_retry_cannot_retire_the_previous_run() {
 }
 
 /// A managed child whose engine announces a session another live run already
-/// routes must not claim it, and reclaiming that child deletes nothing. A
-/// child that owns its first session has it deleted on reclaim, and the
-/// tombstone keeps fencing isolated resumes.
+/// routes must not claim it. A model cannot delete either child; explicit user
+/// group deletion skips the unowned identity, deletes the owned child and root,
+/// and keeps tombstones fencing isolated resumes.
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn coordinator_managed_child_never_claims_a_colliding_session() {
@@ -678,8 +684,9 @@ async fn coordinator_managed_child_never_claims_a_colliding_session() {
     assert_eq!(count(&chat_events, &first_run, &["error"]), 1);
     assert_eq!(count(&chat_events, &first_run, &["session"]), 0);
     assert_eq!(state.processes.0.lock().unwrap()["fake-session-123"].run_id, "foreign-run");
-    dispatch("leader_reclaim", serde_json::json!({"branch_id": first_id})).await.unwrap();
-    assert!(deleted.lock().unwrap().is_empty(), "reclaim deleted another run's session");
+    let rejected = dispatch("leader_reclaim", serde_json::json!({"branch_id": first_id})).await.unwrap_err();
+    assert!(rejected.contains("whole-group"), "{rejected}");
+    assert!(deleted.lock().unwrap().is_empty(), "model deletion reached another run's session");
 
     state.processes.0.lock().unwrap().remove("fake-session-123");
     let second = dispatch("leader_spawn", spawn("owns")).await.unwrap();
@@ -691,8 +698,18 @@ async fn coordinator_managed_child_never_claims_a_colliding_session() {
     assert_eq!(branch["state"], "completed");
     for (run, phase) in [("plugin-on-child", "live child"), ("plugin-on-tombstone", "tombstone")] {
         if phase == "tombstone" {
-            dispatch("leader_reclaim", serde_json::json!({"branch_id": second_id})).await.unwrap();
-            assert_eq!(*deleted.lock().unwrap(), vec!["claude/fake-session-123".to_string()]);
+            let rejected = dispatch("leader_reclaim", serde_json::json!({"branch_id": second_id})).await.unwrap_err();
+            assert!(rejected.contains("whole-group"), "{rejected}");
+            assert!(deleted.lock().unwrap().is_empty());
+            // The user may delete the whole group after its root run retires.
+            state.processes.0.lock().unwrap().remove(&caller.run_id);
+            ccgui_next_lib::leader::finish_run(&caller.run_id);
+            let remaining = ccgui_next_lib::leader::test_group_action(state.inner(), ccgui_next_lib::leader::LeaderIdentity {
+                engine: caller.engine.clone(), session_id: caller.session_id.clone(), workspace_path: caller.workspace_path.clone(),
+            }, "delete").await.unwrap();
+            assert!(remaining.branches.is_empty());
+            assert!(remaining.archived_groups.is_empty());
+            assert_eq!(*deleted.lock().unwrap(), vec!["claude/fake-session-123".to_string(), "claude/managed-root".to_string()]);
         }
         let Err(error) = engine::isolated_send_test_support::send(
             state.inner(), Source::Plugin, "claude".into(), workspace.clone(),

@@ -1335,6 +1335,25 @@ pub fn test_run_retired(run_id: &str) -> Option<bool> {
         .map(|run| run.retired)
 }
 
+/// Exercise a user group action over hermetic coordinator state without a
+/// native window. This entry is absent from production builds and MCP tools.
+#[cfg(feature = "test-harness")]
+#[doc(hidden)]
+pub async fn test_group_action(
+    state: &crate::AppState,
+    root: LeaderIdentity,
+    action: &str,
+) -> Result<LeaderSnapshot, String> {
+    archive::group_action(
+        &state.db,
+        root.engine,
+        root.session_id,
+        root.workspace_path,
+        action.into(),
+    )
+    .await
+}
+
 fn manager() -> Result<&'static Arc<LeaderManager>, String> {
     MANAGER
         .get()
@@ -2848,6 +2867,7 @@ impl LeaderManager {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn reclaim(
         self: &Arc<Self>,
         parent: &LeaderIdentity,
