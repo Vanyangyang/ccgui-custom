@@ -33,9 +33,13 @@ export const CHANGELOG_DATA: ChangelogEntry[] = [
     date: "2026-10-05",
     content: {
       zh: `定制维护版
+- **Claude 模式与努力等级分开**：努力等级为 low、medium、high、xhigh、max 五档，Ultracode 作为独立开关按会话保存，默认关闭；旧 ultra 兼容为 max，不自动打开 Ultracode。
+- **单独停止后台任务**：任务详情可调用 Claude 原生接口停止选中任务，失败可重试；只有确认原生终态才更新结果，并修复命令已停止后仍一直等待的收尾问题。
 - **对话 TPS 监测**：输入区状态栏显示整轮平均输出 TPS，包含等待、工具执行与思考；详情区分可测的生成 TPS 和整轮平均，不从字符数估算 token。
 - **可靠计量与低开销更新**：复用 Claude/Codex 已有用量事件，匹配回合与计时、去除重复报告；缺少完整数据时显示无数据。统计独立于消息、计费和运行状态，限频更新，不新增模型调用或后台轮询。`,
       en: `Maintained custom build
+- **Separate Claude mode and effort**: effort has five levels—low, medium, high, xhigh and max. Ultracode is a separate, per-session switch, off by default; legacy ultra maps to max without enabling Ultracode.
+- **Stop individual background tasks**: task details use Claude's native control to stop the selected task, with retry on failure. Results update only after a confirmed native terminal state; stopped commands no longer leave the run waiting indefinitely.
 - **Conversation TPS monitor**: the composer status bar shows average output tokens per second for the turn, including waiting, tools and reasoning. Details distinguish measurable streaming generation TPS from the turn average without estimating tokens from characters.
 - **Reliable, low-overhead accounting**: reuses existing Claude/Codex usage events with matched turn timing and duplicate filtering; incomplete data remains unavailable. Telemetry stays separate from messages, billing and run state, is rate-limited, and adds no model calls or background polling.`,
     },

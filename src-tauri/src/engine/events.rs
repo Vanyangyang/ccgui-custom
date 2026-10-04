@@ -150,6 +150,12 @@ pub enum EngineEvent {
     /// Native task catalog, including terminal outcomes. Independent of the
     /// model's response boundary: a reply can finish while tasks still run.
     Tasks(Vec<NativeTask>),
+    /// Reply to this client's stop_task request. Internal only: the task
+    /// catalog, not a control acknowledgement, owns the visible task status.
+    NativeTaskStopResponse {
+        request_id: String,
+        error: Option<String>,
+    },
     /// Native execution phase; never a terminal event.
     Activity(&'static str),
     /// One response completed inside a still-open native run. `interrupted`

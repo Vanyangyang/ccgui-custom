@@ -469,7 +469,7 @@ impl TurnCore {
         // revive a settled run. The one exception is SessionId — a done that
         // raced the CLI's session announcement must still rekey/announce, or
         // the conversation strands under its provisional key.
-        if (state.saw_done || state.saw_error) && !matches!(event, EngineEvent::SessionId(_) | EngineEvent::Tasks(_)) {
+        if (state.saw_done || state.saw_error) && !matches!(event, EngineEvent::SessionId(_) | EngineEvent::Tasks(_) | EngineEvent::NativeTaskStopResponse { .. }) {
             // The exception is a claude process that starts another turn by
             // itself (a background subagent finished): that output is a new
             // turn, published under its own run id, never a revival.
@@ -884,6 +884,18 @@ impl TurnCore {
                 state.tasks = tasks;
                 let data = serde_json::json!({ "tasks": state.tasks });
                 state.push(&self.sink, &run_id, &self.engine_id, "tasks", data);
+                if self.engine_id == "claude" {
+                    if let Some(entry) = self.registry.get(&self.run_id) {
+                        entry.native_tasks.observe(&state.tasks);
+                    }
+                }
+            }
+            EngineEvent::NativeTaskStopResponse { request_id, error } => {
+                if self.engine_id == "claude" {
+                    if let Some(entry) = self.registry.get(&self.run_id) {
+                        entry.native_tasks.response(&request_id, error.as_deref());
+                    }
+                }
             }
             EngineEvent::Activity(activity) => {
                 state.expects_native_settle = true;
@@ -1532,6 +1544,7 @@ mod staging_tests {
             stdin: None,
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
+            native_tasks: Default::default(),
         };
         registry.insert("run-abort".into(), entry.clone());
         registry.insert_alias("session-abort".into(), entry);
@@ -1588,6 +1601,7 @@ mod staging_tests {
             stdin: None,
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
+            native_tasks: Default::default(),
         };
         registry.insert("run-v".into(), entry.clone());
         registry.insert_alias("session-v".into(), entry);
@@ -1603,6 +1617,7 @@ mod staging_tests {
                 stdin: None,
                 questions: Arc::new(Mutex::new(HashMap::new())),
                 plans: Arc::new(Mutex::new(HashMap::new())),
+                native_tasks: Default::default(),
             },
         );
 
@@ -1888,6 +1903,7 @@ mod terminal_event_tests {
                     stdin: None,
                     questions: Arc::new(Mutex::new(std::collections::HashMap::new())),
                     plans: Arc::new(Mutex::new(std::collections::HashMap::new())),
+                    native_tasks: Default::default(),
                 },
             );
             let context = RunContext {
@@ -2004,6 +2020,7 @@ mod plan_dispatch_tests {
                 stdin: None,
                 questions: Arc::new(Mutex::new(HashMap::new())),
                 plans: Arc::new(Mutex::new(HashMap::new())),
+                native_tasks: Default::default(),
             },
         );
         (core, collector, db)

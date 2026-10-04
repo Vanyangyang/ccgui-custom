@@ -124,6 +124,7 @@ struct UpdateSettingsArgs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SendMessageArgs {
+    claude_ultracode: Option<bool>,
     run_id: Option<String>,
     engine: String,
     workspace_path: String,
@@ -142,6 +143,13 @@ struct SendMessageArgs {
 #[serde(rename_all = "camelCase")]
 struct SessionIdArgs {
     session_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StopNativeTaskArgs {
+    run_id: String,
+    task_id: String,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -258,6 +266,12 @@ struct RememberEffortArgs {
     engine: String,
     session_id: String,
     effort: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RememberClaudeUltracodeArgs {
+    session_id: String,
+    enabled: bool,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -600,6 +614,7 @@ pub(super) async fn dispatch(
                 a.provider_id,
                 a.run_id,
                 a.computer_use,
+                a.claude_ultracode,
             )
             .await)
         }
@@ -612,6 +627,10 @@ pub(super) async fn dispatch(
         "interrupt_turn" => {
             let a: SessionIdArgs = parse_args(&raw)?;
             ser(crate::engine::interrupt_turn(app.state(), a.session_id).await)
+        }
+        "stop_native_task" => {
+            let a: StopNativeTaskArgs = parse_args(&raw)?;
+            ser(crate::engine::stop_native_task(app.state(), a.run_id, a.task_id).await)
         }
         "send_follow_up" => {
             let a: SendFollowUpArgs = parse_args(&raw)?;
@@ -783,6 +802,12 @@ pub(super) async fn dispatch(
                 a.engine,
                 a.session_id,
                 a.effort,
+            ))
+        }
+        "remember_claude_ultracode" => {
+            let a: RememberClaudeUltracodeArgs = parse_args(&raw)?;
+            ser(crate::history::reader::remember_claude_ultracode(
+                app.state(), a.session_id, a.enabled,
             ))
         }
         "remember_session_provider" => {
@@ -1127,6 +1152,30 @@ pub(super) async fn dispatch(
 mod follow_up_args_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn claude_ultracode_wire_args_preserve_false_true_and_omitted() {
+        let mut raw = json!({"engine":"claude", "workspacePath":"/ws", "prompt":"hi"});
+        assert_eq!(parse_args::<SendMessageArgs>(&raw).unwrap().claude_ultracode, None);
+        for enabled in [false, true] {
+            raw["claudeUltracode"] = json!(enabled);
+            assert_eq!(parse_args::<SendMessageArgs>(&raw).unwrap().claude_ultracode, Some(enabled));
+            let remembered: RememberClaudeUltracodeArgs = parse_args(
+                &json!({"sessionId":"native-id", "enabled":enabled}),
+            ).unwrap();
+            assert_eq!(remembered.session_id, "native-id");
+            assert_eq!(remembered.enabled, enabled);
+        }
+        assert!(parse_args::<RememberClaudeUltracodeArgs>(&json!({"sessionId":"s"})).is_err());
+    }
+
+    #[test]
+    fn stop_native_task_args_follow_the_desktop_wire_shape() {
+        let a: StopNativeTaskArgs = parse_args(&json!({"runId":"run-1", "taskId":"bg-2"})).unwrap();
+        assert_eq!((a.run_id.as_str(), a.task_id.as_str()), ("run-1", "bg-2"));
+        assert!(parse_args::<StopNativeTaskArgs>(&json!({"sessionId":"s", "taskId":"bg"})).is_err());
+        assert!(parse_args::<StopNativeTaskArgs>(&json!({"runId":"r"})).is_err());
+    }
 
     /// The remote UI sends the same camelCase args as the desktop invoke;
     /// `imagePaths` is null/absent for a text-only message.

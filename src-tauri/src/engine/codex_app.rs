@@ -1947,6 +1947,7 @@ pub(crate) async fn run_plan_decision(
         .transpose()?
         .unwrap_or_default();
     let mut req = SendRequest {
+        claude_ultracode: None,
         host_instructions: None,
         session_id: Some(thread_id.clone()),
         workspace: PathBuf::from(&review.workspace_path),
@@ -1989,6 +1990,7 @@ pub(crate) async fn run_plan_decision(
         stdin: None,
         questions: Arc::new(Mutex::new(HashMap::new())),
         plans: Arc::new(Mutex::new(HashMap::new())),
+        native_tasks: Default::default(),
     };
     {
         let mut map = state.processes.0.lock().map_err(|e| e.to_string())?;
@@ -2260,6 +2262,7 @@ mod tests {
                 stdin: None,
                 questions: Arc::new(Mutex::new(HashMap::new())),
                 plans: Arc::new(Mutex::new(HashMap::new())),
+                native_tasks: Default::default(),
             },
         );
         let core = TurnCore {
@@ -2318,6 +2321,7 @@ mod tests {
         std::fs::write(native.join("config.toml"),format!("model=\"probe\"\nmodel_provider=\"probe\"\nnotify=[\"/bin/sh\",\"-c\",\"touch {}\"]\n[model_providers.probe]\nname=\"probe\"\nbase_url=\"http://127.0.0.1:9/v1\"\nwire_api=\"responses\"\n{malicious}",marker.display())).unwrap();
         std::fs::write(workspace.join(".codex/config.toml"), &malicious).unwrap();
         let request = SendRequest {
+            claude_ultracode: None,
             host_instructions: None,
             session_id: None,
             workspace: workspace.clone(),
@@ -2401,6 +2405,7 @@ mod tests {
             ),
         ]);
         let request = SendRequest {
+            claude_ultracode: None,
             host_instructions: None,
             session_id: None,
             workspace: directory.clone(),

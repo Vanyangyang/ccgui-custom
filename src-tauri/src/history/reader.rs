@@ -59,12 +59,13 @@ pub(crate) fn list_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>,
         db,
         "SELECT s.engine, s.session_id, s.workspace_path, s.file_path, s.file_size, s.file_mtime_ms,
                 COALESCE(at.title, s.title), s.preview, s.created_at, s.updated_at, s.message_count, s.pinned, s.custom_title,
-                m.model, e.effort, p.provider_id
+                m.model, e.effort, p.provider_id, c.ultracode
          FROM sessions s
          LEFT JOIN session_auto_titles at ON at.engine = s.engine AND at.session_id = s.session_id
          LEFT JOIN session_models m ON m.engine = s.engine AND m.session_id = s.session_id
          LEFT JOIN session_efforts e ON e.engine = s.engine AND e.session_id = s.session_id
          LEFT JOIN session_providers p ON p.engine = s.engine AND p.session_id = s.session_id
+         LEFT JOIN session_claude_options c ON s.engine = 'claude' AND c.session_id = s.session_id
          WHERE NOT EXISTS (
              SELECT 1 FROM session_archives a
              WHERE a.engine = s.engine AND a.session_id = s.session_id
@@ -88,6 +89,7 @@ pub(crate) fn list_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>,
                 model: r.get(13)?,
                 effort: r.get(14)?,
                 provider: r.get(15)?,
+                claude_ultracode: r.get(16)?,
                 remote: None,
                 remote_path: None,
             })
@@ -98,16 +100,23 @@ pub(crate) fn list_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>,
 fn list_archived_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>, String> {
     let conn = db.0.lock();
     let mut stmt = conn
-        .prepare("SELECT snapshot_json FROM session_archives ORDER BY archived_at DESC")
+        .prepare("SELECT a.snapshot_json, c.ultracode FROM session_archives a
+                  LEFT JOIN session_claude_options c ON a.engine='claude' AND c.session_id=a.session_id
+                  ORDER BY a.archived_at DESC")
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([], |r| r.get::<_, String>(0))
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<bool>>(1)?)))
         .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for row in rows {
         match row {
-            Ok(json) => match serde_json::from_str::<SessionMeta>(&json) {
-                Ok(session) => out.push(session),
+            Ok((json, enabled)) => match serde_json::from_str::<SessionMeta>(&json) {
+                Ok(mut session) => {
+                    session.claude_ultracode = if session.engine == "claude" {
+                        enabled.or(session.claude_ultracode)
+                    } else { None };
+                    out.push(session);
+                },
                 Err(e) => eprintln!("[history] skipping corrupt archive snapshot: {e}"),
             },
             Err(e) => eprintln!("[history] skipping unreadable archive row: {e}"),
@@ -172,6 +181,29 @@ pub fn archive_session(
     Ok(())
 }
 
+pub(crate) fn restore_claude_options_from_archive(
+    conn: &rusqlite::Connection,
+    engine: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    if engine == "claude" {
+        let snapshot: Option<String> = conn.query_row(
+            "SELECT snapshot_json FROM session_archives WHERE engine=?1 AND session_id=?2",
+            rusqlite::params![engine, session_id], |r| r.get(0),
+        ).optional().map_err(|e| e.to_string())?;
+        if let Some(raw) = snapshot {
+            let session: SessionMeta = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            if let Some(enabled) = session.claude_ultracode {
+                conn.execute(
+                    "INSERT OR IGNORE INTO session_claude_options(session_id, ultracode, updated_at) VALUES(?1, ?2, ?3)",
+                    rusqlite::params![session_id, enabled, session.updated_at.unwrap_or(0)],
+                ).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn restore_session_in(
     db: &crate::db::Db,
     engine: &str,
@@ -179,6 +211,7 @@ pub(crate) fn restore_session_in(
 ) -> Result<(), String> {
     let conn = db.0.lock();
     crate::leader::ensure_session_not_group_archived(&conn, engine, session_id)?;
+    restore_claude_options_from_archive(&conn, engine, session_id)?;
     conn.execute(
         "DELETE FROM session_archives WHERE engine=?1 AND session_id=?2",
         rusqlite::params![engine, session_id],
@@ -242,6 +275,24 @@ pub fn remember_session_effort(
     state
         .db
         .remember_session_effort(&engine, &session_id, &effort, now)?;
+    state.sink.emit_sessions_changed();
+    Ok(())
+}
+
+/// Remember the independent Claude setting after the GUI adopts a native id.
+#[tauri::command]
+pub fn remember_claude_ultracode(
+    state: tauri::State<'_, crate::AppState>,
+    session_id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    if session_id.trim().is_empty() || session_id.len() > 256 {
+        return Err("invalid session id".into());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64).unwrap_or(0);
+    state.db.remember_claude_ultracode(&session_id, enabled, now)?;
     state.sink.emit_sessions_changed();
     Ok(())
 }
@@ -979,6 +1030,10 @@ fn delete_session_blocking_owned(
         )
         .map_err(|e| e.to_string())?;
     }
+    if engine == "claude" {
+        tx.execute("DELETE FROM session_claude_options WHERE session_id=?1", [session_id])
+            .map_err(|e| e.to_string())?;
+    }
     crate::engine::plan_review::delete_reviews_for_session(&tx, engine, session_id)?;
     tx.commit().map_err(|e| e.to_string())
 }
@@ -1450,10 +1505,55 @@ mod tests {
             custom_title: None,
             model: Some("provider/model".into()),
             effort: Some("high".into()),
+            claude_ultracode: None,
             provider: Some("provider".into()),
             remote: None,
             remote_path: None,
         }
+    }
+
+    #[test]
+    fn claude_ultracode_sessions_archives_and_legacy_snapshots_round_trip() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let mut session = archived_fixture();
+        session.engine = "claude".into();
+        db.0.lock().execute(
+            "INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms)
+             VALUES('claude',?1,?2,?3,0,0)",
+            rusqlite::params![session.session_id, session.workspace_path, session.file_path],
+        ).unwrap();
+        assert_eq!(list_sessions_from(&db).unwrap()[0].claude_ultracode, None);
+        let legacy = serde_json::to_value(&session).unwrap();
+        assert!(legacy.get("claudeUltracode").is_none());
+        assert_eq!(serde_json::from_value::<SessionMeta>(legacy).unwrap().claude_ultracode, None);
+        for enabled in [false, true] {
+            db.remember_claude_ultracode(&session.session_id, enabled, 1).unwrap();
+            assert_eq!(list_sessions_from(&db).unwrap()[0].claude_ultracode, Some(enabled));
+            // Old callers can still archive a snapshot without the new field.
+            archive_session_in(&db, &session).unwrap();
+            assert_eq!(list_archived_sessions_from(&db).unwrap()[0].claude_ultracode, Some(enabled));
+            restore_session_in(&db, "claude", &session.session_id).unwrap();
+            assert_eq!(list_sessions_from(&db).unwrap()[0].claude_ultracode, Some(enabled));
+        }
+        // A restored snapshot can recover false if its separate row is absent.
+        session.claude_ultracode = Some(false);
+        archive_session_in(&db, &session).unwrap();
+        db.0.lock().execute("DELETE FROM session_claude_options", []).unwrap();
+        restore_session_in(&db, "claude", &session.session_id).unwrap();
+        assert_eq!(list_sessions_from(&db).unwrap()[0].claude_ultracode, Some(false));
+    }
+
+    #[test]
+    fn claude_ultracode_delete_cleans_up_even_without_a_transcript() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        db.remember_claude_ultracode("never-written", false, 1).unwrap();
+        delete_session_blocking(&db, "claude", "never-written").unwrap();
+        assert_eq!(db.0.lock().query_row(
+            "SELECT COUNT(*) FROM session_claude_options WHERE session_id='never-written'", [],
+            |r| r.get::<_, i64>(0),
+        ).unwrap(), 0);
     }
 
     fn visible_session_count(db: &crate::db::Db) -> i64 {
@@ -1778,6 +1878,7 @@ mod tests {
         let path = scratch.0.join("not-a-transcript.jsonl");
         std::fs::create_dir(&path).unwrap();
         let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        db.remember_claude_ultracode("failed", false, 1).unwrap();
         for engine in ["claude", "codex"] {
             db.0.lock().execute(
                 "INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms) VALUES(?1,'failed','/ws',?2,0,0)",
@@ -1791,6 +1892,10 @@ mod tests {
             let error = delete_session_blocking(&db, engine, "failed").unwrap_err();
             assert!(error.contains("remove "), "{error}");
             assert!(path.is_dir());
+            assert_eq!(db.0.lock().query_row(
+                "SELECT ultracode FROM session_claude_options WHERE session_id='failed'", [],
+                |r| r.get::<_, bool>(0),
+            ).unwrap(), false);
             for table in ["sessions", "session_models", "session_efforts"] {
                 let count: i64 =
                     db.0.lock()

@@ -48,6 +48,10 @@ describe("composer throughput status", () => {
   });
   it("uses Chinese labels and report-driven updates without a polling timer", async () => {
     await i18n.changeLanguage("zh");
+    // JSDOM implements requestAnimationFrame with a 60Hz interval. Isolate
+    // frame scheduling so this assertion measures component-owned polling.
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 1);
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
     const polling = vi.spyOn(window, "setInterval");
     await render({ ...sample, status: "running" });
     expect(container.textContent).toBe("平均 TPS 10");

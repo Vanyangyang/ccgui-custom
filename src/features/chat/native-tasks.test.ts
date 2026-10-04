@@ -4,8 +4,8 @@ import type { NativeTask } from "@/lib/events";
 import { useChatStore } from "./store";
 import { handleEngineEvents, dropRunUsage, settledRuns, type ChatEngineEvent, type EngineEventDeps } from "./store/engine-events";
 import { sessionKey } from "./store/persistence";
-import { EMPTY_SESSION, drainPending, runRouting, untrackRun } from "./store/stream";
-import { beginNativeRun, readNativeTasks } from "./store/native-tasks";
+import { EMPTY_SESSION, drainPending, routeRun, runRouting, untrackRun } from "./store/stream";
+import { applyConfirmedNativeTaskStop, beginNativeRun, readNativeTasks, readNativeTaskStopResult } from "./store/native-tasks";
 
 vi.mock("@/lib/ipc", () => ({ ipc: {
   rescanSessions: vi.fn(async () => {}), usageRecord: vi.fn(async () => {}),
@@ -65,6 +65,112 @@ afterEach(() => {
   drainPending(OTHER);
   vi.clearAllTimers();
   vi.useRealTimers();
+});
+
+describe("confirmed native task stop", () => {
+  it.each([
+    ["completed", "running"], ["completed", "paused"],
+    ["failed", "running"], ["failed", "paused"],
+    ["stopped", "running"], ["stopped", "paused"],
+  ] as const)("preserves confirmed %s against a later %s snapshot from either native source", (terminal, delayed) => {
+    for (const source of ["event", "ipc"]) {
+      const runId = source === "event" ? "native-run" : "native-next";
+      handleEngineEvents([event("tasks", 1, { tasks: [task(), { ...task(), id: "sibling" }] }, runId)], deps);
+      if (source === "ipc") {
+        applyConfirmedNativeTaskStop(deps.set, KEY, runId, { taskId: "bash-1", status: terminal });
+      } else {
+        handleEngineEvents([event("tasks", 2, { tasks: [task(terminal), { ...task(), id: "sibling" }] }, runId)], deps);
+      }
+      handleEngineEvents([event("tasks", 10, { tasks: [
+        { ...task(delayed), summary: "New summary", progress: "New progress" },
+        { ...task("completed"), id: "sibling" },
+        { ...task(), id: "new-task" },
+      ] }, runId)], deps);
+      const state = deps.get().bySession[KEY];
+      expect(state.nativeTaskSeq).toBe(10);
+      expect(state.nativeTasks?.[0]).toMatchObject({ status: terminal, summary: "New summary", progress: "New progress" });
+      expect(state.nativeTasks?.[1].status).toBe("completed");
+      expect(state.nativeTasks?.[2].status).toBe("running");
+    }
+  });
+
+  it.each(["running", "paused"] as const)("allows unknown tasks to recover to %s", (status) => {
+    handleEngineEvents([event("tasks", 1, { tasks: [task("unknown")] })], deps);
+    handleEngineEvents([event("tasks", 2, { tasks: [task(status)] })], deps);
+    expect(deps.get().bySession[KEY].nativeTasks?.[0].status).toBe(status);
+  });
+
+  it("allows the same id to run again in a new native run", () => {
+    handleEngineEvents([event("tasks", 1, { tasks: [task()] })], deps);
+    applyConfirmedNativeTaskStop(deps.set, KEY, "native-run", { taskId: "bash-1", status: "stopped" });
+    handleEngineEvents([event("tasks", 1, { tasks: [task()] }, "native-next")], deps);
+    expect(deps.get().bySession[KEY].nativeTaskRunId).toBe("native-next");
+    expect(deps.get().bySession[KEY].nativeTasks?.[0].status).toBe("running");
+  });
+
+  it("does not restore background protection from a delayed running snapshot of a confirmed terminal", () => {
+    handleEngineEvents([event("tasks", 1, { tasks: [task()] })], deps);
+    applyConfirmedNativeTaskStop(deps.set, KEY, "native-run", { taskId: "bash-1", status: "stopped" });
+    handleEngineEvents([event("tasks", 2, { tasks: [task()] })], deps);
+    vi.advanceTimersByTime(60 * 60_000);
+    routeRun("native-other", OTHER);
+    expect(runRouting.has("native-run")).toBe(false);
+  });
+
+  it.each(["completed", "failed", "stopped"] as const)("merges confirmed %s for only the requested row", (status) => {
+    const sibling = { ...task(), id: "still-running" };
+    handleEngineEvents([event("tasks", 1, { tasks: [task("paused"), sibling] })], deps);
+    const previous = deps.get().bySession[KEY];
+    applyConfirmedNativeTaskStop(deps.set, KEY, "native-run", { taskId: "bash-1", status });
+    const next = deps.get().bySession[KEY];
+    expect(next.nativeTasks?.[0].status).toBe(status);
+    expect(next.nativeTasks?.[1]).toBe(previous.nativeTasks?.[1]);
+    expect(next.nativeTaskSeq).toBe(previous.nativeTaskSeq);
+    expect(next.streaming).toBe(previous.streaming);
+    expect(next.queueParked).toBe(previous.queueParked);
+  });
+
+  it.each(["completed", "failed", "stopped", "unknown"] as const)("preserves an existing %s terminal", (status) => {
+    handleEngineEvents([event("tasks", 1, { tasks: [task(status)] })], deps);
+    const previous = deps.get().bySession[KEY];
+    applyConfirmedNativeTaskStop(deps.set, KEY, "native-run", { taskId: "bash-1", status: "stopped" });
+    expect(deps.get().bySession[KEY]).toBe(previous);
+  });
+
+  it("ignores removed tasks, wrong runs and unrelated sessions", () => {
+    handleEngineEvents([event("tasks", 1, { tasks: [task()] })], deps);
+    const previous = deps.get().bySession[KEY];
+    const other = deps.get().bySession[OTHER];
+    applyConfirmedNativeTaskStop(deps.set, KEY, "native-next", { taskId: "bash-1", status: "stopped" });
+    applyConfirmedNativeTaskStop(deps.set, KEY, "native-run", { taskId: "missing", status: "stopped" });
+    applyConfirmedNativeTaskStop(deps.set, OTHER, "native-run", { taskId: "bash-1", status: "stopped" });
+    expect(deps.get().bySession[KEY]).toBe(previous);
+    expect(deps.get().bySession[OTHER]).toBe(other);
+  });
+
+  it.each([
+    undefined, { taskId: "other", status: "stopped" },
+    { taskId: "bash-1", status: "accepted" }, { taskId: "bash-1", status: "unsupported" },
+    { taskId: "bash-1", status: "unknown" },
+  ])("rejects unconfirmed or mismatched responses (%j)", (data) => {
+    expect(readNativeTaskStopResult(data, "bash-1")).toBeNull();
+  });
+
+  it.each([
+    ["last foreground task", false, false, false],
+    ["another foreground task", true, false, true],
+    ["only ambient observers remain", true, true, false],
+    ["waiting for user action", false, false, true],
+  ] as const)("updates orphan protection for %s", (label, siblingPresent, ambient, protectedRun) => {
+    handleEngineEvents([event("tasks", 1, { tasks: [task(), ...(siblingPresent ? [{ ...task(), id: "other", ambient }] : [])] })], deps);
+    if (label === "waiting for user action") {
+      handleEngineEvents([event("activity", 2, { state: "requires_action" })], deps);
+    }
+    vi.advanceTimersByTime(60 * 60_000);
+    applyConfirmedNativeTaskStop(deps.set, KEY, "native-run", { taskId: "bash-1", status: "stopped" });
+    routeRun("native-other", OTHER);
+    expect(runRouting.has("native-run")).toBe(protectedRun);
+  });
 });
 
 describe("native task lifecycle", () => {

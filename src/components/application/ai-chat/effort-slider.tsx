@@ -13,33 +13,35 @@ import { EFFORT_LEVELS, type EffortLevel } from "./effort-levels";
 
 /** Fresh random impulse per tick each time the engine ignites: blown left by
  *  the exhaust with random lift, tumble and stagger, like debris. */
-export function useBlastImpulses(isMax: boolean) {
+export function useBlastImpulses(isMax: boolean, levels: readonly EffortLevel[]) {
   return useMemo(
     () =>
-      EFFORT_LEVELS.map(() => ({
+      levels.map(() => ({
         x: -(70 + Math.random() * 130),
         y: (Math.random() - 0.5) * 70,
         rotate: (Math.random() - 0.5) * 720,
         delay: Math.random() * 0.3,
       })),
-    [isMax],
+    [isMax, levels],
   );
 }
 
 /** The tick row on the effort track: one tick per stop, fading past the
  *  current value; at max they blast off like exhaust debris. */
 export function EffortTicks({
+  levels,
   index,
   isMax,
   blast,
 }: {
+  levels: readonly EffortLevel[];
   index: number;
   isMax: boolean;
   blast: { x: number; y: number; rotate: number; delay: number }[];
 }) {
   return (
     <div className="absolute inset-x-[9px] top-[7px] flex h-[13px] items-center justify-between">
-      {EFFORT_LEVELS.map((level, i) => (
+      {levels.map((level, i) => (
         <m.span
           key={level}
           aria-hidden
@@ -66,7 +68,7 @@ export function EffortTicks({
 }
 
 /**
- * Effort slider (Board UI Figma node 4037:4885, six stops here): 27px
+ * Effort slider (Board UI Figma node 4037:4885): 27px
  * neutral track with a tick per stop, a light fill up to the 21×27 bordered
  * thumb. Built on react-aria's Slider for drag + keyboard support.
  *
@@ -76,29 +78,31 @@ export function EffortTicks({
  * debris and the flame shader washes over the track.
  */
 export function EffortSlider({
+  levels = EFFORT_LEVELS,
   value,
   onChange,
 }: {
+  levels?: readonly EffortLevel[];
   value: EffortLevel;
   onChange: (level: EffortLevel) => void;
 }) {
   const { t } = useTranslation();
-  const index = Math.max(0, EFFORT_LEVELS.indexOf(value));
-  const isMax = index === EFFORT_LEVELS.length - 1;
-  const blast = useBlastImpulses(isMax);
+  const index = Math.max(0, levels.indexOf(value));
+  const isMax = index === levels.length - 1;
+  const blast = useBlastImpulses(isMax, levels);
   // Thumb center sits at `fraction` of the 21px-inset rail, so its right
   // edge is at fraction × (track − 21px) + 21px — in calc() so the fill
   // lands flush against the thumb at any rendered width.
-  const fraction = index / (EFFORT_LEVELS.length - 1);
+  const fraction = index / Math.max(1, levels.length - 1);
 
   return (
     <AriaSlider
       aria-label={t("chat.effort")}
       minValue={0}
-      maxValue={EFFORT_LEVELS.length - 1}
+      maxValue={levels.length - 1}
       step={1}
       value={index}
-      onChange={(v) => onChange(EFFORT_LEVELS[v as number] ?? "medium")}
+      onChange={(v) => onChange(levels[v as number] ?? "medium")}
       className="w-full"
     >
       <div className="relative h-[27px] w-full overflow-hidden rounded-lg bg-background-secondary-default">
@@ -107,7 +111,7 @@ export function EffortSlider({
           className="absolute inset-y-0 left-0 rounded-lg bg-background-tertiary-hover transition-[width] duration-150 ease-out"
           style={{ width: `calc(${fraction} * (100% - 21px) + 21px)` }}
         />
-        <EffortTicks index={index} isMax={isMax} blast={blast} />
+        <EffortTicks levels={levels} index={index} isMax={isMax} blast={blast} />
         {/* Above the ticks so the flame washes over the step dividers. */}
         <AnimatePresence>{isMax && <FlameOverlay />}</AnimatePresence>
         {/* Rail inset by half the thumb width so the 21px thumb lands flush

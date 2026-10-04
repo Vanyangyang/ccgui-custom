@@ -110,6 +110,7 @@ impl Harness {
             stdin: Some(Arc::clone(&stdin)),
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
+            native_tasks: Default::default(),
         };
         registry.insert("run-1".into(), entry.clone());
         registry.insert_alias("session-1".into(), entry);
@@ -158,6 +159,53 @@ impl Drop for Harness {
 
 fn parse(line: &str) -> Value {
     serde_json::from_str(line).unwrap_or_else(|e| panic!("not one intact JSON frame ({e}): {line:.200}"))
+}
+
+fn stoppable_task() -> super::events::NativeTask {
+    super::events::NativeTask {
+        id: "bg".into(), kind: "local_bash".into(), description: "Test scan".into(),
+        status: "running".into(), tool_use_id: None, summary: None,
+        progress: None, background: Some(true), ambient: None,
+    }
+}
+
+#[tokio::test]
+async fn native_task_stop_timeout_does_not_kill_the_run_or_claim_success() {
+    let h = Harness::spawn("sink", 0);
+    h.registry.get("run-1").unwrap().native_tasks.observe(&[stoppable_task()]);
+    let result = super::native_task_control::stop_native_task_within(
+        &h.registry, "run-1", "bg", Duration::from_millis(200),
+    ).await;
+    assert!(result.unwrap_err().contains("Timed out"));
+    assert!(!h.killed.load(Ordering::SeqCst));
+    assert!(h.child.lock().await.try_wait().unwrap().is_none());
+    let lines = h.finish().await;
+    assert_eq!(lines.len(), 1);
+    let frame = parse(&lines[0]);
+    assert_eq!(frame["type"], "control_request");
+    assert_eq!(frame["request"], json!({"subtype":"stop_task", "task_id":"bg"}));
+}
+
+#[tokio::test]
+async fn native_task_stop_rejects_foreign_tasks_and_stale_run_routes_without_writing() {
+    let h = Harness::spawn("sink", 0);
+    h.registry.get("run-1").unwrap().native_tasks.observe(&[stoppable_task()]);
+    for (run_id, task_id) in [("other-run", "bg"), ("session-1", "bg"), ("run-1", "foreign"), ("run-1", "")] {
+        assert!(super::native_task_control::stop_native_task_inner(&h.registry, run_id, task_id).await.is_err());
+    }
+    assert!(!h.killed.load(Ordering::SeqCst));
+    assert!(h.finish().await.is_empty());
+}
+
+#[tokio::test]
+async fn native_task_stop_closed_stdin_is_a_failure_not_a_whole_session_kill() {
+    let h = Harness::spawn("sink", 0);
+    h.registry.get("run-1").unwrap().native_tasks.observe(&[stoppable_task()]);
+    *h.stdin.lock().await = None;
+    let result = super::native_task_control::stop_native_task_inner(&h.registry, "run-1", "bg").await;
+    assert!(result.unwrap_err().contains("stdin"));
+    assert!(!h.killed.load(Ordering::SeqCst));
+    assert!(h.finish().await.is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -317,6 +365,7 @@ async fn follow_up_answers_false_whenever_nothing_live_can_take_it() {
             stdin: Some(virtual_stdin),
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
+            native_tasks: Default::default(),
         },
     );
     assert!(

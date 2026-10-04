@@ -78,6 +78,9 @@ pub struct SessionMeta {
     /// same reason: a reopened session has to keep its level, wherever it is
     /// opened from.
     pub effort: Option<String>,
+    /// Independent Claude switch remembered by this app; absent for older sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_ultracode: Option<bool>,
     /// In-app channel this session last ran. Spawn injects that channel's env
     /// onto the child; native CLI files stay official. Absent until a send
     /// remembers one — the engine default `current` then applies.

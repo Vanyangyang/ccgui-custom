@@ -14,6 +14,8 @@ export interface AgentTaskStep {
   detail?: string;
   /** Native statuses must never be reduced to the legacy active/complete guess. */
   nativeStatus?: NativeTask["status"];
+  /** Exact protocol identity; presentation keys and descriptions are not task ids. */
+  nativeTaskId?: string;
   nativeKind?: string;
   nativeAmbient?: boolean;
 }
@@ -24,6 +26,7 @@ export function deriveNativeTaskSteps(tasks: NativeTask[], runId: string): Agent
     label: task.description || task.id,
     state: task.status === "running" ? "active" : task.status === "paused" ? "paused" : "complete",
     nativeStatus: task.status,
+    nativeTaskId: task.id,
     nativeKind: task.kind,
     nativeAmbient: task.ambient,
     detail: [task.summary, task.progress].filter(Boolean).join("\n\n") || undefined,

@@ -736,6 +736,7 @@ mod tests {
     #[test]
     fn settings_only_this_app_can_honor_are_refused() {
         let base = SendRequest {
+            claude_ultracode: None,
             host_instructions: None,
             session_id: Some(THREAD.into()),
             workspace: "G:/Work".into(),

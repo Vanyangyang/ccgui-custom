@@ -7,7 +7,7 @@ import { useGitStore } from "@/features/git/store";
 import { RunStatusStrip } from "./RunStatusStrip";
 import { deriveTodoList } from "./agent-task-steps";
 import { ipc } from "@/lib/ipc";
-import type { Message, TodosPayload } from "@/lib/ipc";
+import type { Message, NativeTaskStopResult, TodosPayload } from "@/lib/ipc";
 import type { NativeTask } from "@/lib/events";
 import { EMPTY_SESSION } from "../store/stream";
 
@@ -88,6 +88,317 @@ function pill(label: string): Element {
   expect(found, `pill ${label}`).toBeTruthy();
   return found!;
 }
+
+function deferredStop() {
+  let resolveResult!: (result: NativeTaskStopResult) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<NativeTaskStopResult>((yes, no) => { resolveResult = yes; reject = no; });
+  const resolve = (...results: [] | [NativeTaskStopResult]) => resolveResult(results.length
+    ? results[0] : { taskId: STOP_TASK.id, status: "stopped" });
+  return { promise, resolve, reject };
+}
+
+const STOP_TASK: NativeTask = { id: "task:actual/id", kind: "local_bash", description: "find /workspace", status: "running" };
+
+function seedStopTasks(tasks: NativeTask[] = [STOP_TASK], runId = "run:actual/id", key = KEY) {
+  useChatStore.setState((s) => ({ bySession: {
+    ...s.bySession,
+    [key]: { ...EMPTY_SESSION, nativeTasks: tasks, nativeTaskRunId: runId },
+  } }));
+}
+
+async function renderNativeStrip(key = KEY, engine = "claude") {
+  await act(async () => root.render(<RunStatusStrip sessionKey={key} engine={engine} workspacePath={WS} />));
+}
+
+async function openTask(index = 0) {
+  await click(container.querySelectorAll("[data-agent-step-key]")[index]);
+}
+
+function stopButton() {
+  return [...container.querySelectorAll<HTMLButtonElement>("button")].find((button) =>
+    button.textContent === "停止此任务" || button.textContent === "正在停止…");
+}
+
+describe("native task stop", () => {
+  it("sends exact native task/run ids, prevents batched duplicate clicks and awaits native state", async () => {
+    const pending = deferredStop();
+    const stop = vi.spyOn(ipc, "stopNativeTask").mockReturnValue(pending.promise);
+    seedStopTasks();
+    await renderNativeStrip();
+    await click(pill("任务"));
+    await openTask();
+    const button = stopButton()!;
+    await act(async () => {
+      button.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      button.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(stop).toHaveBeenCalledExactlyOnceWith({ runId: "run:actual/id", taskId: "task:actual/id" });
+    expect(stopButton()?.disabled).toBe(true);
+    expect(stopButton()?.textContent).toBe("正在停止…");
+    expect(container.querySelector("[data-testid='subagent-detail-overlay']")?.textContent).toContain("运行中");
+    expect(useChatStore.getState().bySession[KEY].nativeTasks?.[0].status).toBe("running");
+    await act(async () => {
+      seedStopTasks([{ ...STOP_TASK, status: "stopped" }]);
+      pending.resolve();
+    });
+    expect(stopButton()).toBeUndefined();
+    expect(container.textContent).toContain("已停止");
+  });
+
+  it("shows rejection visibly and allows a fresh retry for a paused task", async () => {
+    const pending = deferredStop();
+    const retry = deferredStop();
+    const stop = vi.spyOn(ipc, "stopNativeTask").mockReturnValueOnce(pending.promise).mockReturnValueOnce(retry.promise);
+    seedStopTasks([{ ...STOP_TASK, status: "paused" }]);
+    await renderNativeStrip();
+    await click(pill("任务"));
+    await openTask();
+    await click(stopButton()!);
+    await act(async () => pending.reject(new Error("native control rejected")));
+    expect(container.querySelector("[role='alert']")?.textContent).toContain("停止任务失败：native control rejected");
+    expect(stopButton()?.disabled).toBe(false);
+    await click(stopButton()!);
+    expect(stop).toHaveBeenCalledTimes(2);
+    expect(container.querySelector("[role='alert']")).toBeNull();
+    expect(stopButton()?.disabled).toBe(true);
+    await act(async () => {
+      seedStopTasks([{ ...STOP_TASK, status: "stopped" }]);
+      retry.resolve();
+    });
+  });
+
+  it.each(["stopped", "completed", "failed"] as const)("converges to exact confirmed %s without a tasks event", async (status) => {
+    const pending = deferredStop();
+    const stop = vi.spyOn(ipc, "stopNativeTask").mockReturnValue(pending.promise);
+    const other: NativeTask = { ...STOP_TASK, id: "second", description: "Still running" };
+    seedStopTasks([STOP_TASK, other]);
+    await renderNativeStrip();
+    await click(pill("任务"));
+    await openTask();
+    await click(stopButton()!);
+    await act(async () => pending.resolve({ taskId: STOP_TASK.id, status }));
+    expect(stopButton()).toBeUndefined();
+    expect(stop).toHaveBeenCalledTimes(1);
+    const tasks = useChatStore.getState().bySession[KEY].nativeTasks!;
+    expect(tasks[0].status).toBe(status);
+    expect(tasks[1]).toBe(other);
+    expect(container.querySelector("[data-testid='subagent-detail-overlay']")?.textContent).toContain(
+      status === "completed" ? "已完成" : status === "failed" ? "失败" : "已停止");
+    await click(container.querySelector("[aria-label='返回任务列表']")!);
+    await openTask(1);
+    expect(stopButton()?.disabled).toBe(false);
+  });
+
+  it("preserves pending across returning to the list, opening another task and closing the panel", async () => {
+    const pending = deferredStop();
+    const stop = vi.spyOn(ipc, "stopNativeTask").mockReturnValue(pending.promise);
+    seedStopTasks([STOP_TASK, { ...STOP_TASK, id: "second", description: "Second task" }]);
+    await renderNativeStrip();
+    await click(pill("任务"));
+    await openTask();
+    await click(stopButton()!);
+    await click(container.querySelector("[aria-label='返回任务列表']")!);
+    await openTask(1);
+    expect(stopButton()?.disabled).toBe(false);
+    await act(async () => pending.reject("first task rejected"));
+    expect(container.querySelector("[role='alert']")).toBeNull();
+    await click(container.querySelector("[aria-label='返回任务列表']")!);
+    await openTask();
+    expect(container.querySelector("[role='alert']")?.textContent).toContain("first task rejected");
+    // Retry then close the panel; reopening the first task keeps the lock.
+    const retry = deferredStop();
+    stop.mockReturnValueOnce(retry.promise);
+    await click(stopButton()!);
+    await click(pill("任务"));
+    await click(pill("任务"));
+    await openTask();
+    expect(stopButton()?.disabled).toBe(true);
+    await click(stopButton()!);
+    expect(stop).toHaveBeenCalledTimes(2);
+    await act(async () => retry.resolve());
+    expect(useChatStore.getState().bySession[KEY].nativeTasks?.[0].status).toBe("stopped");
+  });
+
+  it.each([undefined, new Error("")])("keeps an empty rejection visible and retryable (%j)", async (error) => {
+    const pending = deferredStop();
+    vi.spyOn(ipc, "stopNativeTask").mockReturnValue(pending.promise);
+    seedStopTasks();
+    await renderNativeStrip();
+    await click(pill("任务"));
+    await openTask();
+    await click(stopButton()!);
+    await act(async () => pending.reject(error));
+    expect(container.querySelector("[role='alert']")?.textContent).toContain("停止任务失败：未知错误");
+    expect(stopButton()?.disabled).toBe(false);
+  });
+
+  it.each([
+    undefined,
+    { taskId: "different", status: "stopped" },
+    { taskId: STOP_TASK.id, status: "accepted" },
+    { taskId: STOP_TASK.id, status: "unsupported" },
+    { taskId: STOP_TASK.id, status: "running" },
+  ])("keeps malformed or unconfirmed success retryable (%j)", async (result) => {
+    const pending = deferredStop();
+    const retry = deferredStop();
+    const stop = vi.spyOn(ipc, "stopNativeTask").mockReturnValueOnce(pending.promise).mockReturnValueOnce(retry.promise);
+    seedStopTasks();
+    await renderNativeStrip();
+    await click(pill("任务"));
+    await openTask();
+    await click(stopButton()!);
+    await act(async () => pending.resolve(result as NativeTaskStopResult));
+    expect(container.querySelector("[role='alert']")?.textContent).toContain("原生响应未确认此任务的终态");
+    expect(stopButton()?.disabled).toBe(false);
+    expect(useChatStore.getState().bySession[KEY].nativeTasks?.[0].status).toBe("running");
+    await click(stopButton()!);
+    expect(stop).toHaveBeenCalledTimes(2);
+    await act(async () => retry.resolve());
+    expect(stopButton()).toBeUndefined();
+  });
+
+  it("preserves an earlier catalog terminal when a conflicting confirmed result arrives before React commits", async () => {
+    const pending = deferredStop();
+    vi.spyOn(ipc, "stopNativeTask").mockReturnValue(pending.promise);
+    seedStopTasks();
+    await renderNativeStrip();
+    await click(pill("任务"));
+    await openTask();
+    await click(stopButton()!);
+    await act(async () => {
+      seedStopTasks([{ ...STOP_TASK, status: "completed" }]);
+      pending.resolve({ taskId: STOP_TASK.id, status: "stopped" });
+      await Promise.resolve();
+    });
+    expect(useChatStore.getState().bySession[KEY].nativeTasks?.[0].status).toBe("completed");
+    expect(stopButton()).toBeUndefined();
+    expect(container.textContent).toContain("已完成");
+    expect(container.querySelector("[role='alert']")).toBeNull();
+  });
+
+  it.each(["completed", "failed", "stopped", "unknown"] as const)("does not expose stop for native %s tasks", async (status) => {
+    seedStopTasks([{ ...STOP_TASK, status }]);
+    await renderNativeStrip();
+    await click(pill("任务"));
+    await openTask();
+    expect(stopButton()).toBeUndefined();
+  });
+
+  it.each([
+    ["", "task:actual/id"],
+    ["   ", "task:actual/id"],
+    ["run:actual/id", ""],
+    ["run:actual/id", "   "],
+  ])("does not guess missing protocol identity (run=%j, task=%j)", async (runId, taskId) => {
+    seedStopTasks([{ ...STOP_TASK, id: taskId }], runId);
+    await renderNativeStrip();
+    await click(pill("任务"));
+    await openTask();
+    expect(stopButton()).toBeUndefined();
+  });
+
+  it("keeps history and non-Claude heuristic rows read-only", async () => {
+    seed([{ ...msg(1, "tool", "Agent"), args: { description: STOP_TASK.description }, result: { backgroundTaskId: STOP_TASK.id, isAsync: true } }], false);
+    await renderNativeStrip();
+    await click(pill("子代理"));
+    await openTask();
+    expect(stopButton()).toBeUndefined();
+    await click(pill("子代理"));
+    await act(async () => useChatStore.setState({ bySession: { [KEY]: {
+      ...EMPTY_SESSION,
+      messages: [{ ...msg(1, "tool", "Agent"), args: { description: STOP_TASK.description } }],
+      streaming: true,
+      nativeTasks: [STOP_TASK],
+      nativeTaskRunId: "run:actual/id",
+    } } }));
+    await renderNativeStrip(KEY, "pi");
+    await click(pill("子代理"));
+    await openTask();
+    expect(stopButton()).toBeUndefined();
+  });
+
+  it.each(["resolve", "reject"] as const)("isolates a late %s after switching sessions with identical run/task ids", async (outcome) => {
+    const old = deferredStop();
+    const current = deferredStop();
+    const stop = vi.spyOn(ipc, "stopNativeTask").mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+    seedStopTasks();
+    seedStopTasks([{ ...STOP_TASK, description: "Other session" }], "run:actual/id", "other");
+    await renderNativeStrip();
+    await click(pill("任务"));
+    await openTask();
+    await click(stopButton()!);
+    await renderNativeStrip("other");
+    // The same display key keeps the detail open, but its request is scoped.
+    expect(stopButton()?.disabled).toBe(false);
+    await click(stopButton()!);
+    await act(async () => outcome === "resolve" ? old.resolve() : old.reject("old session error"));
+    expect(stopButton()?.disabled).toBe(true);
+    expect(container.querySelector("[role='alert']")).toBeNull();
+    expect(stop).toHaveBeenCalledTimes(2);
+    expect(useChatStore.getState().bySession[KEY].nativeTasks?.[0].status).toBe("running");
+    expect(useChatStore.getState().bySession.other.nativeTasks?.[0].status).toBe("running");
+    await act(async () => current.resolve());
+  });
+
+  it("discards rejection once a native terminal arrives, including before the React update commits", async () => {
+    const pending = deferredStop();
+    vi.spyOn(ipc, "stopNativeTask").mockReturnValue(pending.promise);
+    seedStopTasks();
+    await renderNativeStrip();
+    await click(pill("任务"));
+    await openTask();
+    await click(stopButton()!);
+    await act(async () => {
+      seedStopTasks([{ ...STOP_TASK, status: "completed" }]);
+      pending.reject("late native error");
+      await Promise.resolve();
+    });
+    expect(stopButton()).toBeUndefined();
+    expect(container.querySelector("[role='alert']")).toBeNull();
+    expect(container.textContent).toContain("已完成");
+    await act(async () => seedStopTasks());
+    expect(stopButton()?.disabled).toBe(false);
+    expect(container.querySelector("[role='alert']")).toBeNull();
+  });
+
+  it.each(["resolve", "reject"] as const)("discards the old run's %s when a new run reuses the task id", async (outcome) => {
+    const old = deferredStop();
+    const current = deferredStop();
+    vi.spyOn(ipc, "stopNativeTask").mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+    seedStopTasks();
+    await renderNativeStrip();
+    await click(pill("任务"));
+    await openTask();
+    await click(stopButton()!);
+    await act(async () => seedStopTasks([STOP_TASK], "next-run"));
+    await openTask();
+    await click(stopButton()!);
+    await act(async () => outcome === "resolve" ? old.resolve() : old.reject("old run error"));
+    expect(stopButton()?.disabled).toBe(true);
+    expect(container.querySelector("[role='alert']")).toBeNull();
+    expect(useChatStore.getState().bySession[KEY].nativeTasks?.[0].status).toBe("running");
+    await act(async () => current.resolve());
+  });
+
+  it("discards callbacks after the strip unmounts", async () => {
+    const pending = deferredStop();
+    vi.spyOn(ipc, "stopNativeTask").mockReturnValue(pending.promise);
+    seedStopTasks();
+    await renderNativeStrip();
+    await click(pill("任务"));
+    await openTask();
+    await click(stopButton()!);
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await renderNativeStrip();
+    await click(pill("任务"));
+    await openTask();
+    await act(async () => pending.reject("unmounted strip error"));
+    expect(stopButton()?.disabled).toBe(false);
+    expect(container.querySelector("[role='alert']")).toBeNull();
+  });
+});
 
 describe("RunStatusStrip", () => {
   it("shows paused and ambient tasks while excluding both from the running pill count", async () => {

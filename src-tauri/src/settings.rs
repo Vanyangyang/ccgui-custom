@@ -56,6 +56,9 @@ pub struct AppSettings {
     pub custom_models: HashMap<String, Vec<String>>,
     #[serde(default)]
     pub default_efforts: HashMap<String, String>,
+    /// Independent Claude Ultracode default, supplied explicitly by chat clients.
+    #[serde(default)]
+    pub default_claude_ultracode: bool,
     /// Per-app OMP OpenAI tier override; None preserves native CLI settings.
     #[serde(default)]
     pub omp_openai_service_tier: Option<String>,
@@ -335,6 +338,7 @@ impl Default for AppSettings {
             default_models: HashMap::new(),
             custom_models: HashMap::new(),
             default_efforts,
+            default_claude_ultracode: false,
             omp_openai_service_tier: None,
             codex_service_tier: None,
             codex_home: None,
@@ -924,6 +928,20 @@ fn announce_settings(app: &tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_ultracode_default_is_false_and_both_values_round_trip() {
+        assert!(!AppSettings::default().default_claude_ultracode);
+        let old: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!old.default_claude_ultracode);
+        for enabled in [false, true] {
+            let settings: AppSettings = serde_json::from_value(
+                serde_json::json!({"defaultClaudeUltracode":enabled}),
+            ).unwrap();
+            assert_eq!(settings.default_claude_ultracode, enabled);
+            assert_eq!(serde_json::to_value(&settings).unwrap()["defaultClaudeUltracode"], enabled);
+        }
+    }
 
     #[test]
     fn bin_override_key_camel_cases_hyphenated_engine_ids() {

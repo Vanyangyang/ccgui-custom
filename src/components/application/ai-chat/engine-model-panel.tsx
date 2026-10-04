@@ -9,6 +9,7 @@ import Search from "lucide-react/dist/esm/icons/search";
 import X from "lucide-react/dist/esm/icons/x";
 import { m } from "motion/react";
 import { ActionFeedbackIcon, useActionFeedback } from "@/components/base/action-feedback";
+import { Switch } from "@/components/base/switch/switch";
 import { CLI_DISPLAY_NAMES, inferModelEngine } from "@/components/foundations/icons/engine-brands";
 import { ChevronDownSmall } from "@/components/foundations/icons/chevrons";
 import { EngineIcon } from "@/components/foundations/icons/engine-icon";
@@ -16,7 +17,7 @@ import { supportsOmpFastMode, type OmpServiceTier } from "@/lib/omp-service-tier
 import { cx } from "@/utils/cx";
 import { OmpSpeedSection } from "./omp-speed-section";
 import { filterModels, groupModelsByProvider, type ModelGroup } from "./model-list";
-import { EFFORT_LABEL_KEYS, supportsEffort, type EffortLevel } from "./effort-levels";
+import { EFFORT_LABEL_KEYS, getEffortLevels, normalizeEffortLevel, supportsEffort, type EffortLevel } from "./effort-levels";
 import { EffortSlider } from "./effort-slider";
 import type { MenuOption, ModelOption } from "./cli-menu";
 
@@ -249,12 +250,14 @@ function ModelRow({
 }
 
 /** The flyout's effort section: label with a keyed blur-in value, the
- *  faster/smarter captions, and the five-stop slider. */
+ *  faster/smarter captions, and the engine's effort stops. */
 function FlyoutEffortSection({
+  levels,
   effort,
   onChange,
   header,
 }: {
+  levels: readonly EffortLevel[];
   effort: EffortLevel;
   onChange: (level: EffortLevel) => void;
   header?: ReactNode;
@@ -284,7 +287,7 @@ function FlyoutEffortSection({
         </span>
       </div>
       <div className="w-full px-2 pb-2">
-        <EffortSlider value={effort} onChange={onChange} />
+        <EffortSlider levels={levels} value={effort} onChange={onChange} />
       </div>
     </div>
   );
@@ -475,6 +478,8 @@ function EffortFooter({
   selectedModelId,
   effort,
   onEffortChange,
+  claudeUltracode = false,
+  onClaudeUltracodeChange,
   ompServiceTier,
   onOmpServiceTierChange,
   codexServiceTier,
@@ -484,12 +489,16 @@ function EffortFooter({
   selectedModelId: string;
   effort: EffortLevel;
   onEffortChange: (engine: string, level: EffortLevel) => void;
+  claudeUltracode?: boolean;
+  onClaudeUltracodeChange?: (enabled: boolean) => void;
   ompServiceTier: OmpServiceTier;
   onOmpServiceTierChange: (tier: OmpServiceTier) => Promise<void>;
   codexServiceTier: OmpServiceTier;
   onCodexServiceTierChange: (tier: OmpServiceTier) => Promise<void>;
 }) {
   const { t } = useTranslation();
+  const ultracodeDescriptionId = useId();
+  const displayEffort = normalizeEffortLevel(engineId, effort);
   const ompFast = engineId === "omp" && supportsOmpFastMode(selectedModelId);
   const codexFast = engineId === "codex";
   const showFast = ompFast || codexFast;
@@ -502,17 +511,37 @@ function EffortFooter({
       value={fastTier}
       onChange={onFastChange}
     >
-      <span className="text-body-medium text-text-primary">{t(EFFORT_LABEL_KEYS[effort])}</span>
+      <span className="text-body-medium text-text-primary">{t(EFFORT_LABEL_KEYS[displayEffort])}</span>
     </OmpSpeedSection>
   ) : undefined;
   return (
     <>
       <div aria-hidden className={cx("-mx-1 mt-[7px] h-px bg-border-button-default", showFast ? "mb-1" : "mb-3")} />
       <FlyoutEffortSection
+        levels={getEffortLevels(engineId)}
         header={header}
-        effort={effort}
+        effort={displayEffort}
         onChange={(level) => onEffortChange(engineId, level)}
       />
+      {engineId === "claude" && (
+        <div className="flex items-start justify-between gap-3 px-2 pb-2">
+          <div className="min-w-0 flex-1">
+            <span className="text-body-medium text-text-primary">{t("chat.ultracode")}</span>
+            <p id={ultracodeDescriptionId} className="mt-1 text-body-2-regular text-text-secondary">
+              {t("chat.ultracodeDescription")}
+            </p>
+          </div>
+          <Switch
+            size="sm"
+            className="mt-1 shrink-0"
+            aria-label={t("chat.ultracode")}
+            aria-describedby={ultracodeDescriptionId}
+            isSelected={claudeUltracode}
+            isDisabled={!onClaudeUltracodeChange}
+            onChange={onClaudeUltracodeChange}
+          />
+        </div>
+      )}
     </>
   );
 }
@@ -533,6 +562,8 @@ export function EngineModelPanel({
   effort,
   onPickModel,
   onEffortChange,
+  claudeUltracode,
+  onClaudeUltracodeChange,
   channels,
   selectedChannelId,
   onPickChannel,
@@ -552,6 +583,8 @@ export function EngineModelPanel({
   effort: EffortLevel;
   onPickModel: (engine: string, id: string) => void;
   onEffortChange: (engine: string, level: EffortLevel) => void;
+  claudeUltracode?: boolean;
+  onClaudeUltracodeChange?: (enabled: boolean) => void;
   channels?: ChannelOption[];
   selectedChannelId?: string;
   onPickChannel?: (engine: string, id: string) => void;
@@ -613,6 +646,8 @@ export function EngineModelPanel({
           selectedModelId={selectedModelId}
           effort={effort}
           onEffortChange={onEffortChange}
+          claudeUltracode={claudeUltracode}
+          onClaudeUltracodeChange={onClaudeUltracodeChange}
           ompServiceTier={ompServiceTier}
           onOmpServiceTierChange={onOmpServiceTierChange}
           codexServiceTier={codexServiceTier}

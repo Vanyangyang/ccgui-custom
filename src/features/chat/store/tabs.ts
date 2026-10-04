@@ -292,7 +292,7 @@ export function createTabActions(
         const bySession = { ...s.bySession };
         const drafts = { ...s.drafts };
         if (bySession[oldKey] && !bySession[newKey])
-          bySession[newKey] = { ...bySession[oldKey], leaderOnStart: undefined };
+          bySession[newKey] = { ...bySession[oldKey], leaderOnStart: undefined, claudeUltracode: undefined };
         delete bySession[oldKey];
         if (drafts[oldKey] !== undefined && drafts[newKey] === undefined) {
           drafts[newKey] = drafts[oldKey];
@@ -321,6 +321,7 @@ export function createTabActions(
             engine,
             model: undefined,
             effort: undefined,
+            claudeUltracode: undefined,
             provider: undefined,
           };
           openTabs = s.openTabs.map((t) =>

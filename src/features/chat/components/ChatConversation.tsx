@@ -31,6 +31,7 @@ import { useBranchSwitcher } from "./use-branch-switcher";
 import { useComposerImages } from "./use-composer-images";
 import { useEngineModels } from "./use-engine-models";
 import { useTabModelDisplay } from "./use-tab-model-display";
+import { resolveClaudeUltracode } from "../store/stream";
 import type { EngineInfo, Workspace } from "@/lib/ipc";
 import type { OmpServiceTier } from "@/lib/omp-service-tier";
 import { EmptyState } from "@/components/base/empty-state";
@@ -121,6 +122,7 @@ function useConversationMenus({
   modelsByEngine,
   displayModels,
   displayEfforts,
+  claudeUltracode,
   channelsByEngine,
   displayProviders,
   ompServiceTier,
@@ -130,6 +132,7 @@ function useConversationMenus({
   setPermission,
   setModel,
   setEffort,
+  setClaudeUltracode,
   setProvider,
   setOmpServiceTier,
   setCodexServiceTier,
@@ -146,6 +149,7 @@ function useConversationMenus({
   modelsByEngine: Record<string, ModelOption[]>;
   displayModels: Record<string, string>;
   displayEfforts: Record<string, EffortLevel>;
+  claudeUltracode: boolean;
   channelsByEngine: Record<string, { id: string; label: string }[]>;
   displayProviders: Record<string, string>;
   ompServiceTier: OmpServiceTier;
@@ -155,6 +159,7 @@ function useConversationMenus({
   setPermission: (permission: ComposerPermission) => void;
   setModel: (engine: string, model: string) => Promise<void>;
   setEffort: (engine: string, effort: EffortLevel) => Promise<void>;
+  setClaudeUltracode: (enabled: boolean) => Promise<void>;
   setProvider: (engine: string, providerId: string) => Promise<void>;
   setOmpServiceTier: (tier: OmpServiceTier) => Promise<void>;
   setCodexServiceTier: (tier: OmpServiceTier) => Promise<void>;
@@ -185,6 +190,10 @@ function useConversationMenus({
   const handleEffortChange = useCallback(
     (engine: string, level: EffortLevel) => void setEffort(engine, level),
     [setEffort],
+  );
+  const handleClaudeUltracodeChange = useCallback(
+    (enabled: boolean) => void setClaudeUltracode(enabled),
+    [setClaudeUltracode],
   );
   const handleChannelChange = useCallback(
     (engine: string, id: string) => void setProvider(engine, id),
@@ -220,6 +229,8 @@ function useConversationMenus({
           onModelChange={handleModelChange}
           efforts={displayEfforts}
           onEffortChange={handleEffortChange}
+          claudeUltracode={claudeUltracode}
+          onClaudeUltracodeChange={handleClaudeUltracodeChange}
           channelsByEngine={channelsByEngine}
           selectedChannels={displayProviders}
           onChannelChange={handleChannelChange}
@@ -243,6 +254,8 @@ function useConversationMenus({
       handleModelChange,
       displayEfforts,
       handleEffortChange,
+      claudeUltracode,
+      handleClaudeUltracodeChange,
       channelsByEngine,
       displayProviders,
       handleChannelChange,
@@ -314,6 +327,11 @@ export const ChatConversation = memo(function ChatConversation({
   const hasSession = useChatStore((s) => key in s.bySession);
   const draft = useChatStore((s) => s.drafts[key] ?? "");
   const sendShortcut = useChatStore((s) => s.sendShortcut);
+  const claudeUltracode = useChatStore((s) =>
+    active?.engine === "claude"
+      ? resolveClaudeUltracode(active, s.bySession[key], s.defaultClaudeUltracode)
+      : s.defaultClaudeUltracode,
+  );
   // Engine/effort/model prefs: low-frequency, grouped into one shallow watch.
   const { activeEngine, efforts, models, providers, ompServiceTier, codexServiceTier } = useChatStore(
     useShallow((s) => ({
@@ -328,6 +346,7 @@ export const ChatConversation = memo(function ChatConversation({
   const {
     setActiveEngine,
     setEffort,
+    setClaudeUltracode,
     setOmpServiceTier,
     setCodexServiceTier,
     setModel,
@@ -342,6 +361,7 @@ export const ChatConversation = memo(function ChatConversation({
     useShallow((s) => ({
       setActiveEngine: s.setActiveEngine,
       setEffort: s.setEffort,
+      setClaudeUltracode: s.setClaudeUltracode,
       setOmpServiceTier: s.setOmpServiceTier,
       setCodexServiceTier: s.setCodexServiceTier,
       setModel: s.setModel,
@@ -484,6 +504,7 @@ export const ChatConversation = memo(function ChatConversation({
       onPickSkills: handlePickSkills,
       displayModels,
       displayEfforts,
+      claudeUltracode,
       channelsByEngine,
       displayProviders,
       ompServiceTier,
@@ -493,6 +514,7 @@ export const ChatConversation = memo(function ChatConversation({
       setPermission,
       setModel,
       setEffort,
+      setClaudeUltracode,
       setProvider,
       setOmpServiceTier,
       setCodexServiceTier,

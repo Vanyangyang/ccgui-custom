@@ -209,6 +209,19 @@ impl Db {
         Ok(())
     }
 
+    /// Remember the independent Claude switch, including an explicit false.
+    pub fn remember_claude_ultracode(
+        &self, session_id: &str, enabled: bool, now: i64,
+    ) -> Result<(), String> {
+        self.0.lock().execute(
+            "INSERT INTO session_claude_options(session_id, ultracode, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id) DO UPDATE SET ultracode=excluded.ultracode, updated_at=excluded.updated_at",
+            rusqlite::params![session_id, enabled, now],
+        ).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     /// Remember the in-app channel a session ran. Spawn injects that channel's
     /// env onto the child and never rewrites the CLI's own files, so this row
     /// is what keeps two concurrent sessions of the same engine on different
@@ -647,6 +660,16 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             updated_at INTEGER NOT NULL,
             PRIMARY KEY(engine, session_id)
         );
+        CREATE TABLE IF NOT EXISTS session_claude_options(
+            session_id TEXT PRIMARY KEY NOT NULL,
+            ultracode INTEGER NOT NULL CHECK(ultracode IN (0, 1)),
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS delete_session_claude_options
+        AFTER DELETE ON sessions WHEN OLD.engine = 'claude'
+        BEGIN
+            DELETE FROM session_claude_options WHERE session_id = OLD.session_id;
+        END;
         -- Channel the session last ran. Spawn injects env from this id; the
         -- CLI's own files stay official so concurrent sessions can differ.
         CREATE TABLE IF NOT EXISTS session_providers(
@@ -853,6 +876,57 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_ultracode_round_trips_false_and_true_without_leaking_to_other_engines() {
+        let scratch = Scratch::new();
+        let db = Db::open_at(&scratch.path("app.db")).unwrap();
+        for engine in ["claude", "codex"] {
+            db.0.lock().execute(
+                "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms)
+                 VALUES(?1, 'shared-id', '/ws', 'f.jsonl', 1, 1)", [engine],
+            ).unwrap();
+        }
+        let read = |engine: &str| -> Option<bool> {
+            db.0.lock().query_row(
+                "SELECT c.ultracode FROM sessions s LEFT JOIN session_claude_options c
+                 ON s.engine='claude' AND c.session_id=s.session_id WHERE s.engine=?1",
+                [engine], |r| r.get(0),
+            ).unwrap()
+        };
+        assert_eq!(read("claude"), None);
+        for (enabled, now) in [(false, 10), (true, 20), (false, 30)] {
+            db.remember_claude_ultracode("shared-id", enabled, now).unwrap();
+            assert_eq!(read("claude"), Some(enabled));
+            assert_eq!(read("codex"), None);
+            assert_eq!(db.0.lock().query_row(
+                "SELECT updated_at FROM session_claude_options", [], |r| r.get::<_, i64>(0),
+            ).unwrap(), now);
+        }
+        // Scanner/workspace cleanup may delete indexed rows directly.
+        db.0.lock().execute("DELETE FROM sessions WHERE engine='codex'", []).unwrap();
+        assert_eq!(read("claude"), Some(false));
+        db.0.lock().execute("DELETE FROM sessions WHERE engine='claude'", []).unwrap();
+        assert_eq!(db.0.lock().query_row(
+            "SELECT COUNT(*) FROM session_claude_options", [], |r| r.get::<_, i64>(0),
+        ).unwrap(), 0);
+    }
+
+    #[test]
+    fn claude_ultracode_schema_is_additive_for_existing_databases() {
+        let scratch = Scratch::new();
+        let path = scratch.path("app.db");
+        let db = Db::open_at(&path).unwrap();
+        db.0.lock().execute("DROP TRIGGER delete_session_claude_options", []).unwrap();
+        db.0.lock().execute("DROP TABLE session_claude_options", []).unwrap();
+        drop(db);
+        let db = Db::open_at(&path).unwrap();
+        db.remember_claude_ultracode("legacy", false, 1).unwrap();
+        assert_eq!(db.0.lock().query_row(
+            "SELECT ultracode FROM session_claude_options WHERE session_id='legacy'", [],
+            |r| r.get::<_, bool>(0),
+        ).unwrap(), false);
+    }
 
     struct Scratch(std::path::PathBuf);
     impl Scratch {

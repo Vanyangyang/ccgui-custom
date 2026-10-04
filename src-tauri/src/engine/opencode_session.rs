@@ -839,9 +839,11 @@ mod tests {
                 stdin: None,
                 questions: Arc::new(StdMutex::new(HashMap::new())),
                 plans: Arc::new(StdMutex::new(HashMap::new())),
+                native_tasks: Default::default(),
             },
         );
         let req = SendRequest {
+            claude_ultracode: None,
             host_instructions: None,
             session_id: None,
             workspace: std::path::PathBuf::from("/tmp"),

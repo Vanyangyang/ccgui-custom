@@ -30,6 +30,10 @@ pub(super) struct ClaudeLifecycle {
     snapshot_seen: bool,
     snapshot_ids: HashSet<String>,
     background: HashSet<String>,
+    /// Tasks removed from the live snapshot whose completion may still owe
+    /// a notification reply. Explicitly stopped tasks owe no such reply;
+    /// their terminal patch can clear this debt without a repeated idle.
+    unsettled_background: HashSet<String>,
     tasks: Vec<NativeTask>,
 }
 
@@ -91,6 +95,7 @@ impl ClaudeLifecycle {
                     // The armed flag deliberately survives idle: native can
                     // report the interrupted result after the idle state.
                     self.mid_turn = false;
+                    self.unsettled_background.clear();
                     if !self.finish_if_ready(out) && !self.background.is_empty() {
                         out.push(EngineEvent::Activity("waiting"));
                     }
@@ -114,6 +119,10 @@ impl ClaudeLifecycle {
                     // became runnable. Wait for its own native run boundary;
                     // snapshot and notification bookends may arrive in either order.
                     self.idle = false;
+                    for id in self.background.difference(&next) {
+                        let stopped = self.tasks.iter().any(|task| task.id == *id && task.status == "stopped");
+                        if !stopped { self.unsettled_background.insert(id.clone()); }
+                    }
                 }
                 self.background = next;
                 self.snapshot_ids = ids;
@@ -129,6 +138,8 @@ impl ClaudeLifecycle {
                 // turn. Native can remain idle without emitting another idle.
                 if reclassified {
                     self.finish_if_ready(out);
+                } else {
+                    self.finish_quiet_stops(out);
                 }
             }
             "task_started" => {
@@ -167,20 +178,25 @@ impl ClaudeLifecycle {
                 }
                 if let Some(row) = self.row(value) {
                     Self::patch(row, patch);
-                    if (matches!(row.status.as_str(), "completed" | "failed" | "stopped")
-                        || row.ambient == Some(true))
-                        && !self.snapshot_seen
-                    {
+                    let terminal = matches!(row.status.as_str(), "completed" | "failed" | "stopped");
+                    let quiet = row.status == "stopped" || row.ambient == Some(true);
+                    if (terminal || quiet) && !self.snapshot_seen {
+                        if !quiet && self.background.contains(&id) {
+                            self.unsettled_background.insert(id.clone());
+                        }
                         self.background.remove(&id);
                     }
                 }
                 self.publish_tasks(out);
+                if self.tasks.iter().any(|task| task.id == id && task.status == "stopped") {
+                    self.unsettled_background.remove(&id);
+                    self.finish_quiet_stops(out);
+                }
             }
             "task_notification" => {
                 let Some(id) = text(value, "task_id") else {
                     return;
                 };
-                self.idle = false;
                 if !self.snapshot_seen {
                     self.background.remove(&id);
                 }
@@ -188,6 +204,15 @@ impl ClaudeLifecycle {
                     Self::patch(row, value);
                 }
                 self.publish_tasks(out);
+                let stopped = self.tasks.iter().any(|task| task.id == id && task.status == "stopped");
+                if stopped {
+                    // Native stop_task can report killed + stopped while it
+                    // remains idle, with no model reply and no new idle event.
+                    self.unsettled_background.remove(&id);
+                    self.finish_quiet_stops(out);
+                    return;
+                }
+                self.idle = false;
                 // The CLI answers a task's completion with a reply of its own;
                 // an ambient watcher owes none.
                 let owes_reply = self
@@ -210,6 +235,18 @@ impl ClaudeLifecycle {
                 self.publish_tasks(out);
             }
             _ => {}
+        }
+    }
+
+    /// Restore the existing native idle only when all removed tasks have
+    /// proved to be stopped. A natural completion or an in-flight main reply
+    /// still needs its own response/idle boundary and must retain stdin.
+    fn finish_quiet_stops(&mut self, out: &mut Vec<EngineEvent>) {
+        if self.state_seen && !self.mid_turn && !self.main_in_flight
+            && self.result_ready && self.unsettled_background.is_empty()
+        {
+            self.idle = true;
+            self.finish_if_ready(out);
         }
     }
 
@@ -449,6 +486,89 @@ mod tests {
             Some(json!({"output_tokens":7})),
             out,
         );
+    }
+
+    #[test]
+    fn stopping_last_idle_task_finishes_without_a_repeated_idle_or_notification_reply() {
+        for snapshot_first in [true, false] {
+            for notify in [true, false] {
+                let mut lifecycle = ClaudeLifecycle::default();
+                let mut events = vec![];
+                state(&mut lifecycle, "running", &mut events);
+                snapshot(&mut lifecycle, json!([{"task_id":"bg", "task_type":"local_bash"}]), &mut events);
+                response(&mut lifecycle, &mut events);
+                state(&mut lifecycle, "idle", &mut events);
+                events.clear();
+                if snapshot_first { snapshot(&mut lifecycle, json!([]), &mut events); }
+                assert_eq!(done(&events), 0, "a removal alone is not proof of a quiet stop");
+                lifecycle.system(&json!({"subtype":"task_updated", "task_id":"bg", "patch":{"status":"killed"}}), &mut events);
+                if !snapshot_first { snapshot(&mut lifecycle, json!([]), &mut events); }
+                if notify {
+                    lifecycle.system(&json!({"subtype":"task_notification", "task_id":"bg", "status":"stopped"}), &mut events);
+                }
+                assert_eq!(done(&events), 1, "native does not re-emit idle for an already-idle stop");
+                assert_eq!(last_tasks(&events)[0].status, "stopped");
+                assert!(!events.iter().any(|e| matches!(e, EngineEvent::Activity("running"))));
+            }
+        }
+    }
+
+    #[test]
+    fn stopping_a_task_cannot_discard_another_tasks_pending_notification() {
+        let mut lifecycle = ClaudeLifecycle::default();
+        let mut events = vec![];
+        state(&mut lifecycle, "running", &mut events);
+        snapshot(&mut lifecycle, json!([{"task_id":"a"},{"task_id":"b"}]), &mut events);
+        response(&mut lifecycle, &mut events);
+        state(&mut lifecycle, "idle", &mut events);
+        snapshot(&mut lifecycle, json!([{"task_id":"b"}]), &mut events);
+        lifecycle.system(&json!({"subtype":"task_updated", "task_id":"a", "patch":{"status":"completed"}}), &mut events);
+        snapshot(&mut lifecycle, json!([]), &mut events);
+        lifecycle.system(&json!({"subtype":"task_updated", "task_id":"b", "patch":{"status":"killed"}}), &mut events);
+        lifecycle.system(&json!({"subtype":"task_notification", "task_id":"b", "status":"stopped"}), &mut events);
+        assert_eq!(done(&events), 0, "a completed naturally and still owes its notification reply");
+        lifecycle.system(&json!({"subtype":"task_notification", "task_id":"a", "status":"completed"}), &mut events);
+        response(&mut lifecycle, &mut events);
+        state(&mut lifecycle, "idle", &mut events);
+        assert_eq!(done(&events), 1);
+    }
+
+    #[test]
+    fn snapshotless_stop_keeps_another_natural_completion_pending() {
+        let mut lifecycle = ClaudeLifecycle::default();
+        let mut events = vec![];
+        state(&mut lifecycle, "running", &mut events);
+        for id in ["a", "b"] {
+            lifecycle.system(&json!({"subtype":"task_started", "task_id":id, "is_backgrounded":true}), &mut events);
+        }
+        response(&mut lifecycle, &mut events);
+        state(&mut lifecycle, "idle", &mut events);
+        lifecycle.system(&json!({"subtype":"task_updated", "task_id":"a", "patch":{"status":"completed"}}), &mut events);
+        lifecycle.system(&json!({"subtype":"task_updated", "task_id":"b", "patch":{"status":"killed"}}), &mut events);
+        assert_eq!(done(&events), 0, "snapshotless natural completion still owes its notification reply");
+        lifecycle.system(&json!({"subtype":"task_notification", "task_id":"a", "status":"completed"}), &mut events);
+        response(&mut lifecycle, &mut events);
+        state(&mut lifecycle, "idle", &mut events);
+        assert_eq!(done(&events), 1);
+    }
+
+    #[test]
+    fn stopping_last_task_during_a_main_reply_waits_for_that_reply() {
+        let mut lifecycle = ClaudeLifecycle::default();
+        let mut events = vec![];
+        state(&mut lifecycle, "running", &mut events);
+        snapshot(&mut lifecycle, json!([{"task_id":"bg"}]), &mut events);
+        response(&mut lifecycle, &mut events);
+        state(&mut lifecycle, "idle", &mut events);
+        lifecycle.main_message(&mut events);
+        snapshot(&mut lifecycle, json!([]), &mut events);
+        lifecycle.system(&json!({"subtype":"task_updated", "task_id":"bg", "patch":{"status":"killed"}}), &mut events);
+        lifecycle.system(&json!({"subtype":"task_notification", "task_id":"bg", "status":"stopped"}), &mut events);
+        assert_eq!(done(&events), 0);
+        response(&mut lifecycle, &mut events);
+        assert_eq!(done(&events), 0);
+        state(&mut lifecycle, "idle", &mut events);
+        assert_eq!(done(&events), 1);
     }
 
     #[test]

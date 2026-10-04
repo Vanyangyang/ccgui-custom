@@ -18,7 +18,7 @@ import { EngineIcon } from "@/components/foundations/icons/engine-icon";
 import { MOBILE_MEDIA, useMediaQuery } from "@/hooks/use-media-query";
 import { cx } from "@/utils/cx";
 import { usePopoverState } from "@/utils/use-dismiss-on-outside-press";
-import { EFFORT_LEVELS, EFFORT_LABEL_KEYS, supportsEffort, type EffortLevel } from "./effort-levels";
+import { EFFORT_LABEL_KEYS, getEffortLevels, normalizeEffortLevel, supportsEffort, type EffortLevel } from "./effort-levels";
 import { EngineFlyout, EngineModelPanel, type ChannelOption } from "./engine-model-panel";
 
 export type { EffortLevel } from "./effort-levels";
@@ -172,6 +172,7 @@ function CliMenuTrigger({
   engineName,
   model,
   effort,
+  claudeUltracode,
   ompServiceTier,
   codexServiceTier,
   modelId,
@@ -184,6 +185,7 @@ function CliMenuTrigger({
   /** Selected model of the active engine, when it has a model list. */
   model: ModelOption | undefined;
   effort: EffortLevel;
+  claudeUltracode?: boolean;
   ompServiceTier: OmpServiceTier;
   codexServiceTier: OmpServiceTier;
   modelId: string;
@@ -199,10 +201,12 @@ function CliMenuTrigger({
   // shrink the trigger mid-session and slide the popover.
   const lockedMinWidth = useLockedMinWidth(isOpen, triggerRef);
   const hasEffort = supportsEffort(engine);
+  const displayEffort = normalizeEffortLevel(engine, effort);
+  const showUltracode = engine === "claude" && claudeUltracode;
   return (
     <AriaButton
       ref={triggerRef}
-      aria-label={`${engineName}${model ? ` / ${model.label}` : ""}${hasEffort ? ` · ${t(EFFORT_LABEL_KEYS[effort])}` : ""}`}
+      aria-label={`${engineName}${model ? ` / ${model.label}` : ""}${hasEffort ? ` · ${t(EFFORT_LABEL_KEYS[displayEffort])}` : ""}${showUltracode ? ` · ${t("chat.ultracode")}` : ""}`}
       style={lockedMinWidth ? { minWidth: lockedMinWidth } : undefined}
       className="group flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
     >
@@ -224,8 +228,8 @@ function CliMenuTrigger({
             </span>
             {/* Reserve the widest localized level so the right-aligned popover stays put. */}
             <span className="inline-grid shrink-0 max-md:hidden">
-              {EFFORT_LEVELS.map(level => (
-                <span key={level} aria-hidden={level !== effort} className={cx("col-start-1 row-start-1", level !== effort && "invisible")}>
+              {getEffortLevels(engine).map(level => (
+                <span key={level} aria-hidden={level !== displayEffort} className={cx("col-start-1 row-start-1", level !== displayEffort && "invisible")}>
                   {t(EFFORT_LABEL_KEYS[level])}
                 </span>
               ))}
@@ -235,6 +239,11 @@ function CliMenuTrigger({
         {(engine === "omp" && supportsOmpFastMode(modelId)) || engine === "codex" ? (
           <span aria-hidden={!showFast} className={cx("w-7 shrink-0 text-center text-text-primary", !showFast && "invisible")}>Fast</span>
         ) : null}
+        {showUltracode && (
+          <span className="shrink-0 text-caption-1-medium text-text-primary max-md:hidden">
+            {t("chat.ultracode")}
+          </span>
+        )}
       </span>
     </AriaButton>
   );
@@ -260,6 +269,8 @@ function EngineMenuBody({
   onFocusEngine,
   onPickModel,
   onEffortChange,
+  claudeUltracode,
+  onClaudeUltracodeChange,
   channelsByEngine,
   selectedChannels,
   onPickChannel,
@@ -289,6 +300,8 @@ function EngineMenuBody({
   onFocusEngine: (option: MenuOption) => void;
   onPickModel: (engine: string, id: string) => void;
   onEffortChange: (engine: string, level: EffortLevel) => void;
+  claudeUltracode?: boolean;
+  onClaudeUltracodeChange?: (enabled: boolean) => void;
   channelsByEngine?: Record<string, ChannelOption[]>;
   selectedChannels?: Record<string, string>;
   onPickChannel?: (engine: string, id: string) => void;
@@ -341,6 +354,8 @@ function EngineMenuBody({
             effort={efforts[flyoutOption.id] ?? "medium"}
             onPickModel={onPickModel}
             onEffortChange={onEffortChange}
+            claudeUltracode={claudeUltracode}
+            onClaudeUltracodeChange={onClaudeUltracodeChange}
             channels={channelsByEngine?.[flyoutOption.id]}
             selectedChannelId={selectedChannels?.[flyoutOption.id]}
             onPickChannel={onPickChannel}
@@ -368,6 +383,8 @@ function EngineModelDialog({
   onQueryChange,
   onPickModel,
   onEffortChange,
+  claudeUltracode,
+  onClaudeUltracodeChange,
   channelsByEngine,
   selectedChannels,
   onPickChannel,
@@ -387,6 +404,8 @@ function EngineModelDialog({
   onQueryChange: (value: string) => void;
   onPickModel: (engine: string, id: string) => void;
   onEffortChange: (engine: string, level: EffortLevel) => void;
+  claudeUltracode?: boolean;
+  onClaudeUltracodeChange?: (enabled: boolean) => void;
   channelsByEngine?: Record<string, ChannelOption[]>;
   selectedChannels?: Record<string, string>;
   onPickChannel?: (engine: string, id: string) => void;
@@ -397,10 +416,12 @@ function EngineModelDialog({
   onRefreshModels?: () => void | Promise<void>;
   onClose: () => void;
 }) {
+  const { t } = useTranslation();
   if (!option) return null;
   return (
     <ModalShell
       onClose={onClose}
+      label={t("chat.engineHeader", { name: CLI_DISPLAY_NAMES[option.id] ?? option.label })}
       className="max-w-[calc(100vw-32px)]"
     >
       <EngineModelPanel
@@ -412,6 +433,8 @@ function EngineModelDialog({
         effort={efforts[option.id] ?? "medium"}
         onPickModel={onPickModel}
         onEffortChange={onEffortChange}
+        claudeUltracode={claudeUltracode}
+        onClaudeUltracodeChange={onClaudeUltracodeChange}
         channels={option ? channelsByEngine?.[option.id] : undefined}
         selectedChannelId={option ? selectedChannels?.[option.id] : undefined}
         onPickChannel={onPickChannel}
@@ -443,6 +466,8 @@ export function CliMenu({
   onModelChange,
   efforts,
   onEffortChange,
+  claudeUltracode,
+  onClaudeUltracodeChange,
   channelsByEngine,
   selectedChannels,
   onChannelChange,
@@ -464,6 +489,9 @@ export function CliMenu({
   /** Per-engine reasoning effort, rendered under each flyout's model list. */
   efforts: Record<string, EffortLevel>;
   onEffortChange: (engine: string, level: EffortLevel) => void;
+  /** Claude's dynamic workflow setting, independent of reasoning effort. */
+  claudeUltracode?: boolean;
+  onClaudeUltracodeChange?: (enabled: boolean) => void;
   channelsByEngine?: Record<string, ChannelOption[]>;
   selectedChannels?: Record<string, string>;
   onChannelChange?: (engine: string, id: string) => void;
@@ -608,6 +636,7 @@ export function CliMenu({
         engineName={engineName}
         model={selectedModel}
         effort={triggerEffort}
+        claudeUltracode={claudeUltracode}
         ompServiceTier={ompServiceTier}
         codexServiceTier={codexServiceTier}
         modelId={selectedModelId}
@@ -638,6 +667,8 @@ export function CliMenu({
             onFocusEngine={focusEngine}
             onPickModel={pickModel}
             onEffortChange={onEffortChange}
+            claudeUltracode={claudeUltracode}
+            onClaudeUltracodeChange={onClaudeUltracodeChange}
             channelsByEngine={channelsByEngine}
             selectedChannels={selectedChannels}
             onPickChannel={pickChannel}
@@ -661,6 +692,8 @@ export function CliMenu({
       onQueryChange={setQuery}
       onPickModel={pickModel}
       onEffortChange={onEffortChange}
+      claudeUltracode={claudeUltracode}
+      onClaudeUltracodeChange={onClaudeUltracodeChange}
       channelsByEngine={channelsByEngine}
       selectedChannels={selectedChannels}
       onPickChannel={pickChannel}

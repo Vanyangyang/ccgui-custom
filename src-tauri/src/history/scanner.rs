@@ -957,6 +957,9 @@ pub(super) mod tests {
             std::fs::write(path, text).map_err(|e| e.to_string())?;
             db.remember_session_model(engine, session_id, "model", 1)?;
             db.remember_session_effort(engine, session_id, "high", 1)?;
+            if *engine == "claude" {
+                db.remember_claude_ultracode(session_id, false, 1)?;
+            }
             let count: i64 =
                 db.0.lock()
                     .query_row(
@@ -987,6 +990,13 @@ pub(super) mod tests {
                     count, 0,
                     "{engine}: {table} must stay deleted after scanning"
                 );
+            }
+            if *engine == "claude" {
+                let count: i64 = db.0.lock().query_row(
+                    "SELECT COUNT(*) FROM session_claude_options WHERE session_id=?1",
+                    [session_id], |r| r.get(0),
+                ).map_err(|e| e.to_string())?;
+                assert_eq!(count, 0, "Claude option must stay deleted after scanning");
             }
             // An already deleted session and one that never wrote a transcript
             // both complete without asking the user to delete a second time.

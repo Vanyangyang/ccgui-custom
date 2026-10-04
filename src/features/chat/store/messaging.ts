@@ -17,6 +17,7 @@ import {
   patchSession,
   resolveSessionModel,
   resolveSessionEffort,
+  resolveClaudeUltracode,
   resolveSessionProvider,
   routeRun,
   rememberSettledRun,
@@ -30,6 +31,7 @@ import {
 } from "./stream";
 import { mergeUsage, parseUsage } from "../usage";
 import { settleThroughput } from "../throughput";
+import { persistClaudeUltracode } from "./claude-ultracode";
 import {
   dropRunUsage,
   startThroughput,
@@ -307,6 +309,13 @@ export function createMessagingActions(
     const effort =
       resolveSessionEffort(tab, get().bySession[key], get().efforts[engine]) ??
       null;
+    // Read the latest pending tab: resolving an agent block above can yield
+    // while the user changes the starting switch.
+    const currentTab = get().openTabs.find((t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key) ?? tab;
+    const claudeUltracode = resolveClaudeUltracode(currentTab, get().bySession[key], get().defaultClaudeUltracode);
+    if (engine === "claude" && tab.sessionId) {
+      void persistClaudeUltracode(set, claudeUltracode, tab.sessionId);
+    }
     // Remember the level the way the model is remembered: the picker follows
     // the session, so a reopened session — here, in another window, or on the
     // phone — keeps running the level it ran instead of the engine default.
@@ -368,7 +377,7 @@ export function createMessagingActions(
           ? {
               ...beginNativeRun(get().bySession[key] ?? EMPTY_SESSION, requestedRunId),
               // The CLI fixes these at launch: a later live follow-up compares.
-              liveLaunch: { model, effort, provider, permission },
+              liveLaunch: { model, effort, provider, permission, claudeUltracode },
             }
           : {}),
         streaming: true,
@@ -377,6 +386,7 @@ export function createMessagingActions(
         turnStartedAt: Date.now(),
         activeModel: model,
         activeEffort: effort,
+        ...(engine === "claude" ? { claudeUltracode } : {}),
         activeProvider: provider,
         // 电脑操控 is per-send opt-in (never sticky: a later ordinary
         // message must not silently regain machine control). The record only
@@ -415,6 +425,7 @@ export function createMessagingActions(
         imagePaths: images.length ? images : null,
         model,
         effort,
+        ...(engine === "claude" ? { claudeUltracode } : {}),
         permission,
         providerId: provider,
         computerUse: options?.computerUse === true,
@@ -452,6 +463,10 @@ export function createMessagingActions(
           result.sessionId,
           tab.workspacePath,
         );
+        if (engine === "claude") {
+          const latest = get().bySession[key]?.claudeUltracode ?? get().bySession[newKey]?.claudeUltracode ?? claudeUltracode;
+          void persistClaudeUltracode(set, latest, result.sessionId);
+        }
         if (model) {
           void ipc
             .rememberSessionModel?.(engine, result.sessionId, model)
@@ -488,7 +503,7 @@ export function createMessagingActions(
                 return t;
               }
               stamped = true;
-              return { ...t, sessionId: result.sessionId, effort: undefined };
+              return { ...t, sessionId: result.sessionId, effort: undefined, claudeUltracode: undefined };
             }),
           );
           // Only the active tab adopts the native id on `active`; a
@@ -498,7 +513,7 @@ export function createMessagingActions(
             s.active.engine === engine &&
             s.active.sessionId === null &&
             s.active.workspacePath === tab.workspacePath
-              ? { ...s.active, sessionId: result.sessionId, effort: undefined }
+              ? { ...s.active, sessionId: result.sessionId, effort: undefined, claudeUltracode: undefined }
               : s.active;
           const drafts = { ...s.drafts };
           if (key in drafts) { drafts[newKey] = drafts[key]; delete drafts[key]; }

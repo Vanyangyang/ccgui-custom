@@ -35,6 +35,7 @@ pub mod plan_review;
 pub mod qoder;
 mod qoder_session;
 mod reader;
+mod native_task_control;
 pub(crate) mod side_call;
 mod registry;
 pub mod resolve;
@@ -48,6 +49,7 @@ pub(crate) use events::{
     safe_prompt_arg, tool_call_message, tool_call_patch, tool_path_arg, tool_result_patch,
 };
 pub use events::{EngineEvent, TodoItem, TodosPayload};
+pub use native_task_control::NativeTaskStopResult;
 pub use plan_review::{PlanApproval, PlanReview, PlanReviewKind};
 // Live child-process registry (registry.rs).
 pub(crate) use registry::{kill_process_group, next_virtual_pid};
@@ -104,8 +106,10 @@ pub struct SendRequest {
     pub images: Vec<String>,
     pub model: Option<String>,
     /// Reasoning effort ("low" | "medium" | "high" | "xhigh" | "max" | "ultra"); engines without an
-    /// effort knob ignore it. Engines that accept a level pass the requested string through.
+    /// effort knob ignore it. Claude maps the legacy "ultra" value to "max".
     pub effort: Option<String>,
+    /// Independent Claude setting; None preserves native configuration.
+    pub claude_ultracode: Option<bool>,
     /// OpenAI service tier override (OMP `--service-tier` / Codex `-c service_tier`),
     /// independent of reasoning effort.
     pub service_tier: Option<String>,
@@ -535,6 +539,7 @@ fn prepare_launch(
     allowed_tools: Option<Vec<String>>,
     wsl: bool,
     host_chat_server: Option<&Value>,
+    claude_ultracode: Option<bool>,
 ) -> Result<Launch, String> {
     let engine_impl = engine_by_id(engine).ok_or_else(|| format!("unknown engine: {engine}"))?;
     // 停用 still gates sending. Channel settings apply to this child below;
@@ -583,6 +588,7 @@ fn prepare_launch(
         .or_else(|| settings.default_efforts.get(engine).cloned())
         .filter(|e| !e.trim().is_empty());
     let req = SendRequest {
+        claude_ultracode: if engine == "claude" { claude_ultracode } else { None },
         host_instructions: None,
         session_id: session_id.filter(|s| !s.trim().is_empty()),
         workspace: PathBuf::from(workspace_path),
@@ -626,6 +632,11 @@ fn prepare_launch(
         // changing the public request or re-reading a mutable current channel.
         let mut build_req = req.clone();
         build_req.provider_id = Some(crate::config::LOCAL_PROVIDER_ID.to_owned());
+        engine_impl.build_command_with_host_chat(&build_req, &bin, host_chat_server)?
+    } else if engine == "claude" && provider.is_some() {
+        // The channel stages the single --settings overlay, including this switch.
+        let mut build_req = req.clone();
+        build_req.claude_ultracode = None;
         engine_impl.build_command_with_host_chat(&build_req, &bin, host_chat_server)?
     } else {
         engine_impl.build_command_with_host_chat(&req, &bin, host_chat_server)?
@@ -682,6 +693,7 @@ pub async fn send_message(
     provider_id: Option<String>,
     run_id: Option<String>,
     computer_use: Option<bool>,
+    claude_ultracode: Option<bool>,
 ) -> Result<SendResult, String> {
     send_message_inner(
         &state,
@@ -696,6 +708,7 @@ pub async fn send_message(
         provider_id,
         run_id,
         computer_use,
+        claude_ultracode,
     )
     .await
 }
@@ -718,10 +731,12 @@ pub async fn send_leader_message(
     provider_id: Option<String>,
     run_id: Option<String>,
     computer_use: Option<bool>,
+    claude_ultracode: Option<bool>,
 ) -> Result<SendResult, String> {
     send_leader_message_inner(
         &state, window.label(), engine, workspace_path, session_id, prompt,
         image_paths, model, effort, permission, provider_id, run_id, computer_use,
+        claude_ultracode,
     ).await
 }
 
@@ -740,6 +755,7 @@ async fn send_leader_message_inner(
     provider_id: Option<String>,
     run_id: Option<String>,
     computer_use: Option<bool>,
+    claude_ultracode: Option<bool>,
 ) -> Result<SendResult, String> {
     if window_label != "main" {
         return Err("Leader controls are available only in the main local window".into());
@@ -752,6 +768,7 @@ async fn send_leader_message_inner(
         state, Arc::clone(&state.sink), engine, workspace_path, None, prompt,
         image_paths, model, effort, permission, provider_id, run_id, computer_use,
         None, true,
+        claude_ultracode,
     ).await
 }
 /// Body of the `send_message` command, taking the state directly: integration
@@ -795,6 +812,7 @@ pub(crate) async fn plugin_agent_send(
         None,
         allowed_tools,
         false,
+        None,
     )
     .await
 }
@@ -855,6 +873,7 @@ pub(crate) async fn mission_agent_send(
         None,
         allowed_tools,
         false,
+        None,
     )
     .await
 }
@@ -883,6 +902,7 @@ pub mod isolated_send_test_support {
                 state, Arc::clone(&state.sink), engine, workspace, session, "fixture".into(),
                 None, None, None, None, None, Some(run), None, Some(vec!["Read".into()]),
                 false,
+                None,
             ).await,
         }
     }
@@ -903,6 +923,7 @@ pub async fn first_root_test_send(
     send_leader_message_inner(
         state, window_label, engine, workspace, session, "first root task".into(),
         None, None, None, None, None, Some(run), None,
+        None,
     ).await
 }
 
@@ -920,6 +941,7 @@ pub async fn send_message_inner(
     provider_id: Option<String>,
     run_id: Option<String>,
     computer_use: Option<bool>,
+    claude_ultracode: Option<bool>,
 ) -> Result<SendResult, String> {
     send_message_inner_with_sink(
         state,
@@ -937,6 +959,7 @@ pub async fn send_message_inner(
         computer_use,
         None,
         false,
+        claude_ultracode,
     )
     .await
 }
@@ -958,6 +981,7 @@ async fn send_message_inner_with_sink(
     computer_use: Option<bool>,
     allowed_tools: Option<Vec<String>>,
     root_on_start: bool,
+    claude_ultracode: Option<bool>,
 ) -> Result<SendResult, String> {
     let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if run_id.is_empty()
@@ -999,6 +1023,7 @@ async fn send_message_inner_with_sink(
                 stdin: None,
                 questions: Arc::new(Mutex::new(HashMap::new())),
                 plans: Arc::new(Mutex::new(HashMap::new())),
+                native_tasks: Default::default(),
             },
         );
     }
@@ -1028,6 +1053,7 @@ async fn send_message_inner_with_sink(
         allowed_tools,
         root_on_start,
         &reservation.leader_registered,
+        claude_ultracode,
     )
     .await;
     reservation.committed = result.is_ok();
@@ -1082,6 +1108,7 @@ async fn send_reserved(
     allowed_tools: Option<Vec<String>>,
     root_on_start: bool,
     leader_registered: &std::sync::atomic::AtomicBool,
+    claude_ultracode: Option<bool>,
 ) -> Result<SendResult, String> {
     // WSL 远程工作区:引擎进程经 ssh 在发行版内执行(见 wsl_transport)。
     let wsl_tp = wsl_transport::transport_for_workspace(&state.db, &workspace_path);
@@ -1133,6 +1160,7 @@ async fn send_reserved(
         allowed_tools,
         wsl_tp.is_some(),
         host_chat_server.as_ref(),
+        claude_ultracode,
     )?;
     if ordinary_local_chat {
         let instructions = if root_on_start {
@@ -1306,6 +1334,7 @@ async fn send_reserved(
     );
     let questions: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
     let plans: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let native_tasks = Arc::new(native_task_control::NativeTaskControl::default());
 
     // The reserved caller id keys the real entry too: inserting under the
     // same run_id replaces the placeholder, and the shared killed/reader_abort
@@ -1345,6 +1374,7 @@ async fn send_reserved(
             stdin: kept_stdin.clone(),
             questions: Arc::clone(&questions),
             plans: Arc::clone(&plans),
+            native_tasks: Arc::clone(&native_tasks),
         },
     );
     if let Some(session_id) = launch.built.preassigned_session_id.as_deref() {
@@ -1359,6 +1389,7 @@ async fn send_reserved(
                 stdin: kept_stdin.clone(),
                 questions: Arc::clone(&questions),
                 plans: Arc::clone(&plans),
+                native_tasks: Arc::clone(&native_tasks),
             },
         );
     }
@@ -1434,6 +1465,7 @@ async fn send_host_stream(
         stdin: None,
         questions: Arc::new(Mutex::new(HashMap::new())),
         plans: Arc::new(Mutex::new(HashMap::new())),
+        native_tasks: Default::default(),
     };
     state.processes.insert(run_id.clone(), entry.clone());
     if let Some(session_id) = launch.req.session_id.as_deref() {
@@ -1638,6 +1670,17 @@ pub async fn interrupt_turn(
     session_id: String,
 ) -> Result<bool, String> {
     interrupt_turn_inner(&state.processes, &session_id).await
+}
+
+/// Stop only the selected task in its original native run. The adapter must
+/// confirm a terminal task status; writing the request alone is not success.
+#[tauri::command]
+pub async fn stop_native_task(
+    state: tauri::State<'_, crate::AppState>,
+    run_id: String,
+    task_id: String,
+) -> Result<NativeTaskStopResult, String> {
+    native_task_control::stop_native_task_inner(&state.processes, &run_id, &task_id).await
 }
 
 /// Answer a pending question card. Five transports share this command:
@@ -2131,6 +2174,7 @@ mod permission_tests {
 
     fn req(permission: Option<&str>) -> SendRequest {
         SendRequest {
+            claude_ultracode: None,
             host_instructions: None,
             session_id: None,
             workspace: PathBuf::from("/tmp"),
@@ -2797,6 +2841,7 @@ mod retry_lifecycle_tests {
             stdin: None,
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
+            native_tasks: Default::default(),
         }
     }
 
@@ -3016,6 +3061,7 @@ mod retry_lifecycle_tests {
                     stdin: None,
                     questions: Arc::new(Mutex::new(HashMap::new())),
                     plans: Arc::new(Mutex::new(HashMap::new())),
+                    native_tasks: Default::default(),
                 },
             );
         }
@@ -3074,6 +3120,7 @@ mod retry_lifecycle_tests {
             stdin: None,
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
+            native_tasks: Default::default(),
         }
     }
 
@@ -3121,6 +3168,7 @@ mod retry_lifecycle_tests {
                 stdin: None,
                 questions: Arc::new(Mutex::new(HashMap::new())),
                 plans: Arc::new(Mutex::new(HashMap::new())),
+                native_tasks: Default::default(),
             },
         );
         let core = TurnCore {
@@ -3634,6 +3682,7 @@ mod plan_respond_tests {
                 stdin,
                 questions: Arc::new(Mutex::new(std::collections::HashMap::new())),
                 plans: Arc::new(Mutex::new(plans)),
+                native_tasks: Default::default(),
             },
         );
     }

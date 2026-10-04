@@ -1179,6 +1179,7 @@ mod tests {
             db: None,
         };
         let req = SendRequest {
+            claude_ultracode: None,
             host_instructions: None,
             session_id: None,
             workspace: PathBuf::from("/tmp"),
@@ -1266,6 +1267,7 @@ mod tests {
                     db: None,
                 };
                 let req = SendRequest {
+                    claude_ultracode: None,
                     host_instructions: None,
                     session_id,
                     workspace: PathBuf::from("/tmp"),
@@ -1349,6 +1351,7 @@ mod tests {
                 stdin: None,
                 questions: Arc::new(StdMutex::new(HashMap::new())),
                 plans: Arc::new(StdMutex::new(HashMap::new())),
+                native_tasks: Default::default(),
             },
         );
         let core = TurnCore {

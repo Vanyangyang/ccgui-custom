@@ -2,9 +2,11 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { cx } from "@/utils/cx";
+import { Button } from "@/components/base/buttons/button";
 import { useGitStore } from "@/features/git/store";
-import type { GitStatus, Message, TodoItem } from "@/lib/ipc";
+import { ipc, type GitStatus, type Message, type TodoItem } from "@/lib/ipc";
 import { useChatStore } from "../store";
+import { applyConfirmedNativeTaskStop, readNativeTaskStopResult } from "../store/native-tasks";
 import {
   deriveAgentTaskSteps,
   deriveNativeTaskSteps,
@@ -553,10 +555,111 @@ function TaskStatusGlyph({ step }: { step: AgentTaskStep }) {
   return <BreathingDot active={step.state === "active"} />;
 }
 
-function SubagentDetail({ step, native, onBack }: { step: AgentTaskStep; native: boolean; onBack: () => void }) {
+type NativeTaskStopState = { pending: boolean; error?: string };
+type NativeTaskStopActions = {
+  stateFor: (step: AgentTaskStep) => NativeTaskStopState | undefined;
+  stop: (step: AgentTaskStep) => void;
+};
+
+/** Request feedback survives panel/detail unmounts, but never crosses a
+ * session or run. Only native events/confirmed results own task status. */
+function useNativeTaskStop(
+  sessionKey: string,
+  engine: string,
+  runId: string | undefined,
+  steps: AgentTaskStep[],
+): NativeTaskStopActions {
+  const { t } = useTranslation();
+  const scope = useMemo(() => ({ sessionKey, engine, runId }), [sessionKey, engine, runId]);
+  const currentScope = useRef(scope);
+  currentScope.current = scope;
+  const mounted = useRef(true);
+  type Request = NativeTaskStopState & { scope: typeof scope };
+  const requestsRef = useRef(new Map<string, Request>());
+  const [requests, setRequests] = useState(new Map<string, Request>());
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  useEffect(() => {
+    requestsRef.current.clear();
+    setRequests(new Map());
+  }, [scope]);
+
+  const eligible = (step: AgentTaskStep) =>
+    engine === "claude" && !!sessionKey && !!runId?.trim() && !!step.nativeTaskId?.trim() &&
+    (step.nativeStatus === "running" || step.nativeStatus === "paused");
+  // Removing a task or receiving a native terminal invalidates its request
+  // identity too, so even a subsequent status update cannot revive an old error.
+  useEffect(() => {
+    let changed = false;
+    for (const [taskId, request] of requestsRef.current) {
+      if (request.scope !== scope || !steps.some((step) => step.nativeTaskId === taskId && eligible(step))) {
+        requestsRef.current.delete(taskId);
+        changed = true;
+      }
+    }
+    if (changed) setRequests(new Map(requestsRef.current));
+  }, [scope, steps]);
+
+  const liveTask = (taskId: string) => {
+    const session = useChatStore.getState().bySession[sessionKey];
+    return session?.nativeTaskRunId === runId && session.nativeTasks?.some((task) =>
+      task.id === taskId && (task.status === "running" || task.status === "paused"));
+  };
+  return {
+    stateFor: (step) => {
+      if (!eligible(step)) return undefined;
+      const request = requests.get(step.nativeTaskId!);
+      return request?.scope === scope ? request : { pending: false };
+    },
+    stop: (step) => {
+      const taskId = step.nativeTaskId;
+      if (!eligible(step) || !taskId || currentScope.current !== scope || !liveTask(taskId)) return;
+      // The ref closes the gap before React commits disabled, including a
+      // second click delivered in the same event batch.
+      const previous = requestsRef.current.get(taskId);
+      if (previous?.scope === scope && previous.pending) return;
+      const request: Request = { scope, pending: true };
+      requestsRef.current.set(taskId, request);
+      setRequests(new Map(requestsRef.current));
+      const finish = (failed: boolean, error?: unknown) => {
+        if (!mounted.current || currentScope.current !== scope || requestsRef.current.get(taskId) !== request) return;
+        // Read the store as well as rendered props: a terminal event may have
+        // arrived before React commits the corresponding detail update.
+        const live = liveTask(taskId);
+        if (failed && live) {
+          const reason = error instanceof Error ? error.message : error == null ? "" : String(error);
+          requestsRef.current.set(taskId, { scope, pending: false, error: reason.trim() || t("chat.nativeTaskStopUnknownError") });
+        } else {
+          requestsRef.current.delete(taskId);
+        }
+        setRequests(new Map(requestsRef.current));
+      };
+      void ipc.stopNativeTask({ runId: runId!, taskId }).then((data) => {
+        if (!mounted.current || currentScope.current !== scope || requestsRef.current.get(taskId) !== request) return;
+        const result = readNativeTaskStopResult(data, taskId);
+        if (!result) {
+          finish(true, t("chat.nativeTaskStopInvalidResult"));
+          return;
+        }
+        applyConfirmedNativeTaskStop(useChatStore.setState, sessionKey, runId!, result);
+        finish(false);
+      }, (error: unknown) => finish(true, error));
+    },
+  };
+}
+
+function SubagentDetail({ step, native, taskStop, onBack }: {
+  step: AgentTaskStep;
+  native: boolean;
+  taskStop: NativeTaskStopActions;
+  onBack: () => void;
+}) {
   const { t } = useTranslation();
   const backLabel = t(native ? "chat.nativeTaskDetailBack" : "chat.agentDetailBack");
   const typeLabel = taskTypeLabel(t, step);
+  const stopState = taskStop.stateFor(step);
   // The row that opened this overlay unmounted with the list; move focus
   // into the overlay instead of dropping it on document.body.
   const backRef = useRef<HTMLButtonElement>(null);
@@ -594,11 +697,30 @@ function SubagentDetail({ step, native, onBack }: { step: AgentTaskStep; native:
       <pre className="max-h-52 overflow-y-auto rounded bg-background-secondary-default px-2 py-1.5 text-caption-1-medium break-words whitespace-pre-wrap text-text-secondary">
         {step.detail ?? step.label}
       </pre>
+      {stopState && (
+        <div className="flex flex-col items-start gap-1.5 px-1 py-1">
+          <Button
+            size="xs"
+            variant="secondary"
+            disabled={stopState.pending}
+            aria-busy={stopState.pending}
+            className="min-w-28 disabled:opacity-60"
+            onClick={() => taskStop.stop(step)}
+          >
+            {t(stopState.pending ? "chat.nativeTaskStopping" : "chat.nativeTaskStop")}
+          </Button>
+          {stopState.error && (
+            <p role="alert" className="text-caption-1-medium break-words text-text-error-primary select-text">
+              {t("chat.nativeTaskStopError", { error: stopState.error })}
+            </p>
+          )}
+        </div>
+      )}
     </div>
   );
 }
 
-function SubagentRows({ steps, native }: { steps: AgentTaskStep[]; native: boolean }) {
+function SubagentRows({ steps, native, taskStop }: { steps: AgentTaskStep[]; native: boolean; taskStop: NativeTaskStopActions }) {
   const { t } = useTranslation();
   // Open detail lives here, not in the strip: closing the panel unmounts this
   // component, so reopening always starts on the list.
@@ -624,7 +746,7 @@ function SubagentRows({ steps, native }: { steps: AgentTaskStep[]; native: boole
   const open = openKey ? steps.find((step) => step.key === openKey) : undefined;
   if (open) return (
     <div data-testid="run-status-subagents">
-      <SubagentDetail step={open} native={native} onBack={() => setOpenKey(null)} />
+      <SubagentDetail step={open} native={native} taskStop={taskStop} onBack={() => setOpenKey(null)} />
     </div>
   );
   return (
@@ -729,6 +851,7 @@ function RunStatusPanel({
   total,
   live,
   native,
+  taskStop,
 }: {
   section: SectionId | null;
   steps: AgentTaskStep[];
@@ -738,6 +861,7 @@ function RunStatusPanel({
   total: FileStat | null;
   live: boolean;
   native: boolean;
+  taskStop: NativeTaskStopActions;
 }) {
   return (
     <div
@@ -751,7 +875,7 @@ function RunStatusPanel({
           role="tabpanel"
           className="mb-1.5 max-h-[min(40vh,280px)] overflow-y-auto rounded-md border border-dashed border-border-button-default bg-background-primary-default shadow-[0_8px_24px_rgba(0,0,0,0.08)]"
         >
-          {section === "subagent" && <SubagentRows steps={steps} native={native} />}
+          {section === "subagent" && <SubagentRows steps={steps} native={native} taskStop={taskStop} />}
           {section === "todo" && <TodoRows items={todos} live={live} native={native} />}
           {section === "files" && (
             <FileRows files={files} perFile={perFile} total={total} live={live} />
@@ -875,6 +999,7 @@ export const RunStatusStrip = memo(function RunStatusStrip({
     () => native ? deriveNativeTaskSteps(nativeTasks!, nativeRunId ?? "") : deriveAgentTaskSteps(allHistory, streaming, engine),
     [allHistory, streaming, engine, native, nativeTasks, nativeRunId],
   );
+  const taskStop = useNativeTaskStop(sessionKey, engine, nativeRunId, steps);
   const files = useMemo(() => deriveEditedFiles(messages), [messages]);
   const todos = useMemo(() => deriveTodoList(allHistory), [allHistory]);
   const buildEditLineStats = useMemo(createEditLineStatsBuilder, [sessionKey]);
@@ -940,6 +1065,7 @@ export const RunStatusStrip = memo(function RunStatusStrip({
         total={total}
         live={streaming}
         native={native}
+        taskStop={taskStop}
       />
       <div className="flex min-h-7 items-center gap-1.5">
         {chromeOpen ? (

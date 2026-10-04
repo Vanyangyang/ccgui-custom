@@ -663,6 +663,7 @@ mod tests {
 
     fn base_req() -> SendRequest {
         SendRequest {
+            claude_ultracode: None,
             host_instructions: None,
             session_id: None,
             workspace: std::path::PathBuf::from("/tmp"),

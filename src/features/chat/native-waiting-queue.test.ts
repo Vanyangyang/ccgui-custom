@@ -39,6 +39,7 @@ vi.mock("@/lib/ipc", () => ({
     grantRoot: vi.fn(async () => {}),
     rememberSessionModel: vi.fn(async () => {}),
     rememberSessionEffort: vi.fn(async () => {}),
+    rememberClaudeUltracode: vi.fn(async () => {}),
     rememberSessionProvider: vi.fn(async () => {}),
     loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null })),
     getAppSettings: vi.fn(async () => ({})),
@@ -175,6 +176,7 @@ describe("native run waiting for background tasks", () => {
       openTabs: [TAB],
       models: { claude: "claude-sonnet-4" },
       efforts: {},
+      defaultClaudeUltracode: false,
       providers: {},
       engines: [
         {
@@ -203,6 +205,7 @@ describe("native run waiting for background tasks", () => {
       expect(session().liveLaunch).toEqual({
         model: "claude-sonnet-4",
         effort: null,
+        claudeUltracode: false,
         provider: null,
         permission: "auto",
       });
@@ -219,6 +222,22 @@ describe("native run waiting for background tasks", () => {
   });
 
   describe("a message typed while the CLI idles", () => {
+    it("queues an Ultracode change until the next launch and uses the latest pick", async () => {
+      await state().setClaudeUltracode(true);
+      await launch();
+      enterWaiting();
+      await state().setClaudeUltracode(false);
+      expect(liveFollowUpBlocker(state(), TAB, session())).toBe("settings-changed");
+      await state().sendWhileBusy("use the new switch", [], undefined, TAB);
+      cliAnswers();
+      expect(ipc.sendFollowUp).not.toHaveBeenCalled();
+      expect(queueTexts()).toEqual(["use the new switch"]);
+      emit(event("tasks", { tasks: [{ ...task, status: "completed" }] }), event("done", { usage: null }));
+      await flush();
+      expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ prompt: "use the new switch", claudeUltracode: false }));
+      expect(session().liveLaunch?.claudeUltracode).toBe(false);
+    });
+
     it("goes straight into the live CLI instead of queueing", async () => {
       await launch();
       enterWaiting();

@@ -24,6 +24,7 @@ import {
   type ActiveSession,
 } from "./persistence";
 import { EMPTY_SESSION, patchSession } from "./stream";
+import { claudeUltracodeWriteVersion, pendingClaudeUltracode, snapshotPendingClaudeUltracode } from "./claude-ultracode";
 import { handleEngineEvents, upsertSessionMetaInto } from "./engine-events";
 import { needsLeaderHistory, leaderHistoryLoaded, isReclaimedLeaderSession } from "@/features/leader/event-state";
 import { mergePlanReviewHistory } from "./plan-review";
@@ -394,6 +395,8 @@ export function createSessionActions(
           ? persistedActive
           : (restoredTabs[0] ?? null);
       if (activeTab) activateTab(activeTab);
+      const ultracodeVersion = claudeUltracodeWriteVersion();
+      const pendingUltracodeDefault = pendingClaudeUltracode();
       ipc
         .getAppSettings()
         .then((settings) =>
@@ -402,6 +405,7 @@ export function createSessionActions(
               string,
               EffortLevel
             >,
+            defaultClaudeUltracode: pendingClaudeUltracode() ?? (claudeUltracodeWriteVersion() === ultracodeVersion ? pendingUltracodeDefault ?? settings.defaultClaudeUltracode ?? false : get().defaultClaudeUltracode),
             ompServiceTier: normalizeOmpServiceTier(
               settings.ompOpenaiServiceTier,
             ),
@@ -425,6 +429,8 @@ export function createSessionActions(
     },
 
     refreshSessions: async () => {
+      const ultracodeVersion = claudeUltracodeWriteVersion();
+      const pendingUltracode = snapshotPendingClaudeUltracode();
       const [sessions, external, archivedSessions] = await Promise.all([
         ipc.listSessions().catch(() => null),
         listExternalSessionMetas(),
@@ -437,9 +443,23 @@ export function createSessionActions(
         archivedSessionKeys,
       );
       set((s) => {
+        // Reconcile the metadata cache too: after a closed tab is evicted,
+        // selectSession restores its choice from this list, not bySession.
+        const ultracodeChanged = claudeUltracodeWriteVersion() !== ultracodeVersion;
+        const refreshed = merged.map((meta) => {
+          if (meta.engine !== "claude") return meta;
+          const current = s.bySession[sessionKey(meta.engine, meta.sessionId, meta.workspacePath)];
+          const claudeUltracode = pendingClaudeUltracode(meta.sessionId) ??
+            (ultracodeChanged
+              ? current?.claudeUltracode ?? pendingUltracode.get(meta.sessionId) ?? meta.claudeUltracode
+              : pendingUltracode.get(meta.sessionId) ?? meta.claudeUltracode ?? current?.claudeUltracode);
+          return claudeUltracode == null || claudeUltracode === meta.claudeUltracode
+            ? meta
+            : { ...meta, claudeUltracode };
+        });
         const visible = visibleSessions(
           withoutArchived(
-            preserveUnscannedSessions(merged, s.sessions, s.bySession),
+            preserveUnscannedSessions(refreshed, s.sessions, s.bySession),
             archivedSessionKeys,
           ),
           s.engines,
@@ -456,7 +476,7 @@ export function createSessionActions(
           delete streamingByKey[key];
           delete retryingByKey[key];
         }
-        for (const meta of merged) {
+        for (const meta of refreshed) {
           const key = sessionKey(meta.engine, meta.sessionId, meta.workspacePath);
           const current = bySession[key];
           if (!current) continue;
@@ -464,6 +484,9 @@ export function createSessionActions(
             ...current,
             activeModel: meta.model ?? current.activeModel,
             activeEffort: meta.effort ?? current.activeEffort,
+            ...(meta.engine === "claude" ? {
+              claudeUltracode: meta.claudeUltracode ?? current.claudeUltracode,
+            } : {}),
             activeProvider: meta.provider ?? current.activeProvider,
           };
         }
@@ -563,6 +586,10 @@ export function createSessionActions(
         patchSession(set, key, { activeEffort: rememberedEffort });
       }
       const rememberedProvider = meta?.provider;
+      const rememberedUltracode = pendingClaudeUltracode(sessionId) ?? meta?.claudeUltracode;
+      if (engine === "claude" && rememberedUltracode != null && get().bySession[key]?.claudeUltracode === undefined) {
+        patchSession(set, key, { claudeUltracode: rememberedUltracode });
+      }
       if (rememberedProvider && !get().bySession[key]?.activeProvider) {
         patchSession(set, key, { activeProvider: rememberedProvider });
       }
@@ -576,7 +603,7 @@ export function createSessionActions(
           sameTab(t, engine, sessionId, workspacePath),
         );
         const tab: ActiveSession = stored
-          ? { ...stored, effort: undefined, provider: undefined }
+          ? { ...stored, effort: undefined, provider: undefined, claudeUltracode: undefined }
           : { engine, sessionId, workspacePath };
         const openTabs = stored
           ? s.openTabs.map((t) => (t === stored ? tab : t))

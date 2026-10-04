@@ -9,6 +9,8 @@ import {
 import { patchSession } from "./stream";
 import { notifyCliConfigChanged } from "@/features/settings/providers";
 import { persistSettings } from "./settings-persist";
+import { persistClaudeUltracode } from "./claude-ultracode";
+import { normalizeEffortLevel } from "@/components/application/ai-chat/effort-levels";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
 
@@ -32,6 +34,7 @@ export function createPreferenceActions(
   | "setOmpServiceTier"
   | "setCodexServiceTier"
   | "setEffort"
+  | "setClaudeUltracode"
   | "setModel"
   | "setProvider"
   | "pinModels"
@@ -57,6 +60,7 @@ export function createPreferenceActions(
       set({ codexServiceTier: tier });
     },
     setEffort: async (engine, effort) => {
+      effort = normalizeEffortLevel(engine, effort);
       const active = get().active;
       if (active?.engine === engine && active.sessionId) {
         const key = sessionKey(engine, active.sessionId, active.workspacePath);
@@ -69,6 +73,22 @@ export function createPreferenceActions(
       await persistSettings((settings) => ({
         defaultEfforts: { ...settings.defaultEfforts, [engine]: effort },
       }));
+    },
+    setClaudeUltracode: async (enabled) => {
+      const active = get().active;
+      if (active?.engine === "claude" && active.sessionId) {
+        patchSession(set, sessionKey("claude", active.sessionId, active.workspacePath), { claudeUltracode: enabled });
+        stampActiveTab({ claudeUltracode: undefined });
+        await persistClaudeUltracode(set, enabled, active.sessionId);
+      } else {
+        set({ defaultClaudeUltracode: enabled });
+        if (active?.engine === "claude") {
+          stampActiveTab({ claudeUltracode: enabled });
+          // A native id can arrive after the user changes a starting pick.
+          patchSession(set, sessionKey("claude", null, active.workspacePath), { claudeUltracode: enabled });
+        }
+        await persistClaudeUltracode(set, enabled);
+      }
     },
     setModel: async (engine, model) => {
       const active = get().active;

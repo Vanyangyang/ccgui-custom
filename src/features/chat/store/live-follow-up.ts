@@ -3,6 +3,7 @@ import { sessionKey } from "./persistence";
 import { effectivePermission } from "./permissions";
 import {
   resolveSessionEffort,
+  resolveClaudeUltracode,
   resolveSessionModel,
   resolveSessionProvider,
   runRouting,
@@ -24,6 +25,7 @@ export interface LiveLaunch {
   /** Launch settings in the picker's spelling (what send_message was given). */
   model: string | null;
   effort: string | null;
+  claudeUltracode?: boolean;
   provider: string | null;
   permission: string | null;
   /** What the CLI itself reported for the model / effort it runs (the full
@@ -77,7 +79,7 @@ export function followUpGuardActive(
 /** The values a send would launch with right now, spelled like sendPrompt
  *  resolves them. */
 export function resolveLaunchSettings(
-  state: Pick<ChatStore, "engines" | "permission" | "models" | "efforts" | "providers">,
+  state: Pick<ChatStore, "engines" | "permission" | "models" | "efforts" | "providers"> & Partial<Pick<ChatStore, "defaultClaudeUltracode">>,
   tab: ActiveSession,
   session: SessionState | undefined,
 ): LiveLaunch {
@@ -85,6 +87,7 @@ export function resolveLaunchSettings(
   return {
     model: resolveSessionModel(tab, session, state.models[engine]) || null,
     effort: resolveSessionEffort(tab, session, state.efforts[engine]) ?? null,
+    claudeUltracode: resolveClaudeUltracode(tab, session, state.defaultClaudeUltracode),
     provider: resolveSessionProvider(tab, session, state.providers[engine]) ?? null,
     permission: effectivePermission(state.engines, engine, state.permission),
   };
@@ -120,7 +123,7 @@ export type LiveBlocker =
  *  there. Every blocker keeps today's behavior: the message waits in the queue
  *  until the run ends. */
 export function liveFollowUpBlocker(
-  state: Pick<ChatStore, "engines" | "permission" | "models" | "efforts" | "providers">,
+  state: Pick<ChatStore, "engines" | "permission" | "models" | "efforts" | "providers"> & Partial<Pick<ChatStore, "defaultClaudeUltracode">>,
   tab: ActiveSession,
   session: SessionState | undefined,
   options: { computerUse?: boolean; activity?: "waiting" | "running" } = {},
@@ -147,6 +150,7 @@ export function liveFollowUpBlocker(
   if (
     !runsModel(launched, now.model) ||
     !runsEffort(launched, now.effort) ||
+    now.claudeUltracode !== (launched.claudeUltracode ?? false) ||
     now.provider !== launched.provider ||
     now.permission !== launched.permission
   ) {

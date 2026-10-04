@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Message } from "@/lib/ipc";
-import { deriveAgentTaskSteps, deriveTodoList, subagentRefsFromArgs } from "./agent-task-steps";
+import { deriveAgentTaskSteps, deriveNativeTaskSteps, deriveTodoList, subagentRefsFromArgs } from "./agent-task-steps";
 
 function tool(seq: number, text: string, args?: unknown, result?: unknown): Message {
   return { seq, role: "tool", text, ts: null, args, result } as Message;
@@ -21,6 +21,18 @@ const WAIT_BY_ID = tool(4, "hub · Waiting for CoreInvokeFilterParse", { i: "…
 const WAIT_EXTRA = tool(5, "hub · Waiting on the queue", { i: "…", ids: ["bg_4"], op: "wait" });
 
 describe("subagent counting", () => {
+  it("retains the exact native task id separately from its display key and label", () => {
+    const [step] = deriveNativeTaskSteps([
+      { id: "task:real/id", kind: "local_bash", description: "find /workspace", status: "running" },
+    ], "run:real/id");
+    expect(step).toMatchObject({
+      key: "native:run:real/id:task:real/id",
+      nativeTaskId: "task:real/id",
+      label: "find /workspace",
+      nativeStatus: "running",
+    });
+    expect(deriveAgentTaskSteps([tool(1, "Agent", { description: "task:real/id" })], true, "claude")[0].nativeTaskId).toBeUndefined();
+  });
   it.each([
     { backgroundTaskId: "background-1" },
     { isAsync: true },

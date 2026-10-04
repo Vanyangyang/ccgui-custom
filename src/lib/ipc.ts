@@ -39,6 +39,8 @@ export interface SessionMeta {
   /** Reasoning effort this app last sent for the session, absent when it never
    *  recorded one — see ipc.rememberSessionEffort. */
   effort?: string | null;
+  /** Claude's independent dynamic-workflow preference; false is an explicit choice. */
+  claudeUltracode?: boolean | null;
   /** No local transcript (plugin session source, e.g. a WSL distro CLI):
    *  history replay routes through load_remote_session_page instead. */
   remote?: boolean;
@@ -67,6 +69,12 @@ export type SuggestTitleErrorCode =
   | "failed";
 
 export type TodoStatus = "pending" | "active" | "complete" | "blocked" | "dropped";
+
+/** Exact terminal state already confirmed in Claude's native task catalog. */
+export type NativeTaskStopResult = {
+  taskId: string;
+  status: "completed" | "failed" | "stopped";
+};
 
 export interface TodoItem {
   id?: string | null;
@@ -474,6 +482,8 @@ export interface AppSettings {
   /** Per-engine user-added custom model ids (设置 → CLI → 自定义模型). */
   customModels: Record<string, string[]>;
   defaultEfforts: Record<string, string>;
+  /** Starting Ultracode choice for new Claude chats; existing sessions keep their own. */
+  defaultClaudeUltracode?: boolean;
   ompOpenaiServiceTier?: "default" | "priority" | null;
   /** Codex Fast override; null preserves ~/.codex/config.toml. */
   codexServiceTier?: "default" | "priority" | null;
@@ -1180,6 +1190,8 @@ export const ipc = {
     imagePaths: string[] | null;
     model: string | null;
     effort: string | null;
+    /** Independent Claude workflow switch; omitted by callers that inherit native settings. */
+    claudeUltracode?: boolean | null;
     permission: string | null;
     providerId: string | null;
     /** 电脑操控: hand the agent the app's screenshot/input driver for this
@@ -1210,6 +1222,10 @@ export const ipc = {
    *  a write failure/timeout. Neither result authorizes killing the process. */
   interruptTurn: (sessionId: string) =>
     invoke<boolean>("interrupt_turn", { sessionId }),
+  /** Stop one native Claude task. Resolves only after native terminal
+   * confirmation (or when already terminal), returning its actual status. */
+  stopNativeTask: (args: { runId: string; taskId: string }) =>
+    invoke<NativeTaskStopResult>("stop_native_task", args),
   // 电脑操控 (computer use)
   /** macOS TCC probe. `osPermissionsRequired` is false on Windows/Linux,
    *  where the driver needs no OS grant. */
@@ -1316,6 +1332,8 @@ export const ipc = {
    *  another window, or on the phone — keeps that level. */
   rememberSessionEffort: (engine: string, sessionId: string, effort: string) =>
     invoke<void>("remember_session_effort", { engine, sessionId, effort }),
+  rememberClaudeUltracode: (sessionId: string, enabled: boolean) =>
+    invoke<void>("remember_claude_ultracode", { sessionId, enabled }),
   /** Remember the in-app channel a session ran, so reopening it keeps that
    *  channel without rewriting the CLI's own config file. */
   rememberSessionProvider: (engine: string, sessionId: string, providerId: string) =>

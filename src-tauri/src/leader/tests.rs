@@ -28,6 +28,7 @@ fn reservation(run_id: &str) -> ChildEntry {
         stdin: None,
         questions: Arc::new(std::sync::Mutex::new(HashMap::new())),
         plans: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        native_tasks: Default::default(),
     }
 }
 
@@ -46,6 +47,7 @@ fn fixture_with_engine(delete: Arc<Delete>, engine: &str) -> Fixture {
         CREATE TABLE session_archives(engine TEXT,session_id TEXT,workspace_path TEXT NOT NULL DEFAULT '',snapshot_json TEXT NOT NULL DEFAULT '{}',archived_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(engine,session_id));
         CREATE TABLE session_models(engine TEXT,session_id TEXT,model TEXT);
         CREATE TABLE session_efforts(engine TEXT,session_id TEXT,effort TEXT);
+        CREATE TABLE session_claude_options(session_id TEXT PRIMARY KEY,ultracode INTEGER,updated_at INTEGER);
         CREATE TABLE session_providers(engine TEXT,session_id TEXT,provider_id TEXT);
         CREATE TABLE session_auto_titles(engine TEXT,session_id TEXT,title TEXT);",
     )
@@ -3078,6 +3080,7 @@ fn group_archive_restart_restore_preserves_recursive_mixed_engines_and_transcrip
     }
     let before = encoded(&f.manager.snapshot().unwrap()).unwrap();
     let rows_before = content_rows(&f);
+    f.manager.db.remember_claude_ultracode("claude-grand", false, 1).unwrap();
     let group = f.manager.archive_group(&f.parent).unwrap();
     assert!(!group.deletion_started);
     assert_eq!(group.title, "Saved Leader title");
@@ -3118,6 +3121,12 @@ fn group_archive_restart_restore_preserves_recursive_mixed_engines_and_transcrip
             .is_err());
     }
     assert!(f.manager.renew(&f.parent, &child, Some(60)).is_err());
+    let snapshot: String = f.manager.db.0.lock().query_row(
+        "SELECT snapshot_json FROM session_archives WHERE engine='claude' AND session_id='claude-grand'", [],
+        |r| r.get(0),
+    ).unwrap();
+    assert_eq!(serde_json::from_str::<crate::history::SessionMeta>(&snapshot).unwrap().claude_ultracode, Some(false));
+    f.manager.db.0.lock().execute("DELETE FROM session_claude_options", []).unwrap();
     let recovered = reload(&f).unwrap();
     assert_eq!(recovered.snapshot().unwrap().archived_groups, vec![group]);
     assert_eq!(
@@ -3125,6 +3134,10 @@ fn group_archive_restart_restore_preserves_recursive_mixed_engines_and_transcrip
         before["branches"]
     );
     recovered.restore_group(&f.parent).unwrap();
+    assert_eq!(f.manager.db.0.lock().query_row(
+        "SELECT ultracode FROM session_claude_options WHERE session_id='claude-grand'", [],
+        |r| r.get::<_, bool>(0),
+    ).unwrap(), false);
     assert_eq!(archive_count(&f), 0);
     let restored = encoded(&recovered.snapshot().unwrap()).unwrap();
     assert_eq!(restored["branches"], before["branches"]);

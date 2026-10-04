@@ -235,8 +235,46 @@ fn native_cli_fixture() {
         "background_tasks_changed",
         json!({"tasks":[{"task_id":"bg","task_type":"local_bash","description":"Native background test"}]}),
     );
+    if mode == "task-stop" {
+        system("task_started", json!({"task_id":"kept", "task_type":"local_bash", "is_backgrounded":true, "description":"Keep this task"}));
+        system("background_tasks_changed", json!({"tasks":[
+            {"task_id":"bg", "task_type":"local_bash"},
+            {"task_id":"kept", "task_type":"local_bash"},
+        ]}));
+    }
     result("PENDING");
     system("session_state_changed", json!({"state":"idle"}));
+    if matches!(mode.as_str(), "task-stop" | "task-stop-rejected") {
+        let frame = rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            .expect("the live task must keep stdin open for stop_task");
+        let frame: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(frame["request"], json!({"subtype":"stop_task", "task_id":"bg"}));
+        assert!(frame["request_id"].as_str().unwrap().starts_with(super::native_task_control::STOP_TASK_REQUEST_PREFIX));
+        if mode == "task-stop-rejected" {
+            emit(json!({"type":"control_response", "response":{
+                "subtype":"error", "request_id":frame["request_id"], "error":"Native task cannot be stopped",
+            }}));
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        emit(json!({"type":"control_response", "response":{
+            "subtype":"success", "request_id":frame["request_id"],
+        }}));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(background.try_wait().unwrap().is_none());
+        background.kill().unwrap();
+        background.wait().unwrap();
+        // Native can suppress task_notification for an explicit stop. The
+        // task_updated/killed frame alone must settle the selected row.
+        system("task_updated", json!({"task_id":"bg", "patch":{"status":"killed"}}));
+        system("background_tasks_changed", json!({"tasks":[{"task_id":"kept", "task_type":"local_bash"}]}));
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err(), "another live task must retain the session");
+        system("task_updated", json!({"task_id":"kept", "patch":{"status":"completed"}}));
+        system("background_tasks_changed", json!({"tasks":[]}));
+        system("session_state_changed", json!({"state":"idle"}));
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_none());
+        return;
+    }
     if matches!(mode.as_str(), "followup" | "interrupt") {
         live_input_fixture(&mode, &dir, &rx, &mut background);
         return;
@@ -380,6 +418,18 @@ async fn drive_real_live_input(
         },
     )
     .await?;
+    if mode == "native-task-stop" {
+        let task_id = last_tasks(&capture.0.lock().unwrap()).into_iter()
+            .find(|task| task["status"] == "running" && task["ambient"] != true)
+            .and_then(|task| task["id"].as_str().map(str::to_string))
+            .ok_or("no running native task to stop")?;
+        let entry = registry.get_live("native-run").ok_or("native run already exited")?;
+        super::native_task_control::stop_native_task_inner(registry, "native-run", &task_id).await?;
+        if entry.killed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("stop_task killed the whole native session".into());
+        }
+        return Ok(());
+    }
     if mode == "native-busy-followup" {
         // The subagent now trips its denied tool call and keeps reading: the
         // CLI reports requires_action / running for it and never idles. None of
@@ -512,7 +562,7 @@ async fn drive_real_live_input(
 async fn exercise(mode: &str) -> Vec<Value> {
     let real_native = matches!(
         mode,
-        "native" | "native-agent" | "native-followup" | "native-interrupt" | "native-busy-followup"
+        "native" | "native-agent" | "native-followup" | "native-interrupt" | "native-busy-followup" | "native-task-stop"
     );
     let dir = std::env::temp_dir().join(format!("ccgui-native-lifecycle-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -522,6 +572,7 @@ async fn exercise(mode: &str) -> Vec<Value> {
             "set an explicitly authorized authenticated Claude binary for this opt-in test",
         );
         let mut req = SendRequest {
+            claude_ultracode: None,
             host_instructions: None, session_id: None, workspace: dir.clone(), images: vec![],
             model: None, effort: None, service_tier: None, permission: Some("auto".into()),
             additional_dirs: vec![], provider_id: None, computer_use: None, allowed_tools: None,
@@ -530,7 +581,7 @@ async fn exercise(mode: &str) -> Vec<Value> {
         if mode == "native-agent" {
             req.prompt = "This is an isolated native CLI lifecycle regression. Launch exactly one Agent (general-purpose) with run_in_background=true. Its prompt: Run exactly one Bash command: node -e \"setTimeout(()=>console.log('AGENT_COMPLETE'),12000)\". Then reply AGENT_COMPLETE. Do not edit files, read other files, contact services, or delegate. As the parent, immediately finish your first reply with PENDING after launching the Agent. Do not poll, wait, or call other tools. When the native Agent completion notification arrives, reply COMPLETE.".into();
         }
-        if matches!(mode, "native-followup" | "native-interrupt") {
+        if matches!(mode, "native-followup" | "native-interrupt" | "native-task-stop") {
             req.prompt = REAL_BACKGROUND_PROMPT.into();
         }
         if mode == "native-busy-followup" {
@@ -602,6 +653,7 @@ async fn exercise(mode: &str) -> Vec<Value> {
             stdin,
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
+            native_tasks: Default::default(),
         },
     );
     let capture = Arc::new(Capture::default());
@@ -633,7 +685,23 @@ async fn exercise(mode: &str) -> Vec<Value> {
         _tree_guard: Some(tree_guard),
     };
     let mut reader = tokio::spawn(run_reader(stdout, ctx));
-    if matches!(mode, "native-followup" | "native-interrupt" | "native-busy-followup") {
+    if matches!(mode, "task-stop" | "task-stop-rejected") {
+        wait_for_events(&sink, &capture, "the native task to stop", |events| {
+            events.iter().any(|e| e["kind"] == "turn_complete")
+        }).await;
+        let entry = registry.get_live("native-run").unwrap();
+        let result = super::native_task_control::stop_native_task_inner(&registry, "native-run", "bg").await;
+        assert!(!entry.killed.load(std::sync::atomic::Ordering::SeqCst), "stop_task must not kill the whole run");
+        if mode == "task-stop-rejected" {
+            assert_eq!(result, Err("Native task cannot be stopped".into()));
+            sink.flush();
+            assert!(!capture.0.lock().unwrap().iter().any(|e| e["kind"] == "done" || e["kind"] == "error"));
+            registry.kill("native-run");
+        } else {
+            assert_eq!(result, Ok(super::NativeTaskStopResult { task_id: "bg".into(), status: "stopped".into() }));
+        }
+    }
+    if matches!(mode, "native-followup" | "native-interrupt" | "native-busy-followup" | "native-task-stop") {
         if let Err(failure) = drive_real_live_input(mode, &registry, &sink, &capture, &dir).await {
             registry.kill("native-run");
             let _ = tokio::time::timeout(Duration::from_secs(12), &mut reader).await;
@@ -701,6 +769,7 @@ async fn exercise(mode: &str) -> Vec<Value> {
     }
     match tokio::time::timeout(
         Duration::from_secs(match mode {
+            "native-task-stop" => 15,
             "native-followup" | "native-interrupt" | "native-busy-followup" => 150,
             _ if real_native => 120,
             _ => 12,
@@ -765,6 +834,15 @@ async fn exercise(mode: &str) -> Vec<Value> {
     // This exact UUID directory was created above, never a computed parent.
     std::fs::remove_dir_all(&dir).unwrap();
     events
+}
+
+#[tokio::test]
+#[ignore = "opt-in authenticated native Claude task-stop smoke test; makes model requests"]
+async fn real_native_claude_task_stop_smoke() {
+    let events = exercise("native-task-stop").await;
+    assert!(last_tasks(&events).iter().any(|task| task["status"] == "stopped"));
+    assert_eq!(events.iter().filter(|e| e["kind"] == "done").count(), 1);
+    assert!(!events.iter().any(|e| e["kind"] == "error"));
 }
 
 #[tokio::test]
@@ -1099,6 +1177,24 @@ async fn stop_cleans_native_background_and_reports_stopped() {
     assert!(events
         .iter()
         .any(|e| e["kind"] == "tasks" && e["data"]["tasks"][0]["status"] == "stopped"));
+    assert_eq!(events.iter().filter(|e| e["kind"] == "done").count(), 1);
+    assert!(!events.iter().any(|e| e["kind"] == "error"));
+}
+
+#[tokio::test]
+async fn native_stop_task_stops_only_the_selected_child_without_a_notification() {
+    let events = exercise("task-stop").await;
+    assert!(events.iter().any(|e| e["kind"] == "tasks" &&
+        e["data"]["tasks"].as_array().is_some_and(|tasks|
+            tasks.iter().any(|t| t["id"] == "bg" && t["status"] == "stopped") &&
+            tasks.iter().any(|t| t["id"] == "kept" && t["status"] == "running"))));
+    assert_eq!(events.iter().filter(|e| e["kind"] == "done").count(), 1);
+    assert!(!events.iter().any(|e| e["kind"] == "error"));
+}
+
+#[tokio::test]
+async fn native_stop_task_rejection_returns_to_the_caller_without_ending_the_run() {
+    let events = exercise("task-stop-rejected").await;
     assert_eq!(events.iter().filter(|e| e["kind"] == "done").count(), 1);
     assert!(!events.iter().any(|e| e["kind"] == "error"));
 }

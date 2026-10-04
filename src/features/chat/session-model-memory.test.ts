@@ -12,6 +12,7 @@ vi.mock("@/lib/ipc", () => ({
     listPlanReviews: vi.fn(async () => []),
     rememberSessionModel: vi.fn(async () => {}),
     rememberSessionEffort: vi.fn(async () => {}),
+    rememberClaudeUltracode: vi.fn(async () => {}),
     listSessions: vi.fn(async () => []),
     listArchivedSessions: vi.fn(async () => []),
     rescanSessions: vi.fn(async () => {}),

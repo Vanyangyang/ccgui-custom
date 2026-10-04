@@ -1,5 +1,50 @@
 import type { NativeTask } from "@/lib/events";
-import type { SessionState } from "./stream";
+import type { NativeTaskStopResult } from "@/lib/ipc";
+import { setNativeBackgroundActive, type BySessionSlice, type SessionState, type SetFn } from "./stream";
+
+/** Within one run, a task id denotes one execution. A confirmed terminal from
+ * an event or stop result must survive a delayed running/paused snapshot;
+ * other incoming fields and statuses remain authoritative. */
+export function mergeNativeTaskSnapshot(previous: NativeTask[] | undefined, incoming: NativeTask[]): NativeTask[] {
+  if (!previous?.length) return incoming;
+  const confirmed = new Map(previous.filter((task) =>
+    task.status === "completed" || task.status === "failed" || task.status === "stopped",
+  ).map((task) => [task.id, task.status]));
+  if (!confirmed.size) return incoming;
+  return incoming.map((task) => {
+    const status = confirmed.get(task.id);
+    return status && (task.status === "running" || task.status === "paused") ? { ...task, status } : task;
+  });
+}
+
+/** ACK/accepted is not terminal evidence. Validate the transport boundary
+ * against the task the caller requested, including unexpected older servers. */
+export function readNativeTaskStopResult(data: unknown, taskId: string): NativeTaskStopResult | null {
+  if (!data || typeof data !== "object") return null;
+  const result = data as Record<string, unknown>;
+  if (result.taskId !== taskId ||
+    (result.status !== "completed" && result.status !== "failed" && result.status !== "stopped")) return null;
+  return { taskId, status: result.status };
+}
+
+/** The stop response carries real native terminal evidence, so it also heals
+ * a missing tasks event after a Web disconnect. Preserve every newer terminal
+ * and all unrelated rows; this does not settle the overall run or its queue. */
+export function applyConfirmedNativeTaskStop<T extends BySessionSlice>(
+  set: SetFn<T>, key: string, runId: string, result: NativeTaskStopResult,
+): void {
+  set((state) => {
+    const session = state.bySession[key];
+    if (!session || session.nativeTaskRunId !== runId || !session.nativeTasks) return {};
+    const index = session.nativeTasks.findIndex((task) => task.id === result.taskId &&
+      (task.status === "running" || task.status === "paused"));
+    if (index < 0) return {};
+    const nativeTasks = session.nativeTasks.map((task, i) => i === index ? { ...task, status: result.status } : task);
+    setNativeBackgroundActive(runId, session.nativeActivity === "requires_action" ||
+      nativeTasks.some((task) => task.status === "running" && !task.ambient));
+    return { bySession: { ...state.bySession, [key]: { ...session, nativeTasks } } } as Partial<T>;
+  });
+}
 
 /** Replace the previous catalog at a run boundary; never carry running tasks
  * into a newer run or infer a terminal status from the parent's reply. */

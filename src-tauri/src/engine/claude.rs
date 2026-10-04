@@ -30,6 +30,14 @@ pub struct ClaudeEngine {
     quota_stamp: Mutex<Option<(String, std::path::PathBuf)>>,
 }
 
+pub(super) fn normalize_effort(effort: &str) -> Result<&str, String> {
+    match effort {
+        "ultra" => Ok("max"), // Legacy GUI value was never a native effort.
+        "low" | "medium" | "high" | "xhigh" | "max" => Ok(effort),
+        _ => Err(format!("unsupported Claude effort: {effort}")),
+    }
+}
+
 struct PendingTool {
     name: String,
     id: Option<String>,
@@ -222,7 +230,12 @@ impl Engine for ClaudeEngine {
             // reading native settings here would remap independent channels.
             cmd.arg(model);
         }
+        if let Some(enabled) = req.claude_ultracode {
+            cmd.arg("--settings");
+            cmd.arg(serde_json::json!({ "ultracode": enabled }).to_string());
+        }
         if let Some(effort) = req.effort.as_deref() {
+            let effort = normalize_effort(effort)?;
             cmd.arg("--effort");
             cmd.arg(effort);
             cmd.env("CLAUDE_CODE_EFFORT_LEVEL", effort);
@@ -237,7 +250,7 @@ impl Engine for ClaudeEngine {
                 "xhigh" => {
                     cmd.env("MAX_THINKING_TOKENS", "131072");
                 }
-                "max" | "ultra" => {
+                "max" => {
                     cmd.env("MAX_THINKING_TOKENS", "262144");
                 }
                 _ => {}
@@ -597,8 +610,10 @@ impl Engine for ClaudeEngine {
                 }
             }
             "control_response" => {
-                // The CLI's answer to a control_request this client wrote. Only
-                // the interrupt ack matters: it turns the reply's coming
+                if let Some(event) = super::native_task_control::response_event(&value) {
+                    out.push(event);
+                }
+                // The interrupt ack turns the reply's coming
                 // error_during_execution result into an interrupted turn end.
                 // A failed interrupt (subtype "error") arms nothing.
                 let response = value.get("response");
@@ -1803,9 +1818,10 @@ mod tests {
     }
 
     #[test]
-    fn build_command_passes_effort_flag() {
+    fn build_command_passes_effort_and_independent_ultracode_flags() {
         let engine = ClaudeEngine::new();
         let mut request = SendRequest {
+            claude_ultracode: None,
             host_instructions: None,
             session_id: None,
             prompt: "hi".into(),
@@ -1837,7 +1853,7 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().to_string())
             .collect();
-        assert!(args.windows(2).any(|w| w == ["--effort", "ultra"]));
+        assert!(args.windows(2).any(|w| w == ["--effort", "max"]));
         assert_eq!(
             built
                 .command
@@ -1845,8 +1861,32 @@ mod tests {
                 .get_envs()
                 .find(|(k, _)| *k == "CLAUDE_CODE_EFFORT_LEVEL")
                 .and_then(|(_, v)| v),
-            Some(std::ffi::OsStr::new("ultra"))
+            Some(std::ffi::OsStr::new("max"))
         );
+        assert!(!args.iter().any(|arg| arg == "--settings"));
+        // Both boolean values must override native settings. Changing effort
+        // never turns the independent switch on or off.
+        for enabled in [true, false] {
+            request.claude_ultracode = Some(enabled);
+            for effort in ["high", "max", "low", "medium", "xhigh", "ultra"] {
+                request.effort = Some(effort.into());
+                let built = engine.build_command(&request, "claude").unwrap();
+                let args: Vec<_> = built.command.as_std().get_args()
+                    .map(|a| a.to_string_lossy().to_string()).collect();
+                let expected_effort = if effort == "ultra" { "max" } else { effort };
+                assert!(args.windows(2).any(|w| w == ["--effort", expected_effort]));
+                assert_eq!(built.command.as_std().get_envs()
+                    .find(|(key, _)| *key == "CLAUDE_CODE_EFFORT_LEVEL").and_then(|(_, value)| value),
+                    Some(std::ffi::OsStr::new(expected_effort)));
+                let overlay = args.windows(2).find(|w| w[0] == "--settings").unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&overlay[1]).unwrap(),
+                    serde_json::json!({"ultracode": enabled}));
+                assert_eq!(args.iter().filter(|arg| *arg == "--settings").count(), 1);
+                assert!(!args.windows(2).any(|w| w == ["--effort", "ultracode"]));
+            }
+        }
+        request.effort = Some("ultracode".into());
+        assert!(engine.build_command(&request, "claude").is_err());
     }
 
     /// 任务工作台只读节点：必须真正落到启动参数（plan 模式 + 白名单 +
@@ -1856,6 +1896,7 @@ mod tests {
         let engine = ClaudeEngine::new();
         assert!(engine.supports_tool_constraints());
         let request = SendRequest {
+            claude_ultracode: None,
             host_instructions: None,
             session_id: None,
             prompt: "hi".into(),
@@ -1899,6 +1940,7 @@ mod tests {
     fn host_chat_shares_one_mcp_config_without_preapproving_cross_chat_messages() {
         let engine = ClaudeEngine::new();
         let mut request = SendRequest {
+            claude_ultracode: None,
             host_instructions: None,
             session_id: Some("11111111-2222-4333-8444-555555555555".into()),
             prompt: "continue".into(),

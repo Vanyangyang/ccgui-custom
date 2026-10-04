@@ -1,13 +1,14 @@
 import { useMemo } from "react";
-import { EFFORT_LEVELS, type EffortLevel } from "@/components/application/ai-chat/effort-levels";
+import { getEffortLevels, normalizeEffortLevel, type EffortLevel } from "@/components/application/ai-chat/effort-levels";
 import { useChatStore, type ActiveSession } from "../store";
 
 /** Session records and history rows carry plain strings; anything that is not
  *  one of the picker's stops (a hand-edited settings file, an engine that
  *  reports its own vocabulary) is ignored instead of shown as a level. */
-function asEffortLevel(value: string | null | undefined): EffortLevel | undefined {
-  return value && (EFFORT_LEVELS as readonly string[]).includes(value)
-    ? (value as EffortLevel)
+function asEffortLevel(engine: string, value: string | null | undefined): EffortLevel | undefined {
+  const normalized = normalizeEffortLevel(engine, value);
+  return normalized && (getEffortLevels(engine) as readonly string[]).includes(normalized)
+    ? (normalized as EffortLevel)
     : undefined;
 }
 
@@ -76,10 +77,10 @@ export function useTabModelDisplay({
   const tabEffort = useMemo(() => {
     if (!active || active.engine !== activeEngine) return undefined;
     return (
-      (active.sessionId === null ? active.effort : undefined) ||
-      asEffortLevel(sessionActiveEffort) ||
-      asEffortLevel(sessionHistoryEffort) ||
-      efforts[activeEngine]
+      asEffortLevel(activeEngine, active.sessionId === null ? active.effort : undefined) ||
+      asEffortLevel(activeEngine, sessionActiveEffort) ||
+      asEffortLevel(activeEngine, sessionHistoryEffort) ||
+      asEffortLevel(activeEngine, efforts[activeEngine])
     );
   }, [
     active,

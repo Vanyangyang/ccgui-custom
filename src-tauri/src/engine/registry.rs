@@ -49,6 +49,9 @@ pub struct ChildEntry {
     /// 后端,永不下发前端;由 respond_plan_review 按 planId+revision 消费,
     /// 运行结束时随进程一并过期(与 questions 同生命周期)。
     pub plans: Arc<Mutex<HashMap<String, Value>>>,
+    /// Native task catalog and pending stop requests. Shared by run/session
+    /// aliases; populated only for Claude runs by the event reader.
+    pub(crate) native_tasks: Arc<super::native_task_control::NativeTaskControl>,
 }
 
 /// Why a frame did not land on a run's interactive stdin. Callers that can
@@ -87,6 +90,23 @@ impl std::fmt::Display for StdinWriteError {
 }
 
 impl ChildEntry {
+    /// Integration fixtures route synthetic runs without exposing private
+    /// native-control state as a production construction API.
+    #[cfg(feature = "test-harness")]
+    pub fn test_route(run_id: &str, pid: u32) -> Self {
+        Self {
+            child: None,
+            pid,
+            run_id: run_id.into(),
+            killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reader_abort: Arc::new(std::sync::OnceLock::new()),
+            stdin: None,
+            questions: Arc::new(Mutex::new(HashMap::new())),
+            plans: Arc::new(Mutex::new(HashMap::new())),
+            native_tasks: Default::default(),
+        }
+    }
+
     /// Write one NDJSON frame (`line` + `\n`) to this run's interactive
     /// stdin as a single, uninterruptible unit. The stdin mutex is held for
     /// the whole write, so concurrent frames (follow-up message, question
@@ -189,7 +209,9 @@ impl ProcessRegistry {
     /// Close a run's interactive stdin: the CLI treats EOF as the end of the
     /// session and exits once the current turn is done.
     pub(crate) fn close_stdin(&self, key: &str) {
-        let Some(stdin) = self.get(key).and_then(|entry| entry.stdin) else {
+        let Some(entry) = self.get(key) else { return; };
+        entry.native_tasks.close();
+        let Some(stdin) = entry.stdin else {
             return;
         };
         tokio::spawn(async move {
@@ -326,7 +348,9 @@ impl ProcessRegistry {
     pub(crate) fn remove_if_pid(&self, key: &str, pid: u32) {
         if let Ok(mut map) = self.0.lock() {
             if map.get(key).map(|entry| entry.pid) == Some(pid) {
-                map.remove(key);
+                if let Some(entry) = map.remove(key) {
+                    entry.native_tasks.close();
+                }
             }
         }
     }
@@ -338,7 +362,11 @@ impl ProcessRegistry {
     /// the live successor.
     pub(crate) fn remove_run_if_pid(&self, run_id: &str, pid: u32) {
         if let Ok(mut map) = self.0.lock() {
-            map.retain(|_, entry| entry.run_id != run_id || entry.pid != pid);
+            map.retain(|_, entry| {
+                let keep = entry.run_id != run_id || entry.pid != pid;
+                if !keep { entry.native_tasks.close(); }
+                keep
+            });
         }
     }
 
@@ -392,6 +420,7 @@ impl ProcessRegistry {
                     .filter(|(k, e)| *k == key || e.run_id == key)
                     .filter(|(_, e)| seen_pids.insert(e.pid))
                     .map(|(_, e)| {
+                        e.native_tasks.close();
                         (
                             e.pid,
                             e.run_id.clone(),
@@ -455,6 +484,7 @@ impl ProcessRegistry {
         entries.sort_by_key(|e| e.pid);
         entries.dedup_by_key(|e| e.pid);
         for entry in entries {
+            entry.native_tasks.close();
             // Virtual runs own no process group; their task aborts below/via
             // the abort handle.
             if let Some(child) = entry.child.as_ref() {
@@ -484,6 +514,7 @@ impl Drop for ProcessRegistry {
         entries.sort_by_key(|e| e.pid);
         entries.dedup_by_key(|e| e.pid);
         for entry in entries {
+            entry.native_tasks.close();
             // Virtual runs own no process group; their task aborts below/via
             // the abort handle.
             if let Some(child) = entry.child.as_ref() {
@@ -587,6 +618,7 @@ mod registry_tests {
             stdin: None,
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
+            native_tasks: Default::default(),
         };
         let registry = Arc::new(ProcessRegistry::default());
         registry.insert("run-1".to_string(), entry);
@@ -623,6 +655,7 @@ mod registry_tests {
             stdin: None,
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
+            native_tasks: Default::default(),
         }
     }
 
@@ -671,6 +704,7 @@ mod registry_tests {
             stdin: None,
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
+            native_tasks: Default::default(),
         };
         let registry = Arc::new(ProcessRegistry::default());
         registry.insert("run-preassigned".to_string(), entry.clone());
@@ -731,6 +765,7 @@ mod registry_tests {
             stdin: None,
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
+            native_tasks: Default::default(),
         };
         let registry = Arc::new(ProcessRegistry::default());
         registry.insert("run-tree".to_string(), entry);
@@ -770,6 +805,7 @@ mod registry_tests {
             stdin: None,
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
+            native_tasks: Default::default(),
         }
     }
 

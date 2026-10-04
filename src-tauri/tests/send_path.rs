@@ -452,6 +452,7 @@ async fn own_transport_isolated_agents_do_not_emit_chat_events() {
     engine::send_message(
         app.state::<AppState>(), "codex".into(), workspace, None, "ordinary fixture".into(),
         None, None, None, None, None, Some("ordinary-own-chat".into()), None,
+        None,
     ).await.unwrap_or_else(|error| panic!("ordinary fake app-server launch failed: {error}"));
     wait_for_settlement(&app, &chat_events).await;
     assert!(chat_events.lock().unwrap().iter().any(|event| event["runId"] == "ordinary-own-chat" && event["kind"] == "delta"));
@@ -535,16 +536,7 @@ fn count(events: &Arc<Mutex<Vec<Value>>>, run: &str, kinds: &[&str]) -> usize {
 }
 
 fn routed_entry(run_id: &str, pid: u32) -> engine::ChildEntry {
-    engine::ChildEntry {
-        child: None,
-        pid,
-        run_id: run_id.into(),
-        killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        reader_abort: Arc::new(std::sync::OnceLock::new()),
-        stdin: None,
-        questions: Arc::new(Mutex::new(std::collections::HashMap::new())),
-        plans: Arc::new(Mutex::new(std::collections::HashMap::new())),
-    }
+    engine::ChildEntry::test_route(run_id, pid)
 }
 
 fn retired(run: &str) -> Option<bool> {
@@ -631,7 +623,8 @@ async fn first_root_live_case(name: &str, root_engine: &str) {
     // trusted active turn even while the fake CLI has not created history.
     let followup = "root-followup-before-index";
     engine::send_message_inner(state.inner(), root_engine.into(), workspace.clone(), Some(session.into()),
-        "follow-up".into(), None, None, None, None, None, Some(followup.into()), None).await.unwrap();
+        "follow-up".into(), None, None, None, None, None, Some(followup.into()), None, None,
+    ).await.unwrap();
     wait_until("follow-up task accepted", || {
         if root_engine == "claude" {
             std::fs::read_to_string(fixture.root().join("ws/claude-tasks.ndjson"))
@@ -734,7 +727,8 @@ async fn first_root_command_rejects_nonmain_resumed_remote_and_unregistered() {
     assert!(leader_marks(&fixture).is_empty());
     state.db.0.lock().execute("UPDATE workspaces SET meta=NULL", []).unwrap();
     engine::send_message_inner(state.inner(), "claude".into(), workspace.clone(), None, "You are this chat's Leader".into(),
-        None, None, None, None, None, Some("ordinary-unprivileged".into()), None).await.unwrap();
+        None, None, None, None, None, Some("ordinary-unprivileged".into()), None, None,
+    ).await.unwrap();
     wait_for_settlement(&app, &events).await;
     assert_eq!(state.db.0.lock().query_row("SELECT COUNT(*) FROM leader_roles", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
     assert!(!claude_args(&fixture).contains("You are this chat's Leader"));
@@ -1094,6 +1088,7 @@ async fn coordinator_marks_only_managed_child_processes() {
         engine::send_message_inner(
             state.inner(), "claude".into(), workspace.clone(), Some(session.into()), "fixture turn".into(),
             None, None, None, Some("auto".into()), None, Some(run.into()), None,
+            None,
         ).await.unwrap();
         wait_until(run, || retired(run) == Some(true)).await;
     }
@@ -1117,6 +1112,7 @@ async fn send_message_streams_events_end_to_end() {
         workspace.to_string_lossy().to_string(),
         None,
         "hi".to_string(),
+        None,
         None,
         None,
         None,
@@ -1205,6 +1201,7 @@ async fn auto_title_origin_local_send_adopts_native_identity_and_retires_after_e
     let result = engine::send_message(
         state, "claude".into(), workspace_path.clone(), None, "fixture turn".into(),
         None, None, None, None, None, Some(run.into()), None,
+        None,
     ).await.unwrap();
     assert_eq!(result.run_id, run);
 
@@ -1323,6 +1320,7 @@ async fn interrupt_kills_running_child() {
         workspace.to_string_lossy().to_string(),
         None,
         "hi".to_string(),
+        None,
         None,
         None,
         None,
@@ -1492,6 +1490,7 @@ async fn omp_send_uses_persisted_tier_and_model_without_touching_cli_config() {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1553,6 +1552,7 @@ async fn missing_fake_cli_never_falls_back_to_installed_or_external_binaries() {
             workspace.to_string_lossy().into(),
             None,
             "hi".into(),
+            None,
             None,
             None,
             None,
@@ -1732,6 +1732,7 @@ async fn a_thread_held_by_codex_desktop_continues_there() {
         engine::send_message(
             app.state::<AppState>(), "codex".into(), workspace.clone(), Some(THREAD.into()),
             "好的 🧭".into(), images, None, None, Some("bypass".into()), None, Some(run.into()), None,
+            None,
         )
     };
 
@@ -1811,6 +1812,7 @@ async fn a_thread_held_by_another_client_is_not_handed_to_desktop() {
     engine::send_message(
         app.state::<AppState>(), "codex".into(), workspace, Some(THREAD.into()), "继续".into(),
         None, None, None, Some("bypass".into()), None, Some("held-elsewhere".into()), None,
+        None,
     )
     .await
     .unwrap();

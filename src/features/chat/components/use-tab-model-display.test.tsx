@@ -19,6 +19,7 @@ const ENGINE_DEFAULT = { omp: "medium" as const };
 function Probe() {
   const active = useChatStore((s) => s.active);
   const activeEngine = useChatStore((s) => s.activeEngine);
+  const efforts = useChatStore((s) => s.efforts);
   const key = active
     ? sessionKey(active.engine, active.sessionId, active.workspacePath)
     : "";
@@ -27,7 +28,7 @@ function Probe() {
     activeEngine,
     sessionKey: key,
     models: {},
-    efforts: ENGINE_DEFAULT,
+    efforts,
     providers: {},
   });
   return (
@@ -55,6 +56,51 @@ function shownEffort() {
 }
 
 describe("the picker follows the session, not a stale tab field", () => {
+  it.each(["draft", "session", "history", "default"])(
+    "shows legacy Claude ultra as max when restored from %s",
+    async (source) => {
+      const tab = {
+        engine: "claude",
+        sessionId: source === "draft" ? null : SID,
+        workspacePath: WS,
+        ...(source === "draft" ? { effort: "ultra" as const } : {}),
+      };
+      const key = sessionKey(tab.engine, tab.sessionId, WS);
+      useChatStore.setState({
+        activeEngine: "claude",
+        active: tab,
+        openTabs: [tab],
+        efforts: { claude: source === "default" ? "ultra" : "medium" },
+        bySession: {
+          [key]: {
+            ...EMPTY_SESSION,
+            ...(source === "session" ? { activeEffort: "ultra" } : {}),
+            messages: source === "history"
+              ? [{ seq: 1, role: "assistant", text: "Done", ts: null, effort: "ultra" }]
+              : [],
+          },
+        },
+      });
+
+      await act(async () => root.render(<Probe />));
+
+      expect(shownEffort()).toBe("max");
+    },
+  );
+
+  it("keeps ultra available for other engines", async () => {
+    const tab = { engine: "omp", sessionId: SID, workspacePath: WS };
+    useChatStore.setState({
+      activeEngine: "omp", active: tab, openTabs: [tab],
+      efforts: ENGINE_DEFAULT,
+      bySession: { [KEY]: { ...EMPTY_SESSION, activeEffort: "ultra" } },
+    });
+
+    await act(async () => root.render(<Probe />));
+
+    expect(shownEffort()).toBe("ultra");
+  });
+
   it("shows the session's own level when the tab still carries an older one", async () => {
     const tab = { engine: "omp", sessionId: SID, workspacePath: WS, effort: "max" as const };
     useChatStore.setState({

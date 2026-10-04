@@ -104,9 +104,16 @@ panel rendered each burst in one commit, which read as flashing text. No
 model, no IPC, no saved conversation.
 
 Open `/tests/browser/effort-layout.html` to verify the actual model menu keeps
-its trigger width and popover position while cycling all five reasoning levels.
+its trigger width and popover position while cycling the engine's reasoning levels.
 The fixture waits for fonts and the entrance animation before measuring; it
 uses local React state and never changes app settings or sends a model request.
+Add `?engine=claude&manual=1` (and `&lang=en` for English) for the actual Claude
+five-stop slider and independent Ultracode switch. Resize to 320 px for the
+mobile second-level modal, then open the trigger and select Claude Code. Check
+that the description wraps, the switch remains clickable, and enabling it leaves
+the selected effort and the adjacent mock send control intact. The visible
+readout records effort and switch changes separately. Storage and every Tauri
+IPC call are mocked before imports; no native config, model, or Tauri app is used.
 
 Open `/tests/browser/usage-pane.html` to check the usage page against a seeded
 ledger: the same model recorded once as a relay-qualified slug

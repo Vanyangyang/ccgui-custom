@@ -57,6 +57,7 @@ export interface ChatStore {
   permission: ComposerPermission;
   /** Per-engine reasoning effort ("low" | … | "ultra"), persisted in app settings. */
   efforts: Record<string, EffortLevel>;
+  defaultClaudeUltracode: boolean;
   ompServiceTier: OmpServiceTier;
   /** Codex Fast override; null preserves ~/.codex. */
   codexServiceTier: OmpServiceTier;
@@ -142,6 +143,7 @@ export interface ChatStore {
   setActiveEngine: (engine: string) => void;
   setPermission: (permission: ComposerPermission) => void;
   setEffort: (engine: string, effort: EffortLevel) => Promise<void>;
+  setClaudeUltracode: (enabled: boolean) => Promise<void>;
   setOmpServiceTier: (tier: OmpServiceTier) => Promise<void>;
   setCodexServiceTier: (tier: OmpServiceTier) => Promise<void>;
   setModel: (engine: string, model: string) => Promise<void>;

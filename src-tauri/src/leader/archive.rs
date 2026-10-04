@@ -125,17 +125,18 @@ fn session_meta(
 ) -> Result<SessionMeta, String> {
     let saved: Option<SessionMeta> = conn.query_row(
         "SELECT s.workspace_path,s.file_path,s.file_size,s.file_mtime_ms,COALESCE(at.title,s.title),s.preview,s.created_at,s.updated_at,s.message_count,s.pinned,s.custom_title,
-          m.model,e.effort,p.provider_id FROM sessions s
+          m.model,e.effort,p.provider_id,c.ultracode FROM sessions s
           LEFT JOIN session_auto_titles at ON at.engine=s.engine AND at.session_id=s.session_id
           LEFT JOIN session_models m ON m.engine=s.engine AND m.session_id=s.session_id
           LEFT JOIN session_efforts e ON e.engine=s.engine AND e.session_id=s.session_id
           LEFT JOIN session_providers p ON p.engine=s.engine AND p.session_id=s.session_id
+          LEFT JOIN session_claude_options c ON s.engine='claude' AND c.session_id=s.session_id
           WHERE s.engine=?1 AND s.session_id=?2",
         params![member.engine,member.session_id], |r| Ok(SessionMeta {
             engine: member.engine.clone(), session_id: member.session_id.clone(), workspace_path:r.get(0)?,
             file_path:r.get(1)?,file_size:r.get(2)?,file_mtime_ms:r.get(3)?,title:r.get(4)?,preview:r.get(5)?,
             created_at:r.get(6)?,updated_at:r.get(7)?,message_count:r.get(8)?,pinned:r.get(9)?,custom_title:r.get(10)?,
-            model:r.get(11)?,effort:r.get(12)?,provider:r.get(13)?,remote:None,remote_path:None,
+            model:r.get(11)?,effort:r.get(12)?,provider:r.get(13)?,claude_ultracode:r.get(14)?,remote:None,remote_path:None,
         }),
     ).optional().map_err(|e|e.to_string())?;
     if let Some(saved) = saved {
@@ -182,6 +183,10 @@ fn session_meta(
         model: branch.model.clone(),
         effort: branch.effort.clone(),
         provider: None,
+        claude_ultracode: if member.engine == "claude" {
+            conn.query_row("SELECT ultracode FROM session_claude_options WHERE session_id=?1",
+                [&member.session_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?
+        } else { None },
         remote: None,
         remote_path: None,
     })
@@ -437,6 +442,9 @@ impl LeaderManager {
                 })
                 .map(|r| &r.branch);
             session_meta(&tx, member, fallback)?;
+            crate::history::reader::restore_claude_options_from_archive(
+                &tx, &member.engine, &member.session_id,
+            )?;
             tx.execute("DELETE FROM session_archives WHERE engine=?1 AND session_id=?2 AND workspace_path=?3",
                 params![member.engine,member.session_id,member.workspace_path]).map_err(|e|e.to_string())?;
         }

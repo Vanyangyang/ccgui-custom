@@ -10,6 +10,22 @@ export const EFFORT_LEVELS: readonly EffortLevel[] = [
   "ultra",
 ];
 
+const CLAUDE_EFFORT_LEVELS: readonly EffortLevel[] = [
+  "low", "medium", "high", "xhigh", "max",
+];
+
+export function getEffortLevels(engineId: string): readonly EffortLevel[] {
+  return engineId === "claude" ? CLAUDE_EFFORT_LEVELS : EFFORT_LEVELS;
+}
+
+/** Older Claude selections used ultra for the highest effort stop. */
+export function normalizeEffortLevel<T extends string | null | undefined>(
+  engineId: string,
+  effort: T,
+): T | "max" {
+  return engineId === "claude" && effort === "ultra" ? "max" : effort;
+}
+
 /** i18n label key per effort stop. */
 export const EFFORT_LABEL_KEYS: Record<EffortLevel, string> = {
   low: "chat.effortLow",

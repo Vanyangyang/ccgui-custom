@@ -48,8 +48,9 @@ import { mergeUsage, parseUsage, reportedContextWindow, type ParsedUsage } from 
 import { usageTrackingEnabled } from "@/features/settings/usage-tracking";
 import { migrateSelectedAgent } from "@/features/agents/selected-agent";
 import { claimLeaderAssignment, isReclaimedLeaderSession, leaderEventAllowed, markLeaderSession, rememberLeaderSession } from "@/features/leader/event-state";
-import { beginNativeRun, readNativeTasks } from "./native-tasks";
+import { beginNativeRun, mergeNativeTaskSnapshot, readNativeTasks } from "./native-tasks";
 import { followUpGuardActive, runsEffort, runsModel } from "./live-follow-up";
+import { persistClaudeUltracode } from "./claude-ultracode";
 import { beginThroughput, mergeThroughput, parseThroughput, settleThroughput, updateThroughput, type ThroughputState } from "../throughput";
 
 // Sequence floors distinguish a new reply delivered to the same native run
@@ -453,6 +454,10 @@ function onSession(
     pendingKey !== newKey && deps.get().bySession[pendingKey]
       ? pendingKey
       : key;
+  if (event.engine === "claude") {
+    const enabled = state.bySession[fromKey]?.claudeUltracode ?? state.bySession[newKey]?.claudeUltracode;
+    if (enabled !== undefined) void persistClaudeUltracode(deps.set, enabled, nativeId);
+  }
 
   const sentModel =
     pendingSessionModels.get(fromKey) ?? pendingSessionModels.get(key);
@@ -536,7 +541,7 @@ function onSession(
       s.active.engine === event.engine &&
       s.active.sessionId === null &&
       s.active.workspacePath === workspacePath
-        ? { ...s.active, sessionId: nativeId, effort: undefined, provider: undefined }
+        ? { ...s.active, sessionId: nativeId, effort: undefined, provider: undefined, claudeUltracode: undefined }
         : s.active;
     return { bySession, drafts, streamingByKey, retryingByKey, active: activeNext };
   });
@@ -558,7 +563,7 @@ function onSession(
           return t;
         }
         stamped = true;
-        return { ...t, sessionId: nativeId, effort: undefined, provider: undefined };
+        return { ...t, sessionId: nativeId, effort: undefined, provider: undefined, claudeUltracode: undefined };
       }),
     );
     persistTabs(openTabs, s.active);
@@ -1292,8 +1297,9 @@ function onHandoff(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
 function onTasks(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   const current = deps.get().bySession[key];
   if (current?.nativeTaskRunId !== event.runId || event.seq <= (current.nativeTaskSeq ?? -1)) return;
-  const tasks = readNativeTasks(event.data);
-  if (tasks) {
+  const incoming = readNativeTasks(event.data);
+  if (incoming) {
+    const tasks = mergeNativeTaskSnapshot(current.nativeTasks, incoming);
     setNativeBackgroundActive(event.runId, current.nativeActivity === "requires_action" || tasks.some((task) => task.status === "running" && !task.ambient));
     patchSession(deps.set, key, { nativeTasks: tasks, nativeTaskSeq: event.seq });
   }

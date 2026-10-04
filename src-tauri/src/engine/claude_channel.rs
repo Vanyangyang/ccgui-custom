@@ -71,12 +71,31 @@ pub(super) fn apply(
     env: &HashMap<String, String>,
     req: &SendRequest,
 ) -> Result<(), String> {
-    stage(
-        built,
-        provider,
-        env,
-        req.model.as_deref(),
-        &crate::paths::app_home().join("claude-staging"),
+    apply_in(built, provider, env, req, &crate::paths::app_home().join("claude-staging"))
+}
+
+fn apply_in(
+    built: &mut BuiltCommand,
+    provider: &Value,
+    env: &HashMap<String, String>,
+    req: &SendRequest,
+    directory: &Path,
+) -> Result<(), String> {
+    let mut extra = Map::new();
+    let mut overlay_env = env.clone();
+    if let Some(effort) = req.effort.as_deref() {
+        let effort = super::claude::normalize_effort(effort)?;
+        // A channel can define this env key too. The selected effort must
+        // agree with --effort in both the process and the settings overlay.
+        overlay_env.insert("CLAUDE_CODE_EFFORT_LEVEL".into(), effort.into());
+        built.command.env("CLAUDE_CODE_EFFORT_LEVEL", effort);
+    }
+    if let Some(enabled) = req.claude_ultracode {
+        extra.insert("ultracode".into(), Value::Bool(enabled));
+    }
+    stage_with(
+        built, provider, &overlay_env, req.model.as_deref(),
+        directory, &extra,
     )
 }
 
@@ -108,6 +127,7 @@ pub(super) fn apply_side_call(
     )
 }
 
+#[cfg(test)]
 fn stage(
     built: &mut BuiltCommand,
     provider: &Value,
@@ -199,6 +219,65 @@ mod tests {
             mcp_restore: None,
             preassigned_session_id: None,
         }
+    }
+
+    #[test]
+    fn channel_ultracode_overrides_preserve_routing_and_cleanup() {
+        use crate::engine::Engine;
+        let directory = std::env::temp_dir()
+            .join(format!("ccgui-claude-ultracode-{}", uuid::Uuid::new_v4()));
+        let provider = serde_json::json!({"baseUrl":"https://channel.invalid", "apiKey":"test-key",
+            "settingsConfig":{"alwaysThinkingEnabled":true, "ultracode":true}});
+        let mut env = crate::provider_files::channel_env("claude", &provider).unwrap();
+        env.insert("CLAUDE_CODE_EFFORT_LEVEL".into(), "low".into());
+        let mut req = SendRequest {
+            claude_ultracode: None,
+            host_instructions: None, session_id: None, workspace: directory.clone(),
+            prompt: "test".into(), images: vec![], model: Some("selected-model".into()),
+            effort: Some("high".into()), service_tier: None, permission: None,
+            additional_dirs: vec![], provider_id: Some("custom".into()),
+            computer_use: None, allowed_tools: None,
+        };
+        for (enabled, effort) in [
+            (Some(true), Some("high")), (Some(false), Some("max")),
+            (None, Some("ultra")), (None, None),
+        ] {
+            req.claude_ultracode = enabled;
+            req.effort = effort.map(str::to_string);
+            let mut build_req = req.clone();
+            // prepare_launch lets the channel own the only settings argument.
+            build_req.claude_ultracode = None;
+            let mut built = crate::engine::claude::ClaudeEngine::new()
+                .build_command(&build_req, "claude").unwrap();
+            for (key, value) in &env {
+                built.command.env(key, value);
+            }
+            apply_in(&mut built, &provider, &env, &req, &directory).unwrap();
+            let args: Vec<_> = built.command.as_std().get_args().collect();
+            assert_eq!(args.iter().filter(|arg| **arg == "--settings").count(), 1);
+            assert_eq!(built.cleanup_files.len(), 1);
+            let path = &built.cleanup_files[0];
+            let overlay: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(overlay.get("ultracode").and_then(Value::as_bool), enabled);
+            assert_eq!(overlay["env"]["ANTHROPIC_BASE_URL"], "https://channel.invalid");
+            assert_eq!(overlay["env"]["ANTHROPIC_AUTH_TOKEN"], "test-key");
+            assert_eq!(overlay["env"]["ANTHROPIC_API_KEY"], "");
+            assert_eq!(overlay["model"], "selected-model");
+            assert_eq!(overlay["alwaysThinkingEnabled"], true);
+            let expected_effort = match effort { Some("ultra") => "max", Some(value) => value, None => "low" };
+            assert_eq!(overlay["env"]["CLAUDE_CODE_EFFORT_LEVEL"], expected_effort);
+            assert_eq!(built.command.as_std().get_envs()
+                .find(|(key, _)| *key == "CLAUDE_CODE_EFFORT_LEVEL").and_then(|(_, value)| value),
+                Some(std::ffi::OsStr::new(expected_effort)));
+            if effort.is_some() {
+                assert!(args.windows(2).any(|w| w == ["--effort", expected_effort]));
+            } else {
+                assert!(!args.iter().any(|arg| *arg == "--effort"));
+            }
+            super::super::cleanup_staged_files(&built.cleanup_files);
+            assert!(!path.exists());
+        }
+        std::fs::remove_dir(directory).unwrap();
     }
 
     #[test]

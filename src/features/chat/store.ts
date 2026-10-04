@@ -125,6 +125,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
     activeEngine: localStorage.getItem(ENGINE_PREF_KEY) ?? "claude",
     permission: readPermissionPref(),
     efforts: {},
+    defaultClaudeUltracode: false,
     ompServiceTier: null,
     codexServiceTier: null,
     models: {},

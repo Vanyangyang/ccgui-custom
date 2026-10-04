@@ -1061,6 +1061,7 @@ mod tests {
 
     fn plan_req(permission: Option<&str>) -> SendRequest {
         SendRequest {
+            claude_ultracode: None,
             host_instructions: None,
             session_id: None,
             workspace: std::path::PathBuf::from("/tmp/ccgui-pi-family-test"),
@@ -1826,6 +1827,7 @@ mod tests {
     fn build_command_passes_effort_through() {
         let engine = omp();
         let req = SendRequest {
+            claude_ultracode: None,
             host_instructions: None,
             session_id: None,
             prompt: "hi".into(),
@@ -1863,6 +1865,7 @@ mod tests {
     fn build_command_injects_set_thinking_level_in_rpc_mode() {
         let engine = omp();
         let req = SendRequest {
+            claude_ultracode: None,
             host_instructions: None,
             session_id: Some("s1".into()),
             prompt: "hi".into(),
@@ -1912,6 +1915,7 @@ mod tests {
     fn omp_build_command_includes_bridge_extension() {
         let engine = omp();
         let req = SendRequest {
+            claude_ultracode: None,
             host_instructions: None,
             session_id: None,
             prompt: "hi".into(),

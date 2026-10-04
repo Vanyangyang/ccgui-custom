@@ -1,6 +1,6 @@
 // Open /tests/browser/run-status-strip.html with the Vite dev server running.
 // Visual fixture for the chat run-status strip: seeded chat/git stores, no
-// IPC, no saved conversation. Buttons replay a live turn and its settlement.
+// real IPC or saved conversation. Buttons replay a live turn and native controls.
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import "../../src/index.css";
@@ -8,10 +8,23 @@ import "../../src/lib/i18n";
 import { useChatStore } from "../../src/features/chat/store";
 import { useGitStore } from "../../src/features/git/store";
 import { RunStatusStrip } from "../../src/features/chat/components/RunStatusStrip";
-import type { Message, TodosPayload } from "../../src/lib/ipc";
+import { ipc, type Message, type TodosPayload } from "../../src/lib/ipc";
 
 const KEY = "run-status-fixture";
 const WS = "/ws";
+let failNextStop = false;
+let stopCalls = 0;
+ipc.stopNativeTask = async ({ runId, taskId }) => {
+  const fail = failNextStop;
+  failNextStop = false;
+  const log = document.getElementById("stop-log");
+  if (log) log.textContent = `stop_native_task #${++stopCalls}: ${JSON.stringify({ runId, taskId })}`;
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  if (fail) throw new Error("模拟原生拒绝");
+  // Intentionally omit the tasks event: the confirmed IPC outcome must also
+  // settle a client that missed that event while reconnecting.
+  return { taskId, status: "stopped" };
+};
 
 function msg(seq: number, role: string, text: string, path?: string): Message {
   return { seq, role, text, path: path ?? null, ts: null };
@@ -71,7 +84,7 @@ useGitStore.setState({
       untracked: [],
     },
   },
-  // The fixture never touches IPC.
+  // File refresh never touches real IPC.
   refresh: async () => {},
 });
 
@@ -80,16 +93,20 @@ seed(true);
 function Fixture() {
   const [streaming, setStreaming] = useState(true);
   const [native, setNative] = useState(false);
+  const [narrow, setNarrow] = useState(false);
   return (
-    <div style={{ maxWidth: 768, margin: "40px auto", padding: "0 16px", fontFamily: "sans-serif" }}>
-      <div style={{ marginBottom: 16, display: "flex", gap: 8 }}>
+    <div style={{ maxWidth: narrow ? 320 : 768, margin: "40px auto", padding: "0 16px", fontFamily: "sans-serif" }}>
+      <div style={{ marginBottom: 16, display: "flex", flexWrap: "wrap", gap: 8 }}>
         <button onClick={() => { seed(true, native); setStreaming(true); }}>▶ 进行中</button>
         <button onClick={() => { seed(false, native); setStreaming(false); }}>✓ 回合结束</button>
         <button onClick={() => { setNative(true); seed(true, true); setStreaming(true); }}>原生 Claude 后台任务</button>
+        <button onClick={() => { failNextStop = true; }}>模拟下次停止失败</button>
+        <button onClick={() => setNarrow(!narrow)}>320 px 预览</button>
         <span style={{ color: "#a1a1aa", fontSize: 12, alignSelf: "center" }}>
           点击 pill 展开面板；Esc 收起；右侧方块收起整条（localStorage 持久化）
         </span>
       </div>
+      <p id="stop-log" style={{ fontSize: 12, overflowWrap: "anywhere" }}>停止操作使用模拟原生接口；不会影响真实会话。</p>
       <div style={{ background: "#fff", border: "1px solid #e4e4e7", borderRadius: 12, padding: 16 }}>
         <div style={{ height: 240, color: "#a1a1aa", fontSize: 13 }}>
           消息区（面板浮在其上方，不会把它顶下去）…

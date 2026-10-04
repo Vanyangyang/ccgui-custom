@@ -2,6 +2,7 @@ import type { Message, TodosPayload } from "@/lib/ipc";
 import type { NativeActivity, NativeTask } from "@/lib/events";
 import type { LiveLaunch } from "./live-follow-up";
 import type { ThroughputState } from "../throughput";
+import { normalizeEffortLevel } from "@/components/application/ai-chat/effort-levels";
 
 /**
  * Streaming buffers and bySession write helpers. Leaf module: functions are
@@ -80,6 +81,7 @@ export interface SessionState {
   turnStartedAt: number | null;
   activeModel?: string | null;
   activeEffort?: string | null;
+  claudeUltracode?: boolean;
   /** In-app channel this session runs; spawn injects its env. */
   activeProvider?: string | null;
   /** Whether the turn currently running was sent with 电脑操控; read by
@@ -180,16 +182,27 @@ export function resolveSessionEffort(
   engineDefault?: string,
 ): string | undefined {
   if (!tab) return engineDefault;
-  if (tab.sessionId === null && tab.effort) return tab.effort;
-  if (session?.activeEffort) return session.activeEffort;
+  if (tab.sessionId === null && tab.effort) return normalizeEffortLevel(tab.engine, tab.effort);
+  if (session?.activeEffort) return normalizeEffortLevel(tab.engine, session.activeEffort);
   const messages = session?.messages;
   if (messages) {
     for (let i = messages.length - 1; i >= 0; i--) {
       const effort = messages[i].effort;
-      if (effort) return effort;
+      if (effort) return normalizeEffortLevel(tab.engine, effort);
     }
   }
-  return engineDefault;
+  return normalizeEffortLevel(tab.engine, engineDefault);
+}
+
+/** Claude's launch switch is session-scoped; explicit false is a choice. */
+export function resolveClaudeUltracode(
+  tab: { engine: string; sessionId?: string | null; claudeUltracode?: boolean } | null | undefined,
+  session: Pick<SessionState, "claudeUltracode"> | undefined,
+  defaultValue = false,
+): boolean {
+  if (tab?.engine !== "claude") return false;
+  if (tab.sessionId === null && tab.claudeUltracode !== undefined) return tab.claudeUltracode;
+  return session?.claudeUltracode ?? defaultValue;
 }
 
 /** The in-app channel one session runs with. A native session owns it in
