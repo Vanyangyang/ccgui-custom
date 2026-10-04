@@ -481,6 +481,7 @@ export function StatusBar({
   onContextOpen,
   contextSettings,
   quotaStatus,
+  throughputStatus,
   onCompactContext,
   onRefreshUsage,
   compacting,
@@ -513,6 +514,8 @@ export function StatusBar({
   contextSettings?: ReactNode;
   /** Account quota status has its own details, independent of the context meter. */
   quotaStatus?: ReactNode;
+  /** Session-scoped host throughput measurement, updated by engine reports. */
+  throughputStatus?: ReactNode;
   onCompactContext?: () => void;
   onRefreshUsage?: () => void;
   compacting?: boolean;
@@ -592,6 +595,7 @@ export function StatusBar({
         })}
       </div>
       <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-x-1.5">
+        {throughputStatus}
         {quotaStatus}
         <ProxyQuickToggle />
         {/* Context meter is always on: 0% until the first usage report. */}

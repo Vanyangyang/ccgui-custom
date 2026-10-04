@@ -6,7 +6,11 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+#[path = "claude_throughput.rs"]
+mod throughput;
+
 pub struct ClaudeEngine {
+    throughput: Mutex<throughput::ClaudeThroughput>,
     lifecycle: Mutex<super::claude_lifecycle::ClaudeLifecycle>,
     /// Per-block partial JSON for tool_use inputs. Streamed as
     /// `input_json_delta` after a name-only `content_block_start`.
@@ -35,6 +39,7 @@ struct PendingTool {
 impl ClaudeEngine {
     pub fn new() -> Self {
         Self {
+            throughput: Mutex::new(throughput::ClaudeThroughput::default()),
             lifecycle: Mutex::new(super::claude_lifecycle::ClaudeLifecycle::default()),
             pending_tool_json: Mutex::new(HashMap::new()),
             tool_names: Mutex::new(HashMap::new()),
@@ -85,6 +90,8 @@ impl Engine for ClaudeEngine {
         if host_chat_server.is_some() && req.allowed_tools.is_some() {
             return Err("tool-constrained runs cannot mount the host chat bridge".into());
         }
+        *self.throughput.lock().unwrap_or_else(|p| p.into_inner()) =
+            throughput::ClaudeThroughput::default();
         // prepare_launch owns the resolved provider snapshot. An omitted id
         // cannot be classified here without racing a current-channel switch.
         // Explicit official ids always route natively; custom ids never do.
@@ -271,6 +278,16 @@ impl Engine for ClaudeEngine {
             return;
         };
         let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+        // Independent telemetry must precede result's terminal events. It
+        // reads the raw CLI accounting, never compacted context-window usage.
+        if let Some(snapshot) = self
+            .throughput
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .observe(&value, std::time::Instant::now())
+        {
+            out.push(EngineEvent::Throughput(snapshot));
+        }
         // A subagent's messages carry parent_tool_use_id; only the main loop's
         // own content shows that it is replying (see ClaudeLifecycle).
         if matches!(event_type, "stream_event" | "assistant")
@@ -1493,15 +1510,57 @@ mod tests {
         .to_string();
         let mut out = Vec::new();
         ClaudeEngine::new().parse_line(&line, &mut out);
-        assert_eq!(out.len(), 2);
-        match &out[0] {
+        assert_eq!(out.len(), 3);
+        assert!(matches!(out[0], EngineEvent::Throughput(_)));
+        match &out[1] {
             EngineEvent::PermissionDenied { tool, path, .. } => {
                 assert_eq!(tool.as_deref(), Some("Read"));
                 assert_eq!(path.as_deref(), Some("/Users/x/secrets/key.pem"));
             }
             _ => panic!("expected permission denial"),
         }
-        assert!(matches!(out[1], EngineEvent::Done { .. }));
+        assert!(matches!(out[2], EngineEvent::Done { .. }));
+    }
+
+    #[test]
+    fn throughput_flushes_before_every_result_boundary() {
+        for (native, error) in [(false, false), (true, false), (false, true)] {
+            let engine = ClaudeEngine::new();
+            if native {
+                feed(
+                    &engine,
+                    serde_json::json!({"type":"system",
+                    "subtype":"session_state_changed","state":"running"}),
+                );
+            }
+            let out = feed(
+                &engine,
+                serde_json::json!({"type":"result",
+                "subtype":if error {"error_during_execution"} else {"success"},
+                "is_error":error,"duration_ms":2500,
+                "usage":{"output_tokens":25}}),
+            );
+            assert!(matches!(&out[0], EngineEvent::Throughput(data)
+                if data["outputTokens"] == 25 && data["elapsedMs"] == 2500
+                && data["status"] == if error {"partial"} else {"complete"}));
+            assert_eq!(
+                count(&out, |event| matches!(event, EngineEvent::Throughput(_))),
+                1
+            );
+            assert!(out.iter().skip(1).any(|event| matches!(
+                event,
+                EngineEvent::Done { .. } | EngineEvent::TurnComplete { .. } | EngineEvent::Error(_)
+            )));
+            let idle = feed(
+                &engine,
+                serde_json::json!({"type":"system",
+                "subtype":"session_state_changed","state":"idle"}),
+            );
+            assert_eq!(
+                count(&idle, |event| matches!(event, EngineEvent::Throughput(_))),
+                0
+            );
+        }
     }
 
     #[test]
@@ -1557,7 +1616,10 @@ mod tests {
         // post-compaction occupancy, keeping output and the context window.
         let mut out = Vec::new();
         engine.parse_line(&compact_result_line(), &mut out);
-        match &out[0] {
+        assert!(
+            matches!(&out[0], EngineEvent::Throughput(data) if data["outputTokens"] == 1200 && data["elapsedMs"].is_null())
+        );
+        match &out[1] {
             EngineEvent::Done { usage, .. } => {
                 let usage = usage.as_ref().expect("usage");
                 assert_eq!(usage["input_tokens"], 8038);
@@ -1571,7 +1633,7 @@ mod tests {
         // Single-shot: the next turn without a boundary keeps billing usage.
         let mut out = Vec::new();
         engine.parse_line(&compact_result_line(), &mut out);
-        match &out[0] {
+        match &out[1] {
             EngineEvent::Done { usage, .. } => {
                 assert_eq!(usage.as_ref().expect("usage")["input_tokens"], 30190);
             }
@@ -1583,7 +1645,7 @@ mod tests {
     fn result_without_compact_boundary_keeps_billing_usage() {
         let mut out = Vec::new();
         ClaudeEngine::new().parse_line(&compact_result_line(), &mut out);
-        match &out[0] {
+        match &out[1] {
             EngineEvent::Done { usage, .. } => {
                 let usage = usage.as_ref().expect("usage");
                 assert_eq!(usage["input_tokens"], 30190);
@@ -1629,7 +1691,7 @@ mod tests {
         .to_string();
         let mut out = Vec::new();
         ClaudeEngine::new().parse_line(&line, &mut out);
-        match &out[0] {
+        match &out[1] {
             EngineEvent::Done { usage, .. } => {
                 let usage = usage.as_ref().expect("usage");
                 assert_eq!(usage["model_context_window"], 1_000_000);
@@ -1663,7 +1725,7 @@ mod tests {
             }
             let mut out = Vec::new();
             ClaudeEngine::new().parse_line(&value.to_string(), &mut out);
-            match &out[0] {
+            match &out[1] {
                 EngineEvent::Done { usage, .. } => {
                     assert!(usage
                         .as_ref()
@@ -1694,7 +1756,7 @@ mod tests {
         .to_string();
         let mut out = Vec::new();
         ClaudeEngine::new().parse_line(&line, &mut out);
-        match &out[0] {
+        match &out[1] {
             EngineEvent::Done { usage, .. } => {
                 assert_eq!(
                     usage.as_ref().expect("usage")["model_context_window"],
@@ -1730,7 +1792,7 @@ mod tests {
         .to_string();
         let mut out = Vec::new();
         engine.parse_line(&result, &mut out);
-        match &out[0] {
+        match &out[1] {
             EngineEvent::Done { usage, .. } => {
                 let usage = usage.as_ref().expect("usage");
                 assert_eq!(usage["input_tokens"], 40000);
@@ -1958,7 +2020,13 @@ mod tests {
         // A main reply can start without another native running state while a
         // background task keeps the same CLI alive. Its failure is its own.
         let out = feed(&engine, interrupted_result_line());
-        assert!(matches!(out.as_slice(), [EngineEvent::Error(_)]), "{out:?}");
+        assert!(
+            matches!(
+                out.as_slice(),
+                [EngineEvent::Throughput(_), EngineEvent::Error(_)]
+            ),
+            "{out:?}"
+        );
     }
 
     #[test]
@@ -1999,7 +2067,13 @@ mod tests {
         }
         // Native has not idled yet, but the targeted response already ended.
         let out = feed(&engine, interrupted_result_line());
-        assert!(matches!(out.as_slice(), [EngineEvent::Error(_)]), "{out:?}");
+        assert!(
+            matches!(
+                out.as_slice(),
+                [EngineEvent::Throughput(_), EngineEvent::Error(_)]
+            ),
+            "{out:?}"
+        );
     }
 
     #[test]
@@ -2024,7 +2098,13 @@ mod tests {
             assert!(matches!(idle.last(), Some(EngineEvent::Activity("waiting"))), "{idle:?}");
             // This ack targeted no main reply and cannot mask a later failure.
             let failure = feed(&engine, interrupted_result_line());
-            assert!(matches!(failure.as_slice(), [EngineEvent::Error(_)]), "{activity}: {failure:?}");
+            assert!(
+                matches!(
+                    failure.as_slice(),
+                    [EngineEvent::Throughput(_), EngineEvent::Error(_)]
+                ),
+                "{activity}: {failure:?}"
+            );
         }
     }
 
@@ -2124,7 +2204,13 @@ mod tests {
         feed(&engine, state_line("running"));
         feed(&engine, background_snapshot());
         let out = feed(&engine, interrupted_result_line());
-        assert!(matches!(out.as_slice(), [EngineEvent::Error(_)]), "{out:?}");
+        assert!(
+            matches!(
+                out.as_slice(),
+                [EngineEvent::Throughput(_), EngineEvent::Error(_)]
+            ),
+            "{out:?}"
+        );
     }
 
     #[test]
@@ -2134,7 +2220,13 @@ mod tests {
         let engine = ClaudeEngine::new();
         feed(&engine, state_line("running"));
         let out = feed(&engine, interrupted_result_line());
-        assert!(matches!(out.as_slice(), [EngineEvent::Error(_)]), "{out:?}");
+        assert!(
+            matches!(
+                out.as_slice(),
+                [EngineEvent::Throughput(_), EngineEvent::Error(_)]
+            ),
+            "{out:?}"
+        );
         assert!(feed(&engine, interrupt_ack("ccgui-interrupt-1", "success")).is_empty());
     }
 
@@ -2153,7 +2245,7 @@ mod tests {
                 serde_json::json!({"type":"result","subtype":subtype,"is_error":is_error,"result":"boom"}),
             );
             assert!(
-                matches!(out.as_slice(), [EngineEvent::Error(m)] if m == "boom"),
+                matches!(out.as_slice(), [EngineEvent::Throughput(_), EngineEvent::Error(m)] if m == "boom"),
                 "{subtype}/{is_error}: {out:?}"
             );
         }
@@ -2169,19 +2261,34 @@ mod tests {
         });
         let out = feed(&ClaudeEngine::new(), missing);
         assert!(
-            matches!(out.as_slice(), [EngineEvent::Error(m)] if m == "No conversation found with session ID: s-1"),
+            matches!(out.as_slice(), [EngineEvent::Throughput(_), EngineEvent::Error(m)] if m == "No conversation found with session ID: s-1"),
             "{out:?}"
         );
         for (line, expected) in [
-            (serde_json::json!({"subtype":"error_during_execution","is_error":true,"errors":["a"," ","b"]}), "a\nb"),
-            (serde_json::json!({"subtype":"error_max_turns","is_error":true,"result":"boom","errors":["x"]}), "boom"),
-            (serde_json::json!({"subtype":"error_during_execution","is_error":true,"result":"","errors":[]}), "claude turn failed"),
-            (serde_json::json!({"subtype":"error_during_execution","is_error":true}), "claude turn failed"),
+            (
+                serde_json::json!({"subtype":"error_during_execution","is_error":true,"errors":["a"," ","b"]}),
+                "a\nb",
+            ),
+            (
+                serde_json::json!({"subtype":"error_max_turns","is_error":true,"result":"boom","errors":["x"]}),
+                "boom",
+            ),
+            (
+                serde_json::json!({"subtype":"error_during_execution","is_error":true,"result":"","errors":[]}),
+                "claude turn failed",
+            ),
+            (
+                serde_json::json!({"subtype":"error_during_execution","is_error":true}),
+                "claude turn failed",
+            ),
         ] {
             let mut line = line;
             line["type"] = "result".into();
             let out = feed(&ClaudeEngine::new(), line.clone());
-            assert!(matches!(out.as_slice(), [EngineEvent::Error(m)] if m == expected), "{line}: {out:?}");
+            assert!(
+                matches!(out.as_slice(), [EngineEvent::Throughput(_), EngineEvent::Error(m)] if m == expected),
+                "{line}: {out:?}"
+            );
         }
     }
 
@@ -2198,7 +2305,10 @@ mod tests {
             assert!(feed(&engine, ack.clone()).is_empty(), "{ack}");
             let out = feed(&engine, interrupted_result_line());
             assert!(
-                matches!(out.as_slice(), [EngineEvent::Error(_)]),
+                matches!(
+                    out.as_slice(),
+                    [EngineEvent::Throughput(_), EngineEvent::Error(_)]
+                ),
                 "{ack}: {out:?}"
             );
         }
@@ -2218,7 +2328,13 @@ mod tests {
         feed(&engine, interrupt_ack("ccgui-interrupt-1", "success"));
         feed(&engine, state_line("running"));
         let out = feed(&engine, interrupted_result_line());
-        assert!(matches!(out.as_slice(), [EngineEvent::Error(_)]), "{out:?}");
+        assert!(
+            matches!(
+                out.as_slice(),
+                [EngineEvent::Throughput(_), EngineEvent::Error(_)]
+            ),
+            "{out:?}"
+        );
 
         // Ack that raced a reply finishing normally: the result consumes it.
         let engine = ClaudeEngine::new();
@@ -2237,7 +2353,13 @@ mod tests {
         feed(&engine, state_line("idle"));
         feed(&engine, state_line("running"));
         let out = feed(&engine, interrupted_result_line());
-        assert!(matches!(out.as_slice(), [EngineEvent::Error(_)]), "{out:?}");
+        assert!(
+            matches!(
+                out.as_slice(),
+                [EngineEvent::Throughput(_), EngineEvent::Error(_)]
+            ),
+            "{out:?}"
+        );
 
         // Ack that landed after its reply stopped (idle, no result): the
         // next turn's failure is its own.
@@ -2248,7 +2370,13 @@ mod tests {
         feed(&engine, state_line("idle"));
         feed(&engine, state_line("running"));
         let out = feed(&engine, interrupted_result_line());
-        assert!(matches!(out.as_slice(), [EngineEvent::Error(_)]), "{out:?}");
+        assert!(
+            matches!(
+                out.as_slice(),
+                [EngineEvent::Throughput(_), EngineEvent::Error(_)]
+            ),
+            "{out:?}"
+        );
     }
 
     #[test]
@@ -2263,6 +2391,12 @@ mod tests {
         feed(&engine, state_line("idle"));
         feed(&engine, interrupt_ack("ccgui-interrupt-1", "success"));
         let out = feed(&engine, interrupted_result_line());
-        assert!(matches!(out.as_slice(), [EngineEvent::Error(_)]), "{out:?}");
+        assert!(
+            matches!(
+                out.as_slice(),
+                [EngineEvent::Throughput(_), EngineEvent::Error(_)]
+            ),
+            "{out:?}"
+        );
     }
 }

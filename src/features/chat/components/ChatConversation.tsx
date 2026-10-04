@@ -310,6 +310,7 @@ export const ChatConversation = memo(function ChatConversation({
   const sessionUsage = useChatStore((s) =>
     key ? s.bySession[key]?.usage : undefined,
   );
+  const throughput = useChatStore((s) => key ? s.bySession[key]?.throughput : undefined);
   const hasSession = useChatStore((s) => key in s.bySession);
   const draft = useChatStore((s) => s.drafts[key] ?? "");
   const sendShortcut = useChatStore((s) => s.sendShortcut);
@@ -555,6 +556,7 @@ export const ChatConversation = memo(function ChatConversation({
         onDropPaths={active ? handleDroppedPaths : undefined}
         onDropFiles={supportsImages ? pasteImages : undefined}
         sessionUsage={sessionUsage}
+        throughput={throughput}
         contextMax={contextMax}
         contextMaxKnown={contextMaxKnown}
         providerId={displayProviders[activeEngine]}

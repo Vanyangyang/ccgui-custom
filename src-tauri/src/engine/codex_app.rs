@@ -56,6 +56,7 @@ use tokio::time::{timeout, Instant};
 
 use super::codex_desktop;
 use super::codex_read_only;
+use super::codex_throughput::CodexThroughput;
 use super::images;
 use super::qoder_session::{
     encode_ndjson, jsonrpc_id_key, jsonrpc_request, jsonrpc_result_response, teardown, KILL_POLL,
@@ -118,6 +119,8 @@ struct TurnView {
     /// Last `thread/tokenUsage/updated` payload, folded into this turn's Done:
     /// the terminal notification itself carries no usage.
     last_usage: Option<Value>,
+    /// Independent diagnostics; never changes content or billing projection.
+    throughput: CodexThroughput,
     exit_unconfirmed: bool,
     isolated_home: Option<std::path::PathBuf>,
     /// This run is a human-approved planning turn (`permission == "plan"`):
@@ -310,6 +313,11 @@ fn route(core: &TurnCore, state: &mut TurnState, view: &mut TurnView, value: &Va
         return Handled::Ignore;
     };
     let params = value.get("params").cloned().unwrap_or(Value::Null);
+    if value.get("id").is_none_or(Value::is_null) {
+        if let Some(payload) = view.throughput.observe(method, &params) {
+            core.dispatch_event(state, EngineEvent::Throughput(payload));
+        }
+    }
     match value.get("id").filter(|id| !id.is_null()) {
         Some(id) => handle_server_request(core, state, method, id, &params),
         None => handle_notification(core, state, view, method, &params),
@@ -1190,7 +1198,7 @@ pub(super) async fn run_app_server_turn(
     settle(
         &core,
         &mut state,
-        &view,
+        &mut view,
         result,
         &killed,
         virtual_pid,
@@ -1207,12 +1215,17 @@ pub(super) async fn run_app_server_turn(
 async fn settle(
     core: &TurnCore,
     state: &mut TurnState,
-    view: &TurnView,
+    view: &mut TurnView,
     result: Result<(), String>,
     killed: &Arc<AtomicBool>,
     virtual_pid: u32,
     preassigned_session_id: Option<String>,
 ) {
+    // Flush before an error/done makes dispatch terminal. Native completion
+    // already flushed in route; transport failure/cancel has partial data only.
+    if let Some(payload) = view.throughput.finish(true) {
+        core.dispatch_event(state, EngineEvent::Throughput(payload));
+    }
     // Pending questions die with the turn: settle their cards BEFORE any
     // terminal dispatch, or the monotonic saw_done/saw_error guard in
     // dispatch_event would drop these and leave answerable cards pointing at a
@@ -1786,6 +1799,7 @@ async fn handshake_and_start(
             turn_params["model"] = json!(model);
         }
     }
+    view.throughput.begin(&thread_id, req.session_id.is_none());
     let key = server.request("turn/start", turn_params).await?;
     // A fast turn can be over before its own acknowledgement is read, so an
     // ended pump here is a settled turn and not a missing reply.
@@ -1806,6 +1820,7 @@ async fn handshake_and_start(
         .pointer("/turn/id")
         .and_then(Value::as_str)
         .map(str::to_string);
+    view.throughput.acknowledge(turn_id.as_deref());
     Ok(Some(TurnStarted { thread_id, turn_id }))
 }
 
@@ -2174,7 +2189,7 @@ async fn finish_decision_turn(
     settle(
         &core,
         &mut state,
-        &view,
+        &mut view,
         result,
         &killed,
         virtual_pid,

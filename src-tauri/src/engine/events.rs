@@ -32,6 +32,9 @@ pub enum EngineEvent {
     SessionId(String),
     /// Token usage snapshot from the engine.
     Usage(Value),
+    /// Passive token/time telemetry. Never advances lifecycle or participates
+    /// in billing, context occupancy, text rendering, or tool execution.
+    Throughput(Value),
     /// Throughput accounting marker (never streamed to the UI): a model
     /// response's stream opened (`active: true`) or closed (`active: false`).
     /// `reader.rs` folds the spans into the next usage report's `genMs` wire

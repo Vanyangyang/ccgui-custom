@@ -50,6 +50,30 @@ import { migrateSelectedAgent } from "@/features/agents/selected-agent";
 import { claimLeaderAssignment, isReclaimedLeaderSession, leaderEventAllowed, markLeaderSession, rememberLeaderSession } from "@/features/leader/event-state";
 import { beginNativeRun, readNativeTasks } from "./native-tasks";
 import { followUpGuardActive, runsEffort, runsModel } from "./live-follow-up";
+import { beginThroughput, mergeThroughput, parseThroughput, settleThroughput, updateThroughput, type ThroughputState } from "../throughput";
+
+// Sequence floors distinguish a new reply delivered to the same native run
+// from samples already observed for its preceding reply. No store writes per delta.
+const throughputEventSeqs = new Map<string, number>();
+export function startThroughput(runId: string): ThroughputState {
+  return beginThroughput(runId, throughputEventSeqs.get(runId) ?? -1);
+}
+
+function onThroughput(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+  const sample = parseThroughput(event.data);
+  if (!sample || (event.engine === "claude" ? sample.source !== "claude" : event.engine !== "codex" || sample.source !== "codex_app_server")) return;
+  const current = deps.get().bySession[key];
+  if (current?.retiredNativeRunIds?.includes(event.runId)) return;
+  // Sidecars cannot replace another run or revive the session's streaming flag.
+  const owner = current?.throughput;
+  if (owner && owner.runId !== event.runId) return;
+  if (!owner && (current?.settledRunIds?.includes(event.runId) ||
+    [...runRouting].some(([id, routed]) => routed === key && id !== event.runId))) return;
+  if (!owner && runRouting.get(event.runId) !== key && current?.nativeTaskRunId !== event.runId) return;
+  const before = owner ?? beginThroughput(event.runId);
+  const next = updateThroughput(before, event.runId, event.seq, sample);
+  if (next !== before) patchSession(deps.set, key, { throughput: next });
+}
 
 /**
  * Engine-event handling: the main loop resolves each event's session key and
@@ -277,6 +301,7 @@ function onDelta(
   key: string,
   deps: EngineEventDeps,
 ) {
+  resumeThroughput(event, key, deps);
   responseCompletedRuns.delete(event.runId);
   // Content resumed: a re-issued request succeeded, so the retry chip goes.
   if (retryingKeys.has(key)) clearRetry(key, deps);
@@ -295,6 +320,7 @@ function onThinking(
   key: string,
   deps: EngineEventDeps,
 ) {
+  resumeThroughput(event, key, deps);
   responseCompletedRuns.delete(event.runId);
   // Content resumed: a re-issued request succeeded, so the retry chip goes.
   if (retryingKeys.has(key)) clearRetry(key, deps);
@@ -320,6 +346,7 @@ function onMessage(
     text: string;
   };
   if (data.role !== "assistant") return;
+  resumeThroughput(event, key, deps);
   responseCompletedRuns.delete(event.runId);
   // Full-snapshot assistant lines (kimi/codex non-delta) append as settled
   // messages; any live row above is finished growing.
@@ -487,6 +514,7 @@ function onSession(
         nativeTaskSeq: cur?.nativeTaskSeq ?? prev.nativeTaskSeq,
         nativeActivity: cur?.nativeActivity ?? prev.nativeActivity,
         turnUsage: cur?.turnUsage ?? prev.turnUsage,
+        throughput: mergeThroughput(prev.throughput, cur?.throughput),
         settledRunIds: [
           ...new Set([
             ...(prev.settledRunIds ?? []),
@@ -569,6 +597,13 @@ const turnUsageTotals = new Map<string, ParsedUsage>();
 const responseCompletedRuns = new Set<string>();
 const responseCompleteSeqs = new Map<string, number>();
 const responseAssistantSeqs = new Map<string, number>();
+/** Native auto-continuations can start a new reply without a local send. */
+function resumeThroughput(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+  const current = deps.get().bySession[key]?.throughput;
+  if (responseCompletedRuns.has(event.runId) && current?.runId === event.runId && current.ended && event.seq > current.seq) {
+    patchSession(deps.set, key, { throughput: startThroughput(event.runId) });
+  }
+}
 /** Claude flushes a turn's final usage into the transcript a moment after its
  *  result line, so the occupancy re-read waits this long. */
 const USAGE_REREAD_DELAY_MS = 400;
@@ -632,7 +667,7 @@ export function settleOrphanedRuns(
       const cur = bySession[key];
       if (cur?.streaming || cur?.retry) {
         if (bySession === s.bySession) bySession = { ...s.bySession };
-        bySession[key] = { ...cur, streaming: false, turnStartedAt: null, retry: null, compaction: null, handoff: null };
+        bySession[key] = { ...cur, streaming: false, turnStartedAt: null, retry: null, compaction: null, handoff: null, throughput: settleThroughput(cur.throughput, undefined, true) };
       }
     }
     return { bySession, streamingByKey, retryingByKey };
@@ -777,6 +812,7 @@ function onError(
           streaming: false,
           turnStartedAt: null,
           turnUsage: null,
+          throughput: settleThroughput(cur.throughput, event.runId, true, event.seq),
           handoff: null,
           nativeActivity: null,
           followUpAt: null,
@@ -1353,6 +1389,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
           turnStartedAt: responseOnly ? cur.turnStartedAt : null,
           usage: settledUsage,
           turnUsage: null,
+          throughput: settleThroughput(cur.throughput, event.runId, data.interrupted || cur.interrupted, event.seq),
           interrupted: responseOnly ? cur.interrupted : false,
           handoff: responseOnly ? cur.handoff : null,
           nativeActivity: responseOnly ? cur.nativeActivity : null,
@@ -1438,6 +1475,9 @@ function adoptObservedRun(
   deps: EngineEventDeps,
 ) {
   const cur = deps.get().bySession[key];
+  if (cur?.throughput?.runId !== event.runId) {
+    patchSession(deps.set, key, { throughput: startThroughput(event.runId) });
+  }
   if (event.engine === "claude" && cur?.nativeTaskRunId !== event.runId) {
     if (cur?.nativeTaskRunId) {
       // The superseded run must not remain an orphan whose later sweep could
@@ -1508,6 +1548,12 @@ export function handleEngineEvents(
     appendToolMessages(deps.set, key, tools, stampedModel(deps, event.engine, key));
   };
   for (const event of events) {
+    if (Number.isSafeInteger(event.seq)) {
+      const seq = Math.max(throughputEventSeqs.get(event.runId) ?? -1, event.seq);
+      throughputEventSeqs.delete(event.runId);
+      throughputEventSeqs.set(event.runId, seq);
+      if (throughputEventSeqs.size > 256) throughputEventSeqs.delete(throughputEventSeqs.keys().next().value!);
+    }
     // These are host-stamped identities, not an engine's requested draft.
     // They remain independent even when two children start before a snapshot.
     if (event.leader?.reclaimed || event.leader?.identityRejected) continue;
@@ -1541,6 +1587,7 @@ export function handleEngineEvents(
       !(
         event.kind === "tasks" ||
         event.kind === "usage" ||
+        event.kind === "throughput" ||
         event.kind === "plan_review_settled" ||
         (settled === "done" &&
           (event.kind === "warn" ||
@@ -1571,6 +1618,10 @@ export function handleEngineEvents(
     if (!key) continue;
     if (isReclaimedLeaderSession(key)) continue;
     const session = state.bySession[key];
+    if (event.kind === "throughput") {
+      onThroughput(event, key, deps);
+      continue;
+    }
     const retiredRun = event.engine === "claude" && !!session?.retiredNativeRunIds?.includes(event.runId);
     const stoppedRun = event.engine === "claude" && !!session?.interrupted && session.nativeTaskRunId === event.runId;
     // Card bookkeeping outlives its run: the reader teardown settles parked
@@ -1660,6 +1711,7 @@ export function handleEngineEvents(
       case "activity": {
         const activity = (event.data as { state?: unknown } | null)?.state;
         if (activity === "running" || activity === "waiting" || activity === "requires_action") {
+          if (activity === "running") resumeThroughput(event, key, deps);
           // One idle cycle reports `waiting` twice (after the result, after
           // idle). The first released a queued message into the CLI; the second
           // is that same cycle, not a CLI that is idle again, and must not undo

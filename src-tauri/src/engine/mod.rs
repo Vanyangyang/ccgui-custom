@@ -8,6 +8,7 @@ mod claude_live_input_tests;
 mod claude_channel;
 pub mod codex;
 mod codex_app;
+mod codex_throughput;
 mod codex_desktop;
 mod codex_provider_env;
 mod codex_read_only;

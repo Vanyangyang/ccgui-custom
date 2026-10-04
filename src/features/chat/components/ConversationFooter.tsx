@@ -27,6 +27,8 @@ import { contextDisplayMax } from "../claude-context-window";
 import { ContextWindowEditor } from "./ContextWindowEditor";
 import { useClaudeQuota } from "./use-claude-quota";
 import { ClaudeQuotaStatus } from "./ClaudeQuotaStatus";
+import { ThroughputStatus } from "./ThroughputStatus";
+import type { ThroughputState } from "../throughput";
 
 /** Path → trailing name (folder or file) for status-bar and chip labels.
  *  Both separators: workspace/attachment paths are native — backslashes on
@@ -199,6 +201,7 @@ function FooterStatusBar({
   streaming,
   workspaces,
   sessionUsage,
+  throughput,
   contextMax,
   contextMaxKnown,
   providerId,
@@ -212,6 +215,7 @@ function FooterStatusBar({
   streaming: boolean;
   workspaces: Workspace[];
   sessionUsage: unknown;
+  throughput?: ThroughputState | null;
   contextMax: number;
   contextMaxKnown: boolean;
   providerId?: string;
@@ -307,6 +311,7 @@ function FooterStatusBar({
         contextSegments={contextSegments}
         onContextOpen={() => { void refreshContextWindow(); }}
         quotaStatus={quota.enabled ? <ClaudeQuotaStatus snapshot={quota.snapshot} now={quota.now} loading={quota.loading} refresh={quota.refresh} /> : undefined}
+        throughputStatus={active ? <ThroughputStatus key={sessionKeyValue} throughput={throughput} /> : undefined}
         contextSettings={displayEngine === "claude" ? <ContextWindowEditor
           window={autoCompactWindow} modelWindow={contextMax} block={contextWindowBlock} onSave={saveContextWindow}
         /> : undefined}
@@ -365,6 +370,7 @@ export function ConversationFooter({
   onDropPaths,
   onDropFiles,
   sessionUsage,
+  throughput,
   contextMax,
   contextMaxKnown = true,
   providerId,
@@ -407,6 +413,7 @@ export function ConversationFooter({
   /** Web-bridge drop: image File blobs only (browsers expose no path). */
   onDropFiles?: (files: File[]) => void;
   sessionUsage: unknown;
+  throughput?: ThroughputState | null;
   contextMax: number;
   contextMaxKnown?: boolean;
   providerId?: string;
@@ -492,6 +499,7 @@ export function ConversationFooter({
           streaming={streaming}
           workspaces={workspaces}
           sessionUsage={sessionUsage}
+          throughput={throughput}
           contextMax={contextMax}
           contextMaxKnown={contextMaxKnown}
           providerId={providerId}

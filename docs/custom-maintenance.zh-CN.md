@@ -42,6 +42,8 @@
 
 Windows GUI 启动的单实例围栏位于 `src-tauri/src/single_instance.rs`，入口在 `lib.rs` 的共享启动副作用之前。按 canonical 应用数据目录散列取 Global named mutex，owner guard 绑定主线程；已存对象必须检查实际 ownership/abandoned 状态。只有已发布主窗口标记可激活；退出及重启撤标但不提前放锁。窗口已恢复后的前台权限拒绝只触发有限任务栏提醒，重复进程正常结束，不能误报启动失败；锁访问、恢复和身份错误仍失败退出。`--host-chat-mcp` 与 `--computer-use-mcp` 必须先分流，不能因为复用同一可执行文件被误限制。升级后需回归早期并发、正常/异常退出接替、窗口恢复、应用内重启与两种 MCP 在 GUI 运行时的元数据握手；不要把安装后暂时只有一个进程当成防双开验证。
 
+TPS 是独立元数据链，不能复用旧 `genMs` 或上下文占用直接相除。Claude `result.usage` 为每次主循环回复累计输出，`modelUsage`/cost 为会话累计且可包含子代理，两者不能混用；assistant 快照的输出数是占位值，纯生成计数只接受最终 SSE 用量。Codex 仅以可信启动前基线或新线程零基线做当前 turn 累计差，缺基线、累计回退、身份错配不报数；纯生成还须排除 reasoning、工具、重试和非流式。前端按 run/seq 隔离，所有终态样本先于 terminal 下发。改动时验证重复、恢复、快完成、续轮、取消、异常、历史竞争及统计不修改正文/运行状态；不为显示数值增加轮询或改变现有用量账本。指标定义参见 [NVIDIA AIPerf](https://docs.nvidia.com/aiperf/reference/ai-perf-metrics-reference)，Claude 字段范围参见[官方用量说明](https://code.claude.com/docs/en/agent-sdk/cost-tracking)。
+
 定制版的隐私边界必须随升级保留：应用不加载统计脚本或发送统计 beacon；页面脚本和图片只允许打包及本地来源；插件 HTTP 请求不自动跟随重定向。`maint:check` 包含页面策略与原生插件网络回归，防止合并上游时恢复这些入口。正常模型请求仍按 CLI 配置发送上下文；同窗口可执行插件不是安全沙箱，只启用经过核查的插件。
 
 本机隐私清理另外在用户数据中禁用了 `auto-title`，并设置 `paused=true`、`config.enabled=false`。这不是安装包内的全局插件封禁；重新启用或重装该插件前，需要重新决定是否允许额外发送近期聊天给命名模型。本机 Spellcast 桥接只调用已授权的 loopback 服务，继续保留；远程 relay 当前关闭且未配置地址/密钥。

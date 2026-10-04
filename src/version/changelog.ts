@@ -29,6 +29,18 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.22",
+    date: "2026-10-05",
+    content: {
+      zh: `定制维护版
+- **对话 TPS 监测**：输入区状态栏显示整轮平均输出 TPS，包含等待、工具执行与思考；详情区分可测的生成 TPS 和整轮平均，不从字符数估算 token。
+- **可靠计量与低开销更新**：复用 Claude/Codex 已有用量事件，匹配回合与计时、去除重复报告；缺少完整数据时显示无数据。统计独立于消息、计费和运行状态，限频更新，不新增模型调用或后台轮询。`,
+      en: `Maintained custom build
+- **Conversation TPS monitor**: the composer status bar shows average output tokens per second for the turn, including waiting, tools and reasoning. Details distinguish measurable streaming generation TPS from the turn average without estimating tokens from characters.
+- **Reliable, low-overhead accounting**: reuses existing Claude/Codex usage events with matched turn timing and duplicate filtering; incomplete data remains unavailable. Telemetry stays separate from messages, billing and run state, is rate-limited, and adds no model calls or background polling.`,
+    },
+  },
+  {
     version: "1.1.1+protected.21",
     date: "2026-10-05",
     content: {

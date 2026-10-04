@@ -36,6 +36,7 @@ export interface EngineEventPayload {
     | "message"
     | "session"
     | "usage"
+    | "throughput"
     | "tasks"
     | "activity"
     | "turn_complete"

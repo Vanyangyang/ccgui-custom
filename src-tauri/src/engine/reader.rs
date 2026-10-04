@@ -484,6 +484,9 @@ impl TurnCore {
         }
         let run_id = self.current_run_id(state);
         match event {
+            EngineEvent::Throughput(sample) => {
+                state.push(&self.sink, &run_id, &self.engine_id, "throughput", sample);
+            }
             EngineEvent::Delta(text) => {
                 state.gen_begin(false);
                 state.push(
@@ -1692,6 +1695,43 @@ mod terminal_event_tests {
                 assert_eq!(events[0]["kind"], if fail { "error" } else { "done" });
             }
         }
+    }
+
+    #[tokio::test]
+    async fn throughput_is_passive_and_cannot_reopen_a_completed_turn() {
+        let collector = Arc::new(Collector::default());
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "claude".into(),
+            run_id: "throughput-passive-test".into(),
+            db: None,
+        };
+        let mut state = TurnState::new(Some("session".into()));
+        let sample = serde_json::json!({
+            "version": 1, "source": "claude", "status": "running",
+            "outputTokens": 20, "elapsedMs": 1000, "generation": null,
+            "generationReason": "missing_usage"
+        });
+        core.dispatch_event(&mut state, EngineEvent::Throughput(sample.clone()));
+        assert!(state.gen_open_since.is_none());
+        assert_eq!(state.gen_ms, 0);
+        assert!(!state.native_lifecycle_seen);
+        core.dispatch_event(&mut state, EngineEvent::Delta("完整输出 🐎".into()));
+        let opened = state.gen_open_since;
+        core.dispatch_event(&mut state, EngineEvent::Throughput(sample.clone()));
+        assert_eq!(state.gen_open_since, opened, "telemetry must not consume generation timing");
+        core.dispatch_event(&mut state, EngineEvent::Done { session_id: None, usage: None });
+        core.dispatch_event(&mut state, EngineEvent::Throughput(sample.clone()));
+        assert!(state.saw_done);
+        assert_eq!(state.continuations, 0, "telemetry is not new model activity");
+        core.sink.flush();
+        let events = collector.0.lock().unwrap();
+        let kinds: Vec<_> = events.iter().map(|event| event["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["throughput", "delta", "throughput", "done"]);
+        assert_eq!(events[0]["data"], sample);
+        assert_eq!(events[1]["data"], "完整输出 🐎");
+        assert_eq!(events[2]["seq"].as_u64().unwrap(), events[1]["seq"].as_u64().unwrap() + 1);
     }
 
     #[tokio::test]

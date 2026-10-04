@@ -1,6 +1,7 @@
 import type { Message, TodosPayload } from "@/lib/ipc";
 import type { NativeActivity, NativeTask } from "@/lib/events";
 import type { LiveLaunch } from "./live-follow-up";
+import type { ThroughputState } from "../throughput";
 
 /**
  * Streaming buffers and bySession write helpers. Leaf module: functions are
@@ -89,6 +90,8 @@ export interface SessionState {
   /** Running total of the reply in flight (sum of its reports), so the tail
    *  indicator counts this reply instead of showing one request's slice. */
   turnUsage: unknown;
+  /** Ephemeral host sample for this run; never reconstructed from history. */
+  throughput?: ThroughputState | null;
   /** Bounded terminal-run history; late events must not revive a finished turn. */
   settledRunIds?: string[];
   error: string | null;
@@ -129,6 +132,7 @@ export const EMPTY_SESSION: SessionState = {
   activeProvider: null,
   usage: null,
   turnUsage: null,
+  throughput: null,
   error: null,
   retry: null,
   compaction: null,

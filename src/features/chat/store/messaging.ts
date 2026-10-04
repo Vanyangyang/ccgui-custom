@@ -29,8 +29,10 @@ import {
   type SessionState,
 } from "./stream";
 import { mergeUsage, parseUsage } from "../usage";
+import { settleThroughput } from "../throughput";
 import {
   dropRunUsage,
+  startThroughput,
   firstLineTitle,
   optimisticMeta,
   patchGrantBySeq,
@@ -382,6 +384,7 @@ export function createMessagingActions(
         activeComputerUse: options?.computerUse === true,
         // The tail indicator counts this reply, not the one before it.
         turnUsage: null,
+        throughput: startThroughput(requestedRunId),
       },
     );
     // Refresh independently: a slow history read must not delay sending or Stop.
@@ -580,6 +583,7 @@ export function createMessagingActions(
         error: String(error),
         streaming: false,
         turnStartedAt: null,
+        throughput: settleThroughput(get().bySession[failedKey]?.throughput, requestedRunId, true),
       });
       // The send never became a turn, so no engine event will report one:
       // without this the rest of the queue waits for a settle that is not
@@ -790,6 +794,7 @@ export function createMessagingActions(
       activity: cur.nativeActivity ?? null,
       turnStartedAt: cur.turnStartedAt,
       turnUsage: cur.turnUsage,
+      throughput: cur.throughput,
       error: cur.error,
     };
     appendCommittedRows(
@@ -811,6 +816,7 @@ export function createMessagingActions(
         nativeActivity: "running",
         turnStartedAt: claimedAt,
         turnUsage: null,
+        throughput: startThroughput(runId),
         // An explicit send is the user's next move: it lifts a Stop's park.
         queueParked: false,
         interruptRequestedAt: null,
@@ -840,6 +846,7 @@ export function createMessagingActions(
                     nativeActivity: before.activity,
                     turnStartedAt: before.turnStartedAt,
                     turnUsage: before.turnUsage,
+                    throughput: before.throughput,
                     error: before.error,
                   }
                 : {}),
@@ -996,6 +1003,7 @@ export function createMessagingActions(
             interruptRequestedAt: null,
             lastInterruptAt: null,
             turnStartedAt: null,
+            throughput: settleThroughput(cur.throughput, undefined, true),
             retry: null,
             // A stop ends following a Codex Desktop turn here, even before
             // its terminal event lands.
