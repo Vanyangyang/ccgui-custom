@@ -161,26 +161,49 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
     let mut messages = Vec::<Message>::new();
     let mut seq = 0i64;
     let mut last_user_ts: Option<i64> = None;
+    let mut context_window: Option<Value> = None;
+    let mut context_model: Option<String> = None;
     // tool call id -> index in `messages`. Results arrive in completion order,
     // so pairing them back up by the latest row still missing one mislabels
     // parallel calls; the id is what actually names the call.
     let mut call_rows: HashMap<String, usize> = HashMap::new();
     for row in rows {
+        // Window metadata can precede the latest output row (for example,
+        // text with usage followed by a tool). Remember only real capacity
+        // reports from model output; an explicit model change invalidates it.
+        if matches!(row.role.as_str(), "assistant" | "tool" | "thinking" | "__usage__") {
+            if let Some(model) = row.model.as_ref() {
+                if context_model.as_ref().is_some_and(|previous| previous != model) {
+                    context_window = None;
+                }
+                context_model = Some(model.clone());
+            }
+            if let Some(window) = row.usage.as_ref()
+                .and_then(|usage| usage.get("model_context_window"))
+                .filter(|window| window.as_u64().is_some_and(|tokens| tokens > 0)) {
+                context_window = Some(window.clone());
+            }
+        }
         // Usage-only marker (codex token_count or claude compact_boundary): fold
-        // onto the last assistant message instead of creating an empty row.
+        // onto the latest model output instead of creating an empty row.
         if row.role == "__usage__" {
-            if let Some(last) = messages.iter_mut().rev().find(|m| m.role == "assistant") {
+            if let Some(last) = messages.iter_mut().rev()
+                .find(|m| matches!(m.role.as_str(), "assistant" | "tool" | "thinking")) {
                 let mut new_usage = row.usage;
-                if let (Some(prev), Some(next)) = (last.usage.as_ref(), new_usage.as_mut()) {
-                    if let (Some(mcw), Some(obj)) =
-                        (prev.get("model_context_window"), next.as_object_mut())
-                    {
+                if let (Some(mcw), Some(next)) = (context_window.as_ref(), new_usage.as_mut()) {
+                    if let Some(obj) = next.as_object_mut() {
                         if !obj.contains_key("model_context_window") {
                             obj.insert("model_context_window".to_string(), mcw.clone());
                         }
                     }
                 }
                 last.usage = new_usage;
+                if row.model.is_some() {
+                    last.model = row.model;
+                }
+                if row.effort.is_some() {
+                    last.effort = row.effort;
+                }
             }
             continue;
         }
@@ -405,13 +428,15 @@ fn pi_image_part(part: &Value) -> Option<String> {
 
 /// Codex token_count `info` → occupancy + the window the CLI actually used.
 /// last_token_usage is this request; total_token_usage is session-billed
-/// cumulative and must not fill the context bar.
+/// cumulative and must not fill the context bar. Keep an unknown snapshot
+/// when last is unavailable so history cannot reuse an earlier occupancy.
 fn usage_from_codex_token_info(info: Option<&Value>) -> Option<Value> {
-    let info = info?;
+    let info = info?.as_object()?;
     let mut usage = info
         .get("last_token_usage")
-        .or_else(|| info.get("total_token_usage"))?
-        .clone();
+        .filter(|last| last.is_object())
+        .cloned()
+        .unwrap_or_else(|| Value::Object(info.clone()));
     if let Some(window) = info.get("model_context_window") {
         if let Some(obj) = usage.as_object_mut() {
             obj.insert("model_context_window".to_string(), window.clone());
@@ -1003,16 +1028,16 @@ fn extract_claude_line(value: &Value, images: ImageMode) -> LineRows {
             }
             if !text.trim().is_empty() {
                 out.push(LineRow {
-                    usage,
-                    model,
-                    effort,
+                    usage: usage.clone(),
+                    model: model.clone(),
+                    effort: effort.clone(),
                     images: collected,
-                    ..LineRow::new(&role, text, ts)
+                    ..LineRow::new(&role, text, ts.clone())
                 });
             } else if !collected.is_empty() {
                 out.push(LineRow {
                     images: collected,
-                    ..LineRow::new(&role, String::new(), ts)
+                    ..LineRow::new(&role, String::new(), ts.clone())
                 });
             }
         }
@@ -1020,12 +1045,35 @@ fn extract_claude_line(value: &Value, images: ImageMode) -> LineRows {
             let text = content_text(content);
             if !text.trim().is_empty() {
                 out.push(LineRow {
-                    usage,
-                    model,
-                    effort,
-                    ..LineRow::new(&role, text, ts)
+                    usage: usage.clone(),
+                    model: model.clone(),
+                    effort: effort.clone(),
+                    ..LineRow::new(&role, text, ts.clone())
                 });
             }
+        }
+    }
+    if role == "assistant" && !out.iter().any(|row| row.role == "assistant" && !row.text.trim().is_empty()) {
+        // A response's snapshot belongs to one existing output row, even if
+        // Claude only thought or invoked tools. Do not duplicate billing for
+        // every block or invent an assistant text message for metadata.
+        if let Some(last) = out.iter_mut().rev().find(|row| {
+            matches!(row.role.as_str(), "assistant" | "tool" | "thinking")
+                && (!row.text.trim().is_empty() || !row.images.is_empty())
+        }) {
+            last.usage = usage;
+            last.model = model;
+            last.effort = effort;
+        } else if usage.is_some() {
+            // Empty response bodies still supersede older snapshots. The
+            // existing sentinel fold updates a prior output when one exists;
+            // a transcript with no output stays empty, rather than fabricating a row.
+            out.push(LineRow {
+                usage,
+                model,
+                effort,
+                ..LineRow::new("__usage__", String::new(), ts)
+            });
         }
     }
     out
@@ -1948,6 +1996,96 @@ mod tests {
         );
     }
 
+    fn codex_unknown_token_infos() -> Vec<Value> {
+        let total = serde_json::json!({
+            "input_tokens": 9_000_000, "output_tokens": 100_000, "total_tokens": 9_100_000
+        });
+        let mut infos = vec![
+            serde_json::json!({"total_token_usage": total}),
+            serde_json::json!({"total_token_usage": total, "model_context_window": 200_000}),
+            serde_json::json!({"model_context_window": 200_000}),
+            serde_json::json!({}),
+        ];
+        for last in [Value::Null, serde_json::json!("invalid"), serde_json::json!(42),
+            serde_json::json!(false), serde_json::json!([])] {
+            infos.push(serde_json::json!({
+                "last_token_usage": last, "total_token_usage": total, "model_context_window": 200_000
+            }));
+        }
+        infos
+    }
+
+    #[test]
+    fn codex_token_count_without_last_keeps_unknown_snapshot() {
+        for info in codex_unknown_token_infos() {
+            let line = serde_json::json!({
+                "type": "event_msg", "payload": {"type": "token_count", "info": info}
+            });
+            let rows = extract_codex_line(&line, ImageMode::Collect);
+            assert_eq!(rows.len(), 1, "unknown occupancy must still produce a newer snapshot: {info}");
+            assert_eq!(rows[0].role, "__usage__");
+            let usage = rows[0].usage.as_ref().unwrap();
+            assert_eq!(usage, &info, "preserve nested cumulative metadata without flattening it");
+            assert!(usage.get("input_tokens").is_none());
+            assert!(usage.get("total_tokens").is_none());
+        }
+    }
+
+    #[test]
+    fn codex_token_count_missing_or_nonobject_info_is_not_usage() {
+        assert!(usage_from_codex_token_info(None).is_none());
+        for info in [Value::Null, serde_json::json!(false), serde_json::json!(42),
+            serde_json::json!("invalid"), serde_json::json!([])] {
+            assert!(usage_from_codex_token_info(Some(&info)).is_none());
+        }
+        let line = serde_json::json!({"type": "event_msg", "payload": {"type": "token_count"}});
+        assert!(extract_codex_line(&line, ImageMode::Collect).is_empty());
+    }
+
+    #[test]
+    fn codex_history_latest_unknown_snapshot_replaces_earlier_high_occupancy() {
+        let transcript = std::env::temp_dir().join(format!("ccgui-codex-usage-{}.jsonl", uuid::Uuid::new_v4()));
+        for info in codex_unknown_token_infos() {
+            for new_reply in [false, true] {
+                let assistant = |text| serde_json::json!({
+                    "type": "response_item", "payload": {"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": text}]}
+                });
+                let mut lines = vec![assistant("earlier reply"), serde_json::json!({
+                    "type": "event_msg", "payload": {"type": "token_count", "info": {
+                        "last_token_usage": {"input_tokens": 150_000, "total_tokens": 151_000},
+                        "model_context_window": 200_000
+                    }}
+                })];
+                if new_reply {
+                    lines.push(assistant("latest reply"));
+                }
+                lines.push(serde_json::json!({
+                    "type": "event_msg", "payload": {"type": "token_count", "info": info}
+                }));
+                std::fs::write(&transcript, lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+                // This is the reader's real local-file parse entry; the UI selects
+                // the newest raw usage, even when its occupancy is unknown.
+                let parsed = parse_session_file_with_handoffs("codex", &transcript, Default::default()).unwrap();
+                assert_eq!(parsed.messages.len(), if new_reply { 2 } else { 1 });
+                let latest = parsed.messages.iter().rev().find_map(|message| message.usage.as_ref())
+                    .expect("the latest unknown usage must not be discarded");
+                let mut expected = info.clone();
+                if expected.get("model_context_window").is_none() {
+                    expected["model_context_window"] = serde_json::json!(200_000);
+                }
+                assert_eq!(latest, &expected, "earlier 75% occupancy must not be selected: {info}");
+                assert!(latest.get("input_tokens").is_none());
+                assert!(latest.get("total_tokens").is_none());
+                if new_reply {
+                    assert_eq!(parsed.messages[0].usage.as_ref().unwrap()["input_tokens"], 150_000,
+                        "preserve the earlier message's accurate historical usage");
+                }
+            }
+        }
+        std::fs::remove_file(&transcript).unwrap();
+    }
+
     #[test]
     fn grok_skips_synthetic_reason_and_leaves_envelope_to_normalize() {
         let reminder: Value = serde_json::json!({
@@ -2123,6 +2261,176 @@ mod tests {
         let extractor: LineExtractor<'_> =
             Box::new(|value: &Value| extract_claude_line(value, ImageMode::Collect));
         collect_session(std::io::Cursor::new(input), &extractor)
+    }
+
+    fn claude_usage_line(content: Value, input_tokens: u64, model: &str) -> Value {
+        serde_json::json!({
+            "type": "assistant", "timestamp": "2026-10-04T00:00:00Z", "effort": "high",
+            "message": {"role": "assistant", "content": content, "model": model,
+                "usage": {"input_tokens": input_tokens, "output_tokens": 100, "model_context_window": 200_000}}
+        })
+    }
+
+    #[test]
+    fn claude_nontext_history_retains_latest_snapshot_once() {
+        let transcript = std::env::temp_dir().join(format!("ccgui-claude-usage-{}.jsonl", uuid::Uuid::new_v4()));
+        for (content, output_role) in [
+            (serde_json::json!([
+                {"type": "tool_use", "id": "first", "name": "Read", "input": {"file_path": "first.rs"}},
+                {"type": "tool_use", "id": "last", "name": "Read", "input": {"file_path": "last.rs"}}
+            ]), "tool"),
+            (serde_json::json!([
+                {"type": "thinking", "thinking": "first thought"},
+                {"type": "thinking", "thinking": "latest thought"}
+            ]), "thinking"),
+        ] {
+            for (old_tokens, new_tokens) in [(150_000, 10_000), (10_000, 150_000)] {
+                let older = claude_usage_line(serde_json::json!([{"type": "text", "text": "older reply"}]), old_tokens, "older-model");
+                let latest = claude_usage_line(content.clone(), new_tokens, "latest-model");
+                std::fs::write(&transcript, format!("{older}\n{latest}\n")).unwrap();
+                let parsed = parse_session_file_with_handoffs("claude", &transcript, Default::default()).unwrap();
+                assert_eq!(parsed.messages.len(), 3, "metadata must not create a visible message");
+                assert_eq!(parsed.messages[1].role, output_role);
+                assert_eq!(parsed.messages[2].role, output_role);
+                assert!(parsed.messages[1].usage.is_none(), "one snapshot, not one billed usage per block");
+                assert!(parsed.messages[1].model.is_none());
+                let latest_usage = parsed.messages.iter().rev().find_map(|message| message.usage.as_ref()).unwrap();
+                assert_eq!(latest_usage["input_tokens"], new_tokens);
+                assert_eq!(parsed.messages[2].model.as_deref(), Some("latest-model"));
+                assert_eq!(parsed.messages[2].effort.as_deref(), Some("high"));
+                assert_eq!(parsed.messages[0].usage.as_ref().unwrap()["input_tokens"], old_tokens);
+                let isolated = parse_claude_lines(&[latest]);
+                assert_eq!(isolated.messages.len(), 2);
+                assert_eq!(isolated.messages.iter().filter(|row| row.usage.is_some()).count(), 1);
+                assert_eq!(isolated.messages[1].usage.as_ref().unwrap()["input_tokens"], new_tokens);
+            }
+        }
+        std::fs::remove_file(&transcript).unwrap();
+    }
+
+    #[test]
+    fn claude_empty_usage_updates_latest_output_without_fabricating_a_message() {
+        for content in [serde_json::json!([]), serde_json::json!(""), Value::Null] {
+            let latest = claude_usage_line(content, 150_000, "latest-model");
+            let extracted = extract_claude_line(&latest, ImageMode::Collect);
+            assert_eq!(extracted.len(), 1);
+            assert_eq!(extracted[0].role, "__usage__");
+            assert_eq!(extracted[0].usage, latest["message"].get("usage").cloned());
+            assert!(parse_claude_lines(&[latest.clone()]).messages.is_empty(),
+                "a usage-only transcript has no visible output to attach metadata to");
+            for earlier_content in [
+                serde_json::json!([{"type": "text", "text": "earlier reply"}]),
+                serde_json::json!([{"type": "tool_use", "id": "one", "name": "Read", "input": {}}]),
+                serde_json::json!([{"type": "thinking", "thinking": "earlier thought"}]),
+            ] {
+                let earlier = claude_usage_line(earlier_content, 10_000, "older-model");
+                let parsed = parse_claude_lines(&[earlier.clone(), latest.clone()]);
+                assert_eq!(parsed.messages.len(), 1);
+                assert_eq!(parsed.messages[0].usage.as_ref().unwrap()["input_tokens"], 150_000);
+                assert_eq!(parsed.messages[0].model.as_deref(), Some("latest-model"));
+                let mut absent_usage = latest.clone();
+                absent_usage["message"].as_object_mut().unwrap().remove("usage");
+                let unchanged = parse_claude_lines(&[earlier, absent_usage]);
+                assert_eq!(unchanged.messages[0].usage.as_ref().unwrap()["input_tokens"], 10_000);
+            }
+        }
+        let mut missing_content = claude_usage_line(Value::Null, 150_000, "latest-model");
+        missing_content["message"].as_object_mut().unwrap().remove("content");
+        assert_eq!(extract_claude_line(&missing_content, ImageMode::Collect)[0].role, "__usage__");
+    }
+
+    #[test]
+    fn claude_text_usage_stays_on_text_and_image_only_usage_is_retained() {
+        let line = claude_usage_line(serde_json::json!([
+            {"type": "thinking", "thinking": "thought"},
+            {"type": "tool_use", "id": "one", "name": "Read", "input": {}},
+            {"type": "text", "text": "answer"}
+        ]), 10_000, "latest-model");
+        let parsed = parse_claude_lines(&[line]);
+        assert_eq!(parsed.messages.len(), 3);
+        assert!(parsed.messages[..2].iter().all(|row| row.usage.is_none() && row.model.is_none()));
+        assert_eq!(parsed.messages[2].role, "assistant");
+        assert_eq!(parsed.messages[2].usage.as_ref().unwrap()["input_tokens"], 10_000);
+        let image = claude_usage_line(serde_json::json!([
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}}
+        ]), 10_000, "latest-model");
+        let parsed = parse_claude_lines(&[image]);
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(parsed.messages[0].images.len(), 1);
+        assert_eq!(parsed.messages[0].usage.as_ref().unwrap()["input_tokens"], 10_000);
+    }
+
+    #[test]
+    fn shared_usage_sentinel_updates_latest_model_output_and_preserves_window() {
+        for role in ["tool", "thinking"] {
+            let previous_usage = serde_json::json!({"input_tokens": 150_000, "model_context_window": 200_000});
+            let parsed = fold_rows(vec![
+                LineRow { usage: Some(previous_usage.clone()), ..LineRow::new("assistant", "older text".into(), None) },
+                LineRow { usage: Some(previous_usage), model: Some("same-model".into()),
+                    ..LineRow::new(role, "latest output".into(), None) },
+                LineRow { usage: Some(serde_json::json!({"input_tokens": 10_000})),
+                    ..LineRow::new("__usage__", String::new(), None) },
+            ]);
+            assert_eq!(parsed.messages.len(), 2);
+            assert_eq!(parsed.messages[0].usage.as_ref().unwrap()["input_tokens"], 150_000);
+            assert_eq!(parsed.messages[1].usage.as_ref().unwrap()["input_tokens"], 10_000);
+            assert_eq!(parsed.messages[1].usage.as_ref().unwrap()["model_context_window"], 200_000);
+            assert_eq!(parsed.messages[1].model.as_deref(), Some("same-model"));
+        }
+    }
+
+    #[test]
+    fn claude_mixed_output_compact_inherits_reported_window_without_old_tokens() {
+        let mixed = claude_usage_line(serde_json::json!([
+            {"type": "text", "text": "before the tool"},
+            {"type": "tool_use", "id": "one", "name": "Read", "input": {}}
+        ]), 150_000, "same-model");
+        let compact = serde_json::json!({"type": "system", "subtype": "compact_boundary",
+            "compactMetadata": {"postTokens": 100_000}});
+        let parsed = parse_claude_lines(&[mixed, compact]);
+        assert_eq!(parsed.messages.len(), 2);
+        assert_eq!(parsed.messages[0].usage.as_ref().unwrap()["input_tokens"], 150_000);
+        assert_eq!(parsed.messages[1].role, "tool");
+        let usage = parsed.messages[1].usage.as_ref().unwrap();
+        assert_eq!(usage["input_tokens"], 100_000);
+        assert_eq!(usage["total_tokens"], 100_000);
+        assert_eq!(usage["model_context_window"], 200_000);
+        assert!(usage.get("output_tokens").is_none(), "only capacity, not earlier billing, is inherited");
+    }
+
+    #[test]
+    fn usage_window_cache_ignores_user_and_invalid_reports_and_respects_models() {
+        let row = |role, window: Value, model: Option<&str>| LineRow {
+            usage: Some(serde_json::json!({"input_tokens": 150_000, "model_context_window": window})),
+            model: model.map(str::to_string),
+            ..LineRow::new(role, "output".into(), None)
+        };
+        let sentinel = |window: Option<u64>| LineRow {
+            usage: Some(match window {
+                Some(window) => serde_json::json!({"input_tokens": 100_000, "model_context_window": window}),
+                None => serde_json::json!({"input_tokens": 100_000}),
+            }),
+            ..LineRow::new("__usage__", String::new(), None)
+        };
+        for invalid in [Value::Null, serde_json::json!(-1), serde_json::json!(0),
+            serde_json::json!({"tokens": 200_000}), serde_json::json!("unknown")] {
+            let parsed = fold_rows(vec![row("assistant", invalid, Some("model")),
+                LineRow::new("tool", "Read".into(), None), sentinel(None)]);
+            assert!(parsed.messages[1].usage.as_ref().unwrap().get("model_context_window").is_none());
+        }
+        let parsed = fold_rows(vec![row("user", serde_json::json!(750_000), None),
+            LineRow::new("tool", "Read".into(), None), sentinel(None)]);
+        assert!(parsed.messages[1].usage.as_ref().unwrap().get("model_context_window").is_none());
+        let parsed = fold_rows(vec![row("assistant", serde_json::json!(200_000), Some("old-model")),
+            LineRow { model: Some("new-model".into()), ..LineRow::new("tool", "Read".into(), None) }, sentinel(None)]);
+        assert!(parsed.messages[1].usage.as_ref().unwrap().get("model_context_window").is_none());
+        let parsed = fold_rows(vec![row("assistant", serde_json::json!(200_000), Some("old-model")),
+            row("thinking", serde_json::json!(400_000), Some("new-model")),
+            LineRow::new("tool", "Read".into(), None), sentinel(None)]);
+        assert_eq!(parsed.messages[2].usage.as_ref().unwrap()["model_context_window"], 400_000);
+        let parsed = fold_rows(vec![row("assistant", serde_json::json!(200_000), Some("model")),
+            LineRow::new("tool", "Read".into(), None), sentinel(Some(400_000))]);
+        assert_eq!(parsed.messages[1].usage.as_ref().unwrap()["model_context_window"], 400_000);
     }
 
     fn claude_tool_use_line(blocks: Vec<Value>) -> Value {

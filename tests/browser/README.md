@@ -8,6 +8,8 @@ Agent preparation, Stop, failed launch and completion. All IPC is mocked:
 no model, history file, real workspace or actual Leader permission is touched.
 
 Open `/tests/browser/leader-tree.html` for the real sidebar tree, thread menus
+(`?scenario=ttl` includes expired Claude/Codex context samples, a cumulative-only
+unknown sample, and a mock occupancy reduction; no real compaction runs.)
 and parent-bound Leader management dialog with mixed Claude/Codex branches,
 recursive grandchildren, expiry, approval waits, completed results and a
 starting branch without a native ID. Select the grandchild to reveal ancestors;

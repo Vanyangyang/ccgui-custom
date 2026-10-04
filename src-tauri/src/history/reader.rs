@@ -1324,6 +1324,108 @@ mod tests {
         }
     }
 
+    fn claude_usage_record(content: serde_json::Value, tokens: u64, model: &str) -> serde_json::Value {
+        json!({"type": "assistant", "message": {"role": "assistant", "content": content,
+            "model": model, "usage": {"input_tokens": tokens, "output_tokens": 100,
+                "model_context_window": 200_000}}})
+    }
+
+    fn load_claude_usage_page(lines: &[serde_json::Value], limit: usize) -> SessionPage {
+        let scratch = Scratch::new();
+        let transcript = scratch.0.join("session.jsonl");
+        std::fs::write(&transcript, lines.iter().map(serde_json::Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE sessions(engine TEXT,session_id TEXT,file_path TEXT);").unwrap();
+        conn.execute("INSERT INTO sessions VALUES('claude','usage-fixture',?1)",
+            [transcript.to_string_lossy().as_ref()]).unwrap();
+        let db = crate::db::Db(parking_lot::Mutex::new(conn));
+        load_session_page_blocking(&db, "claude", "usage-fixture", Some(limit), None).unwrap()
+    }
+
+    #[test]
+    fn claude_page_latest_tool_snapshot_replaces_earlier_high_usage_once() {
+        let lines = [
+            claude_usage_record(json!([{"type": "text", "text": "earlier reply"}]), 150_000, "old-model"),
+            claude_usage_record(json!([
+                {"type": "tool_use", "id": "first", "name": "Read", "input": {}},
+                {"type": "tool_use", "id": "last", "name": "Read", "input": {}}
+            ]), 10_000, "new-model"),
+        ];
+        let full = load_claude_usage_page(&lines, 100);
+        assert_eq!(full.messages.len(), 3);
+        assert_eq!(full.messages[0].usage.as_ref().unwrap()["input_tokens"], 150_000);
+        assert!(full.messages[1].usage.is_none());
+        assert_eq!(full.messages[2].usage.as_ref().unwrap()["input_tokens"], 10_000);
+        let page = load_claude_usage_page(&lines, 1);
+        assert_eq!(page.messages.len(), 1);
+        assert!(page.next_before.is_some());
+        assert_eq!(page.messages[0].role, "tool");
+        assert_eq!(page.messages[0].usage.as_ref().unwrap()["input_tokens"], 10_000);
+        assert_eq!(page.messages[0].model.as_deref(), Some("new-model"));
+    }
+
+    #[test]
+    fn claude_page_latest_thinking_snapshot_replaces_earlier_low_usage_once() {
+        let lines = [
+            claude_usage_record(json!([{"type": "text", "text": "earlier reply"}]), 10_000, "old-model"),
+            claude_usage_record(json!([
+                {"type": "thinking", "thinking": "first thought"},
+                {"type": "thinking", "thinking": "latest thought"}
+            ]), 150_000, "new-model"),
+        ];
+        let full = load_claude_usage_page(&lines, 100);
+        assert_eq!(full.messages.len(), 3);
+        assert!(full.messages[1].usage.is_none());
+        assert_eq!(full.messages[2].usage.as_ref().unwrap()["input_tokens"], 150_000);
+        let page = load_claude_usage_page(&lines, 1);
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].role, "thinking");
+        assert_eq!(page.messages[0].usage.as_ref().unwrap()["input_tokens"], 150_000);
+        assert_eq!(page.messages[0].model.as_deref(), Some("new-model"));
+    }
+
+    #[test]
+    fn claude_page_empty_content_usage_updates_latest_output_without_placeholder() {
+        let empty = claude_usage_record(json!([]), 150_000, "latest-model");
+        let lines = [
+            claude_usage_record(json!([{"type": "text", "text": "earlier reply"}]), 10_000, "old-model"),
+            claude_usage_record(json!([{"type": "tool_use", "id": "last", "name": "Read", "input": {}}]), 20_000, "tool-model"),
+            empty.clone(),
+            json!({"type": "user", "message": {"role": "user", "content": "next question"}}),
+        ];
+        let page = load_claude_usage_page(&lines, 2);
+        assert_eq!(page.messages.len(), 2);
+        assert_eq!(page.messages[0].role, "tool");
+        assert_eq!(page.messages[0].usage.as_ref().unwrap()["input_tokens"], 150_000);
+        assert_eq!(page.messages[0].model.as_deref(), Some("latest-model"));
+        assert_eq!(page.messages[1].role, "user");
+        assert!(page.messages[1].usage.is_none());
+        assert!(load_claude_usage_page(&[empty], 100).messages.is_empty(),
+            "without any visible model output, occupancy stays unknown");
+    }
+
+    #[test]
+    fn claude_page_mixed_output_compact_keeps_actual_context_window() {
+        let lines = [
+            claude_usage_record(json!([
+                {"type": "text", "text": "before the tool"},
+                {"type": "tool_use", "id": "last", "name": "Read", "input": {}}
+            ]), 150_000, "same-model"),
+            json!({"type": "system", "subtype": "compact_boundary",
+                "compactMetadata": {"postTokens": 100_000}}),
+        ];
+        let page = load_claude_usage_page(&lines, 1);
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].role, "tool");
+        let usage = page.messages[0].usage.as_ref().unwrap();
+        assert_eq!(usage["input_tokens"], 100_000);
+        assert_eq!(usage["total_tokens"], 100_000);
+        assert_eq!(usage["model_context_window"], 200_000);
+        assert_eq!(usage["input_tokens"].as_u64().unwrap() * 2,
+            usage["model_context_window"].as_u64().unwrap(), "100K of the reported 200K is 50%");
+        assert!(usage.get("output_tokens").is_none());
+    }
+
     fn archived_fixture() -> SessionMeta {
         SessionMeta {
             engine: "codex".into(),

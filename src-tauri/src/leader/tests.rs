@@ -32,6 +32,10 @@ fn reservation(run_id: &str) -> ChildEntry {
 }
 
 fn fixture(delete: Arc<Delete>) -> Fixture {
+    fixture_with_engine(delete, "claude")
+}
+
+fn fixture_with_engine(delete: Arc<Delete>, engine: &str) -> Fixture {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch(
         "CREATE TABLE workspaces(id TEXT,path TEXT,meta TEXT);
@@ -47,7 +51,7 @@ fn fixture(delete: Arc<Delete>) -> Fixture {
     .unwrap();
     let db = Arc::new(Db(Mutex::new(conn)));
     ensure_schema(&db).unwrap();
-    let parent = identity("claude", "parent-session", "known-local-workspace");
+    let parent = identity(engine, "parent-session", "known-local-workspace");
     db.0.lock()
         .execute(
             "INSERT INTO leader_roles(engine,session_id,workspace_path) VALUES(?1,?2,?3)",
@@ -325,15 +329,18 @@ fn args(request_id: &str) -> SpawnArgs {
 }
 
 fn spawn(f: &Fixture, request_id: &str) -> (String, String) {
-    let args = args(request_id);
+    spawn_with_args(f, &args(request_id))
+}
+
+fn spawn_with_args(f: &Fixture, args: &SpawnArgs) -> (String, String) {
     match f
         .manager
         .reserve_spawn(
             &f.caller,
             &f.parent,
             "manual",
-            &args,
-            encoded(&args).unwrap(),
+            args,
+            encoded(args).unwrap(),
             None,
             None,
         )
@@ -457,6 +464,96 @@ fn argument_schemas_reject_parent_spoofing_permission_and_invalid_ttl() {
     assert!(validate_arguments("leader_spawn", args).is_err());
     assert!(validate_arguments("leader_wait", json!({"timeout_seconds":21})).is_err());
     assert!(validate_arguments("leader_wait", json!({"timeout_seconds":20})).is_ok());
+}
+
+#[test]
+fn spawn_ttl_uses_child_engine_defaults_and_preserves_explicit_overrides() {
+    for parent_engine in ["claude", "codex"] {
+        let f = fixture_with_engine(Arc::new(|_, _, _| Ok(())), parent_engine);
+        for (child_engine, default_seconds) in [("claude", 3600), ("codex", 1800)] {
+            for seconds in [None, Some(60), Some(120), Some(86_400)] {
+                let args = SpawnArgs {
+                    request_id: format!("{child_engine}-{seconds:?}"),
+                    engine: child_engine.into(),
+                    ttl_seconds: seconds,
+                    ..self::args("unused")
+                };
+                let arguments = encoded(&args).unwrap();
+                assert_eq!(validate_arguments("leader_spawn", arguments.clone()).unwrap(), arguments,
+                    "validation must not resolve omitted TTL into the request fingerprint");
+                let (id, _) = spawn_with_args(&f, &args);
+                let child = branch(&f, &id);
+                assert_eq!(child.deadline_at - child.created_at,
+                    seconds.unwrap_or(default_seconds) as i64 * 1000,
+                    "parent={parent_engine}, child={child_engine}, override={seconds:?}");
+            }
+            for seconds in [59, 86_401] {
+                let args = SpawnArgs {
+                    engine: child_engine.into(),
+                    ttl_seconds: Some(seconds),
+                    ..self::args("invalid")
+                };
+                assert!(validate_arguments("leader_spawn", encoded(&args).unwrap()).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn renewal_without_ttl_uses_target_child_engine_and_validates_overrides() {
+    for parent_engine in ["claude", "codex"] {
+        let f = fixture_with_engine(Arc::new(|_, _, _| Ok(())), parent_engine);
+        for (child_engine, default_seconds) in [("claude", 3600), ("codex", 1800)] {
+            let args = SpawnArgs { engine: child_engine.into(), ..self::args(child_engine) };
+            let (id, _) = spawn_with_args(&f, &args);
+            f.clock.fetch_add(61_000, Ordering::SeqCst);
+            f.manager.checkpoint().unwrap();
+            assert!(branch(&f, &id).expired);
+            let renewed = f.manager.renew(&f.parent, &id, None).unwrap();
+            assert_eq!(renewed.deadline_at, f.clock.load(Ordering::SeqCst) + default_seconds * 1000);
+            assert!(!renewed.expired);
+            assert_eq!(renewed.state, "starting");
+            for seconds in [60, 120, 86_400] {
+                let renewed = f.manager.renew(&f.parent, &id, Some(seconds)).unwrap();
+                assert_eq!(renewed.deadline_at, f.clock.load(Ordering::SeqCst) + seconds as i64 * 1000);
+            }
+            let before = encoded(&branch(&f, &id)).unwrap();
+            for seconds in [59, 86_401] {
+                assert!(f.manager.renew(&f.parent, &id, Some(seconds)).is_err());
+                assert_eq!(encoded(&branch(&f, &id)).unwrap(), before);
+            }
+            let stranger = identity(parent_engine, "other-parent", &f.parent.workspace_path);
+            assert!(f.manager.renew(&stranger, &id, None).is_err());
+            assert_eq!(encoded(&branch(&f, &id)).unwrap(), before);
+        }
+    }
+}
+
+#[test]
+fn existing_claude_deadline_survives_restart_and_omitted_ttl_replay() {
+    let f = basic();
+    let args = SpawnArgs { engine: "claude".into(), ttl_seconds: None, ..self::args("legacy-default") };
+    let arguments = validate_arguments("leader_spawn", encoded(&args).unwrap()).unwrap();
+    let (id, _) = spawn_with_args(&f, &args);
+    let old_deadline = {
+        let mut inner = f.manager.inner.lock();
+        let record = inner.branches.get_mut(&id).unwrap();
+        // Emulate a persisted branch created with the previous 30-minute Claude default.
+        record.branch.deadline_at = record.branch.created_at + 1_800_000;
+        f.manager.save(record).unwrap();
+        record.branch.deadline_at
+    };
+    let recovered = reload(&f).unwrap();
+    assert_eq!(recovered.inner.lock().branches[&id].branch.deadline_at, old_deadline);
+    let response = recovered.replay(&recovered.inner.lock(), &f.parent, &args.request_id,
+        "leader_spawn", &arguments).unwrap().unwrap();
+    assert_eq!(response["branch"]["id"], id);
+    assert_eq!(response["branch"]["deadlineAt"], old_deadline);
+    assert_eq!(recovered.inner.lock().branches.len(), 1);
+    let mut explicit = arguments;
+    explicit["ttl_seconds"] = json!(3600);
+    assert!(recovered.replay(&recovered.inner.lock(), &f.parent, &args.request_id,
+        "leader_spawn", &explicit).is_err(), "an explicit TTL is still a different request");
 }
 
 #[test]
@@ -649,6 +746,9 @@ fn terminal_before_launch_ack_is_not_overwritten_and_wire_assignment_is_nested()
 fn ttl_marks_attention_without_deleting_retrying_or_changing_waiting() {
     let f = basic();
     let (id, run) = spawn(&f, "one");
+    let entry = reservation(&run);
+    let killed = Arc::clone(&entry.killed);
+    f.manager.processes.insert(run.clone(), entry);
     observe(
         &f,
         &run,
@@ -657,28 +757,43 @@ fn ttl_marks_attention_without_deleting_retrying_or_changing_waiting() {
         json!({"requestId":"q1"}),
         1,
     );
+    observe(&f, &run, "child-session", "delta", json!("保留已有结果 🧭"), 2);
     assert_eq!(branch(&f, &id).state, "waiting");
+    let before = branch(&f, &id);
+    let request_before = encoded(&f.manager.inner.lock().requests[&(key(&f.parent), "one".into())]).unwrap();
     f.clock.fetch_add(61_000, Ordering::SeqCst);
     f.manager.checkpoint().unwrap();
     let waiting = branch(&f, &id);
     assert!(waiting.expired);
     assert_eq!(waiting.state, "waiting");
+    assert_eq!(waiting.deadline_at, before.deadline_at);
+    assert_eq!(waiting.task, before.task);
+    assert_eq!(waiting.result, before.result);
+    assert_eq!(waiting.run_id, before.run_id);
+    assert!(!killed.load(Ordering::SeqCst));
+    assert!(f.manager.processes.get(&run).is_some());
+    assert_eq!(encoded(&f.manager.inner.lock().requests[&(key(&f.parent), "one".into())]).unwrap(), request_before);
     assert_eq!(f.manager.inner.lock().branches.len(), 1);
+    assert_eq!(f.manager.inner.lock().requests.len(), 1);
+    assert!(f.manager.inner.lock().branches[&id].questions.contains("q1"));
+    let views = f.manager.views(&f.manager.inner.lock(), &f.parent, Some(&[id.clone()])).unwrap();
+    assert_eq!(views[0]["needsAttention"], true);
+    assert_eq!(views[0]["processAlive"], true);
     observe(
         &f,
         &run,
         "child-session",
         "question_settled",
         json!({"requestId":"q1"}),
-        2,
+        3,
     );
-    observe(&f, &run, "child-session", "done", json!({}), 3);
+    observe(&f, &run, "child-session", "done", json!({}), 4);
     f.manager.finish(&run);
     f.clock.fetch_add(300_000, Ordering::SeqCst);
     f.manager.checkpoint().unwrap();
     assert_eq!(branch(&f, &id).state, "completed");
     assert!(branch(&f, &id).expired);
-    f.manager.renew(&f.parent, &id, 120).unwrap();
+    f.manager.renew(&f.parent, &id, Some(120)).unwrap();
     assert!(!branch(&f, &id).expired);
 }
 
@@ -719,8 +834,8 @@ fn wait_ignores_children_already_ready_and_reports_new_ones() {
     let settled = marks(&views(&f));
     assert_eq!(wait_news(&settled, &views(&f)), (vec![], false));
     // Expiry during the wait is attention-worthy news.
-    f.manager.renew(&f.parent, &done, 3600).unwrap();
-    f.manager.renew(&f.parent, &running, 3600).unwrap();
+    f.manager.renew(&f.parent, &done, Some(3600)).unwrap();
+    f.manager.renew(&f.parent, &running, Some(3600)).unwrap();
     let (late, _late_run) = spawn(&f, "late");
     let start = marks(&views(&f));
     assert_eq!(wait_news(&start, &views(&f)), (vec![], true));
@@ -3001,7 +3116,7 @@ fn group_archive_restart_restore_preserves_recursive_mixed_engines_and_transcrip
             )
             .is_err());
     }
-    assert!(f.manager.renew(&f.parent, &child, 60).is_err());
+    assert!(f.manager.renew(&f.parent, &child, Some(60)).is_err());
     let recovered = reload(&f).unwrap();
     assert_eq!(recovered.snapshot().unwrap().archived_groups, vec![group]);
     assert_eq!(
@@ -3167,7 +3282,7 @@ fn group_archive_sql_failure_rolls_back_every_marker_and_memory_fence() {
     assert_eq!(archive_count(&f), 0);
     assert!(f.manager.snapshot().unwrap().archived_groups.is_empty());
     assert_eq!(content_rows(&f), before);
-    assert!(f.manager.renew(&f.parent, &child, 60).is_ok());
+    assert!(f.manager.renew(&f.parent, &child, Some(60)).is_ok());
     f.manager
         .db
         .0

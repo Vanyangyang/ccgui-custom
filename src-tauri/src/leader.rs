@@ -16,7 +16,6 @@ use tauri::Manager;
 use tokio::sync::Notify;
 
 const CHANGED: &str = "leader://changed";
-const DEFAULT_TTL: u64 = 1800;
 const MAX_DIRECT_BRANCHES: usize = 128;
 const MAX_RESULT_CHARS: usize = 65_536;
 const MAX_INPUT_CHARS: usize = 130_000;
@@ -105,8 +104,9 @@ pub struct SpawnArgs {
     pub model: Option<String>,
     /// Reasoning effort such as low, medium, high, xhigh or max. Omit to use the user's default.
     pub effort: Option<String>,
-    /// Seconds until the branch is flagged for inspection (60-86400, default 1800).
-    /// Expiry never stops, retries or deletes the child.
+    /// Seconds until the branch is flagged for inspection (60-86400).
+    /// Default: Claude Code 3600 (60 minutes), Codex 1800 (30 minutes), by child engine.
+    /// Expiry only prompts inspection; it never stops, retries, deletes or compresses the child.
     pub ttl_seconds: Option<u64>,
 }
 
@@ -171,6 +171,10 @@ fn ttl(value: u64) -> Result<u64, String> {
         return Err("ttl_seconds must be between 60 and 86400".into());
     }
     Ok(value)
+}
+
+fn default_ttl(engine: &str) -> u64 {
+    if engine == "claude" { 3600 } else { 1800 }
 }
 
 fn supported(engine: &str) -> Result<(), String> {
@@ -246,7 +250,7 @@ pub fn validate_arguments(method: &str, arguments: Value) -> Result<Value, Strin
                     text_limit(value, name, 256)?;
                 }
             }
-            ttl(a.ttl_seconds.unwrap_or(DEFAULT_TTL))?;
+            ttl(a.ttl_seconds.unwrap_or_else(|| default_ttl(&a.engine)))?;
             encoded(&a)
         }
         "leader_send" => {
@@ -1024,7 +1028,7 @@ impl LeaderManager {
             created_at: now,
             updated_at: now,
             last_activity_at: now,
-            deadline_at: now + args.ttl_seconds.unwrap_or(DEFAULT_TTL) as i64 * 1000,
+            deadline_at: now + args.ttl_seconds.unwrap_or_else(|| default_ttl(&args.engine)) as i64 * 1000,
             expired: false,
             result: String::new(),
             result_truncated: false,
@@ -1491,9 +1495,9 @@ fn require_main(window: &tauri::WebviewWindow) -> Result<(), String> {
 
 fn role(child: bool) -> String {
     if child {
-        "You own this managed chat's assigned task. Work within its responsibility and report useful results and remaining uncertainty to your parent. Your parent receives only the text of your replies, not your tool output or the files you read, so end with a self-contained report: what you found or changed, how you checked it, and what remains open. Questions or plan approvals you raise wait for the human in this chat's window, not for your parent. You may delegate appropriate work to independent chats with Leader tools; each one starts a full session that sees only the task you write. Operate only your own direct children; your direct parent alone may renew or stop this chat. Completion keeps branch records and conversations. The human chooses whole-group archive or deletion in Leader management.".into()
+        "You own this managed chat's assigned task. Work within its scope and report useful results and remaining uncertainty to your parent. Your parent receives only the text of your replies, not your tool output or the files you read, so end with a self-contained report: what you found or changed, how you checked it, and what remains open. Questions or plan approvals you raise wait for the human in this chat's window, not for your parent. You may delegate appropriate work to independent chats with Leader tools; each one starts a full session that sees only the task you write. Operate only your own direct children; your direct parent alone may renew or stop this chat. Completion keeps branch records and conversations. The human chooses whole-group archive or deletion in Leader management. Default child TTL is 60 minutes for Claude Code and 30 minutes for Codex. TTL expiry only prompts inspection; it never automatically stops, reassigns, deletes or compresses work.".into()
     } else {
-        "You are this chat's Leader. Use Leader tools when independent Claude or Codex chats help: give clear responsibilities, inspect or wait for results, and continue the user's work. Each child is a separate full session that sees only the task you write, not this conversation, and works on the same workspace files as you and its siblings, so keep concurrent edits apart. A child's result is the text of its replies. Children do not wake you when they finish: while you need their results in this turn, keep calling leader_wait; otherwise tell the user what is still running. Questions or plan approvals in a child's chat wait for the human in that child's window. You control only your direct children. Completion keeps all branch records and conversations; the human chooses whole-group archive or deletion in Leader management. TTL expiry asks for attention and never deletes or retries work.".into()
+        "You are this chat's Leader, coordinating the user's single task. Use Leader tools when independent Claude Code or Codex chats help: describe each child's task scope, inspect or wait for results, and continue the user's work. Each child is a separate full session that sees only the task you write, not this conversation, and works on the same workspace files as you and its siblings, so coordinate concurrent edits. A child's result is the text of its replies. Children do not wake you when they finish: while you need their results in this turn, keep calling leader_wait; otherwise tell the user what is still running. Questions or plan approvals in a child's chat wait for the human in that child's window. You control only your direct children. Completion keeps all branch records and conversations; the human chooses whole-group archive or deletion in Leader management. Default child TTL is 60 minutes for Claude Code and 30 minutes for Codex. TTL expiry only prompts inspection; it never automatically stops, reassigns, deletes or compresses work.".into()
     }
 }
 
@@ -2945,14 +2949,17 @@ impl LeaderManager {
         &self,
         parent: &LeaderIdentity,
         id: &str,
-        seconds: u64,
+        seconds: Option<u64>,
     ) -> Result<LeaderBranch, String> {
-        ttl(seconds)?;
+        if let Some(seconds) = seconds {
+            ttl(seconds)?;
+        }
         let mut inner = self.inner.lock();
         let record = self.child(&inner, parent, id)?;
         if fenced(&record.branch.state) || record.stopping {
             return Err("Child is being stopped or reclaimed".into());
         }
+        let seconds = seconds.unwrap_or_else(|| default_ttl(&record.branch.engine));
         let record = inner.branches.get_mut(id).ok_or("Unknown branch")?;
         record.branch.deadline_at = (self.clock)() + seconds as i64 * 1000;
         record.branch.expired = false;
@@ -3325,7 +3332,7 @@ pub async fn leader_branch_action(
         manager.child(&inner, &parent, &branch_id)?;
     }
     match action.as_str() {
-        "renew" => manager.renew(&parent, &branch_id, ttl_seconds.unwrap_or(DEFAULT_TTL)),
+        "renew" => manager.renew(&parent, &branch_id, ttl_seconds),
         "stop" => manager.stop(&parent, &branch_id).await,
         "reclaim" => Err("Use whole-group deletion in Leader management; individual branch deletion is unavailable".into()),
         _ => Err("Unknown Leader branch action".into()),
@@ -3510,7 +3517,7 @@ pub async fn dispatch(
         "leader_renew" => {
             let args: RenewArgs = decode(arguments)?;
             tool_branch(
-                &manager.renew(&parent, &args.branch_id, args.ttl_seconds)?,
+                &manager.renew(&parent, &args.branch_id, Some(args.ttl_seconds))?,
                 MAX_TOOL_RESPONSE_BYTES - 8192,
             )
         }

@@ -9,6 +9,9 @@ import { useLeaderStore } from "./store";
 import { isDirectChild, leaderGroupRoot, leaderGroupBranches, sameIdentity, type LeaderBranch, type LeaderIdentity } from "./types";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import { ActionFeedbackIcon, useActionFeedback } from "@/components/base/action-feedback";
+import { useClaudeContextWindow } from "@/features/chat/components/use-claude-context-window";
+import { leaderContextInfo, leaderDeadlineInfo, leaderRenewSeconds } from "./branch-health";
+import { useBranchUsage } from "./use-branch-usage";
 
 export function LeaderManagementHost() {
   const parent = useLeaderStore((s) => s.managing);
@@ -20,13 +23,16 @@ function LeaderManagement({ parent }: { parent: LeaderIdentity }) {
   const snapshot = useLeaderStore((s) => s.snapshot);
   const error = useLeaderStore((s) => s.error);
   const busy = useLeaderStore((s) => s.busy);
-  const [ttlMinutes, setTtlMinutes] = useState(30);
+  const [ttlMinutes, setTtlMinutes] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const sessions = useChatStore((s) => s.sessions);
   const bySession = useChatStore((s) => s.bySession);
   const refreshFeedback = useActionFeedback({ spin: true });
   const children = snapshot.branches.filter((b) => isDirectChild(b, parent) && b.state !== "reclaimed");
+  const usage = useBranchUsage(children, bySession);
+  const claudeContext = useClaudeContextWindow(children.some((branch) => branch.engine === "claude") ? "claude" : "");
+  const ttlSeconds = leaderRenewSeconds(ttlMinutes);
   const groupRoot = leaderGroupRoot(snapshot, parent);
   const isRoot = sameIdentity(groupRoot, parent);
   const descendants = leaderGroupBranches(snapshot, groupRoot);
@@ -43,7 +49,8 @@ function LeaderManagement({ parent }: { parent: LeaderIdentity }) {
   const act = (branch: LeaderBranch, action: "stop" | "renew") => {
     if (useLeaderStore.getState().busy) return;
     setLocalError(null);
-    void useLeaderStore.getState().act(parent, branch.id, action, action === "renew" ? ttlMinutes * 60 : undefined)
+    if (action === "renew" && ttlSeconds === null) return;
+    void useLeaderStore.getState().act(parent, branch.id, action, action === "renew" ? ttlSeconds ?? undefined : undefined)
       .catch((error) => setLocalError(errorText(error)));
   };
   const groupAction = (action: "archive" | "delete") => {
@@ -77,30 +84,47 @@ function LeaderManagement({ parent }: { parent: LeaderIdentity }) {
           <Button variant="secondary" size="small" disabled={busy} onClick={() => useLeaderStore.setState({ managing: groupRoot, error: null })}>{t("leader.manageRoot")}</Button>
         </div>}
         {displayedError && <p role="alert" className="text-body-2-medium text-text-error">{displayedError}</p>}
-        {!isWeb && <label className="flex items-center gap-2 text-body-2-medium text-text-secondary">
-          {t("leader.ttlMinutes")}
-          <input type="number" min={1} max={1440} value={ttlMinutes} onChange={(e) => setTtlMinutes(Math.max(1, Math.min(1440, Number(e.target.value) || 30)))} className="w-20 rounded border border-border-button-default p-1" />
-        </label>}
+        {!isWeb && <div>
+          <label className="flex flex-wrap items-center gap-2 text-body-2-medium text-text-secondary">
+            {t("leader.ttlMinutes")}
+            <input type="number" min={1} max={1440} step={1} value={ttlMinutes} placeholder={t("leader.ttlDefault")} aria-invalid={ttlSeconds === null} onChange={(e) => setTtlMinutes(e.target.value)} className="w-24 rounded border border-border-button-default p-1" />
+          </label>
+          <p className="mt-1 text-caption-1-medium text-text-tertiary">{t("leader.ttlDefaultHint")}</p>
+          {ttlSeconds === null && <p className="mt-1 text-caption-1-medium text-text-error">{t("leader.ttlRangeError")}</p>}
+        </div>}
         {!children.length && <p className="text-body-2-medium text-text-tertiary">{t("leader.noChildren")}</p>}
-        {children.map((branch) => <div key={branch.id} className="rounded-lg border border-border-button-default p-3">
+        {children.map((branch) => {
+          const deadline = leaderDeadlineInfo(branch);
+          const session = branch.sessionId ? bySession[sessionKey(branch.engine, branch.sessionId, branch.workspacePath)] : undefined;
+          const context = leaderContextInfo({ branch, sample: usage.sampleFor(branch), cachedUsage: session?.usage,
+            model: session?.activeModel, claudeWindow: claudeContext.window, claudeConfigKnown: claudeContext.block !== "unavailable" });
+          return <div key={branch.id} data-leader-branch={branch.id} className="rounded-lg border border-border-button-default p-3">
           <div className="flex items-center justify-between gap-2">
             <span className="min-w-0 truncate text-body-2-medium text-text-primary" title={branch.title}>{branch.title}</span>
             <span className="shrink-0 text-caption-1-medium text-text-secondary">{branch.engine} · {t(`leader.state.${branch.state}`)}</span>
           </div>
-          <p className="mt-1 text-caption-1-medium text-text-tertiary">{branch.expired ? t("leader.needsCheck") : t("leader.deadline", { time: new Date(branch.deadlineAt).toLocaleString() })}</p>
+          <p className="mt-1 text-caption-1-medium text-text-tertiary">
+            {deadline.known ? t(deadline.expired ? "leader.expiredDeadline" : "leader.deadline", { time: new Date(branch.deadlineAt).toLocaleString() }) : t("leader.deadlineUnknown")}
+          </p>
+          <p className="mt-1 text-caption-1-medium text-text-tertiary">
+            {t("leader.contextUsage", { tokens: context.tokens?.toLocaleString() ?? t("leader.unknown"), max: context.max?.toLocaleString() ?? t("leader.unknown"), percent: context.percent === undefined ? t("leader.unknown") : `${context.percent}%` })}
+          </p>
+          {context.source === "history" && <p className="mt-1 text-caption-1-medium text-text-tertiary">{t("leader.contextHistory", { time: new Date(context.fetchedAt!).toLocaleString() })}</p>}
+          {usage.readFailedFor(branch) && <p className="mt-1 text-caption-1-medium text-text-error">{t("leader.contextReadFailed")}</p>}
+          {context.suggestCompact && <p className="mt-2 text-body-2-medium text-text-secondary">{t("leader.compactSuggestion")}</p>}
           {branch.task && <p className="mt-2 whitespace-pre-wrap break-words text-body-2-medium text-text-secondary">{branch.task}</p>}
           {branch.error && <p role="alert" className="mt-2 whitespace-pre-wrap text-body-2-medium text-text-error">{branch.error}</p>}
           {branch.result && <details className="mt-2 text-body-2-medium text-text-secondary"><summary>{t("leader.result")}{branch.resultTruncated ? ` · ${t("leader.truncated")}` : ""}</summary><pre className="mt-2 whitespace-pre-wrap break-words font-sans">{branch.result}</pre></details>}
           <div className="mt-3 flex flex-wrap gap-2">
             <Button variant="secondary" size="small" disabled={!branch.sessionId || busy} onClick={() => open(branch)}>{t("leader.openChild")}</Button>
             {!isWeb && <>
-              <Button variant="secondary" size="small" disabled={busy || branch.state === "reclaiming"} onClick={() => act(branch, "renew")}>{t("leader.renew")}</Button>
+              <Button variant="secondary" size="small" disabled={busy || branch.state === "reclaiming" || ttlSeconds === null} onClick={() => act(branch, "renew")}>{t("leader.renew")}</Button>
               <Button variant="secondary" size="small" disabled={busy || ["completed", "failed", "stopped", "reclaiming"].includes(branch.state)} onClick={() => act(branch, "stop")}>{t("leader.stop")}</Button>
             </>}
           </div>
-        </div>)}
+        </div>; })}
         <div className="flex justify-end gap-2">
-          <Button variant="secondary" size="small" disabled={busy || refreshFeedback.feedback === "running"} onClick={() => { setLocalError(null); void refreshFeedback.start(() => useLeaderStore.getState().refresh(), () => !!useLeaderStore.getState().error); }}>
+          <Button variant="secondary" size="small" disabled={busy || refreshFeedback.feedback === "running"} onClick={() => { setLocalError(null); void refreshFeedback.start(async () => { await Promise.all([useLeaderStore.getState().refresh(), usage.refresh(), claudeContext.refresh()]); }, () => !!useLeaderStore.getState().error || usage.hasReadFailure()); }}>
             <ActionFeedbackIcon icon={RefreshCw} feedback={refreshFeedback.feedback} spin />{t("leader.refresh")}
           </Button>
           <Button variant="secondary" size="small" disabled={busy} onClick={close}>{t("common.close")}</Button>

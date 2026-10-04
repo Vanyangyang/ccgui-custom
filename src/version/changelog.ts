@@ -29,6 +29,20 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.17",
+    date: "2026-10-04",
+    content: {
+      zh: `定制维护版
+- **Leader 围绕单项任务协调**：角色说明明确当前任务的目标与授权范围，继续由模型判断分工和模型选择。
+- **子聊天 TTL 按引擎默认**：Claude Code 为 60 分钟，Codex 为 30 分钟；显式时长优先，既有到期时间保留。
+- **到期时间与压缩建议**：子聊天的到期信息可查看；TTL 已到期且可靠上下文占用达到 50% 时建议考虑压缩，由用户决定。未知用量不猜测，提醒不自动压缩或回收。`,
+      en: `Maintained custom build
+- **Leader coordinates one task**: role guidance keeps delegation within the current task and its authorization, while the model chooses responsibilities and model settings.
+- **Engine-specific child TTL defaults**: 60 minutes for Claude Code and 30 minutes for Codex. Explicit durations take precedence; existing deadlines are retained.
+- **Visible deadlines and compaction advice**: child deadlines remain available. An expired TTL with reliable context occupancy of at least 50% suggests considering compaction, leaving the decision to the user. Unknown usage is not guessed, and reminders do not compact or reclaim chats.`,
+    },
+  },
+  {
     version: "1.1.1+protected.16",
     date: "2026-10-04",
     content: {

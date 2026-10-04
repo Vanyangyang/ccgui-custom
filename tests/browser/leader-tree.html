@@ -5,6 +5,7 @@
 let fixtureCallbackId = 0;
 const fixtureCallbacks = new Map();
 const fixtureListeners = new Map();
+window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
 function fixtureChanged() {
   for (const [id, listener] of fixtureListeners) {
     if (!["leader://changed", "sessions://changed"].includes(listener.event)) continue;
@@ -17,6 +18,11 @@ window.__TAURI_INTERNALS__ = {
   metadata: { currentWebview: { label: "main" }, currentWindow: { label: "main" } },
   async invoke(command, args) {
     const snapshot = window.__LEADER_FIXTURE__;
+    if (command === "official_config_read") return [{ path: "G:/fixture/.claude/settings.json", exists: true, content: '{"autoCompactWindow":750000}' }];
+    if (command === "load_session_page") {
+      const usage = window.__LEADER_FIXTURE_USAGE__?.[`${args.engine}/${args.sessionId}`];
+      return { messages: usage === undefined ? [] : [{ role: "assistant", text: "Fixture occupancy snapshot", usage, ts: new Date().toISOString(), model: args.engine === "claude" ? "opus" : "gpt-6.1-sol" }], nextBefore: null, subagentHistory: [] };
+    }
     if (command === "leader_snapshot") return structuredClone(snapshot);
     if (command === "list_archived_sessions") return structuredClone(window.__LEADER_FIXTURE_ARCHIVES__ ?? []);
     if (command === "list_sessions") {
@@ -55,7 +61,7 @@ window.__TAURI_INTERNALS__ = {
     if (command === "leader_branch_action") {
       const branch = snapshot.branches.find(b => b.id === args.branchId);
       if (!branch || branch.parentEngine !== args.parentEngine || branch.parentSessionId !== args.parentSessionId || branch.workspacePath !== args.workspacePath) throw new Error("Direct parent required");
-      if (args.action === "renew") { branch.deadlineAt = Date.now() + args.ttlSeconds * 1000; branch.expired = false; }
+      if (args.action === "renew") { branch.deadlineAt = Date.now() + (args.ttlSeconds ?? (branch.engine === "claude" ? 3600 : 1800)) * 1000; branch.expired = false; }
       if (args.action === "stop") branch.state = "stopped";
       if (args.action === "reclaim") throw new Error("Single-branch deletion is disabled; use whole-group management");
       return structuredClone(branch);

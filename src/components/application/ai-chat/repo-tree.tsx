@@ -24,6 +24,7 @@ import { sessionFromThreadId } from "@/features/chat/split/store";
 import { cx } from "@/utils/cx";
 import { threadContains, flattenLeaderThreads } from "@/features/leader/tree";
 import { useLeaderTreeUI } from "@/features/leader/tree-ui";
+import { leaderDeadlineInfo } from "@/features/leader/branch-health";
 
 /** Streaming/unseen status dot on a thread row; renders nothing when the
  *  thread is neither streaming nor waiting to be seen. */
@@ -154,9 +155,14 @@ function ThreadItem({
   disclosure?: ReactNode;
 }) {
   const { t } = useTranslation();
-  const branchStatus = leaderBranch
-    ? `${t(`leader.state.${leaderBranch.state}`)}${leaderBranch.expired && leaderBranch.state !== "unknown" ? ` · ${t("leader.needsCheck")}` : ""}`
+  const branchDeadline = leaderBranch ? leaderDeadlineInfo(leaderBranch) : null;
+  const branchStatus = leaderBranch ? t(`leader.state.${leaderBranch.state}`) : "";
+  const branchTTL = leaderBranch && branchDeadline
+    ? branchDeadline.known ? t(branchDeadline.expired ? "leader.ttlExpiredShort" : "leader.ttlShort", { time: new Date(leaderBranch.deadlineAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }) : t("leader.ttlUnknownShort")
     : "";
+  const branchTooltip = leaderBranch && branchDeadline ? [branchStatus,
+    branchDeadline.known ? t(branchDeadline.expired ? "leader.expiredDeadline" : "leader.deadline", { time: new Date(leaderBranch.deadlineAt).toLocaleString() }) : t("leader.deadlineUnknown"),
+    leaderBranch.error].filter(Boolean).join("\n") : "";
   // 拖到中心区 = 分屏（边=切分到那一侧，中心=替换/互换）：会话在按下时才查，
   // 免得每一行都订阅整个会话列表。
   const startDrag = useDragSource(
@@ -215,7 +221,10 @@ function ThreadItem({
       {id && selectable && (
         <ThreadHoverActions id={id} pinned={pinned} isDraft={isDraft} protectedFromDeletion={protectedFromDeletion} onAction={onAction} />
       )}
-      {leaderBranch && <span className="max-w-20 shrink-0 truncate text-caption-2-medium text-text-tertiary" title={leaderBranch.error ?? branchStatus}>{branchStatus}</span>}
+      {leaderBranch && <span className="flex max-w-24 shrink-0 flex-col items-end text-caption-2-medium text-text-tertiary" title={branchTooltip}>
+        <span className="max-w-full truncate">{branchStatus}</span>
+        <span className="whitespace-nowrap">{branchTTL}</span>
+      </span>}
       {time ? (
         <span className="inline-flex shrink-0 items-center justify-center rounded-sm bg-background-tertiary-default px-1 py-px text-caption-2-medium whitespace-nowrap text-text-secondary group-hover:hidden">
           {time}

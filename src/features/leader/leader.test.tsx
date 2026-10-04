@@ -22,9 +22,10 @@ import { LeaderManagementHost } from "./LeaderManagementHost";
 import type { LeaderArchivedGroup, LeaderBranch, LeaderSnapshot } from "./types";
 
 vi.mock("@/lib/transport", () => ({ isWeb: false, invoke: vi.fn(), listen: vi.fn(async () => () => {}) }));
-vi.mock("@/lib/ipc", () => ({ ipc: { loadSessionPage: vi.fn(), rescanSessions: vi.fn(async () => {}), usageRecord: vi.fn(async () => {}), computerUseSetActive: vi.fn(async () => {}), remoteControlActive: vi.fn(async () => false), listPlanReviews: vi.fn(async () => []) } }));
+vi.mock("@/lib/ipc", () => ({ ipc: { loadSessionPage: vi.fn(), officialConfigRead: vi.fn(async () => [{ path: "/global/.claude/settings.json", exists: true, format: "json", content: '{"autoCompactWindow":750000}' }]), rescanSessions: vi.fn(async () => {}), usageRecord: vi.fn(async () => {}), computerUseSetActive: vi.fn(async () => {}), remoteControlActive: vi.fn(async () => false), listPlanReviews: vi.fn(async () => []) } }));
 vi.mock("react-i18next", () => ({
-  useTranslation: () => ({ t: (key: string, options?: { title?: string; count?: number }) => key === "leader.deleteGroupConfirm" ? `${key}:${options?.title}:${options?.count}` : key }),
+  useTranslation: () => ({ t: (key: string, options?: { title?: string; count?: number; time?: string; tokens?: string; max?: string; percent?: string }) =>
+    key === "leader.deleteGroupConfirm" ? `${key}:${options?.title}:${options?.count}` : options?.time ? `${key}:${options.time}` : key === "leader.contextUsage" ? `${key}:${options?.tokens}/${options?.max}:${options?.percent}` : key }),
   initReactI18next: { type: "3rdParty", init: () => {} },
 }));
 
@@ -42,13 +43,14 @@ beforeEach(() => {
   vi.clearAllMocks(); localStorage.clear(); runRouting.clear(); settledRuns.clear();
   resetPluginBusForTests();
   vi.mocked(ipc.loadSessionPage).mockReset().mockResolvedValue({ messages: [], subagentHistory: [], nextBefore: null });
+  vi.mocked(ipc.officialConfigRead).mockReset().mockResolvedValue([{ path: "/global/.claude/settings.json", exists: true, format: "json", content: '{"autoCompactWindow":750000}' }]);
   vi.mocked(invoke).mockReset().mockResolvedValue(snapshot());
   useLeaderTreeUI.setState({ expanded: new Set() });
   useLeaderStore.setState({ snapshot: snapshot(), error: null, busy: false, managing: null });
   useChatStore.setState({ sessions: [], bySession: {}, drafts: {}, unseen: {}, openTabs: [], active: null, activeEngine: "codex", streamingByKey: {}, retryingByKey: {}, archivedSessionKeys: {} });
   node = document.createElement("div"); document.body.append(node); root = createRoot(node);
 });
-afterEach(async () => { await act(async () => root.unmount()); node.remove(); vi.restoreAllMocks(); });
+afterEach(async () => { await act(async () => root.unmount()); node.remove(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe("Leader sidebar tree", () => {
   it("protects an enabled zero-child root from ordinary menu and hover archive/delete while keeping group management", async () => {
@@ -132,6 +134,132 @@ describe("Leader sidebar tree", () => {
     const manage = [...menu.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("leader.manage"))!;
     await act(async () => manage.click());
     expect(useLeaderStore.getState().managing).toEqual({ engine: "codex", sessionId: "child", workspacePath: "/branches" });
+  });
+});
+
+describe("Leader TTL and context management display", () => {
+  it("keeps sidebar TTL readable alongside a truncated long title and exposes the complete expired deadline and error", async () => {
+    const expired = { ...branch("child"), expired: true, deadlineAt: new Date("2026-10-04T11:15:30Z").getTime(), error: "retained failure" };
+    const label = "Very long task title 中文 🚀 ".repeat(20);
+    const threads = groupLeaderThreads([rows()[0], { ...rows()[1], label }], { leaders: [parent], branches: [expired] }, "/branches");
+    await act(async () => root.render(<AiChatSidebar repos={[{ id: "ws", label: "workspace", threads }]} activeThreadId="codex/child" />));
+    const title = [...node.querySelectorAll<HTMLElement>("[title]")].find((element) => element.title === label)!;
+    expect(title.className).toContain("truncate"); expect(title.className).toContain("min-w-0");
+    const ttl = [...node.querySelectorAll<HTMLElement>("[title]")].find((element) => element.title.includes("leader.expiredDeadline"))!;
+    expect(ttl.title).toContain(new Date(expired.deadlineAt).toLocaleString()); expect(ttl.title).toContain("retained failure");
+    expect(ttl.textContent).toContain("leader.ttlExpiredShort"); expect(ttl.querySelector(".whitespace-nowrap")).toBeTruthy();
+    expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+  });
+  it("shows accurate expired deadlines and suggests only expired high historical occupancy without changing focus or compacting", async () => {
+    const children = [
+      { ...branch("not-expired"), state: "completed" as const },
+      { ...branch("low", "claude"), state: "waiting" as const, expired: true, deadlineAt: 1234 },
+      { ...branch("high", "claude"), state: "stopped" as const, expired: true, deadlineAt: 2345 },
+      { ...branch("unknown"), state: "completed" as const, expired: true, deadlineAt: 3456 },
+      { ...branch("no-window"), state: "completed" as const, expired: true, deadlineAt: 4567 },
+    ];
+    const readings: Record<string, unknown> = {
+      "not-expired": { input_tokens: 900_000, model_context_window: 1_000_000 },
+      low: { input_tokens: 25_000 }, high: { input_tokens: 375_000 },
+      unknown: { info: { model_context_window: 1_000_000, total_token_usage: { input_tokens: 9_000_000 } } },
+      "no-window": { input_tokens: 900_000 },
+    };
+    vi.mocked(ipc.loadSessionPage).mockImplementation(async (_engine, id) => ({ messages: [{ seq: 1, role: "assistant", text: "history", ts: null, usage: readings[id] }], subagentHistory: [], nextBefore: null }));
+    useLeaderStore.setState({ managing: parent, snapshot: { leaders: [parent], branches: children } });
+    const foreground = { engine: "codex", sessionId: "foreground", workspacePath: "/other" };
+    useChatStore.setState({ active: foreground, openTabs: [foreground], bySession: {
+      "codex/foreground": { ...EMPTY_SESSION, usage: { input_tokens: 800_000, model_context_window: 1_000_000 } },
+      "claude/low": { ...EMPTY_SESSION, usage: { input_tokens: 900_000, model_context_window: 1_000_000 } },
+      "claude/high": { ...EMPTY_SESSION, usage: { input_tokens: 900_000, model_context_window: 1_000_000 } },
+      "codex/unknown": { ...EMPTY_SESSION, usage: { input_tokens: 900_000, model_context_window: 1_000_000 } },
+    } });
+    const before = useChatStore.getState(); const compact = vi.spyOn(before, "compactContext").mockResolvedValue();
+    await act(async () => root.render(<LeaderManagementHost />));
+    const card = (id: string) => document.body.querySelector(`[data-leader-branch="${id}"]`)!;
+    expect(card("not-expired").textContent).not.toContain("leader.compactSuggestion");
+    expect(card("low").textContent).toContain("leader.contextUsage:25,000/750,000:3%"); expect(card("low").textContent).not.toContain("leader.compactSuggestion");
+    expect(card("high").textContent).toContain("leader.contextUsage:375,000/750,000:50%"); expect(card("high").textContent).toContain("leader.compactSuggestion");
+    expect(card("high").textContent).toContain(`leader.expiredDeadline:${new Date(2345).toLocaleString()}`); expect(card("high").textContent).toContain("leader.contextHistory");
+    expect(card("unknown").textContent).toContain("leader.contextUsage:leader.unknown/1,000,000:leader.unknown"); expect(card("unknown").textContent).not.toContain("leader.compactSuggestion");
+    expect(card("no-window").textContent).toContain("leader.contextUsage:900,000/leader.unknown:leader.unknown"); expect(card("no-window").textContent).not.toContain("leader.compactSuggestion");
+    expect(ipc.officialConfigRead).toHaveBeenCalledExactlyOnceWith("claude"); expect(ipc.loadSessionPage).toHaveBeenCalledTimes(5);
+    expect(useChatStore.getState()).toBe(before); expect(compact).not.toHaveBeenCalled(); expect(invoke).not.toHaveBeenCalled();
+  });
+  it("renews both child engines with native defaults, clears expired guidance immediately, and accepts an explicit override", async () => {
+    const children = ["codex", "claude"].map((engine) => ({ ...branch(`renew-${engine}`, engine), state: "completed" as const, expired: true, deadlineAt: 1234 }));
+    let currentSnapshot: LeaderSnapshot = { leaders: [parent], branches: children };
+    useLeaderStore.setState({ managing: parent, snapshot: currentSnapshot });
+    vi.mocked(ipc.loadSessionPage).mockResolvedValue({ messages: [{ seq: 1, role: "assistant", text: "history", ts: null, usage: { input_tokens: 600_000, model_context_window: 1_000_000 } }], subagentHistory: [], nextBefore: null });
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command !== "leader_branch_action") return currentSnapshot;
+      const renewed = { ...currentSnapshot.branches.find((child) => child.id === (args as { branchId: string }).branchId)!, expired: false, deadlineAt: Date.now() + 3600_000 };
+      currentSnapshot = { ...currentSnapshot, branches: currentSnapshot.branches.map((child) => child.id === renewed.id ? renewed : child) };
+      return renewed;
+    });
+    await act(async () => root.render(<LeaderManagementHost />));
+    const dialog = document.body.querySelector('[role="dialog"]')!; const input = dialog.querySelector<HTMLInputElement>('input[type="number"]')!;
+    expect(input.value).toBe(""); expect(dialog.textContent).toContain("leader.ttlDefaultHint");
+    const renew = (id: string) => [...dialog.querySelectorAll<HTMLButtonElement>(`[data-leader-branch="${id}"] button`)].find((button) => button.textContent === "leader.renew")!;
+    await act(async () => renew("renew-codex").click());
+    expect(dialog.querySelector('[data-leader-branch="renew-codex"]')?.textContent).not.toContain("leader.compactSuggestion");
+    await act(async () => renew("renew-claude").click());
+    const defaultCalls = vi.mocked(invoke).mock.calls.filter(([command]) => command === "leader_branch_action");
+    expect(defaultCalls).toHaveLength(2); expect(defaultCalls.every(([, args]) => !("ttlSeconds" in (args as object)))).toBe(true);
+    await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "45"); input.dispatchEvent(new Event("input", { bubbles: true })); });
+    await act(async () => renew("renew-codex").click());
+    expect(invoke).toHaveBeenCalledWith("leader_branch_action", { parentEngine: "claude", parentSessionId: "root", workspacePath: "/branches", branchId: "renew-codex", action: "renew", ttlSeconds: 2700 });
+  });
+  it.each(["0", "0.5"])("shows invalid renewal input %s and prevents IPC until the input is cleared", async (value) => {
+    useLeaderStore.setState({ managing: parent });
+    await act(async () => root.render(<LeaderManagementHost />));
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    const input = dialog.querySelector<HTMLInputElement>('input[type="number"]')!;
+    const renew = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "leader.renew")!;
+    expect(renew.disabled).toBe(false);
+    await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value); input.dispatchEvent(new Event("input", { bubbles: true })); });
+    expect(input.getAttribute("aria-invalid")).toBe("true"); expect(dialog.textContent).toContain("leader.ttlRangeError"); expect(renew.disabled).toBe(true);
+    await act(async () => renew.click());
+    expect(invoke).not.toHaveBeenCalled();
+    await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, ""); input.dispatchEvent(new Event("input", { bubbles: true })); });
+    expect(input.getAttribute("aria-invalid")).toBe("false"); expect(dialog.textContent).not.toContain("leader.ttlRangeError"); expect(renew.disabled).toBe(false);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+  it("shows an inline history read failure, clears old high guidance and skips refresh success feedback without retrying automatically", async () => {
+    vi.useFakeTimers();
+    const child = { ...branch("child"), state: "completed" as const, expired: true, deadlineAt: 1234 };
+    const currentSnapshot = { leaders: [parent], branches: [child] };
+    useLeaderStore.setState({ managing: parent, snapshot: currentSnapshot }); vi.mocked(invoke).mockResolvedValue(currentSnapshot);
+    const highUsage = { input_tokens: 600_000, model_context_window: 1_000_000 };
+    useChatStore.setState({ bySession: { "codex/child": { ...EMPTY_SESSION, usage: highUsage } } });
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({ messages: [{ seq: 1, role: "assistant", text: "history", usage: highUsage, ts: null }], subagentHistory: [], nextBefore: null })
+      .mockRejectedValueOnce(new Error("private transcript and credential details"));
+    await act(async () => root.render(<LeaderManagementHost />));
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    const refresh = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "leader.refresh")!;
+    const card = dialog.querySelector('[data-leader-branch="child"]')!;
+    expect(card.textContent).toContain("leader.compactSuggestion");
+    await act(async () => refresh.click());
+    expect(card.textContent).toContain("leader.contextReadFailed"); expect(card.textContent).toContain("leader.contextUsage:leader.unknown/1,000,000:leader.unknown");
+    expect(card.textContent).not.toContain("leader.compactSuggestion"); expect(card.textContent).not.toContain("private transcript and credential details");
+    await act(async () => vi.advanceTimersByTime(700));
+    expect(refresh.querySelector(".lucide-check.opacity-100")).toBeNull(); expect(refresh.disabled).toBe(false);
+    await act(async () => useLeaderStore.setState({ snapshot: { ...currentSnapshot, branches: [{ ...child, updatedAt: 999 }] } }));
+    await act(async () => vi.advanceTimersByTime(2000));
+    expect(ipc.loadSessionPage).toHaveBeenCalledTimes(2); expect(refresh.querySelector(".lucide-check.opacity-100")).toBeNull();
+  });
+  it("keeps a successful history read with no usage unknown and still shows normal refresh success feedback", async () => {
+    vi.useFakeTimers();
+    const child = { ...branch("child"), state: "completed" as const, expired: true, deadlineAt: 1234 };
+    const currentSnapshot = { leaders: [parent], branches: [child] };
+    useLeaderStore.setState({ managing: parent, snapshot: currentSnapshot }); vi.mocked(invoke).mockResolvedValue(currentSnapshot);
+    vi.mocked(ipc.loadSessionPage).mockResolvedValue({ messages: [{ seq: 1, role: "assistant", text: "no usage report", ts: null }], subagentHistory: [], nextBefore: null });
+    await act(async () => root.render(<LeaderManagementHost />));
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    const refresh = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "leader.refresh")!;
+    await act(async () => refresh.click());
+    expect(dialog.textContent).toContain("leader.contextUsage:leader.unknown/leader.unknown:leader.unknown"); expect(dialog.textContent).not.toContain("leader.contextReadFailed");
+    await act(async () => vi.advanceTimersByTime(700));
+    expect(refresh.querySelector(".lucide-check.opacity-100")).not.toBeNull(); expect(ipc.loadSessionPage).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -535,7 +663,7 @@ describe("parent management and lifecycle", () => {
     vi.mocked(invoke).mockResolvedValueOnce(branch("child")).mockResolvedValueOnce(snapshot());
     const renew = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("leader.renew"))!;
     await act(async () => renew.click());
-    expect(invoke).toHaveBeenCalledWith("leader_branch_action", { parentEngine: "claude", parentSessionId: "root", workspacePath: "/branches", branchId: "child", action: "renew", ttlSeconds: 1800 });
+    expect(invoke).toHaveBeenCalledWith("leader_branch_action", { parentEngine: "claude", parentSessionId: "root", workspacePath: "/branches", branchId: "child", action: "renew" });
   });
   it("rejects sibling/self branch actions before invoking IPC", async () => {
     await expect(useLeaderStore.getState().act({ engine: "codex", sessionId: "child", workspacePath: "/branches" }, "child", "reclaim")).rejects.toThrow();

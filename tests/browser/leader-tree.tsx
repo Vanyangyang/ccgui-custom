@@ -15,28 +15,41 @@ import type { LeaderBranch, LeaderSnapshot } from "../../src/features/leader/typ
 import { ArchivedSessionsSection } from "../../src/features/settings/ArchivedSessionsSection";
 import type { SessionMeta } from "../../src/lib/ipc";
 
-declare global { interface Window { __LEADER_FIXTURE__: LeaderSnapshot; __LEADER_FIXTURE_FAIL__: boolean; __LEADER_FIXTURE_SESSIONS__: SessionMeta[]; __LEADER_FIXTURE_ARCHIVES__: SessionMeta[] } }
+declare global { interface Window { __LEADER_FIXTURE__: LeaderSnapshot; __LEADER_FIXTURE_FAIL__: boolean; __LEADER_FIXTURE_SESSIONS__: SessionMeta[]; __LEADER_FIXTURE_ARCHIVES__: SessionMeta[]; __LEADER_FIXTURE_USAGE__: Record<string, unknown> } }
 const parent = { engine: "claude", sessionId: "fixture-leader", workspacePath: "G:/fixture" };
 const params = new URLSearchParams(window.location.search);
 void i18n.changeLanguage(params.get("lang") === "en" ? "en" : "zh");
 const sidebarWidth = params.get("width") === "260" ? 260 : 320;
 const parentTitle = params.has("long-title")
   ? "leader模式现在能正常派发吗？验证共享工作区、等待结果与回收后的侧栏状态 🚀"
-  : "Leader：并行处理当前项目";
+  : "Leader：完成当前审查任务";
 const makeBranch = (id: string, engine: string, title: string, state: LeaderBranch["state"], overrides: Partial<LeaderBranch> = {}): LeaderBranch => ({
   id, engine, sessionId: `session-${id}`, parentEngine: parent.engine, parentSessionId: parent.sessionId, workspacePath: parent.workspacePath,
   title, task: `审查 ${title}，将结果返回父会话。`, model: null, effort: "high", runId: `run-${id}`, state,
-  createdAt: Date.now(), updatedAt: Date.now(), lastActivityAt: Date.now(), deadlineAt: Date.now() + 1800000, expired: false,
+  createdAt: Date.now(), updatedAt: Date.now(), lastActivityAt: Date.now(), deadlineAt: Date.now() + (engine === "claude" ? 3600000 : 1800000), expired: false,
   result: "", resultTruncated: false, error: null, ...overrides,
 });
 const initial: LeaderSnapshot = { leaders: [parent], branches: [
   makeBranch("analysis", "codex", "分析调用链与并发状态", "running"),
   makeBranch("approval", "claude", "等待批准的界面修复", "waiting"),
-  makeBranch("result", "codex", "已经完成的回归检查 🚀", "completed", { result: "中文与 emoji 已保留；回归检查通过。\n结果仍保留至父会话回收。" }),
+  makeBranch("result", "codex", "已经完成的回归检查 🚀", "completed", { result: "中文与 emoji 已保留；回归检查通过。\n结果保留至用户整组归档或删除。" }),
   makeBranch("expired", "claude", "到期需要检查的分支", "unknown", { expired: true, deadlineAt: Date.now() - 60000 }),
   makeBranch("grandchild", "claude", "子分支委派的后代任务", "completed", { parentEngine: "codex", parentSessionId: "session-analysis", result: "后代结果交给直属父会话。" }),
   makeBranch("starting", "codex", "正在创建真实子会话", "starting", { sessionId: null }),
 ] };
+if (params.get("scenario") === "ttl") {
+  initial.branches.push(
+    makeBranch("codex-high", "codex", "到期 Codex：验证 50% 阈值", "completed", { expired: true, deadlineAt: Date.now() - 120000 }),
+    makeBranch("codex-unknown", "codex", "到期 Codex：仅累计计费量", "completed", { expired: true, deadlineAt: Date.now() - 180000 }),
+  );
+}
+window.__LEADER_FIXTURE_USAGE__ = {
+  "codex/session-analysis": { input_tokens: 360000, output_tokens: 0, model_context_window: 400000 },
+  "claude/session-expired": { input_tokens: 420000, output_tokens: 0, model_context_window: 1000000 },
+  "codex/session-result": { input_tokens: 100000, output_tokens: 0, model_context_window: 400000 },
+  "codex/session-codex-high": { input_tokens: 250000, output_tokens: 0, model_context_window: 500000 },
+  "codex/session-codex-unknown": { last_token_usage: null, total_token_usage: { input_tokens: 9000000, total_tokens: 9100000 }, model_context_window: 500000 },
+};
 if (params.get("scenario") === "reclaimed") {
   initial.branches = initial.branches.map(branch => ({ ...branch, state: "reclaimed" }));
 }
@@ -66,6 +79,10 @@ function Fixture() {
       <p>选中：{selected}</p>
       <button className="rounded border p-2" onClick={() => setSelected("claude/session-grandchild")}>选中孙分支并展开祖先</button>
       <button className="rounded border p-2" onClick={() => manageLeader(parent)}>打开直属父会话管理</button>
+      {params.get("scenario") === "ttl" && <button className="rounded border p-2" onClick={() => {
+        window.__LEADER_FIXTURE_USAGE__["claude/session-expired"] = { input_tokens: 150000, output_tokens: 0, model_context_window: 1000000 };
+        window.__LEADER_FIXTURE_USAGE__["codex/session-codex-high"] = { input_tokens: 100000, output_tokens: 0, model_context_window: 500000 };
+      }}>模拟上下文读数降低至 20%</button>}
       <button className="rounded border p-2" onClick={() => {
         window.__LEADER_FIXTURE__.branches = window.__LEADER_FIXTURE__.branches.map(branch => ({ ...branch, state: branch.state === "reclaimed" ? "reclaimed" : branch.sessionId ? "completed" : "failed", result: branch.result || (branch.sessionId ? "检查完成，记录保留至用户归档或删除。" : "启动失败，任务记录保留供检查。") }));
         void useLeaderStore.getState().refresh();
