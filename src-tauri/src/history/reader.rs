@@ -129,6 +129,11 @@ fn archive_session_in(db: &crate::db::Db, session: &SessionMeta) -> Result<(), S
         .unwrap_or_default()
         .as_millis() as i64;
     let conn = db.0.lock();
+    crate::leader::ensure_session_archive_delete_allowed(
+        &conn,
+        &session.engine,
+        &session.session_id,
+    )?;
     conn.execute(
         "INSERT INTO session_archives(engine, session_id, workspace_path, snapshot_json, archived_at)
          VALUES(?1,?2,?3,?4,?5)
@@ -153,14 +158,20 @@ pub fn archive_session(
     state: tauri::State<'_, crate::AppState>,
     session: SessionMeta,
 ) -> Result<(), String> {
-    let _retirement = crate::leader::begin_retirement(&state.db, &session.engine, &session.session_id)?;
+    let _retirement =
+        crate::leader::begin_retirement(&state.db, &session.engine, &session.session_id)?;
     archive_session_in(&state.db, &session)?;
     state.sink.emit_sessions_changed();
     Ok(())
 }
 
-fn restore_session_in(db: &crate::db::Db, engine: &str, session_id: &str) -> Result<(), String> {
+pub(crate) fn restore_session_in(
+    db: &crate::db::Db,
+    engine: &str,
+    session_id: &str,
+) -> Result<(), String> {
     let conn = db.0.lock();
+    crate::leader::ensure_session_not_group_archived(&conn, engine, session_id)?;
     conn.execute(
         "DELETE FROM session_archives WHERE engine=?1 AND session_id=?2",
         rusqlite::params![engine, session_id],
@@ -486,17 +497,55 @@ fn is_subagent_history_tool(message: &Message) -> bool {
     }) {
         return true;
     }
-    if message.result.as_ref().and_then(|result| result.get("details")).is_some_and(|details| {
-        ["jobs", "peers", "progress", "phases"].iter().any(|key| details.get(key).is_some())
-            || details.get("op").and_then(serde_json::Value::as_str) == Some("jobs")
-    }) {
+    if message
+        .result
+        .as_ref()
+        .and_then(|result| result.get("details"))
+        .is_some_and(|details| {
+            ["jobs", "peers", "progress", "phases"]
+                .iter()
+                .any(|key| details.get(key).is_some())
+                || details.get("op").and_then(serde_json::Value::as_str) == Some("jobs")
+        })
+    {
         return true;
     }
-    let head = message.text.split('·').next().unwrap_or_default().trim().to_ascii_lowercase();
-    let first = head.split(|c: char| c.is_whitespace() || c == '/' || c == '\\').next().unwrap_or_default().replace('-', "_");
-    matches!(first.as_str(), "task" | "agent" | "spawn" | "spawn_agent" | "spawn_subagent"
-        | "workflow" | "run_workflow" | "pipeline" | "dispatch" | "dispatch_agent" | "delegate" | "todo")
-        || ["spawn agent", "agent swarm", "agent_swarm", "workflow", "subagent", "todo"].iter().any(|name| head.contains(name))
+    let head = message
+        .text
+        .split('·')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let first = head
+        .split(|c: char| c.is_whitespace() || c == '/' || c == '\\')
+        .next()
+        .unwrap_or_default()
+        .replace('-', "_");
+    matches!(
+        first.as_str(),
+        "task"
+            | "agent"
+            | "spawn"
+            | "spawn_agent"
+            | "spawn_subagent"
+            | "workflow"
+            | "run_workflow"
+            | "pipeline"
+            | "dispatch"
+            | "dispatch_agent"
+            | "delegate"
+            | "todo"
+    ) || [
+        "spawn agent",
+        "agent swarm",
+        "agent_swarm",
+        "workflow",
+        "subagent",
+        "todo",
+    ]
+    .iter()
+    .any(|name| head.contains(name))
 }
 
 fn subagent_history_row(message: &Message, delegation: bool) -> Message {
@@ -518,12 +567,21 @@ fn subagent_history_row(message: &Message, delegation: bool) -> Message {
         // Status snapshots and result presence matter; the full output still
         // lives in the paginated timeline and need not cross IPC twice.
         result: if delegation {
-            message.result.as_ref().map(|result| match result.get("details") {
-                Some(details) => serde_json::json!({ "details": details }),
-                None => serde_json::Value::Bool(true),
-            })
-        } else { None },
-        todos: if delegation { message.todos.clone() } else { None },
+            message
+                .result
+                .as_ref()
+                .map(|result| match result.get("details") {
+                    Some(details) => serde_json::json!({ "details": details }),
+                    None => serde_json::Value::Bool(true),
+                })
+        } else {
+            None
+        },
+        todos: if delegation {
+            message.todos.clone()
+        } else {
+            None
+        },
         usage: None,
         model: None,
         effort: None,
@@ -855,12 +913,37 @@ pub(crate) fn delete_session_blocking(
     engine: &str,
     session_id: &str,
 ) -> Result<(), String> {
+    delete_session_blocking_owned(db, engine, session_id, false)
+}
+
+pub(crate) fn delete_leader_session_blocking(
+    db: &crate::db::Db,
+    engine: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    delete_session_blocking_owned(db, engine, session_id, true)
+}
+
+fn delete_session_blocking_owned(
+    db: &crate::db::Db,
+    engine: &str,
+    session_id: &str,
+    leader_owned: bool,
+) -> Result<(), String> {
     // A failed first turn can announce an id before its transcript is indexed.
     // Hold the scan lock through deletion so an older scan cannot reinsert it.
     if !crate::config::ENGINES.contains(&engine) {
         return Err(format!("delete_session: unknown engine {engine}"));
     }
     let scan_guard = super::scanner::SCAN_LOCK.lock();
+    let check = |conn: &rusqlite::Connection| {
+        if leader_owned {
+            crate::leader::ensure_leader_delete_owned(conn, engine, session_id)
+        } else {
+            crate::leader::ensure_session_archive_delete_allowed(conn, engine, session_id)
+        }
+    };
+    check(&db.0.lock())?;
     let mut path = find_session_file_path(db, engine, session_id)?;
     if path.is_none() {
         super::scanner::scan_with_guard(db, || {}, &scan_guard)
@@ -868,12 +951,14 @@ pub(crate) fn delete_session_blocking(
         path = find_session_file_path(db, engine, session_id)?;
     }
     if let Some(path) = path {
+        check(&db.0.lock())?;
         delete_session_disk(engine, &path)?;
     }
     // No indexed transcript after the scan is a valid empty/failed session.
     // Model and effort can already exist even when no transcript was created.
     let mut conn = db.0.lock();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
+    check(&tx)?;
     for table in [
         "sessions",
         "session_models",
@@ -1336,6 +1421,77 @@ mod tests {
     }
 
     #[test]
+    fn empty_enabled_leader_uses_group_actions_while_disabled_and_unmanaged_sessions_work() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let mut session = archived_fixture();
+        session.file_path = scratch
+            .0
+            .join("empty-leader.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        std::fs::write(&session.file_path, "saved native transcript\n").unwrap();
+        let save = |session: &SessionMeta| {
+            db.0.lock().execute(
+                "INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms,title) VALUES(?1,?2,?3,?4,12,0,'Saved title')",
+                rusqlite::params![session.engine,session.session_id,session.workspace_path,session.file_path],
+            ).unwrap();
+        };
+        save(&session);
+        // Install the ownership schema, then enable an otherwise empty root.
+        crate::leader::ensure_unmanaged(&db, &session.engine, &session.session_id).unwrap();
+        db.0.lock().execute("INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES(?1,?2,?3,1)",
+            rusqlite::params![session.engine,session.session_id,session.workspace_path]).unwrap();
+        assert!(
+            crate::leader::ensure_unmanaged(&db, &session.engine, &session.session_id)
+                .unwrap_err()
+                .contains("whole-group archive or deletion")
+        );
+        assert!(archive_session_in(&db, &session)
+            .unwrap_err()
+            .contains("whole-group archive or deletion"));
+        assert!(
+            delete_session_blocking(&db, &session.engine, &session.session_id)
+                .unwrap_err()
+                .contains("whole-group archive or deletion")
+        );
+        assert!(Path::new(&session.file_path).is_file());
+        assert_eq!(visible_session_count(&db), 1);
+        assert!(list_archived_sessions_from(&db).unwrap().is_empty());
+
+        db.0.lock()
+            .execute("UPDATE leader_roles SET enabled=0", [])
+            .unwrap();
+        crate::leader::ensure_unmanaged(&db, &session.engine, &session.session_id).unwrap();
+        archive_session_in(&db, &session).unwrap();
+        // Restore legacy standalone archives even if Leader was later enabled.
+        db.0.lock()
+            .execute("UPDATE leader_roles SET enabled=1", [])
+            .unwrap();
+        restore_session_in(&db, &session.engine, &session.session_id).unwrap();
+        db.0.lock()
+            .execute("UPDATE leader_roles SET enabled=0", [])
+            .unwrap();
+        delete_session_blocking(&db, &session.engine, &session.session_id).unwrap();
+        assert!(!Path::new(&session.file_path).exists());
+
+        session.session_id = "unmanaged-session".into();
+        session.file_path = scratch
+            .0
+            .join("unmanaged.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        std::fs::write(&session.file_path, "unmanaged native transcript\n").unwrap();
+        save(&session);
+        crate::leader::ensure_unmanaged(&db, &session.engine, &session.session_id).unwrap();
+        archive_session_in(&db, &session).unwrap();
+        restore_session_in(&db, &session.engine, &session.session_id).unwrap();
+        delete_session_blocking(&db, &session.engine, &session.session_id).unwrap();
+        assert!(!Path::new(&session.file_path).exists());
+        assert_eq!(visible_session_count(&db), 0);
+    }
+
+    #[test]
     fn remote_session_path_shape_is_per_engine() {
         // 合法形态:绝对 .jsonl 且落在该引擎已知会话目录下
         assert!(is_plausible_remote_session_path(
@@ -1527,17 +1683,16 @@ mod tests {
             assert!(error.contains("remove "), "{error}");
             assert!(path.is_dir());
             for table in ["sessions", "session_models", "session_efforts"] {
-                let count: i64 = db
-                    .0
-                    .lock()
-                    .query_row(
-                        &format!(
+                let count: i64 =
+                    db.0.lock()
+                        .query_row(
+                            &format!(
                             "SELECT COUNT(*) FROM {table} WHERE engine=?1 AND session_id='failed'"
                         ),
-                        [engine],
-                        |r| r.get(0),
-                    )
-                    .unwrap();
+                            [engine],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
                 assert_eq!(count, 1, "{engine}: {table}");
             }
         }

@@ -618,3 +618,40 @@ fn rmcp_handler_and_tool_schema_compile() {
         .unwrap()
         .contains("explicit authorization"));
 }
+
+#[test]
+fn published_leader_tools_preserve_delegation_without_model_deletion() {
+    let tools = mcp::HostChatServer::tool_router().list_all();
+    let mut leader_names: Vec<_> = tools
+        .iter()
+        .filter(|tool| tool.name.starts_with("leader_"))
+        .map(|tool| tool.name.as_ref())
+        .collect();
+    leader_names.sort_unstable();
+    assert_eq!(
+        leader_names,
+        ["leader_list", "leader_renew", "leader_send", "leader_spawn", "leader_stop", "leader_wait"],
+        "models may manage child execution but must not archive or delete conversations"
+    );
+
+    let spawn = tools.iter().find(|tool| tool.name == "leader_spawn").unwrap();
+    let description = spawn.description.as_deref().unwrap();
+    assert!(description.contains("same workspace files"));
+    assert!(description.contains("Completed children retain their conversation and results"));
+    let properties = spawn.input_schema.get("properties").unwrap();
+    assert!(properties["task"]["description"]
+        .as_str().unwrap().contains("cannot see this conversation"));
+    for field in ["model", "effort"] {
+        assert!(
+            properties[field]["description"]
+                .as_str().unwrap().contains("Omit to use the user's default"),
+            "{field} omission must preserve the user's engine defaults"
+        );
+    }
+
+    let wait = tools.iter().find(|tool| tool.name == "leader_wait").unwrap();
+    let description = wait.description.as_deref().unwrap();
+    assert!(description.contains("during this call (listed in changedBranchIds)"));
+    assert!(description.contains("children already finished when the call starts do not end the wait"));
+    assert!(description.contains("call again while you still need results"));
+}

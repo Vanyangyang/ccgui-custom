@@ -2,12 +2,49 @@
 <html lang="zh-CN"><head><meta charset="utf-8"><title>Leader conversation tree fixture</title></head>
 <body><div id="fixture"></div>
 <script>
+let fixtureCallbackId = 0;
+const fixtureCallbacks = new Map();
+const fixtureListeners = new Map();
+function fixtureChanged() {
+  for (const [id, listener] of fixtureListeners) {
+    if (!["leader://changed", "sessions://changed"].includes(listener.event)) continue;
+    queueMicrotask(() => fixtureCallbacks.get(listener.handler)?.({ event: listener.event, id, payload: null }));
+  }
+}
 window.__TAURI_INTERNALS__ = {
-  transformCallback() { return 1; }, unregisterCallback() {}, convertFileSrc: p => p,
+  transformCallback(callback) { const id = ++fixtureCallbackId; fixtureCallbacks.set(id, callback); return id; },
+  unregisterCallback(id) { fixtureCallbacks.delete(id); }, convertFileSrc: p => p,
   metadata: { currentWebview: { label: "main" }, currentWindow: { label: "main" } },
   async invoke(command, args) {
     const snapshot = window.__LEADER_FIXTURE__;
     if (command === "leader_snapshot") return structuredClone(snapshot);
+    if (command === "list_archived_sessions") return structuredClone(window.__LEADER_FIXTURE_ARCHIVES__ ?? []);
+    if (command === "list_sessions") {
+      const archived = new Set((window.__LEADER_FIXTURE_ARCHIVES__ ?? []).map(s => `${s.engine}/${s.sessionId}`));
+      return structuredClone((window.__LEADER_FIXTURE_SESSIONS__ ?? []).filter(s => !archived.has(`${s.engine}/${s.sessionId}`)));
+    }
+    if (command === "rescan_sessions") return null;
+    if (command === "leader_group_action") {
+      if (args.engine !== "claude" || args.sessionId !== "fixture-leader" || args.workspacePath !== "G:/fixture") throw new Error("Whole-group actions require the root");
+      if (window.__LEADER_FIXTURE_FAIL__) throw new Error("Fixture: group action failed; records retained");
+      if (snapshot.branches.some(b => ["starting", "running", "waiting", "reclaiming"].includes(b.state))) throw new Error("Fixture: wait or stop the unfinished tasks first");
+      if (args.action === "archive") {
+        const members = [{ engine: args.engine, sessionId: args.sessionId, workspacePath: args.workspacePath },
+          ...snapshot.branches.filter(b => b.state !== "reclaimed" && b.sessionId).map(b => ({ engine: b.engine, sessionId: b.sessionId, workspacePath: b.workspacePath }))];
+        snapshot.archivedGroups = [{ root: members[0], title: window.__LEADER_FIXTURE_SESSIONS__[0].title, archivedAt: Date.now(), members, branchIds: snapshot.branches.filter(b => b.state !== "reclaimed").map(b => b.id) }];
+        const memberKeys = new Set(members.map(m => `${m.engine}/${m.sessionId}`));
+        window.__LEADER_FIXTURE_ARCHIVES__ = structuredClone(window.__LEADER_FIXTURE_SESSIONS__.filter(s => memberKeys.has(`${s.engine}/${s.sessionId}`)));
+      } else if (args.action === "restore") {
+        snapshot.archivedGroups = [];
+        window.__LEADER_FIXTURE_ARCHIVES__ = [];
+      } else if (args.action === "delete") {
+        window.__LEADER_FIXTURE_SESSIONS__ = [];
+        window.__LEADER_FIXTURE_ARCHIVES__ = [];
+        snapshot.leaders = []; snapshot.branches = []; snapshot.archivedGroups = [];
+      } else throw new Error("Unknown group action");
+      fixtureChanged();
+      return structuredClone(snapshot);
+    }
     if (command === "leader_set_mode") {
       const same = p => p.engine === args.engine && p.sessionId === args.sessionId && p.workspacePath === args.workspacePath;
       if (!args.enabled && snapshot.branches.some(b => b.parentEngine === args.engine && b.parentSessionId === args.sessionId)) throw new Error("Reclaim children first");
@@ -20,19 +57,12 @@ window.__TAURI_INTERNALS__ = {
       if (!branch || branch.parentEngine !== args.parentEngine || branch.parentSessionId !== args.parentSessionId || branch.workspacePath !== args.workspacePath) throw new Error("Direct parent required");
       if (args.action === "renew") { branch.deadlineAt = Date.now() + args.ttlSeconds * 1000; branch.expired = false; }
       if (args.action === "stop") branch.state = "stopped";
-      if (args.action === "reclaim") {
-        if (window.__LEADER_FIXTURE_FAIL__) throw new Error("Fixture: transcript removal failed; branch retained for retry");
-        const removed = new Set([branch.id]);
-        for (let changed = true; changed;) { changed = false; for (const candidate of snapshot.branches) {
-          if (!removed.has(candidate.id) && snapshot.branches.some(p => removed.has(p.id) && p.engine === candidate.parentEngine && p.sessionId === candidate.parentSessionId)) { removed.add(candidate.id); changed = true; }
-        } }
-        branch.state = "reclaimed";
-        snapshot.branches = snapshot.branches.filter(b => !removed.has(b.id));
-      }
+      if (args.action === "reclaim") throw new Error("Single-branch deletion is disabled; use whole-group management");
       return structuredClone(branch);
     }
     if (command === "remote_control_active") return false;
-    if (command === "plugin:event|listen") return 1;
+    if (command === "plugin:event|listen") { const id = ++fixtureCallbackId; fixtureListeners.set(id, args); return id; }
+    if (command === "plugin:event|unlisten") { fixtureListeners.delete(args.eventId); return null; }
     return null;
   },
 };

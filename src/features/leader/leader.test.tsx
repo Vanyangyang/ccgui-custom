@@ -12,19 +12,19 @@ import type { ChatStore } from "@/features/chat/store/types";
 import type { SessionPage } from "@/lib/ipc";
 import { ipc } from "@/lib/ipc";
 import { pluginBus, resetPluginBusForTests, SESSION_ACTIVATED_TOPIC } from "@/features/plugins/runtime/events";
-import { leaderHistoryLoaded } from "./event-state";
+import { leaderHistoryLoaded, leaderEventAllowed, isReclaimedLeaderSession } from "./event-state";
 import { invoke, listen } from "@/lib/transport";
 import { groupLeaderThreads } from "./tree";
 import { useLeaderStore } from "./store";
 import { useLeaderTreeUI } from "./tree-ui";
 import { startLeaderRuntime } from "./runtime";
 import { LeaderManagementHost } from "./LeaderManagementHost";
-import type { LeaderBranch, LeaderSnapshot } from "./types";
+import type { LeaderArchivedGroup, LeaderBranch, LeaderSnapshot } from "./types";
 
 vi.mock("@/lib/transport", () => ({ isWeb: false, invoke: vi.fn(), listen: vi.fn(async () => () => {}) }));
 vi.mock("@/lib/ipc", () => ({ ipc: { loadSessionPage: vi.fn(), rescanSessions: vi.fn(async () => {}), usageRecord: vi.fn(async () => {}), computerUseSetActive: vi.fn(async () => {}), remoteControlActive: vi.fn(async () => false), listPlanReviews: vi.fn(async () => []) } }));
 vi.mock("react-i18next", () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({ t: (key: string, options?: { title?: string; count?: number }) => key === "leader.deleteGroupConfirm" ? `${key}:${options?.title}:${options?.count}` : key }),
   initReactI18next: { type: "3rdParty", init: () => {} },
 }));
 
@@ -48,9 +48,47 @@ beforeEach(() => {
   useChatStore.setState({ sessions: [], bySession: {}, drafts: {}, unseen: {}, openTabs: [], active: null, activeEngine: "codex", streamingByKey: {}, retryingByKey: {}, archivedSessionKeys: {} });
   node = document.createElement("div"); document.body.append(node); root = createRoot(node);
 });
-afterEach(async () => { await act(async () => root.unmount()); node.remove(); });
+afterEach(async () => { await act(async () => root.unmount()); node.remove(); vi.restoreAllMocks(); });
 
 describe("Leader sidebar tree", () => {
+  it("protects an enabled zero-child root from ordinary menu and hover archive/delete while keeping group management", async () => {
+    const empty: LeaderSnapshot = { leaders: [parent], branches: [] };
+    useLeaderStore.setState({ snapshot: empty }); vi.mocked(invoke).mockResolvedValue(empty);
+    useChatStore.setState({ sessions: [{ ...parent, title: "Empty Leader root", customTitle: null, filePath: "", fileSize: 0, fileMtimeMs: 0,
+      preview: "", createdAt: 1, updatedAt: 1, messageCount: 0, pinned: false }] });
+    const grouped = groupLeaderThreads([rows()[0]], empty, "/branches");
+    expect(grouped[0]).toMatchObject({ isLeader: true, protectedFromDeletion: true });
+    const actions = vi.fn();
+    await act(async () => root.render(<AiChatSidebar repos={[{ id: "ws", label: "workspace", threads: grouped }]} onThreadAction={actions} />));
+    expect(node.querySelector('button[aria-label="chat.deleteSession"]')).toBeNull();
+    await act(async () => root.render(<ThreadContextMenu menu={{ x: 0, y: 0, threadId: "claude/root" }} onClose={() => {}} onThreadAction={actions} />));
+    const menu = document.body.querySelector('[role="menu"]')!;
+    expect(menu.textContent).not.toContain("chat.archiveSession"); expect(menu.textContent).not.toContain("chat.deleteSession");
+    const groupArchive = [...menu.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "leader.archiveGroup")!;
+    expect(groupArchive).toBeTruthy();
+    await act(async () => groupArchive.click());
+    expect(useLeaderStore.getState().managing).toEqual(parent); expect(actions).not.toHaveBeenCalled();
+    const disabled = groupLeaderThreads([rows()[0]], { leaders: [], branches: [] }, "/branches");
+    expect(disabled[0].protectedFromDeletion).not.toBe(true);
+  });
+  it("retains completed results in the complete tree until explicit whole-group archive, then restores pending fallbacks too", () => {
+    const complete = snapshot(); complete.branches[0] = { ...complete.branches[0], state: "completed", result: "kept 中文 🚀" };
+    complete.branches.push({ ...branch("pending"), sessionId: null });
+    const group: LeaderArchivedGroup = { root: parent, title: "group", archivedAt: 100, members: [parent, { engine: "codex", sessionId: "child", workspacePath: "/branches" }, { engine: "claude", sessionId: "grandchild", workspacePath: "/branches" }], branchIds: complete.branches.map((b) => b.id) };
+    expect(groupLeaderThreads(rows(), complete, "/branches")[0].children?.[0].leaderBranch?.result).toBe("kept 中文 🚀");
+    expect(groupLeaderThreads(rows(), { ...complete, archivedGroups: [group] }, "/branches")).toEqual([]);
+    expect(groupLeaderThreads([], { ...complete, archivedGroups: [group] }, "/branches")).toEqual([]);
+    const restored = groupLeaderThreads(rows(), { ...complete, archivedGroups: [] }, "/branches");
+    expect(restored[0].children?.[0].selectable).toBe(true);
+    expect(restored[0].children?.at(-1)?.selectable).toBe(false);
+  });
+  it("offers a root group archive entry through management, with no child reclaim guidance", async () => {
+    await act(async () => root.render(<ThreadContextMenu menu={{ x: 0, y: 0, threadId: "claude/root" }} onClose={() => {}} onThreadAction={vi.fn()} />));
+    const menu = document.body.querySelector('[role="menu"]')!;
+    const archive = [...menu.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "leader.archiveGroup")!;
+    expect(archive).toBeTruthy(); expect(menu.textContent).not.toContain("chat.archiveSession");
+    await act(async () => archive.click()); expect(useLeaderStore.getState().managing).toEqual(parent);
+  });
   it("groups recursive mixed-engine children once and paginates whole roots", () => {
     const grouped = groupLeaderThreads(rows(), snapshot(), "/branches");
     expect(grouped).toHaveLength(1);
@@ -161,6 +199,180 @@ describe("native-managed background events", () => {
 });
 
 describe("parent management and lifecycle", () => {
+  it("archives all generations and the root in one batch, restores without tombstones or stealing focus", async () => {
+    const child = { ...branch("archive-clean-child"), state: "completed" as const, result: "saved result" };
+    const grandchild = { ...branch("archive-clean-grandchild", "claude", child.sessionId!, child.engine), state: "stopped" as const };
+    const groupRoot = { ...parent, sessionId: "archive-clean-root" }; child.parentSessionId = groupRoot.sessionId;
+    const before: LeaderSnapshot = { leaders: [groupRoot], branches: [child, grandchild] };
+    const members = [groupRoot, { engine: child.engine, sessionId: child.sessionId!, workspacePath: child.workspacePath }, { engine: grandchild.engine, sessionId: grandchild.sessionId!, workspacePath: grandchild.workspacePath }];
+    const archived: LeaderSnapshot = { ...before, archivedGroups: [{ root: groupRoot, title: "saved group", archivedAt: 1, members, branchIds: [child.id, grandchild.id] }] };
+    useLeaderStore.setState({ snapshot: before });
+    const survivor = { engine: "codex", sessionId: "archive-focus-survivor", workspacePath: "/foreground" };
+    const keys = members.map((m) => `${m.engine}/${m.sessionId}`);
+    useChatStore.setState({ active: members[0], openTabs: [survivor, ...members], bySession: Object.fromEntries([...keys, "codex/archive-focus-survivor"].map((key) => [key, { ...EMPTY_SESSION, messages: [{ seq: 1, role: "assistant", text: "loaded history", ts: null }] }])), drafts: Object.fromEntries(keys.map((key) => [key, "unsent"])), unseen: Object.fromEntries(keys.map((key) => [key, true])) });
+    vi.mocked(invoke).mockResolvedValue(before);
+    const off = startLeaderRuntime(); await Promise.resolve(); await Promise.resolve();
+    const activated = vi.fn(); const offActivated = pluginBus.on(SESSION_ACTIVATED_TOPIC, activated);
+    const refreshSessions = vi.spyOn(useChatStore.getState(), "refreshSessions").mockResolvedValue();
+    try {
+      vi.mocked(invoke).mockResolvedValueOnce(archived);
+      await useLeaderStore.getState().groupAction(groupRoot, "archive");
+      expect(invoke).toHaveBeenLastCalledWith("leader_group_action", { ...groupRoot, action: "archive" });
+      expect(useChatStore.getState().openTabs).toEqual([survivor]); expect(useChatStore.getState().active).toMatchObject(survivor);
+      expect(activated).toHaveBeenCalledExactlyOnceWith({ engine: survivor.engine, sessionId: survivor.sessionId });
+      for (const key of keys) { expect(useChatStore.getState().bySession[key]).toBeUndefined(); expect(useChatStore.getState().drafts[key]).toBeUndefined(); expect(isReclaimedLeaderSession(key)).toBe(false); }
+      expect(leaderEventAllowed(child.id, keys[1])).toBe(true);
+      expect(useLeaderStore.getState().snapshot.branches).toBe(before.branches);
+      activated.mockClear(); vi.mocked(invoke).mockResolvedValueOnce({ ...before, archivedGroups: [] });
+      await useLeaderStore.getState().groupAction(groupRoot, "restore");
+      expect(ipc.rescanSessions).toHaveBeenCalledOnce(); expect(refreshSessions).toHaveBeenCalledOnce();
+      expect(useChatStore.getState().archivedSessionKeys).toEqual({}); expect(useChatStore.getState().active).toMatchObject(survivor);
+      expect(activated).not.toHaveBeenCalled(); expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+      expect(groupLeaderThreads([], useLeaderStore.getState().snapshot, "/branches")[0].children?.[0].selectable).toBe(true);
+    } finally { offActivated(); off(); }
+  });
+  it("rejects child group actions and serializes double clicks; native idle errors preserve results", async () => {
+    const before = useLeaderStore.getState().snapshot;
+    await expect(useLeaderStore.getState().groupAction({ engine: "codex", sessionId: "child", workspacePath: "/branches" }, "archive")).rejects.toThrow();
+    expect(invoke).not.toHaveBeenCalled();
+    let reject!: (reason: Error) => void;
+    vi.mocked(invoke).mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }));
+    const pending = useLeaderStore.getState().groupAction(parent, "archive");
+    await expect(useLeaderStore.getState().groupAction(parent, "delete")).rejects.toThrow();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    reject(new Error("Root is waiting for approval")); await expect(pending).rejects.toThrow("waiting for approval");
+    expect(useLeaderStore.getState().snapshot).toBe(before); expect(useLeaderStore.getState().busy).toBe(false);
+    expect(useLeaderStore.getState().error).toContain("waiting for approval");
+  });
+  it("reconciles a partially failed delete without retrying or clearing the original error", async () => {
+    const before = useLeaderStore.getState().snapshot;
+    const partial: LeaderSnapshot = { ...before, archivedGroups: [{ root: parent, title: "Partial group", archivedAt: 1,
+      members: [parent, { engine: "codex", sessionId: "child", workspacePath: "/branches" }], branchIds: before.branches.map((b) => b.id), deletionStarted: true }] };
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("Second transcript deletion failed")).mockResolvedValueOnce(partial);
+    await expect(useLeaderStore.getState().groupAction(parent, "delete")).rejects.toThrow("Second transcript deletion failed");
+    expect(invoke).toHaveBeenNthCalledWith(1, "leader_group_action", { ...parent, action: "delete" });
+    expect(invoke).toHaveBeenNthCalledWith(2, "leader_snapshot", {});
+    expect(invoke).toHaveBeenCalledTimes(2); expect(ipc.rescanSessions).not.toHaveBeenCalled();
+    expect(useLeaderStore.getState().snapshot).toBe(partial);
+    expect(useLeaderStore.getState().snapshot.archivedGroups?.[0].deletionStarted).toBe(true);
+    expect(useLeaderStore.getState().error).toBe("Second transcript deletion failed"); expect(useLeaderStore.getState().busy).toBe(false);
+  });
+  it("closes the full cached group after a partially failed delete without tombstones and activates one survivor", async () => {
+    const groupRoot = { ...parent, sessionId: "partial-cache-root" };
+    const child = { ...branch("partial-cache-child"), parentSessionId: groupRoot.sessionId };
+    const grandchild = branch("partial-cache-grandchild", "claude", child.sessionId!, child.engine);
+    const before: LeaderSnapshot = { leaders: [groupRoot], branches: [child, grandchild] };
+    const members = [groupRoot, { engine: child.engine, sessionId: child.sessionId!, workspacePath: child.workspacePath },
+      { engine: grandchild.engine, sessionId: grandchild.sessionId!, workspacePath: grandchild.workspacePath }];
+    const keys = members.map((member) => `${member.engine}/${member.sessionId}`);
+    const survivor = { engine: "codex", sessionId: "partial-cache-survivor", workspacePath: "/foreground" };
+    const survivorKey = "codex/partial-cache-survivor";
+    const cache = { ...EMPTY_SESSION, messages: [{ seq: 1, role: "assistant", text: "warm survivor history", ts: null }] };
+    useLeaderStore.setState({ snapshot: before });
+    useChatStore.setState({ active: groupRoot, openTabs: [survivor, ...members], bySession: Object.fromEntries([...keys, survivorKey].map((key) => [key, cache])),
+      drafts: Object.fromEntries(keys.map((key) => [key, "draft"])), unseen: Object.fromEntries(keys.map((key) => [key, true])) });
+    const partial: LeaderSnapshot = { ...before, archivedGroups: [{ root: groupRoot, title: "Partial cached group", archivedAt: 1, members,
+      branchIds: before.branches.map((b) => b.id), deletionStarted: true }] };
+    const activated = vi.fn(); const offActivated = pluginBus.on(SESSION_ACTIVATED_TOPIC, activated);
+    try {
+      vi.mocked(invoke).mockRejectedValueOnce(new Error("Later transcript deletion failed")).mockResolvedValueOnce(partial);
+      await expect(useLeaderStore.getState().groupAction(groupRoot, "delete")).rejects.toThrow("Later transcript deletion failed");
+      expect(useChatStore.getState().openTabs).toEqual([survivor]); expect(useChatStore.getState().active).toMatchObject(survivor);
+      expect(useChatStore.getState().bySession[survivorKey]).toBe(cache);
+      expect(activated).toHaveBeenCalledExactlyOnceWith({ engine: survivor.engine, sessionId: survivor.sessionId });
+      expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+      for (const key of keys) {
+        expect(useChatStore.getState().bySession[key]).toBeUndefined(); expect(useChatStore.getState().drafts[key]).toBeUndefined();
+        expect(useChatStore.getState().unseen[key]).toBeUndefined(); expect(useChatStore.getState().archivedSessionKeys[key]).toBe(true);
+        expect(isReclaimedLeaderSession(key)).toBe(false);
+      }
+      expect(leaderEventAllowed(child.id, keys[1])).toBe(true); expect(leaderEventAllowed(grandchild.id, keys[2])).toBe(true);
+      expect(useLeaderStore.getState().snapshot).toBe(partial); expect(useLeaderStore.getState().snapshot.branches).toBe(before.branches);
+      expect(useLeaderStore.getState().error).toBe("Later transcript deletion failed"); expect(useLeaderStore.getState().busy).toBe(false);
+    } finally { offActivated(); }
+  });
+  it("preserves open tabs and caches when delete fails before committing a group archive", async () => {
+    const groupRoot = { ...parent, sessionId: "uncommitted-root" };
+    const child = { ...branch("uncommitted-child"), parentSessionId: groupRoot.sessionId };
+    const before: LeaderSnapshot = { leaders: [groupRoot], branches: [child] };
+    const childTab = { engine: child.engine, sessionId: child.sessionId!, workspacePath: child.workspacePath };
+    useLeaderStore.setState({ snapshot: before });
+    useChatStore.setState({ active: groupRoot, openTabs: [groupRoot, childTab], bySession: { "claude/uncommitted-root": { ...EMPTY_SESSION }, "codex/uncommitted-child": { ...EMPTY_SESSION } }, drafts: { "claude/uncommitted-root": "keep draft" } });
+    const cached = useChatStore.getState();
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("Root is still running")).mockResolvedValueOnce(before);
+    await expect(useLeaderStore.getState().groupAction(groupRoot, "delete")).rejects.toThrow("Root is still running");
+    expect(useChatStore.getState()).toBe(cached); expect(useLeaderStore.getState().snapshot).toBe(before);
+    expect(useLeaderStore.getState().error).toBe("Root is still running"); expect(useLeaderStore.getState().busy).toBe(false);
+  });
+  it.each(["archive", "delete", "renew"] as const)("keeps a failed %s operation visible after a late snapshot refresh until the next explicit action", async (action) => {
+    const complete: LeaderSnapshot = { ...snapshot(), branches: snapshot().branches.map((b) => ({ ...b, state: "completed" })) };
+    useLeaderStore.setState({ managing: parent, snapshot: complete });
+    await act(async () => root.render(<LeaderManagementHost />));
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    const label = action === "archive" ? "leader.archiveGroup" : action === "delete" ? "leader.deleteGroup" : "leader.renew";
+    const control = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === label)!;
+    vi.mocked(invoke).mockRejectedValueOnce(new Error(`${action} operation failed`));
+    if (action === "delete") {
+      vi.mocked(invoke).mockResolvedValueOnce(complete);
+      await act(async () => control.click());
+      const confirmation = [...document.body.querySelectorAll('[role="dialog"]')].find((d) => d.textContent?.includes("leader.deleteGroupConfirm"))!;
+      await act(async () => [...confirmation.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "leader.deleteGroup")!.click());
+    } else await act(async () => control.click());
+    expect(dialog.textContent).toContain(`${action} operation failed`);
+    vi.mocked(invoke).mockResolvedValueOnce(complete);
+    await act(async () => useLeaderStore.getState().refresh());
+    expect(useLeaderStore.getState().error).toBeNull();
+    expect(dialog.querySelector('[role="alert"]')?.textContent).toBe(`${action} operation failed`);
+    vi.mocked(invoke).mockResolvedValueOnce(complete.branches[0]).mockResolvedValueOnce(complete);
+    const renew = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "leader.renew")!;
+    await act(async () => renew.click());
+    expect(dialog.textContent).not.toContain(`${action} operation failed`);
+  });
+  it("shows incomplete root deletion with retained archive title, disables archive and confirms explicit deletion retry", async () => {
+    const complete: LeaderSnapshot = { ...snapshot(), branches: snapshot().branches.map((b) => ({ ...b, state: "completed" })),
+      archivedGroups: [{ root: parent, title: "Retained archived title", archivedAt: 1, members: [parent], branchIds: ["child", "grandchild"], deletionStarted: true }] };
+    useLeaderStore.setState({ managing: parent, snapshot: complete });
+    useChatStore.setState({ sessions: [] });
+    await act(async () => root.render(<LeaderManagementHost />));
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain("leader.groupDeletionIncomplete"); expect(dialog.textContent).not.toContain("leader.groupArchiveHint");
+    const archive = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "leader.archiveGroup")!;
+    expect(archive.disabled).toBe(true);
+    const retry = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "leader.retryDeleteGroup")!;
+    expect(retry.disabled).toBe(false);
+    await act(async () => retry.click()); expect(invoke).not.toHaveBeenCalled();
+    const confirmation = [...document.body.querySelectorAll('[role="dialog"]')].find((d) => d.textContent?.includes("leader.deleteGroupConfirm"))!;
+    expect(confirmation.textContent).toContain("leader.deleteGroupConfirm:Retained archived title:2");
+    vi.mocked(invoke).mockResolvedValueOnce({ leaders: [], branches: [], archivedGroups: [] });
+    await act(async () => [...confirmation.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "leader.deleteGroup")!.click());
+    expect(invoke).toHaveBeenCalledWith("leader_group_action", { ...parent, action: "delete" });
+  });
+  it("shows whole-group controls only at the root, blocks archive for active descendants, and confirms deletion", async () => {
+    useLeaderStore.setState({ managing: { engine: "codex", sessionId: "child", workspacePath: "/branches" } });
+    await act(async () => root.render(<LeaderManagementHost />));
+    let dialog = document.body.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain("leader.rootOnly"); expect(dialog.textContent).not.toContain("leader.archiveGroup"); expect(dialog.textContent).not.toContain("leader.reclaim");
+    const manageRoot = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "leader.manageRoot")!;
+    await act(async () => manageRoot.click()); dialog = document.body.querySelector('[role="dialog"]')!;
+    const archive = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "leader.archiveGroup")!;
+    expect(archive.disabled).toBe(true);
+    expect([...dialog.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "leader.deleteGroup")!.disabled).toBe(true);
+    const complete = { ...snapshot(), branches: [...snapshot().branches.map((b) => ({ ...b, state: "completed" as const })), { ...branch("failed-launch"), sessionId: null, state: "failed" as const }] };
+    await act(async () => useLeaderStore.setState({ snapshot: complete })); expect(archive.disabled).toBe(false);
+    const remove = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "leader.deleteGroup")!;
+    expect(remove.disabled).toBe(false); // A terminal failed launch retains metadata without a native session ID.
+    await act(async () => useChatStore.setState({ bySession: { "claude/root": { ...EMPTY_SESSION, streaming: true } } }));
+    expect(archive.disabled).toBe(true); expect(remove.disabled).toBe(true);
+    await act(async () => useChatStore.setState({ bySession: {} }));
+    await act(async () => remove.click());
+    expect(invoke).not.toHaveBeenCalled();
+    const confirmation = [...document.body.querySelectorAll('[role="dialog"]')].find((d) => d.textContent?.includes("leader.deleteGroupConfirm"))!;
+    expect(confirmation).toBeTruthy();
+    vi.mocked(invoke).mockResolvedValueOnce({ leaders: [], branches: [], archivedGroups: [] });
+    const confirm = [...confirmation.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "leader.deleteGroup")!;
+    await act(async () => confirm.click()); expect(invoke).toHaveBeenCalledWith("leader_group_action", { ...parent, action: "delete" });
+    expect(useLeaderStore.getState().managing).toBeNull();
+  });
   it("preserves pending fallback drafts and composer overrides through normal activation", async () => {
     const dead = branch("pending-fallback-child");
     const before = { leaders: [parent], branches: [dead] };

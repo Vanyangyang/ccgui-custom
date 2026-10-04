@@ -4,8 +4,10 @@ Open `/tests/browser/leader-tree.html` for the real sidebar tree, thread menus
 and parent-bound Leader management dialog with mixed Claude/Codex branches,
 recursive grandchildren, expiry, approval waits, completed results and a
 starting branch without a native ID. Select the grandchild to reveal ancestors;
-renew, stop and reclaim through the direct parent. The checkbox simulates a
-reclaim failure and verifies that the branch stays available for retry.
+renew and stop through the direct parent. Complete all tasks, then use root
+management to archive the whole group; the archive manager shows the preserved
+tree and restores or explicitly deletes the group. The checkbox simulates a
+group action failure and verifies that records stay available for retry.
 This uses mocked native IPC and no real models or transcript deletion.
 Add `?long-title=1&width=260` to check that the Leader badge stays visible
 beside a truncated title, including while row hover actions are shown.

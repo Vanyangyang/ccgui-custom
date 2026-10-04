@@ -83,11 +83,13 @@ async function check() {
     await run('vitest', process.execPath, ['node_modules/vitest/vitest.mjs', 'run', '--maxWorkers', '2'], ROOT, env, log);
     await run('native Claude and quota', 'cargo', ['test', '--quiet', 'claude', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
     await run('native host chat', 'cargo', ['test', '--quiet', 'host_chat', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
+    await run('native Codex', 'cargo', ['test', '--quiet', 'engine::codex', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
     await run('native plugin boundaries', 'cargo', ['test', '--quiet', 'plugin_caps', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
     await run('native Leader', 'cargo', ['test', '--quiet', 'leader', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
+    await run('native history archive and deletion', 'cargo', ['test', '--quiet', 'history::reader::', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
     await run('native isolated send path', 'cargo', ['test', '--quiet', '--features', 'test-harness', '--test', 'send_path'], path.join(ROOT, 'src-tauri'), env, log);
     git(['diff', '--check']);
-    recordVerification(production, checkedHead, ['maintenance safety', 'privacy boundary', 'types', 'vitest', 'native quota', 'native host chat', 'native plugin boundaries', 'native Leader', 'native isolated send path', 'diff']);
+    recordVerification(production, checkedHead, ['maintenance safety', 'privacy boundary', 'types', 'vitest', 'native quota', 'native host chat', 'native Codex', 'native plugin boundaries', 'native Leader', 'native history archive and deletion', 'native isolated send path', 'diff']);
     console.log(JSON.stringify({ passed: true, log: filename }));
   } finally { log.end(); }
 }

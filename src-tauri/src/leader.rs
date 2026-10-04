@@ -24,6 +24,7 @@ const MAX_TOOL_RESPONSE_BYTES: usize = 768 * 1024;
 const IDLE_ADVISORY_MS: i64 = 300_000;
 const RETIRE_TIMEOUT: Duration = Duration::from_secs(20);
 static MANAGER: OnceLock<Arc<LeaderManager>> = OnceLock::new();
+mod archive;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -63,6 +64,19 @@ pub struct LeaderBranch {
 pub struct LeaderSnapshot {
     pub leaders: Vec<LeaderIdentity>,
     pub branches: Vec<LeaderBranch>,
+    pub archived_groups: Vec<LeaderArchivedGroup>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaderArchivedGroup {
+    pub root: LeaderIdentity,
+    pub title: String,
+    pub archived_at: i64,
+    pub members: Vec<LeaderIdentity>,
+    pub branch_ids: Vec<String>,
+    #[serde(default)]
+    pub deletion_started: bool,
 }
 
 /// This identity must come from host_chat's authenticated run, never tool input.
@@ -77,12 +91,22 @@ pub struct Caller {
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnArgs {
+    /// Idempotency key you choose (1-128 characters). Reuse it only to retry this exact call.
     pub request_id: String,
+    /// "claude" or "codex".
     pub engine: String,
+    /// Short label for the child in the sidebar.
     pub title: String,
+    /// Everything the child receives: it cannot see this conversation, so include the goal,
+    /// relevant paths and facts, constraints, and what its final reply should report.
     pub task: String,
+    /// A model id the chosen engine accepts. Omit to use the user's default for that engine;
+    /// an id the engine rejects fails the launch.
     pub model: Option<String>,
+    /// Reasoning effort such as low, medium, high, xhigh or max. Omit to use the user's default.
     pub effort: Option<String>,
+    /// Seconds until the branch is flagged for inspection (60-86400, default 1800).
+    /// Expiry never stops, retries or deletes the child.
     pub ttl_seconds: Option<u64>,
 }
 
@@ -110,7 +134,9 @@ pub struct RenewArgs {
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WaitArgs {
+    /// Direct children to watch. Omit to watch all unreclaimed direct children.
     pub branch_ids: Option<Vec<String>>,
+    /// At most 20 (the default).
     pub timeout_seconds: Option<u64>,
 }
 
@@ -230,7 +256,8 @@ pub fn validate_arguments(method: &str, arguments: Value) -> Result<Value, Strin
             text_limit(&a.message, "message", MAX_INPUT_CHARS)?;
             encoded(&a)
         }
-        "leader_stop" | "leader_reclaim" => {
+        "leader_reclaim" => Err("Leader tools cannot delete conversations. Use whole-group deletion in Leader management".into()),
+        "leader_stop" => {
             let a: BranchArgs = decode(arguments)?;
             text_limit(&a.branch_id, "branch_id", 128)?;
             encoded(&a)
@@ -398,6 +425,8 @@ struct Inner {
     // the reader still has to claim the registry alias. Every fence sees it.
     pending_bindings: HashMap<String, (String, String)>,
     retiring: HashSet<(String, String)>,
+    archived_groups: HashMap<IdentityKey, LeaderArchivedGroup>,
+    deleting_groups: HashSet<IdentityKey>,
     shutdown: bool,
 }
 
@@ -441,6 +470,43 @@ fn belongs(branch: &LeaderBranch, parent: &LeaderIdentity) -> bool {
         && branch.workspace_path == parent.workspace_path
 }
 
+/// A branch view's readiness for `leader_wait`, and what has to change for it
+/// to count as news: its run, state or attention flag.
+fn wait_mark(view: &Value) -> (bool, Value) {
+    let ready = view.get("needsAttention") == Some(&Value::Bool(true))
+        || view
+            .get("state")
+            .and_then(Value::as_str)
+            .is_some_and(terminal);
+    (
+        ready,
+        json!([
+            view.get("runId"),
+            view.get("state"),
+            view.get("needsAttention")
+        ]),
+    )
+}
+
+/// Branches that became ready since the wait began, and whether any selected
+/// branch is still pending. A child already finished or flagged at the start
+/// does not end the wait while a sibling runs, so a parent waiting on several
+/// children does not spin on an old result.
+fn wait_news(start: &HashMap<String, Value>, views: &[Value]) -> (Vec<String>, bool) {
+    let mut news = Vec::new();
+    let mut pending = false;
+    for view in views {
+        let (ready, mark) = wait_mark(view);
+        let id = view.get("id").and_then(Value::as_str).unwrap_or_default();
+        if !ready {
+            pending = true;
+        } else if start.get(id) != Some(&mark) {
+            news.push(id.to_string());
+        }
+    }
+    (news, pending)
+}
+
 fn fenced(state: &str) -> bool {
     matches!(state, "reclaiming" | "reclaimed")
 }
@@ -470,6 +536,7 @@ fn ensure_schema(db: &Db) -> Result<(), String> {
             PRIMARY KEY(parent_engine,parent_session_id,workspace_path,request_id));"
     ).map_err(|e| e.to_string())?;
     let conn = db.0.lock();
+    archive::ensure_schema(&conn)?;
     let has_enabled = conn
         .prepare("PRAGMA table_info(leader_roles)")
         .map_err(|e| e.to_string())?
@@ -523,7 +590,7 @@ impl LeaderManager {
             processes,
             emitter,
             Arc::new(now_ms),
-            Arc::new(crate::history::reader::delete_session_blocking),
+            Arc::new(crate::history::reader::delete_leader_session_blocking),
         )
     }
 
@@ -664,6 +731,7 @@ impl LeaderManager {
             // record has been scrubbed durably. A storage failure rolls the
             // whole migration back and is returned to the caller.
             let tx = conn.transaction().map_err(|e| e.to_string())?;
+            archive::load_groups(&tx, &mut inner)?;
             for request in &migrated_requests {
                 write_request(&tx, request)?;
             }
@@ -727,6 +795,10 @@ impl LeaderManager {
 
     fn snapshot(&self) -> Result<LeaderSnapshot, String> {
         self.checkpoint()?;
+        Ok(self.snapshot_memory())
+    }
+
+    fn snapshot_memory(&self) -> LeaderSnapshot {
         let inner = self.inner.lock();
         let mut leaders: Vec<_> = inner.leaders.values().cloned().collect();
         leaders.sort_by(|a, b| key(a).cmp(&key(b)));
@@ -737,7 +809,17 @@ impl LeaderManager {
             .map(|r| r.branch.clone())
             .collect();
         branches.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
-        Ok(LeaderSnapshot { leaders, branches })
+        let mut archived_groups: Vec<_> = inner.archived_groups.values().cloned().collect();
+        archived_groups.sort_by(|a, b| {
+            b.archived_at
+                .cmp(&a.archived_at)
+                .then_with(|| key(&a.root).cmp(&key(&b.root)))
+        });
+        LeaderSnapshot {
+            leaders,
+            branches,
+            archived_groups,
+        }
     }
 
     fn active(&self, inner: &Inner, branch: &LeaderBranch) -> bool {
@@ -763,6 +845,7 @@ impl LeaderManager {
         if inner.shutdown {
             return Err("Leader coordinator is shutting down".into());
         }
+        archive::ensure_available(inner, &caller.engine, &caller.session_id, None)?;
         if inner
             .retiring
             .contains(&(caller.engine.clone(), caller.session_id.clone()))
@@ -809,6 +892,7 @@ impl LeaderManager {
         parent: &LeaderIdentity,
         id: &str,
     ) -> Result<&'a BranchRecord, String> {
+        archive::ensure_available(inner, &parent.engine, &parent.session_id, Some(id))?;
         let record = inner.branches.get(id).ok_or("Unknown child branch")?;
         if !belongs(&record.branch, parent) {
             return Err("Only the direct parent may operate this branch".into());
@@ -897,7 +981,7 @@ impl LeaderManager {
             .count()
             >= MAX_DIRECT_BRANCHES
         {
-            return Err(format!("This parent has {MAX_DIRECT_BRANCHES} unreclaimed branches; reclaim branches before creating more"));
+            return Err(format!("This parent has {MAX_DIRECT_BRANCHES} retained branches; reuse existing direct children or ask the user to start a new Leader task group. Completed branches are retained"));
         }
         let id = uuid::Uuid::new_v4().to_string();
         let run_id = uuid::Uuid::new_v4().to_string();
@@ -996,7 +1080,9 @@ impl LeaderManager {
             );
         }
         if previous.branch.session_id.is_none() {
-            return Err("Child has no native session identity; inspect or reclaim it".into());
+            return Err(
+                "Child has no native session identity; inspect it in Leader management".into(),
+            );
         }
         let run_id = uuid::Uuid::new_v4().to_string();
         let mut record = BranchRecord {
@@ -1240,7 +1326,13 @@ pub fn install_test_coordinator(
 #[cfg(feature = "test-harness")]
 #[doc(hidden)]
 pub fn test_run_retired(run_id: &str) -> Option<bool> {
-    MANAGER.get()?.inner.lock().runs.get(run_id).map(|run| run.retired)
+    MANAGER
+        .get()?
+        .inner
+        .lock()
+        .runs
+        .get(run_id)
+        .map(|run| run.retired)
 }
 
 fn manager() -> Result<&'static Arc<LeaderManager>, String> {
@@ -1328,9 +1420,9 @@ fn require_main(window: &tauri::WebviewWindow) -> Result<(), String> {
 
 fn role(child: bool) -> String {
     if child {
-        "You own this managed chat's assigned task. Work within its responsibility and report useful results and remaining uncertainty to your parent. You may delegate appropriate work to independent chats with Leader tools. Operate only your own direct children; your direct parent alone may renew, stop, or reclaim this chat. Branches remain until explicitly reclaimed.".into()
+        "You own this managed chat's assigned task. Work within its responsibility and report useful results and remaining uncertainty to your parent. Your parent receives only the text of your replies, not your tool output or the files you read, so end with a self-contained report: what you found or changed, how you checked it, and what remains open. Questions or plan approvals you raise wait for the human in this chat's window, not for your parent. You may delegate appropriate work to independent chats with Leader tools; each one starts a full session that sees only the task you write. Operate only your own direct children; your direct parent alone may renew or stop this chat. Completion keeps branch records and conversations. The human chooses whole-group archive or deletion in Leader management.".into()
     } else {
-        "You are this chat's Leader. Use Leader tools when independent Claude or Codex chats help: give clear responsibilities, inspect or wait for results, and continue the user's work. You control only your direct children and explicitly reclaim branches when appropriate; reclaiming a child also reclaims its descendants. TTL expiry asks for attention and never deletes or retries work.".into()
+        "You are this chat's Leader. Use Leader tools when independent Claude or Codex chats help: give clear responsibilities, inspect or wait for results, and continue the user's work. Each child is a separate full session that sees only the task you write, not this conversation, and works on the same workspace files as you and its siblings, so keep concurrent edits apart. A child's result is the text of its replies. Children do not wake you when they finish: while you need their results in this turn, keep calling leader_wait; otherwise tell the user what is still running. Questions or plan approvals in a child's chat wait for the human in that child's window. You control only your direct children. Completion keeps all branch records and conversations; the human chooses whole-group archive or deletion in Leader management. TTL expiry asks for attention and never deletes or retries work.".into()
     }
 }
 
@@ -1344,6 +1436,9 @@ pub fn prepare_run(
 ) -> Result<Option<String>, String> {
     let Some(manager) = MANAGER.get() else {
         ensure_schema(db)?;
+        if let Some(session) = session_id {
+            archive::ensure_not_archived(&db.0.lock(), engine, session)?;
+        }
         return Ok(None);
     };
     manager.prepare(run_id, engine, session_id, workspace_path, permission)
@@ -1383,7 +1478,9 @@ pub fn prepare_isolated_run(
     // installed (also used by hermetic send-path fixtures).
     ensure_schema(db)?;
     if let Some(session) = session_id {
-        let managed: bool = db.0.lock().query_row(
+        let conn = db.0.lock();
+        archive::ensure_not_archived(&conn, engine, session)?;
+        let managed: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM leader_roles WHERE engine=?1 AND session_id=?2 AND enabled=1)
              OR EXISTS(SELECT 1 FROM leader_branches WHERE engine=?1 AND session_id=?2)
              OR EXISTS(SELECT 1 FROM leader_branches WHERE parent_engine=?1 AND parent_session_id=?2 AND state!='reclaimed')",
@@ -1415,7 +1512,10 @@ impl LeaderManager {
         if inner.shutdown {
             return Err("Leader coordinator is shutting down".into());
         }
-        let Some(session) = session else { return Ok(()); };
+        let Some(session) = session else {
+            return Ok(());
+        };
+        archive::ensure_available(inner, engine, session, None)?;
         if inner.retiring.contains(&(engine.into(), session.into())) {
             return Err("This chat is being archived or deleted".into());
         }
@@ -1424,11 +1524,15 @@ impl LeaderManager {
         }
         // Native session identity is global to an engine; a workspace alias
         // must not bypass ownership, including reclaimed child tombstones.
-        let managed = inner.leaders.keys().any(|(e, s, _)| e == engine && s == session)
+        let managed = inner
+            .leaders
+            .keys()
+            .any(|(e, s, _)| e == engine && s == session)
             || inner.branches.values().any(|record| {
                 let branch = &record.branch;
                 (branch.engine == engine && branch.session_id.as_deref() == Some(session))
-                    || (branch.parent_engine == engine && branch.parent_session_id == session
+                    || (branch.parent_engine == engine
+                        && branch.parent_session_id == session
                         && branch.state != "reclaimed")
             });
         if managed {
@@ -1437,18 +1541,30 @@ impl LeaderManager {
         Ok(())
     }
 
-    fn ensure_no_isolated_run(&self, inner: &Inner, engine: &str, session: &str) -> Result<(), String> {
+    fn ensure_no_isolated_run(
+        &self,
+        inner: &Inner,
+        engine: &str,
+        session: &str,
+    ) -> Result<(), String> {
         let pending = inner.pending_bindings.iter().any(|(id, (e, s))| {
-            e == engine && s == session
+            e == engine
+                && s == session
                 && inner.runs.get(id).is_some_and(|run| !run.leader_eligible)
         });
-        if pending || inner.runs.iter().any(|(id, run)| {
-            !run.leader_eligible && run.engine == engine
-                && (run.session_id.as_deref() == Some(session)
-                    || run.isolated_resume_session.as_deref() == Some(session))
-                && !run.retired && (run.launch_pending || self.processes.get(id).is_some())
-        }) {
-            return Err("Stop isolated agent runs before enabling or binding a managed Leader chat".into());
+        if pending
+            || inner.runs.iter().any(|(id, run)| {
+                !run.leader_eligible
+                    && run.engine == engine
+                    && (run.session_id.as_deref() == Some(session)
+                        || run.isolated_resume_session.as_deref() == Some(session))
+                    && !run.retired
+                    && (run.launch_pending || self.processes.get(id).is_some())
+            })
+        {
+            return Err(
+                "Stop isolated agent runs before enabling or binding a managed Leader chat".into(),
+            );
         }
         Ok(())
     }
@@ -1464,7 +1580,8 @@ impl LeaderManager {
         let mut inner = self.inner.lock();
         self.isolated_identity_available(&inner, run_id, engine, session_id)?;
         if let Some(entry) = self.processes.get(run_id) {
-            if entry.pid != 0 || entry.child.is_some() || !Arc::ptr_eq(&entry.killed, launch_marker) {
+            if entry.pid != 0 || entry.child.is_some() || !Arc::ptr_eq(&entry.killed, launch_marker)
+            {
                 return Err("Isolated launch does not own its new run reservation".into());
             }
         }
@@ -1474,17 +1591,30 @@ impl LeaderManager {
             // Registry removal precedes old finish(). Until the ledger says
             // retired, that old finish may still arrive and must not retire a retry.
             if run.leader_eligible || !run.retired {
-                return Err("Run identity was already registered with different details or retired".into());
+                return Err(
+                    "Run identity was already registered with different details or retired".into(),
+                );
             }
         }
-        inner.runs.insert(run_id.into(), Run {
-            engine: engine.into(), session_id: session_id.map(str::to_string),
-            workspace_path: workspace_path.into(), permission: "auto".into(), branch_id: None,
-            leader_eligible: false, isolated_resume_session: session_id.map(str::to_string),
-            launch_pending: true, retired: false, last_seq: HashMap::new(),
-        });
+        inner.runs.insert(
+            run_id.into(),
+            Run {
+                engine: engine.into(),
+                session_id: session_id.map(str::to_string),
+                workspace_path: workspace_path.into(),
+                permission: "auto".into(),
+                branch_id: None,
+                leader_eligible: false,
+                isolated_resume_session: session_id.map(str::to_string),
+                launch_pending: true,
+                retired: false,
+                last_seq: HashMap::new(),
+            },
+        );
         if inner.runs.len() > 2048 {
-            inner.runs.retain(|_, run| !run.retired || run.branch_id.is_some());
+            inner
+                .runs
+                .retain(|_, run| !run.retired || run.branch_id.is_some());
         }
         Ok(())
     }
@@ -1504,6 +1634,21 @@ impl LeaderManager {
         if inner.shutdown {
             return Err("Leader coordinator is shutting down".into());
         }
+        if let Some(session) = session_id {
+            archive::ensure_available(&inner, engine, session, None)?;
+        }
+        if let Some(branch_id) = inner
+            .runs
+            .get(run_id)
+            .and_then(|run| run.branch_id.as_deref())
+        {
+            archive::ensure_available(
+                &inner,
+                engine,
+                session_id.unwrap_or_default(),
+                Some(branch_id),
+            )?;
+        }
         if session_id
             .is_some_and(|session| inner.retiring.contains(&(engine.into(), session.into())))
         {
@@ -1513,8 +1658,13 @@ impl LeaderManager {
         // a GUI resume would otherwise slip past the managed-branch lookup.
         if session_id.is_some_and(|session| {
             inner.pending_bindings.iter().any(|(id, (e, s))| {
-                id != run_id && e == engine && s == session
-                    && inner.runs.get(id).is_some_and(|run| run.branch_id.is_some())
+                id != run_id
+                    && e == engine
+                    && s == session
+                    && inner
+                        .runs
+                        .get(id)
+                        .is_some_and(|run| run.branch_id.is_some())
             })
         }) {
             return Err("A managed child is still binding this native session".into());
@@ -1645,7 +1795,8 @@ pub enum SessionBinding {
     CleanupOnly,
 }
 
-const INACTIVE_MANAGED_BINDING: &str = "Native session binding does not match an active managed run";
+const INACTIVE_MANAGED_BINDING: &str =
+    "Native session binding does not match an active managed run";
 
 /// Validate and reserve a native identity before the reader claims its
 /// registry alias. The reader must follow with commit_session_binding once it
@@ -1770,6 +1921,15 @@ impl LeaderManager {
         engine: &str,
         session: &str,
     ) -> Result<SessionBinding, String> {
+        archive::ensure_available(
+            inner,
+            engine,
+            session,
+            inner
+                .runs
+                .get(run_id)
+                .and_then(|run| run.branch_id.as_deref()),
+        )?;
         let Some(run) = inner.runs.get(run_id) else {
             return self
                 .isolated_identity_available(inner, run_id, engine, Some(session))
@@ -2157,6 +2317,19 @@ pub fn finish_run(run_id: &str) {
 }
 
 #[tauri::command]
+pub async fn leader_group_action(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, crate::AppState>,
+    engine: String,
+    session_id: String,
+    workspace_path: String,
+    action: String,
+) -> Result<LeaderSnapshot, String> {
+    require_main(&window)?;
+    archive::group_action(&state.db, engine, session_id, workspace_path, action).await
+}
+
+#[tauri::command]
 pub fn leader_snapshot(
     window: tauri::WebviewWindow,
     _state: tauri::State<'_, crate::AppState>,
@@ -2179,6 +2352,7 @@ pub fn leader_set_mode(
     validate_parent(&state.db, &parent, false)?;
     let manager = manager()?;
     let mut inner = manager.inner.lock();
+    archive::ensure_available(&inner, &engine, &session_id, None)?;
     if enabled {
         manager.ensure_no_isolated_run(&inner, &engine, &session_id)?;
     }
@@ -2233,15 +2407,79 @@ pub fn leader_set_mode(
 pub fn ensure_unmanaged(db: &Db, engine: &str, session_id: &str) -> Result<(), String> {
     ensure_schema(db)?;
     let conn = db.0.lock();
+    ensure_session_archive_delete_allowed(&conn, engine, session_id)?;
     let managed:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM leader_branches WHERE engine=?1 AND session_id=?2 AND state!='reclaimed')",
         params![engine,session_id],|r|r.get(0)).map_err(|e|e.to_string())?;
     if managed {
-        return Err("This is a managed child chat; its direct parent must reclaim it".into());
+        return Err("This is a managed child chat; use whole-group archive or deletion in Leader management".into());
     }
     let children:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM leader_branches WHERE parent_engine=?1 AND parent_session_id=?2 AND state!='reclaimed')",
         params![engine,session_id],|r|r.get(0)).map_err(|e|e.to_string())?;
     if children {
-        return Err("Reclaim this chat's children before archiving or deleting it".into());
+        return Err("This chat owns Leader children; use whole-group archive or deletion in Leader management".into());
+    }
+    Ok(())
+}
+
+/// Call while holding the connection used for the history mutation.
+pub(crate) fn ensure_session_not_group_archived(
+    conn: &rusqlite::Connection,
+    engine: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    archive::ensure_not_archived(conn, engine, session_id)
+}
+
+/// Ordinary archive/delete must also retain enabled roots with no children.
+/// Keep this check on the same connection as the eventual history mutation.
+pub(crate) fn ensure_session_archive_delete_allowed(
+    conn: &rusqlite::Connection,
+    engine: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    archive::ensure_not_archived(conn, engine, session_id)?;
+    let has_roles: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='leader_roles')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if has_roles && conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM leader_roles WHERE engine=?1 AND session_id=?2 AND enabled=1)",
+        params![engine,session_id], |r|r.get::<_,bool>(0),
+    ).map_err(|e|e.to_string())? {
+        return Err("This is an enabled Leader chat; use whole-group archive or deletion in Leader management".into());
+    }
+    Ok(())
+}
+
+/// Internal deletion is admitted only by durable reclamation or an explicitly
+/// GUI-owned whole-group delete. This is never a model tool capability.
+pub(crate) fn ensure_leader_delete_owned(
+    conn: &rusqlite::Connection,
+    engine: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    let owned: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM leader_branches WHERE engine=?1 AND session_id=?2 AND state='reclaiming')
+          OR EXISTS(SELECT 1 FROM leader_archived_members m JOIN leader_archived_groups g
+            ON g.root_engine=m.root_engine AND g.root_session_id=m.root_session_id AND g.workspace_path=m.root_workspace_path
+            WHERE m.engine=?1 AND m.session_id=?2 AND g.deleting=1 AND m.engine=g.root_engine AND m.session_id=g.root_session_id)",
+        params![engine,session_id], |r|r.get(0),
+    ).map_err(|e|e.to_string())?;
+    if !owned {
+        return Err(
+            "Native transcript deletion requires whole-group deletion in Leader management".into(),
+        );
+    }
+    let mismatch: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions s JOIN leader_archived_members m ON m.engine=s.engine AND m.session_id=s.session_id
+         WHERE s.engine=?1 AND s.session_id=?2 AND s.workspace_path!=m.workspace_path)",
+        params![engine,session_id], |r|r.get(0),
+    ).map_err(|e|e.to_string())?;
+    if mismatch {
+        return Err("Native chat deletion refused: saved workspace ownership changed".into());
     }
     Ok(())
 }
@@ -2278,13 +2516,15 @@ impl LeaderManager {
             .pending_bindings
             .values()
             .any(|(e, s)| e == engine && s == session_id);
-        if pending || inner.runs.iter().any(|(id, run)| {
-            run.engine == engine
-                && (run.session_id.as_deref() == Some(session_id)
-                    || run.isolated_resume_session.as_deref() == Some(session_id))
-                && !run.retired
-                && (run.launch_pending || self.processes.get(id).is_some())
-        }) {
+        if pending
+            || inner.runs.iter().any(|(id, run)| {
+                run.engine == engine
+                    && (run.session_id.as_deref() == Some(session_id)
+                        || run.isolated_resume_session.as_deref() == Some(session_id))
+                    && !run.retired
+                    && (run.launch_pending || self.processes.get(id).is_some())
+            })
+        {
             return Err(
                 "Stop this chat and wait for its process to retire before archiving or deleting it"
                     .into(),
@@ -2613,14 +2853,49 @@ impl LeaderManager {
         parent: &LeaderIdentity,
         id: &str,
     ) -> Result<LeaderBranch, String> {
+        self.reclaim_owned(parent, id, None).await
+    }
+
+    async fn reclaim_owned(
+        self: &Arc<Self>,
+        parent: &LeaderIdentity,
+        id: &str,
+        group_root: Option<&LeaderIdentity>,
+    ) -> Result<LeaderBranch, String> {
         let ids = {
             let mut inner = self.inner.lock();
-            let record = self.child(&inner, parent, id)?;
+            let record = if let Some(root) = group_root {
+                let group = inner
+                    .archived_groups
+                    .get(&key(root))
+                    .ok_or("Archived Leader group is missing")?;
+                if !inner.deleting_groups.contains(&key(root))
+                    || !group.branch_ids.iter().any(|candidate| candidate == id)
+                {
+                    return Err("Branch deletion is not owned by this whole-group action".into());
+                }
+                let record = inner.branches.get(id).ok_or("Unknown group branch")?;
+                if !belongs(&record.branch, parent) || record.branch.state == "reclaimed" {
+                    return Err("Branch deletion does not match its direct parent".into());
+                }
+                record
+            } else {
+                self.child(&inner, parent, id)?
+            };
             if record.branch.state == "reclaiming" {
                 return Err("Child reclamation is already in progress".into());
             }
             let mut ids = Vec::new();
             Self::subtree(&inner, id, &mut HashSet::new(), &mut ids)?;
+            if let Some(root) = group_root {
+                let group = inner
+                    .archived_groups
+                    .get(&key(root))
+                    .ok_or("Archived Leader group is missing")?;
+                if ids.iter().any(|id| !group.branch_ids.contains(id)) {
+                    return Err("Descendant deletion escapes this archived Leader group".into());
+                }
+            }
             if ids.iter().any(|id| {
                 inner
                     .branches
@@ -2714,6 +2989,9 @@ pub async fn leader_branch_action(
     ttl_seconds: Option<u64>,
 ) -> Result<LeaderBranch, String> {
     require_main(&window)?;
+    if action == "reclaim" {
+        return Err("Use whole-group deletion in Leader management; individual branch deletion is unavailable".into());
+    }
     let manager = manager()?;
     let parent = identity(&parent_engine, &parent_session_id, &workspace_path);
     let managed = manager.inner.lock().branches.values().any(|r| {
@@ -2730,7 +3008,7 @@ pub async fn leader_branch_action(
     match action.as_str() {
         "renew" => manager.renew(&parent, &branch_id, ttl_seconds.unwrap_or(DEFAULT_TTL)),
         "stop" => manager.stop(&parent, &branch_id).await,
-        "reclaim" => manager.reclaim(&parent, &branch_id).await,
+        "reclaim" => Err("Use whole-group deletion in Leader management; individual branch deletion is unavailable".into()),
         _ => Err("Unknown Leader branch action".into()),
     }
 }
@@ -2741,6 +3019,9 @@ pub async fn dispatch(
     method: &str,
     arguments: Value,
 ) -> Result<Value, String> {
+    if method == "leader_reclaim" {
+        return Err("Leader tools cannot delete conversations. Use whole-group deletion in Leader management".into());
+    }
     let arguments = validate_arguments(method, arguments)?;
     let manager = manager()?;
     let (parent, permission) = {
@@ -2875,24 +3156,33 @@ pub async fn dispatch(
             let args: WaitArgs = decode(arguments)?;
             let deadline = tokio::time::Instant::now()
                 + Duration::from_secs(args.timeout_seconds.unwrap_or(20));
+            let mut start: Option<HashMap<String, Value>> = None;
             loop {
                 let notified = manager.changed.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 manager.checkpoint()?;
-                let (views, ready) = {
+                let (views, news, pending) = {
                     let inner = manager.inner.lock();
                     manager.authorize(&inner, &caller)?;
                     let views = manager.views(&inner, &parent, args.branch_ids.as_deref())?;
-                    let ready = views.is_empty()
-                        || views.iter().any(|v| {
-                            v.get("needsAttention") == Some(&Value::Bool(true))
-                                || v.get("state").and_then(Value::as_str).is_some_and(terminal)
-                        });
-                    (views, ready)
+                    let start = start.get_or_insert_with(|| {
+                        views
+                            .iter()
+                            .map(|v| {
+                                let id = v.get("id").and_then(Value::as_str).unwrap_or_default();
+                                (id.to_string(), wait_mark(v).1)
+                            })
+                            .collect()
+                    });
+                    let (news, pending) = wait_news(start, &views);
+                    (views, news, pending)
                 };
-                if ready || tokio::time::Instant::now() >= deadline {
-                    return Ok(json!({"branches":views,"timedOut":!ready}));
+                if !news.is_empty() || !pending || tokio::time::Instant::now() >= deadline {
+                    let timed_out = news.is_empty() && pending;
+                    return Ok(
+                        json!({"branches":views,"changedBranchIds":news,"timedOut":timed_out}),
+                    );
                 }
                 tokio::select! {_=notified=>{},_=tokio::time::sleep_until(deadline)=>{}}
             }
@@ -2908,13 +3198,6 @@ pub async fn dispatch(
             let args: BranchArgs = decode(arguments)?;
             tool_branch(
                 &manager.stop(&parent, &args.branch_id).await?,
-                MAX_TOOL_RESPONSE_BYTES - 8192,
-            )
-        }
-        "leader_reclaim" => {
-            let args: BranchArgs = decode(arguments)?;
-            tool_branch(
-                &manager.reclaim(&parent, &args.branch_id).await?,
                 MAX_TOOL_RESPONSE_BYTES - 8192,
             )
         }

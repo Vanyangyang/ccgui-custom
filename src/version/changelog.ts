@@ -29,6 +29,22 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.15",
+    date: "2026-10-04",
+    content: {
+      zh: `定制维护版
+- **Leader 完成后保留任务树**：子聊天的任务、结果与对话默认保留；模型不再拥有删除分支的工具。进程结束不等于删除记录。
+- **由你整组归档或删除**：根会话与全部后代可以整体归档，在归档管理中查看分支与结果、恢复整组；永久删除是独立的明确操作。仍有执行、人工等待或启动中的任务时，归档与删除会拒绝，不静默停止工作。
+- **Codex 工具挂载修复**：统一 app-server 配置参数的位置，防止模型、服务等级等配置让聊天工具或电脑操控挂载失效。
+- **Leader 等待与说明完善**：等待只由新完成或新需处理的分支提前返回，避免旧结果让多任务等待空转；说明子聊天上下文、共享文件、默认模型及结果汇报的实际机制。长标题旁的 Leader 标记保持可见。`,
+      en: `Maintained custom build
+- **Keep completed Leader task trees**: child tasks, results and conversations remain by default; models no longer have a tool for deleting branches. Process retirement does not delete records.
+- **Archive or delete whole groups yourself**: archive a root and all descendants together, inspect the preserved branches and results in archive management, and restore the whole group. Permanent deletion is a separate explicit action. Execution, user-action waits and pending launches block archive and deletion without silently stopping work.
+- **Fix Codex tool configuration**: place all app-server configuration arguments consistently so model or service-tier settings cannot discard chat-tool or computer-use configuration.
+- **Improve Leader waits and guidance**: only newly completed or newly attention-requiring branches wake a wait, avoiding loops over old results. Guidance explains child context, shared files, default models and result reporting. The Leader badge stays visible beside long titles.`,
+    },
+  },
+  {
     version: "1.1.1+protected.14",
     date: "2026-10-04",
     content: {

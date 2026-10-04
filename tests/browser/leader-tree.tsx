@@ -12,8 +12,10 @@ import { LeaderManagementHost } from "../../src/features/leader/LeaderManagement
 import { useLeaderStore, manageLeader } from "../../src/features/leader/store";
 import { startLeaderRuntime } from "../../src/features/leader/runtime";
 import type { LeaderBranch, LeaderSnapshot } from "../../src/features/leader/types";
+import { ArchivedSessionsSection } from "../../src/features/settings/ArchivedSessionsSection";
+import type { SessionMeta } from "../../src/lib/ipc";
 
-declare global { interface Window { __LEADER_FIXTURE__: LeaderSnapshot; __LEADER_FIXTURE_FAIL__: boolean } }
+declare global { interface Window { __LEADER_FIXTURE__: LeaderSnapshot; __LEADER_FIXTURE_FAIL__: boolean; __LEADER_FIXTURE_SESSIONS__: SessionMeta[]; __LEADER_FIXTURE_ARCHIVES__: SessionMeta[] } }
 const parent = { engine: "claude", sessionId: "fixture-leader", workspacePath: "G:/fixture" };
 const params = new URLSearchParams(window.location.search);
 void i18n.changeLanguage(params.get("lang") === "en" ? "en" : "zh");
@@ -41,8 +43,10 @@ if (params.get("scenario") === "reclaimed") {
 window.__LEADER_FIXTURE__ = structuredClone(initial);
 window.__LEADER_FIXTURE_FAIL__ = false;
 useLeaderStore.setState({ snapshot: initial });
-useChatStore.setState({ sessions: [optimisticMeta(parent.engine, parent.sessionId, parent.workspacePath, parentTitle),
-  ...initial.branches.filter(b => b.sessionId && b.state !== "reclaimed").map(b => optimisticMeta(b.engine, b.sessionId!, b.workspacePath, b.title))],
+window.__LEADER_FIXTURE_SESSIONS__ = [optimisticMeta(parent.engine, parent.sessionId, parent.workspacePath, parentTitle),
+  ...initial.branches.filter(b => b.sessionId && b.state !== "reclaimed").map(b => optimisticMeta(b.engine, b.sessionId!, b.workspacePath, b.title))];
+window.__LEADER_FIXTURE_ARCHIVES__ = [];
+useChatStore.setState({ sessions: structuredClone(window.__LEADER_FIXTURE_SESSIONS__),
   active: parent, openTabs: [parent], bySession: {} });
 
 function Fixture() {
@@ -56,14 +60,19 @@ function Fixture() {
   useEffect(() => startLeaderRuntime(), []);
   return <div className="flex h-screen bg-background-primary-default text-text-primary">
     <AiChatSidebar repos={repos} width={sidebarWidth} activeThreadId={selected} onThreadSelect={setSelected} onThreadAction={() => {}} />
-    <main className="flex flex-col gap-4 p-8">
+    <main className="flex min-w-0 flex-1 flex-col gap-4 overflow-auto p-8">
       <h1 className="text-xl font-semibold">Leader 真实组件夹具</h1>
       <p>包含 Claude / Codex、孙分支、等待审批、到期、已完成及尚无原生 ID 的状态。</p>
       <p>选中：{selected}</p>
       <button className="rounded border p-2" onClick={() => setSelected("claude/session-grandchild")}>选中孙分支并展开祖先</button>
       <button className="rounded border p-2" onClick={() => manageLeader(parent)}>打开直属父会话管理</button>
-      <label><input type="checkbox" onChange={e => { window.__LEADER_FIXTURE_FAIL__ = e.target.checked; }} /> 模拟回收失败（保留分支供重试）</label>
+      <button className="rounded border p-2" onClick={() => {
+        window.__LEADER_FIXTURE__.branches = window.__LEADER_FIXTURE__.branches.map(branch => ({ ...branch, state: branch.state === "reclaimed" ? "reclaimed" : branch.sessionId ? "completed" : "failed", result: branch.result || (branch.sessionId ? "检查完成，记录保留至用户归档或删除。" : "启动失败，任务记录保留供检查。") }));
+        void useLeaderStore.getState().refresh();
+      }}>完成全部任务，保留记录</button>
+      <label><input type="checkbox" onChange={e => { window.__LEADER_FIXTURE_FAIL__ = e.target.checked; }} /> 模拟整组操作失败（保留记录）</label>
       <p className="text-text-tertiary">IPC 为本页 mock；不运行真实模型。</p>
+      <ArchivedSessionsSection />
     </main>
     <LeaderManagementHost />
   </div>;

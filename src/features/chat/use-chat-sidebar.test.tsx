@@ -12,6 +12,7 @@ import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
 import { useChatStore } from "./store";
 import { useChatSidebar } from "./use-chat-sidebar";
+import { useLeaderStore } from "@/features/leader/store";
 
 vi.mock("@/lib/ipc", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc")>()),
@@ -209,6 +210,46 @@ describe("useChatSidebar repo mapping", () => {
       streaming: true,
       retrying: true,
     });
+  });
+});
+
+describe("empty Leader root action guards", () => {
+  const setDialog = vi.fn();
+  const originalLeaderRefresh = useLeaderStore.getState().refresh;
+  function ActionHarness() {
+    const sessions = useChatStore((s) => s.sessions);
+    sidebar = useChatSidebar({ sessionById: new Map(sessions.map((session) => [`${session.engine}/${session.sessionId}`, session])),
+      threadStreaming: [], threadRetrying: [], collapseSidebarOnMobile: () => {}, composerInputRef: { current: null }, setDialog });
+    return null;
+  }
+  beforeEach(async () => {
+    setDialog.mockClear();
+    useChatStore.setState({ workspaces: [WS], sessions: [SESSION], openTabs: [], active: null, workspaceGroups: [], workspaceAliases: {}, archivedWorkspaces: [] });
+    useLeaderStore.setState({ snapshot: { leaders: [], branches: [] }, managing: null, error: null, busy: false, refresh: originalLeaderRefresh });
+    vi.spyOn(useLeaderStore.getState(), "refresh").mockResolvedValue();
+    vi.spyOn(useChatStore.getState(), "archiveSession").mockResolvedValue();
+    container = document.createElement("div"); document.body.append(container); root = createRoot(container);
+    await act(async () => root.render(<ActionHarness />));
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount()); container.remove(); vi.restoreAllMocks();
+    useLeaderStore.setState({ snapshot: { leaders: [], branches: [] }, managing: null, error: null, busy: false, refresh: originalLeaderRefresh });
+  });
+  it.each(["archive", "delete"] as const)("routes stale ordinary %s actions on an enabled root with no children to group management", async (action) => {
+    const identity = { engine: SESSION.engine, sessionId: SESSION.sessionId, workspacePath: SESSION.workspacePath };
+    const staleAction = sidebar.handleThreadAction;
+    await act(async () => useLeaderStore.setState({ snapshot: { leaders: [identity], branches: [] } }));
+    await act(async () => staleAction("codex/s-1", action));
+    expect(useLeaderStore.getState().managing).toEqual(identity);
+    expect(useChatStore.getState().archiveSession).not.toHaveBeenCalled(); expect(setDialog).not.toHaveBeenCalled();
+  });
+  it.each(["disabled", "other-workspace", "other-engine"] as const)("preserves ordinary archive/delete actions for an empty %s root identity", async (mode) => {
+    const identity = { engine: mode === "other-engine" ? "claude" : SESSION.engine, sessionId: SESSION.sessionId,
+      workspacePath: mode === "other-workspace" ? "/different-workspace" : SESSION.workspacePath };
+    await act(async () => useLeaderStore.setState({ snapshot: { leaders: mode === "disabled" ? [] : [identity], branches: [] } }));
+    await act(async () => { sidebar.handleThreadAction("codex/s-1", "archive"); sidebar.handleThreadAction("codex/s-1", "delete"); });
+    expect(useLeaderStore.getState().managing).toBeNull(); expect(useChatStore.getState().archiveSession).toHaveBeenCalledWith(SESSION);
+    expect(setDialog).toHaveBeenCalledWith(expect.objectContaining({ kind: "delete", session: SESSION }));
   });
 });
 

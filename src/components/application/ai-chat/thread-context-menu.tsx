@@ -183,6 +183,7 @@ export function ThreadContextMenu({
       title: isLeader && children.length ? t("leader.disableBlocked") : undefined,
       onSelect: () => { void useLeaderStore.getState().setMode(identity, !isLeader).catch(() => useLeaderStore.setState({ managing: identity })); } });
     if (isLeader || children.length || branch) leaderEntries.push({ id: "leader-manage", icon: null, label: t("leader.manage"), onSelect: () => manageLeader(identity) });
+    if (!branch && (isLeader || children.length)) leaderEntries.push({ id: "leader-archive-group", icon: <Archive className="size-4" aria-hidden />, label: t("leader.archiveGroup"), disabled: busy, onSelect: () => manageLeader(identity) });
   }
 
   const hostSections = buildHostSections({
@@ -191,7 +192,7 @@ export function ThreadContextMenu({
     t,
     onThreadAction,
     onCopyId,
-    protectedFromDeletion: !!branch || children.length > 0 || isManagedLeaderSession(menu.threadId),
+    protectedFromDeletion: isLeader || !!branch || children.length > 0 || isManagedLeaderSession(menu.threadId),
   });
   const pluginSection =
     pluginDefs.length > 0 && !isDraft

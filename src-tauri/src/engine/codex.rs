@@ -37,8 +37,10 @@ fn toml_string(value: &str) -> String {
 /// crash cannot strand our driver inside the user's config and there is
 /// nothing to restore afterwards.
 ///
-/// `-c` is a top-level option, so every caller has to add these BEFORE the
-/// subcommand.
+/// Every caller adds these AFTER the subcommand: codex (0.159) keeps only the
+/// `-c` overrides from the last position they appear in, so a top-level one is
+/// silently dropped as soon as any other override (effort, service tier,
+/// channel) follows the subcommand.
 fn apply_computer_use(
     cmd: &mut tokio::process::Command,
     req: &SendRequest,
@@ -293,13 +295,15 @@ impl Engine for CodexEngine {
             return Err("Constrained Codex runs cannot mount the host chat bridge".into());
         }
         let mut cmd = command_for_binary(bin);
-        apply_computer_use(&mut cmd, req)?;
-        apply_host_chat(&mut cmd, host_chat_server)?;
         cmd.arg("app-server");
         // Without this the model never asks: it emits a plain agent message
         // (plus a sleep item) instead of a client request.
         cmd.arg("--enable");
         cmd.arg("default_mode_request_user_input");
+        // Overrides follow the subcommand together with the ones added below
+        // and by apply_channel; see apply_computer_use.
+        apply_computer_use(&mut cmd, req)?;
+        apply_host_chat(&mut cmd, host_chat_server)?;
         // Fast mode is Codex's service_tier=priority; the driver's thread/start
         // carries model and sandbox, but not the tier.
         if let Some(tier) = req.service_tier.as_deref() {
@@ -737,26 +741,33 @@ mod tests {
             mounted("args").and_then(toml::Value::as_array),
             Some(&vec![toml::Value::from("--computer-use-mcp")])
         );
-        // `-c` is a top-level option: the app-server subcommand has to come
-        // after every override.
+        assert_overrides_follow_subcommand(&args);
+        // Off by default: no driver on an ordinary turn.
+        let off = CodexEngine.host_command(&base_req(), "fake-bin").unwrap();
+        assert!(overrides(&off.command).get("mcp_servers").is_none());
+    }
+
+    /// Codex keeps only the overrides from the last position `-c` appears in:
+    /// one top-level `-c` followed by `app-server -c …` is dropped silently.
+    fn assert_overrides_follow_subcommand(args: &[String]) {
         let subcommand = args
             .iter()
             .position(|a| a == "app-server")
             .unwrap_or_else(|| panic!("{args:?}"));
-        let last_override = args
+        let first_override = args
             .iter()
-            .rposition(|a| a.starts_with("mcp_servers."))
+            .position(|a| a == "-c")
             .unwrap_or_else(|| panic!("{args:?}"));
-        assert!(last_override < subcommand, "{args:?}");
-        // Off by default: no driver on an ordinary turn.
-        let off = CodexEngine.host_command(&base_req(), "fake-bin").unwrap();
-        assert!(overrides(&off.command).get("mcp_servers").is_none());
+        assert!(subcommand < first_override, "{args:?}");
     }
 
     #[test]
     fn host_chat_and_computer_use_keep_separate_process_scoped_mcp_servers() {
         let mut req = base_req();
         req.computer_use = Some(true);
+        // Real settings always add subcommand-level overrides like these.
+        req.effort = Some("low".into());
+        req.service_tier = Some("default".into());
         let server = serde_json::json!({
             "command": "C:\\CC GUI\\app.exe", "args": ["--host-chat-mcp"],
             "env": {"CCGUI_HOST_CHAT_URL":"http://127.0.0.1:1234/host-chat", "CCGUI_HOST_CHAT_TOKEN":"test-token"},
@@ -775,8 +786,7 @@ mod tests {
         assert!(tables.iter().any(|table| table.get("mcp_servers").and_then(|t| t.get(name))
             .and_then(|t| t.get("env")).and_then(|t| t.get("CCGUI_HOST_CHAT_TOKEN"))
             .and_then(toml::Value::as_str) == Some("test-token")));
-        let subcommand = args.iter().position(|arg| arg == "app-server").unwrap();
-        assert!(args.iter().rposition(|arg| arg.starts_with("mcp_servers.")).unwrap() < subcommand);
+        assert_overrides_follow_subcommand(&args);
         req.permission = Some(super::super::codex_read_only::PERMISSION.into());
         assert!(CodexEngine.host_command_with_host_chat(&req, "fake-bin", Some(&server)).is_err());
         assert!(CodexEngine.build_command_with_host_chat(&base_req(), "fake-bin", Some(&server)).is_err());

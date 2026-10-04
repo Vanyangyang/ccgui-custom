@@ -35,8 +35,14 @@ fn fixture(delete: Arc<Delete>) -> Fixture {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch(
         "CREATE TABLE workspaces(id TEXT,path TEXT,meta TEXT);
-        CREATE TABLE sessions(engine TEXT,session_id TEXT,workspace_path TEXT);
-        CREATE TABLE session_archives(engine TEXT,session_id TEXT);",
+        CREATE TABLE sessions(engine TEXT,session_id TEXT,workspace_path TEXT,file_path TEXT NOT NULL DEFAULT '',
+            file_size INTEGER NOT NULL DEFAULT 0,file_mtime_ms INTEGER NOT NULL DEFAULT 0,title TEXT NOT NULL DEFAULT '',preview TEXT NOT NULL DEFAULT '',
+            created_at INTEGER,updated_at INTEGER,message_count INTEGER NOT NULL DEFAULT 0,pinned INTEGER NOT NULL DEFAULT 0,custom_title TEXT,
+            PRIMARY KEY(engine,session_id));
+        CREATE TABLE session_archives(engine TEXT,session_id TEXT,workspace_path TEXT NOT NULL DEFAULT '',snapshot_json TEXT NOT NULL DEFAULT '{}',archived_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(engine,session_id));
+        CREATE TABLE session_models(engine TEXT,session_id TEXT,model TEXT);
+        CREATE TABLE session_efforts(engine TEXT,session_id TEXT,effort TEXT);
+        CREATE TABLE session_providers(engine TEXT,session_id TEXT,provider_id TEXT);",
     )
     .unwrap();
     let db = Arc::new(Db(Mutex::new(conn)));
@@ -220,6 +226,11 @@ fn legacy_request(f: &Fixture, request_id: &str, arguments: Value, state: &str) 
 
 #[test]
 fn argument_schemas_reject_parent_spoofing_permission_and_invalid_ttl() {
+    assert!(
+        validate_arguments("leader_reclaim", json!({"branch_id":"cached-old-tool"}))
+            .unwrap_err()
+            .contains("cannot delete conversations")
+    );
     let mut args = encoded(&args("one")).unwrap();
     args["parent_session_id"] = json!("someone-else");
     assert!(validate_arguments("leader_spawn", args).is_err());
@@ -457,6 +468,53 @@ fn ttl_marks_attention_without_deleting_retrying_or_changing_waiting() {
     assert!(branch(&f, &id).expired);
     f.manager.renew(&f.parent, &id, 120).unwrap();
     assert!(!branch(&f, &id).expired);
+}
+
+#[test]
+fn wait_ignores_children_already_ready_and_reports_new_ones() {
+    let f = basic();
+    let views = |f: &Fixture| {
+        let inner = f.manager.inner.lock();
+        f.manager.views(&inner, &f.parent, None).unwrap()
+    };
+    let marks = |views: &[Value]| -> HashMap<String, Value> {
+        views
+            .iter()
+            .map(|v| (v["id"].as_str().unwrap().to_string(), wait_mark(v).1))
+            .collect()
+    };
+    let (done, done_run) = spawn(&f, "done");
+    let (running, running_run) = spawn(&f, "running");
+    settle(&f, &done, &done_run, "done-session");
+    observe(
+        &f,
+        &running_run,
+        "running-session",
+        "session",
+        json!("running-session"),
+        1,
+    );
+    // One child finished before the wait began: it must not end the wait.
+    let start = marks(&views(&f));
+    assert_eq!(wait_news(&start, &views(&f)), (vec![], true));
+    observe(&f, &running_run, "running-session", "done", json!({}), 2);
+    f.manager.finish(&running_run);
+    assert_eq!(
+        wait_news(&start, &views(&f)),
+        (vec![running.clone()], false)
+    );
+    // Nothing left to wait for: return at once, without inventing news.
+    let settled = marks(&views(&f));
+    assert_eq!(wait_news(&settled, &views(&f)), (vec![], false));
+    // Expiry during the wait is attention-worthy news.
+    f.manager.renew(&f.parent, &done, 3600).unwrap();
+    f.manager.renew(&f.parent, &running, 3600).unwrap();
+    let (late, _late_run) = spawn(&f, "late");
+    let start = marks(&views(&f));
+    assert_eq!(wait_news(&start, &views(&f)), (vec![], true));
+    f.clock.fetch_add(61_000, Ordering::SeqCst);
+    f.manager.checkpoint().unwrap();
+    assert_eq!(wait_news(&start, &views(&f)), (vec![late], false));
 }
 
 #[test]
@@ -772,6 +830,18 @@ async fn pending_launch_stop_timeout_releases_latch_for_retirement_and_retry() {
 #[test]
 fn ordinary_retirement_atomically_fences_new_runs_and_clears_on_drop() {
     let f = basic();
+    // Ordinary retirement covers disabled/non-Leader chats; enabled roots use group actions.
+    f.manager
+        .db
+        .0
+        .lock()
+        .execute("UPDATE leader_roles SET enabled=0", [])
+        .unwrap();
+    {
+        let mut inner = f.manager.inner.lock();
+        inner.leaders.remove(&key(&f.parent));
+        inner.disabled.insert(key(&f.parent));
+    }
     f.manager.finish(&f.caller.run_id);
     f.manager.processes.remove_reservation(&f.caller.run_id);
     let guard = f
@@ -886,41 +956,125 @@ fn unknown_run_cannot_bind_to_managed_identity() {
     let (id, run) = spawn(&f, "one");
     settle(&f, &id, &run, "child-session");
     for (engine, session) in [("claude", "parent-session"), ("codex", "child-session")] {
-        assert!(f.manager.check_binding(&f.manager.inner.lock(), "isolated-unknown", engine, session).is_err(),
-            "an unregistered run adopted managed identity {engine}/{session}");
+        assert!(
+            f.manager
+                .check_binding(&f.manager.inner.lock(), "isolated-unknown", engine, session)
+                .is_err(),
+            "an unregistered run adopted managed identity {engine}/{session}"
+        );
     }
 }
 
 #[test]
 fn isolated_launch_rejects_roots_children_and_tombstones_across_workspace_aliases() {
     let f = basic();
-    assert!(f.manager.prepare_isolated("plugin-root", "claude", Some("parent-session"), "WORKSPACE-ALIAS", &Arc::new(std::sync::atomic::AtomicBool::new(false))).is_err());
+    assert!(f
+        .manager
+        .prepare_isolated(
+            "plugin-root",
+            "claude",
+            Some("parent-session"),
+            "WORKSPACE-ALIAS",
+            &Arc::new(std::sync::atomic::AtomicBool::new(false))
+        )
+        .is_err());
     let (id, run) = spawn(&f, "one");
     settle(&f, &id, &run, "child-session");
     f.manager.inner.lock().leaders.remove(&key(&f.parent));
     for state in ["completed", "running", "waiting", "reclaiming", "reclaimed"] {
-        f.manager.inner.lock().branches.get_mut(&id).unwrap().branch.state = state.into();
-        assert!(f.manager.prepare_isolated("mission-child", "codex", Some("child-session"), "WORKSPACE-ALIAS", &Arc::new(std::sync::atomic::AtomicBool::new(false))).is_err(), "allowed child in {state}");
-        assert_eq!(f.manager.prepare_isolated("plugin-disabled-root", "claude", Some("parent-session"), "WORKSPACE-ALIAS", &Arc::new(std::sync::atomic::AtomicBool::new(false))).is_err(), state != "reclaimed");
+        f.manager
+            .inner
+            .lock()
+            .branches
+            .get_mut(&id)
+            .unwrap()
+            .branch
+            .state = state.into();
+        assert!(
+            f.manager
+                .prepare_isolated(
+                    "mission-child",
+                    "codex",
+                    Some("child-session"),
+                    "WORKSPACE-ALIAS",
+                    &Arc::new(std::sync::atomic::AtomicBool::new(false))
+                )
+                .is_err(),
+            "allowed child in {state}"
+        );
+        assert_eq!(
+            f.manager
+                .prepare_isolated(
+                    "plugin-disabled-root",
+                    "claude",
+                    Some("parent-session"),
+                    "WORKSPACE-ALIAS",
+                    &Arc::new(std::sync::atomic::AtomicBool::new(false))
+                )
+                .is_err(),
+            state != "reclaimed"
+        );
         f.manager.finish("plugin-disabled-root");
     }
-    assert!(f.manager.prepare_isolated("ordinary-isolated", "claude", Some("unrelated"), "WORKSPACE-ALIAS", &Arc::new(std::sync::atomic::AtomicBool::new(false))).is_ok());
+    assert!(f
+        .manager
+        .prepare_isolated(
+            "ordinary-isolated",
+            "claude",
+            Some("unrelated"),
+            "WORKSPACE-ALIAS",
+            &Arc::new(std::sync::atomic::AtomicBool::new(false))
+        )
+        .is_ok());
     assert_eq!(branch(&f, &id).run_id.as_deref(), Some(run.as_str()));
 }
 
 #[test]
 fn isolated_reservation_and_retirement_fence_each_other_until_finish() {
     let f = basic();
-    f.manager.prepare_isolated("isolated-pending", "claude", Some("unrelated"), &f.parent.workspace_path, &Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+    f.manager
+        .prepare_isolated(
+            "isolated-pending",
+            "claude",
+            Some("unrelated"),
+            &f.parent.workspace_path,
+            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
     assert!(f.manager.begin_retirement("claude", "unrelated").is_err());
-    assert!(f.manager.ensure_no_isolated_run(&f.manager.inner.lock(), "claude", "unrelated").is_err());
+    assert!(f
+        .manager
+        .ensure_no_isolated_run(&f.manager.inner.lock(), "claude", "unrelated")
+        .is_err());
     f.manager.finish("isolated-pending");
     let retirement = f.manager.begin_retirement("claude", "unrelated").unwrap();
-    assert!(f.manager.prepare_isolated("isolated-late", "claude", Some("unrelated"), &f.parent.workspace_path, &Arc::new(std::sync::atomic::AtomicBool::new(false))).is_err());
-    f.manager.prepare_isolated("isolated-fresh", "claude", None, &f.parent.workspace_path, &Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
-    assert!(f.manager.bind_session("isolated-fresh", "claude", "unrelated").is_err());
+    assert!(f
+        .manager
+        .prepare_isolated(
+            "isolated-late",
+            "claude",
+            Some("unrelated"),
+            &f.parent.workspace_path,
+            &Arc::new(std::sync::atomic::AtomicBool::new(false))
+        )
+        .is_err());
+    f.manager
+        .prepare_isolated(
+            "isolated-fresh",
+            "claude",
+            None,
+            &f.parent.workspace_path,
+            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+    assert!(f
+        .manager
+        .bind_session("isolated-fresh", "claude", "unrelated")
+        .is_err());
     drop(retirement);
-    f.manager.bind_session("isolated-fresh", "claude", "unrelated").unwrap();
+    f.manager
+        .bind_session("isolated-fresh", "claude", "unrelated")
+        .unwrap();
     assert!(f.manager.begin_retirement("claude", "unrelated").is_err());
     f.manager.finish("isolated-fresh");
     assert!(f.manager.begin_retirement("claude", "unrelated").is_ok());
@@ -931,22 +1085,68 @@ fn isolated_runs_never_acquire_caller_authority_or_rebind_managed_sessions() {
     let f = basic();
     let (id, run) = spawn(&f, "one");
     settle(&f, &id, &run, "child-session");
-    f.manager.prepare_isolated("isolated-fresh", "codex", None, &f.parent.workspace_path, &Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+    f.manager
+        .prepare_isolated(
+            "isolated-fresh",
+            "codex",
+            None,
+            &f.parent.workspace_path,
+            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
     for state in ["completed", "reclaiming", "reclaimed"] {
-        f.manager.inner.lock().branches.get_mut(&id).unwrap().branch.state = state.into();
-        assert!(f.manager.bind_session("isolated-fresh", "codex", "child-session").is_err());
-        assert!(f.manager.inner.lock().runs.get("isolated-fresh").unwrap().session_id.is_none());
+        f.manager
+            .inner
+            .lock()
+            .branches
+            .get_mut(&id)
+            .unwrap()
+            .branch
+            .state = state.into();
+        assert!(f
+            .manager
+            .bind_session("isolated-fresh", "codex", "child-session")
+            .is_err());
+        assert!(f
+            .manager
+            .inner
+            .lock()
+            .runs
+            .get("isolated-fresh")
+            .unwrap()
+            .session_id
+            .is_none());
     }
-    f.manager.bind_session("isolated-fresh", "codex", "fresh-isolated-session").unwrap();
-    f.manager.processes.insert("isolated-fresh".into(), reservation("isolated-fresh"));
-    let caller = Caller { run_id: "isolated-fresh".into(), engine: "codex".into(),
-        session_id: "fresh-isolated-session".into(), workspace_path: f.parent.workspace_path.clone() };
+    f.manager
+        .bind_session("isolated-fresh", "codex", "fresh-isolated-session")
+        .unwrap();
+    f.manager
+        .processes
+        .insert("isolated-fresh".into(), reservation("isolated-fresh"));
+    let caller = Caller {
+        run_id: "isolated-fresh".into(),
+        engine: "codex".into(),
+        session_id: "fresh-isolated-session".into(),
+        workspace_path: f.parent.workspace_path.clone(),
+    };
     // Even a later role change cannot convert this run's launch bookkeeping
     // into the trusted ordinary-chat capability.
     let root = identity(&caller.engine, &caller.session_id, &caller.workspace_path);
     f.manager.inner.lock().leaders.insert(key(&root), root);
-    assert!(f.manager.authorize(&f.manager.inner.lock(), &caller).is_err());
-    assert!(f.manager.prepare(&caller.run_id, &caller.engine, Some(&caller.session_id), &caller.workspace_path, None).is_err());
+    assert!(f
+        .manager
+        .authorize(&f.manager.inner.lock(), &caller)
+        .is_err());
+    assert!(f
+        .manager
+        .prepare(
+            &caller.run_id,
+            &caller.engine,
+            Some(&caller.session_id),
+            &caller.workspace_path,
+            None
+        )
+        .is_err());
     assert_eq!(branch(&f, &id).run_id.as_deref(), Some(run.as_str()));
 }
 
@@ -954,38 +1154,111 @@ fn isolated_runs_never_acquire_caller_authority_or_rebind_managed_sessions() {
 fn managed_first_binding_cannot_take_an_isolated_launch_identity() {
     let f = basic();
     let (_, managed_run) = spawn(&f, "one");
-    f.manager.prepare_isolated("isolated-pending", "codex", Some("still-unmanaged"), &f.parent.workspace_path, &Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
-    assert!(f.manager.check_binding(&f.manager.inner.lock(), &managed_run, "codex", "still-unmanaged").is_err());
+    f.manager
+        .prepare_isolated(
+            "isolated-pending",
+            "codex",
+            Some("still-unmanaged"),
+            &f.parent.workspace_path,
+            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+    assert!(f
+        .manager
+        .check_binding(
+            &f.manager.inner.lock(),
+            &managed_run,
+            "codex",
+            "still-unmanaged"
+        )
+        .is_err());
     f.manager.finish("isolated-pending");
-    assert!(f.manager.check_binding(&f.manager.inner.lock(), &managed_run, "codex", "still-unmanaged").is_ok());
+    assert!(f
+        .manager
+        .check_binding(
+            &f.manager.inner.lock(),
+            &managed_run,
+            "codex",
+            "still-unmanaged"
+        )
+        .is_ok());
 }
 
 #[test]
 fn isolated_resume_and_announced_id_both_remain_fenced() {
     let f = basic();
-    f.manager.prepare_isolated("isolated-resume", "claude", Some("resume-id"), &f.parent.workspace_path, &Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
-    f.manager.bind_session("isolated-resume", "claude", "announced-id").unwrap();
+    f.manager
+        .prepare_isolated(
+            "isolated-resume",
+            "claude",
+            Some("resume-id"),
+            &f.parent.workspace_path,
+            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+    f.manager
+        .bind_session("isolated-resume", "claude", "announced-id")
+        .unwrap();
     for session in ["resume-id", "announced-id"] {
         assert!(f.manager.begin_retirement("claude", session).is_err());
-        assert!(f.manager.ensure_no_isolated_run(&f.manager.inner.lock(), "claude", session).is_err());
+        assert!(f
+            .manager
+            .ensure_no_isolated_run(&f.manager.inner.lock(), "claude", session)
+            .is_err());
     }
     f.manager.finish("isolated-resume");
     for session in ["resume-id", "announced-id"] {
         assert!(f.manager.begin_retirement("claude", session).is_ok());
-        assert!(f.manager.ensure_no_isolated_run(&f.manager.inner.lock(), "claude", session).is_ok());
+        assert!(f
+            .manager
+            .ensure_no_isolated_run(&f.manager.inner.lock(), "claude", session)
+            .is_ok());
     }
 }
 
 #[test]
 fn completed_isolated_request_ids_can_retry_without_reusing_trusted_run_ids() {
     let f = basic();
-    f.manager.prepare_isolated("isolated-request", "claude", Some("unrelated"), &f.parent.workspace_path, &Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+    f.manager
+        .prepare_isolated(
+            "isolated-request",
+            "claude",
+            Some("unrelated"),
+            &f.parent.workspace_path,
+            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
     f.manager.finish("isolated-request");
-    f.manager.prepare_isolated("isolated-request", "codex", None, &f.parent.workspace_path, &Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
-    assert!(!f.manager.inner.lock().runs.get("isolated-request").unwrap().retired);
+    f.manager
+        .prepare_isolated(
+            "isolated-request",
+            "codex",
+            None,
+            &f.parent.workspace_path,
+            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+    assert!(
+        !f.manager
+            .inner
+            .lock()
+            .runs
+            .get("isolated-request")
+            .unwrap()
+            .retired
+    );
     f.manager.finish(&f.caller.run_id);
     f.manager.processes.remove_reservation(&f.caller.run_id);
-    assert!(f.manager.prepare_isolated(&f.caller.run_id, "codex", None, &f.parent.workspace_path, &Arc::new(std::sync::atomic::AtomicBool::new(false))).is_err());
+    assert!(f
+        .manager
+        .prepare_isolated(
+            &f.caller.run_id,
+            "codex",
+            None,
+            &f.parent.workspace_path,
+            &Arc::new(std::sync::atomic::AtomicBool::new(false))
+        )
+        .is_err());
 }
 
 #[test]
@@ -993,15 +1266,49 @@ fn isolated_retry_waits_for_old_finish_and_owns_the_new_placeholder() {
     let f = basic();
     let run = "isolated-request";
     let old_marker = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    f.manager.prepare_isolated(run, "claude", Some("unrelated"), &f.parent.workspace_path, &old_marker).unwrap();
+    f.manager
+        .prepare_isolated(
+            run,
+            "claude",
+            Some("unrelated"),
+            &f.parent.workspace_path,
+            &old_marker,
+        )
+        .unwrap();
     // Model RunContext::drop after removing registry entries, before finish.
     let new_entry = reservation(run);
     let new_marker = Arc::clone(&new_entry.killed);
     f.manager.processes.insert(run.into(), new_entry);
-    assert!(f.manager.prepare_isolated(run, "claude", Some("unrelated"), &f.parent.workspace_path, &new_marker).is_err());
+    assert!(f
+        .manager
+        .prepare_isolated(
+            run,
+            "claude",
+            Some("unrelated"),
+            &f.parent.workspace_path,
+            &new_marker
+        )
+        .is_err());
     f.manager.finish(run);
-    assert!(f.manager.prepare_isolated(run, "claude", Some("unrelated"), &f.parent.workspace_path, &old_marker).is_err());
-    f.manager.prepare_isolated(run, "claude", Some("unrelated"), &f.parent.workspace_path, &new_marker).unwrap();
+    assert!(f
+        .manager
+        .prepare_isolated(
+            run,
+            "claude",
+            Some("unrelated"),
+            &f.parent.workspace_path,
+            &old_marker
+        )
+        .is_err());
+    f.manager
+        .prepare_isolated(
+            run,
+            "claude",
+            Some("unrelated"),
+            &f.parent.workspace_path,
+            &new_marker,
+        )
+        .unwrap();
     assert!(!f.manager.inner.lock().runs.get(run).unwrap().retired);
 }
 
@@ -1010,8 +1317,15 @@ fn launch_marker() -> Arc<std::sync::atomic::AtomicBool> {
 }
 
 fn durable_session(f: &Fixture, id: &str) -> Option<String> {
-    f.manager.db.0.lock()
-        .query_row("SELECT session_id FROM leader_branches WHERE id=?1", [id], |row| row.get(0))
+    f.manager
+        .db
+        .0
+        .lock()
+        .query_row(
+            "SELECT session_id FROM leader_branches WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )
         .unwrap()
 }
 
@@ -1022,14 +1336,36 @@ fn managed_first_binding_fences_isolated_launch_and_retirement_before_commit() {
     let f = basic();
     let (id, run) = spawn(&f, "one");
     f.manager.bind_session(&run, "codex", "child-new").unwrap();
-    assert!(branch(&f, &id).session_id.is_none(), "identity attributed before the alias claim");
+    assert!(
+        branch(&f, &id).session_id.is_none(),
+        "identity attributed before the alias claim"
+    );
     let ws = f.parent.workspace_path.clone();
-    assert!(f.manager.prepare_isolated("plugin-race", "codex", Some("child-new"), &ws, &launch_marker()).is_err());
-    f.manager.prepare_isolated("plugin-fresh", "codex", None, &ws, &launch_marker()).unwrap();
-    assert!(f.manager.bind_session("plugin-fresh", "codex", "child-new").is_err());
+    assert!(f
+        .manager
+        .prepare_isolated(
+            "plugin-race",
+            "codex",
+            Some("child-new"),
+            &ws,
+            &launch_marker()
+        )
+        .is_err());
+    f.manager
+        .prepare_isolated("plugin-fresh", "codex", None, &ws, &launch_marker())
+        .unwrap();
+    assert!(f
+        .manager
+        .bind_session("plugin-fresh", "codex", "child-new")
+        .is_err());
     assert!(f.manager.begin_retirement("codex", "child-new").is_err());
-    f.manager.processes.insert("gui-resume".into(), reservation("gui-resume"));
-    assert!(f.manager.prepare("gui-resume", "codex", Some("child-new"), &ws, None).is_err());
+    f.manager
+        .processes
+        .insert("gui-resume".into(), reservation("gui-resume"));
+    assert!(f
+        .manager
+        .prepare("gui-resume", "codex", Some("child-new"), &ws, None)
+        .is_err());
 }
 
 #[test]
@@ -1037,10 +1373,18 @@ fn concurrent_children_cannot_reserve_one_first_identity() {
     let f = basic();
     let (_, first) = spawn(&f, "a");
     let (second_id, second) = spawn(&f, "b");
-    f.manager.bind_session(&first, "codex", "same-session").unwrap();
-    assert!(f.manager.bind_session(&second, "codex", "same-session").is_err());
+    f.manager
+        .bind_session(&first, "codex", "same-session")
+        .unwrap();
+    assert!(f
+        .manager
+        .bind_session(&second, "codex", "same-session")
+        .is_err());
     f.manager.commit_binding(&first, "codex", "same-session");
-    assert!(f.manager.bind_session(&second, "codex", "same-session").is_err());
+    assert!(f
+        .manager
+        .bind_session(&second, "codex", "same-session")
+        .is_err());
     assert!(branch(&f, &second_id).session_id.is_none());
 }
 
@@ -1048,10 +1392,14 @@ fn concurrent_children_cannot_reserve_one_first_identity() {
 fn managed_binding_commits_durably_only_after_the_alias_claim() {
     let f = basic();
     let (id, run) = spawn(&f, "one");
-    assert_eq!(f.manager.bind_session(&run, "codex", "child-new").unwrap(), SessionBinding::Adopt);
+    assert_eq!(
+        f.manager.bind_session(&run, "codex", "child-new").unwrap(),
+        SessionBinding::Adopt
+    );
     // Mismatched or foreign commits cannot attribute an identity.
     f.manager.commit_binding(&run, "codex", "other-session");
-    f.manager.commit_binding("someone-else", "codex", "child-new");
+    f.manager
+        .commit_binding("someone-else", "codex", "child-new");
     assert!(branch(&f, &id).session_id.is_none());
     f.manager.commit_binding(&run, "codex", "child-new");
     assert_eq!(branch(&f, &id).session_id.as_deref(), Some("child-new"));
@@ -1060,8 +1408,15 @@ fn managed_binding_commits_durably_only_after_the_alias_claim() {
     let event = observe(&f, &run, "child-new", "session", json!("child-new"), 1);
     assert!(event["leader"].get("identityRejected").is_none());
     assert_eq!(branch(&f, &id).state, "running");
-    let error = f.manager
-        .prepare_isolated("plugin-late", "codex", Some("child-new"), &f.parent.workspace_path, &launch_marker())
+    let error = f
+        .manager
+        .prepare_isolated(
+            "plugin-late",
+            "codex",
+            Some("child-new"),
+            &f.parent.workspace_path,
+            &launch_marker(),
+        )
         .unwrap_err();
     assert!(error.contains("managed"), "{error}");
 }
@@ -1070,14 +1425,27 @@ fn managed_binding_commits_durably_only_after_the_alias_claim() {
 fn failed_alias_claim_releases_the_reservation_without_attribution() {
     let f = basic();
     let (id, run) = spawn(&f, "one");
-    f.manager.bind_session(&run, "codex", "foreign-session").unwrap();
+    f.manager
+        .bind_session(&run, "codex", "foreign-session")
+        .unwrap();
     f.manager.release_binding(&run, "codex", "foreign-session");
     // A commit after release (or a replay) is not an ownership claim.
     f.manager.commit_binding(&run, "codex", "foreign-session");
     assert!(branch(&f, &id).session_id.is_none());
     assert!(durable_session(&f, &id).is_none());
-    assert!(f.manager.inner.lock().runs.get(&run).unwrap().session_id.is_none());
-    assert!(f.manager.begin_retirement("codex", "foreign-session").is_ok());
+    assert!(f
+        .manager
+        .inner
+        .lock()
+        .runs
+        .get(&run)
+        .unwrap()
+        .session_id
+        .is_none());
+    assert!(f
+        .manager
+        .begin_retirement("codex", "foreign-session")
+        .is_ok());
 }
 
 #[test]
@@ -1085,16 +1453,32 @@ fn pending_isolated_binding_fences_managed_identity_until_released_or_finished()
     let f = basic();
     let (_, run) = spawn(&f, "one");
     let ws = f.parent.workspace_path.clone();
-    f.manager.prepare_isolated("plugin-fresh", "codex", None, &ws, &launch_marker()).unwrap();
-    f.manager.bind_session("plugin-fresh", "codex", "contested").unwrap();
+    f.manager
+        .prepare_isolated("plugin-fresh", "codex", None, &ws, &launch_marker())
+        .unwrap();
+    f.manager
+        .bind_session("plugin-fresh", "codex", "contested")
+        .unwrap();
     assert!(f.manager.bind_session(&run, "codex", "contested").is_err());
-    assert!(f.manager.ensure_no_isolated_run(&f.manager.inner.lock(), "codex", "contested").is_err());
-    f.manager.release_binding("plugin-fresh", "codex", "contested");
-    assert!(f.manager.ensure_no_isolated_run(&f.manager.inner.lock(), "codex", "contested").is_ok());
-    f.manager.bind_session("plugin-fresh", "codex", "contested-again").unwrap();
+    assert!(f
+        .manager
+        .ensure_no_isolated_run(&f.manager.inner.lock(), "codex", "contested")
+        .is_err());
+    f.manager
+        .release_binding("plugin-fresh", "codex", "contested");
+    assert!(f
+        .manager
+        .ensure_no_isolated_run(&f.manager.inner.lock(), "codex", "contested")
+        .is_ok());
+    f.manager
+        .bind_session("plugin-fresh", "codex", "contested-again")
+        .unwrap();
     f.manager.finish("plugin-fresh");
     assert!(f.manager.inner.lock().pending_bindings.is_empty());
-    assert!(f.manager.begin_retirement("codex", "contested-again").is_ok());
+    assert!(f
+        .manager
+        .begin_retirement("codex", "contested-again")
+        .is_ok());
 }
 
 async fn wait_for_state(f: &Fixture, id: &str, state: &str) {
@@ -1121,12 +1505,18 @@ fn recording_fixture() -> (Fixture, Arc<Mutex<Vec<String>>>) {
 async fn reclaim_deletes_only_identities_the_child_actually_claimed() {
     let (f, deleted) = recording_fixture();
     let (failed, failed_run) = spawn(&f, "failed-claim");
-    f.manager.bind_session(&failed_run, "codex", "foreign-session").unwrap();
-    f.manager.release_binding(&failed_run, "codex", "foreign-session");
+    f.manager
+        .bind_session(&failed_run, "codex", "foreign-session")
+        .unwrap();
+    f.manager
+        .release_binding(&failed_run, "codex", "foreign-session");
     f.manager.finish(&failed_run);
     let (claimed, claimed_run) = spawn(&f, "claimed");
-    f.manager.bind_session(&claimed_run, "codex", "child-claimed").unwrap();
-    f.manager.commit_binding(&claimed_run, "codex", "child-claimed");
+    f.manager
+        .bind_session(&claimed_run, "codex", "child-claimed")
+        .unwrap();
+    f.manager
+        .commit_binding(&claimed_run, "codex", "child-claimed");
     f.manager.finish(&claimed_run);
     f.manager.reclaim(&f.parent, &failed).await.unwrap();
     f.manager.reclaim(&f.parent, &claimed).await.unwrap();
@@ -1159,15 +1549,26 @@ async fn first_identity_after_reclaim_began_is_recorded_only_for_cleanup() {
     let branch_id = id.clone();
     let reclaim = tokio::spawn(async move { manager.reclaim(&parent, &branch_id).await });
     wait_for_state(&f, &id, "reclaiming").await;
-    assert_eq!(f.manager.bind_session(&run, "codex", "child-cleanup").unwrap(), SessionBinding::CleanupOnly);
+    assert_eq!(
+        f.manager
+            .bind_session(&run, "codex", "child-cleanup")
+            .unwrap(),
+        SessionBinding::CleanupOnly
+    );
     // Never adopted: events and acknowledgements still see an inactive run.
-    assert!(f.manager.check_binding(&f.manager.inner.lock(), &run, "codex", "child-cleanup").is_err());
+    assert!(f
+        .manager
+        .check_binding(&f.manager.inner.lock(), &run, "codex", "child-cleanup")
+        .is_err());
     f.manager.commit_binding(&run, "codex", "child-cleanup");
     f.manager.finish(&run);
     reclaim.await.unwrap().unwrap();
     assert_eq!(*deleted.lock(), vec!["child-cleanup".to_string()]);
     // A tombstone accepts no further identity.
-    assert!(f.manager.bind_session(&run, "codex", "after-tombstone").is_err());
+    assert!(f
+        .manager
+        .bind_session(&run, "codex", "after-tombstone")
+        .is_err());
 }
 
 #[test]
@@ -1327,7 +1728,7 @@ fn forged_parent_sibling_and_saved_chat_bindings_do_not_grant_child_authority() 
         .0
         .lock()
         .execute(
-            "INSERT INTO sessions VALUES('codex','existing-session','known-local-workspace')",
+            "INSERT INTO sessions(engine,session_id,workspace_path) VALUES('codex','existing-session','known-local-workspace')",
             [],
         )
         .unwrap();
@@ -2193,4 +2594,651 @@ async fn late_acknowledgements_errors_and_events_cannot_repopulate_reclaimed_con
     assert_eq!(reply["requestState"], "reclaimed");
     assert_erased(recovered.inner.lock().branches.get(&id).unwrap());
     assert_eq!(content_rows(&f), before);
+}
+
+fn save_group_session(f: &Fixture, member: &LeaderIdentity, title: &str, file: &str) {
+    f.manager.db.0.lock().execute(
+        "INSERT INTO sessions(engine,session_id,workspace_path,title,file_path) VALUES(?1,?2,?3,?4,?5)
+         ON CONFLICT(engine,session_id) DO UPDATE SET title=excluded.title,file_path=excluded.file_path,workspace_path=excluded.workspace_path",
+        params![member.engine,member.session_id,member.workspace_path,title,file],
+    ).unwrap();
+}
+
+fn idle_group_root(f: &Fixture) {
+    save_group_session(f, &f.parent, "Saved Leader title", "");
+    f.manager.processes.remove_run_if_pid(&f.caller.run_id, 0);
+    f.manager.finish(&f.caller.run_id);
+}
+
+fn archive_count(f: &Fixture) -> i64 {
+    f.manager
+        .db
+        .0
+        .lock()
+        .query_row("SELECT COUNT(*) FROM session_archives", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn group_archive_restart_restore_preserves_recursive_mixed_engines_and_transcripts() {
+    let f = basic();
+    let (child, child_run) = spawn(&f, "child");
+    settle(&f, &child, &child_run, "codex-child");
+    f.manager
+        .acknowledge(
+            &f.parent,
+            "child",
+            &child_run,
+            Ok(crate::engine::SendResult {
+                run_id: child_run.clone(),
+                session_id: Some("codex-child".into()),
+            }),
+        )
+        .unwrap();
+    let child_identity = identity("codex", "codex-child", &f.parent.workspace_path);
+    let child_caller = Caller {
+        run_id: "child-resume".into(),
+        engine: "codex".into(),
+        session_id: "codex-child".into(),
+        workspace_path: f.parent.workspace_path.clone(),
+    };
+    f.manager.processes.insert(
+        child_caller.run_id.clone(),
+        reservation(&child_caller.run_id),
+    );
+    f.manager
+        .prepare(
+            &child_caller.run_id,
+            "codex",
+            Some("codex-child"),
+            &f.parent.workspace_path,
+            Some("manual"),
+        )
+        .unwrap();
+    let mut grand_args = args("grandchild");
+    grand_args.engine = "claude".into();
+    let (grand, grand_run) = match f
+        .manager
+        .reserve_spawn(
+            &child_caller,
+            &child_identity,
+            "manual",
+            &grand_args,
+            encoded(&grand_args).unwrap(),
+            None,
+            None,
+        )
+        .unwrap()
+    {
+        Reservation::Start(start) => start,
+        _ => panic!("unexpected replay"),
+    };
+    for (seq, kind, data) in [
+        (1, "session", json!("claude-grand")),
+        (2, "delta", json!("孙分支 evidence 🧭")),
+        (3, "done", json!({})),
+    ] {
+        let mut e = event(&grand_run, Some("claude-grand"), kind, data, seq);
+        e["engine"] = json!("claude");
+        f.manager.observe(&mut e);
+    }
+    f.manager.finish(&grand_run);
+    f.manager
+        .acknowledge(
+            &child_identity,
+            "grandchild",
+            &grand_run,
+            Ok(crate::engine::SendResult {
+                run_id: grand_run.clone(),
+                session_id: Some("claude-grand".into()),
+            }),
+        )
+        .unwrap();
+    observe(
+        &f,
+        &child_caller.run_id,
+        "codex-child",
+        "delta",
+        json!("child final"),
+        1,
+    );
+    observe(
+        &f,
+        &child_caller.run_id,
+        "codex-child",
+        "done",
+        json!({}),
+        2,
+    );
+    f.manager
+        .processes
+        .remove_run_if_pid(&child_caller.run_id, 0);
+    f.manager.finish(&child_caller.run_id);
+    let (failed, failed_run) = spawn(&f, "failed-launch");
+    assert!(f
+        .manager
+        .acknowledge(
+            &f.parent,
+            "failed-launch",
+            &failed_run,
+            Err("CLI failed before identity".into())
+        )
+        .is_err());
+    idle_group_root(&f);
+    let dir = std::env::temp_dir().join(format!("leader-group-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let members = [
+        f.parent.clone(),
+        child_identity.clone(),
+        identity("claude", "claude-grand", &f.parent.workspace_path),
+    ];
+    let mut files = Vec::new();
+    for (i, member) in members.iter().enumerate() {
+        let file = dir.join(format!("{i}.jsonl"));
+        std::fs::write(&file, format!("native transcript {i}\n")).unwrap();
+        save_group_session(
+            &f,
+            member,
+            if i == 0 {
+                "Saved Leader title"
+            } else {
+                "Native title"
+            },
+            &file.to_string_lossy(),
+        );
+        files.push(file);
+    }
+    let before = encoded(&f.manager.snapshot().unwrap()).unwrap();
+    let rows_before = content_rows(&f);
+    let group = f.manager.archive_group(&f.parent).unwrap();
+    assert!(!group.deletion_started);
+    assert_eq!(group.title, "Saved Leader title");
+    assert_eq!(group.members.len(), 3);
+    assert_eq!(group.branch_ids.len(), 3);
+    assert!(group.branch_ids.contains(&failed));
+    assert!(!group.members.iter().any(|m| m.session_id == failed));
+    assert_eq!(archive_count(&f), 3);
+    assert_eq!(content_rows(&f), rows_before);
+    let archived = encoded(&f.manager.snapshot().unwrap()).unwrap();
+    assert_eq!(archived["branches"], before["branches"]);
+    assert_eq!(archived["leaders"], before["leaders"]);
+    assert_eq!(archived["archivedGroups"].as_array().unwrap().len(), 1);
+    for member in &group.members {
+        assert!(crate::history::reader::restore_session_in(
+            &f.manager.db,
+            &member.engine,
+            &member.session_id
+        )
+        .unwrap_err()
+        .contains("whole-group restore"));
+        assert!(crate::history::reader::delete_session_blocking(
+            &f.manager.db,
+            &member.engine,
+            &member.session_id
+        )
+        .unwrap_err()
+        .contains("archived Leader group"));
+        assert!(f
+            .manager
+            .prepare(
+                "late-resume",
+                &member.engine,
+                Some(&member.session_id),
+                &member.workspace_path,
+                Some("manual")
+            )
+            .is_err());
+    }
+    assert!(f.manager.renew(&f.parent, &child, 60).is_err());
+    let recovered = reload(&f).unwrap();
+    assert_eq!(recovered.snapshot().unwrap().archived_groups, vec![group]);
+    assert_eq!(
+        encoded(&recovered.snapshot().unwrap()).unwrap()["branches"],
+        before["branches"]
+    );
+    recovered.restore_group(&f.parent).unwrap();
+    assert_eq!(archive_count(&f), 0);
+    let restored = encoded(&recovered.snapshot().unwrap()).unwrap();
+    assert_eq!(restored["branches"], before["branches"]);
+    assert_eq!(restored["leaders"], before["leaders"]);
+    assert_eq!(restored["archivedGroups"], json!([]));
+    assert_eq!(
+        restored["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == grand)
+            .unwrap()["result"],
+        "孙分支 evidence 🧭"
+    );
+    assert_eq!(content_rows(&f), rows_before);
+    assert_eq!(recovered.processes.active_run_count(), 0);
+    for (i, file) in files.iter().enumerate() {
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            format!("native transcript {i}\n")
+        );
+        std::fs::remove_file(file).unwrap();
+    }
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn group_actions_reject_active_waiting_pending_aliases_and_wrong_ownership() {
+    let f = basic();
+    let (child, run) = spawn(&f, "child");
+    settle(&f, &child, &run, "child-session");
+    save_group_session(&f, &f.parent, "Saved Leader title", "");
+    assert!(f
+        .manager
+        .archive_group(&f.parent)
+        .unwrap_err()
+        .contains("idle"));
+    idle_group_root(&f);
+    for state in ["starting", "running", "waiting", "reclaiming"] {
+        f.manager
+            .inner
+            .lock()
+            .branches
+            .get_mut(&child)
+            .unwrap()
+            .branch
+            .state = state.into();
+        assert!(
+            f.manager
+                .archive_group(&f.parent)
+                .unwrap_err()
+                .contains("idle"),
+            "{state}"
+        );
+        assert_eq!(archive_count(&f), 0);
+    }
+    f.manager
+        .inner
+        .lock()
+        .branches
+        .get_mut(&child)
+        .unwrap()
+        .branch
+        .state = "completed".into();
+    f.manager
+        .inner
+        .lock()
+        .branches
+        .get_mut(&child)
+        .unwrap()
+        .stopping = true;
+    assert!(f.manager.archive_group(&f.parent).is_err());
+    f.manager
+        .inner
+        .lock()
+        .branches
+        .get_mut(&child)
+        .unwrap()
+        .stopping = false;
+    f.manager.inner.lock().runs.get_mut(&run).unwrap().retired = false;
+    f.manager
+        .inner
+        .lock()
+        .runs
+        .get_mut(&run)
+        .unwrap()
+        .launch_pending = true;
+    assert!(f
+        .manager
+        .archive_group(&f.parent)
+        .unwrap_err()
+        .contains("idle"));
+    f.manager.inner.lock().runs.get_mut(&run).unwrap().retired = true;
+    f.manager.inner.lock().pending_bindings.insert(
+        run.clone(),
+        ("codex".into(), "uncommitted-native-id".into()),
+    );
+    assert!(f
+        .manager
+        .archive_group(&f.parent)
+        .unwrap_err()
+        .contains("idle"));
+    f.manager.inner.lock().pending_bindings.clear();
+    f.manager
+        .processes
+        .insert_alias("parent-session".into(), reservation("untracked-root-run"));
+    assert!(f
+        .manager
+        .archive_group(&f.parent)
+        .unwrap_err()
+        .contains("idle"));
+    f.manager
+        .processes
+        .remove_run_if_pid("untracked-root-run", 0);
+    assert!(f
+        .manager
+        .archive_group(&identity(
+            "codex",
+            "child-session",
+            &f.parent.workspace_path
+        ))
+        .unwrap_err()
+        .contains("topmost"));
+    assert!(f
+        .manager
+        .archive_group(&identity("claude", "parent-session", "another-workspace"))
+        .is_err());
+    save_group_session(
+        &f,
+        &identity("codex", "child-session", "another-workspace"),
+        "Foreign chat",
+        "",
+    );
+    assert!(f
+        .manager
+        .archive_group(&f.parent)
+        .unwrap_err()
+        .contains("another workspace"));
+    assert_eq!(archive_count(&f), 0);
+    assert!(f.manager.snapshot().unwrap().archived_groups.is_empty());
+}
+
+#[test]
+fn group_archive_sql_failure_rolls_back_every_marker_and_memory_fence() {
+    let f = basic();
+    let (child, run) = spawn(&f, "child");
+    settle(&f, &child, &run, "child-session");
+    idle_group_root(&f);
+    let before = content_rows(&f);
+    f.manager.db.0.lock().execute_batch("CREATE TRIGGER reject_group_members BEFORE INSERT ON leader_archived_members BEGIN SELECT RAISE(ABORT,'archive transaction unavailable'); END;").unwrap();
+    assert!(f
+        .manager
+        .archive_group(&f.parent)
+        .unwrap_err()
+        .contains("archive transaction unavailable"));
+    assert_eq!(archive_count(&f), 0);
+    assert!(f.manager.snapshot().unwrap().archived_groups.is_empty());
+    assert_eq!(content_rows(&f), before);
+    assert!(f.manager.renew(&f.parent, &child, 60).is_ok());
+    f.manager
+        .db
+        .0
+        .lock()
+        .execute_batch("DROP TRIGGER reject_group_members;")
+        .unwrap();
+    f.manager.archive_group(&f.parent).unwrap();
+    // Restoration is one transaction as well: no member can become visible alone.
+    f.manager.db.0.lock().execute_batch("CREATE TRIGGER reject_group_restore BEFORE DELETE ON leader_archived_members BEGIN SELECT RAISE(ABORT,'restore unavailable'); END;").unwrap();
+    assert!(f
+        .manager
+        .restore_group(&f.parent)
+        .unwrap_err()
+        .contains("restore unavailable"));
+    assert_eq!(archive_count(&f), 2);
+    assert_eq!(f.manager.snapshot().unwrap().archived_groups.len(), 1);
+}
+
+#[test]
+fn restore_between_delete_stages_cannot_leave_a_stale_deleting_fence() {
+    let f = basic();
+    idle_group_root(&f);
+    let expected = f.manager.archive_group(&f.parent).unwrap();
+    f.manager.restore_group(&f.parent).unwrap();
+    assert!(f
+        .manager
+        .begin_group_delete(&expected)
+        .err()
+        .unwrap()
+        .contains("changed before deletion"));
+    assert!(f.manager.inner.lock().deleting_groups.is_empty());
+    assert!(f.manager.inner.lock().retiring.is_empty());
+    let group = f.manager.archive_group(&f.parent).unwrap();
+    f.manager
+        .db
+        .0
+        .lock()
+        .execute("DELETE FROM leader_archived_groups", [])
+        .unwrap();
+    assert!(f
+        .manager
+        .begin_group_delete(&group)
+        .err()
+        .unwrap()
+        .contains("disappeared"));
+    assert!(f.manager.inner.lock().deleting_groups.is_empty());
+    assert!(f.manager.inner.lock().retiring.is_empty());
+    // The first interleaving alone must also permit a fresh archive and restore.
+    let second = basic();
+    idle_group_root(&second);
+    let stale = second.manager.archive_group(&second.parent).unwrap();
+    second.manager.restore_group(&second.parent).unwrap();
+    assert!(second.manager.begin_group_delete(&stale).is_err());
+    second.manager.archive_group(&second.parent).unwrap();
+    second.manager.restore_group(&second.parent).unwrap();
+}
+
+#[test]
+fn dirty_terminal_branch_must_commit_with_archive_and_restore_visibility() {
+    let f = basic();
+    let (child, run) = spawn(&f, "child");
+    settle(&f, &child, &run, "child-session");
+    idle_group_root(&f);
+    {
+        let mut inner = f.manager.inner.lock();
+        let record = inner.branches.get_mut(&child).unwrap();
+        record.branch.result = "last terminal result still pending persistence".into();
+        record.dirty = true;
+    }
+    f.manager.db.0.lock().execute_batch("CREATE TRIGGER reject_final_ledger BEFORE UPDATE ON leader_branches BEGIN SELECT RAISE(ABORT,'terminal ledger unavailable'); END;").unwrap();
+    assert!(f
+        .manager
+        .archive_group(&f.parent)
+        .unwrap_err()
+        .contains("terminal ledger unavailable"));
+    assert_eq!(archive_count(&f), 0);
+    assert!(f.manager.inner.lock().archived_groups.is_empty());
+    assert!(f.manager.inner.lock().branches.get(&child).unwrap().dirty);
+    f.manager
+        .db
+        .0
+        .lock()
+        .execute_batch("DROP TRIGGER reject_final_ledger;")
+        .unwrap();
+    f.manager.archive_group(&f.parent).unwrap();
+    assert!(!f.manager.inner.lock().branches.get(&child).unwrap().dirty);
+    assert_eq!(
+        reload(&f).unwrap().snapshot().unwrap().branches[0].result,
+        "last terminal result still pending persistence"
+    );
+    {
+        let mut inner = f.manager.inner.lock();
+        let record = inner.branches.get_mut(&child).unwrap();
+        record.dirty = true;
+    }
+    f.manager.db.0.lock().execute_batch("CREATE TRIGGER reject_restore_ledger BEFORE UPDATE ON leader_branches BEGIN SELECT RAISE(ABORT,'restore ledger unavailable'); END;").unwrap();
+    assert!(f
+        .manager
+        .restore_group(&f.parent)
+        .unwrap_err()
+        .contains("restore ledger unavailable"));
+    assert_eq!(archive_count(&f), 2);
+    assert_eq!(f.manager.inner.lock().archived_groups.len(), 1);
+    assert!(f.manager.inner.lock().branches.get(&child).unwrap().dirty);
+    f.manager
+        .db
+        .0
+        .lock()
+        .execute_batch("DROP TRIGGER reject_restore_ledger;")
+        .unwrap();
+    f.manager.restore_group(&f.parent).unwrap();
+    assert_eq!(archive_count(&f), 0);
+    assert!(!f.manager.inner.lock().branches.get(&child).unwrap().dirty);
+    // Response rendering is memory-only even when an unrelated dirty ledger cannot flush.
+    {
+        let mut inner = f.manager.inner.lock();
+        inner.branches.get_mut(&child).unwrap().dirty = true;
+    }
+    f.manager.db.0.lock().execute_batch("CREATE TRIGGER reject_snapshot_ledger BEFORE UPDATE ON leader_branches BEGIN SELECT RAISE(ABORT,'snapshot ledger unavailable'); END;").unwrap();
+    assert_eq!(
+        f.manager.snapshot_memory().branches[0].result,
+        "last terminal result still pending persistence"
+    );
+    assert!(f
+        .manager
+        .snapshot()
+        .unwrap_err()
+        .contains("snapshot ledger unavailable"));
+}
+
+#[tokio::test]
+async fn group_delete_checkpoints_partial_failure_and_never_deletes_foreign_chat() {
+    let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = deleted.clone();
+    let reject_root = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail = reject_root.clone();
+    let f = fixture(Arc::new(move |db, engine, session| {
+        if session == "parent-session" && fail.load(Ordering::SeqCst) {
+            return Err("root transcript is locked".into());
+        }
+        seen.lock().push(session.into());
+        let conn = db.0.lock();
+        for table in ["sessions", "session_archives"] {
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE engine=?1 AND session_id=?2"),
+                params![engine, session],
+            )
+            .unwrap();
+        }
+        Ok(())
+    }));
+    let (child, run) = spawn(&f, "child");
+    settle(&f, &child, &run, "child-session");
+    idle_group_root(&f);
+    let foreign = identity("codex", "foreign-session", &f.parent.workspace_path);
+    save_group_session(&f, &foreign, "Foreign title", "");
+    assert!(f
+        .manager
+        .delete_group(&identity("claude", "parent-session", "wrong-workspace"))
+        .await
+        .is_err());
+    assert!(deleted.lock().is_empty());
+    let error = f.manager.delete_group(&f.parent).await.unwrap_err();
+    assert!(error.contains("root transcript is locked"));
+    assert_eq!(deleted.lock().as_slice(), ["child-session"]);
+    assert_eq!(branch(&f, &child).state, "reclaimed");
+    assert_eq!(f.manager.snapshot().unwrap().archived_groups.len(), 1);
+    assert!(f.manager.snapshot().unwrap().archived_groups[0].deletion_started);
+    assert!(f
+        .manager
+        .archive_group_for_user(&f.parent)
+        .unwrap_err()
+        .contains("Deletion incomplete"));
+    assert!(f
+        .manager
+        .restore_group(&f.parent)
+        .unwrap_err()
+        .contains("partially deleted"));
+    assert!(
+        crate::history::reader::restore_session_in(&f.manager.db, "codex", "child-session")
+            .is_err()
+    );
+    let recovered = reload(&f).unwrap();
+    assert!(recovered
+        .restore_group(&f.parent)
+        .unwrap_err()
+        .contains("partially deleted"));
+    assert!(recovered.snapshot().unwrap().archived_groups[0].deletion_started);
+    assert!(!f
+        .manager
+        .inner
+        .lock()
+        .retiring
+        .contains(&("claude".into(), "parent-session".into())));
+    reject_root.store(false, Ordering::SeqCst);
+    f.manager.delete_group(&f.parent).await.unwrap();
+    assert_eq!(
+        deleted.lock().as_slice(),
+        ["child-session", "parent-session"]
+    );
+    assert!(f.manager.snapshot().unwrap().archived_groups.is_empty());
+    assert!(f.manager.snapshot().unwrap().leaders.is_empty());
+    assert_eq!(archive_count(&f), 0);
+    let foreign_count: i64 = f
+        .manager
+        .db
+        .0
+        .lock()
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE session_id='foreign-session'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(foreign_count, 1);
+}
+
+#[tokio::test]
+async fn gui_group_delete_uses_owned_native_deletion_and_keeps_foreign_transcripts() {
+    let f = basic();
+    let (child, run) = spawn(&f, "child");
+    settle(&f, &child, &run, "child-session");
+    idle_group_root(&f);
+    let db = Arc::new(Db::open_at(std::path::Path::new(":memory:")).unwrap());
+    ensure_schema(&db).unwrap();
+    let record = f.manager.inner.lock().branches.get(&child).unwrap().clone();
+    write_branch(&db.0.lock(), &record).unwrap();
+    db.0.lock()
+        .execute(
+            "INSERT INTO leader_roles(engine,session_id,workspace_path) VALUES(?1,?2,?3)",
+            params![
+                f.parent.engine,
+                f.parent.session_id,
+                f.parent.workspace_path
+            ],
+        )
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("leader-delete-owned-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let root_file = dir.join("root.jsonl");
+    let child_file = dir.join("child.jsonl");
+    let foreign_file = dir.join("foreign.jsonl");
+    for (engine, session, file) in [
+        ("claude", "parent-session", &root_file),
+        ("codex", "child-session", &child_file),
+        ("codex", "foreign-session", &foreign_file),
+    ] {
+        std::fs::write(file, "native transcript\n").unwrap();
+        db.0.lock().execute("INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms,title) VALUES(?1,?2,?3,?4,18,0,'Native title')",
+            params![engine,session,f.parent.workspace_path,file.to_string_lossy()]).unwrap();
+    }
+    let manager = Arc::new(
+        LeaderManager::with_services(
+            db.clone(),
+            Arc::new(crate::engine::ProcessRegistry::default()),
+            f.emitter.clone(),
+            Arc::new(|| 1_000_000),
+            Arc::new(crate::history::reader::delete_leader_session_blocking),
+        )
+        .unwrap(),
+    );
+    assert!(crate::history::reader::delete_leader_session_blocking(
+        &db,
+        "codex",
+        "foreign-session"
+    )
+    .unwrap_err()
+    .contains("whole-group deletion"));
+    manager.delete_group(&f.parent).await.unwrap();
+    assert!(!root_file.exists());
+    assert!(!child_file.exists());
+    assert_eq!(
+        std::fs::read_to_string(&foreign_file).unwrap(),
+        "native transcript\n"
+    );
+    assert_eq!(
+        db.0.lock()
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert!(manager.snapshot().unwrap().archived_groups.is_empty());
+    assert!(manager.snapshot().unwrap().branches.is_empty());
+    std::fs::remove_file(foreign_file).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }

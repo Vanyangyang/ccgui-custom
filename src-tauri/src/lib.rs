@@ -352,6 +352,7 @@ pub fn run() {
             leader::leader_snapshot,
             leader::leader_set_mode,
             leader::leader_branch_action,
+            leader::leader_group_action,
             // config
             config::get_cli_config,
             claude_quota::claude_quota_read,

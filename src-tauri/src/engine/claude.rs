@@ -171,7 +171,6 @@ impl Engine for ClaudeEngine {
                 "mcp__ccgui__leader_spawn", "mcp__ccgui__leader_list",
                 "mcp__ccgui__leader_wait", "mcp__ccgui__leader_send",
                 "mcp__ccgui__leader_renew", "mcp__ccgui__leader_stop",
-                "mcp__ccgui__leader_reclaim",
             ]);
         }
         if req.computer_use == Some(true) {
@@ -1863,8 +1862,11 @@ mod tests {
         assert_eq!(configs.len(), 1, "one config must preserve both built-in servers");
         let config: Value = serde_json::from_str(&configs[0][1]).unwrap();
         assert_eq!(config["mcpServers"][crate::host_chat::MCP_SERVER_NAME], server);
-        assert!(args.iter().any(|arg| arg == "mcp__ccgui__leader_spawn"));
-        assert!(args.iter().any(|arg| arg == "mcp__ccgui__leader_reclaim"));
+        for tool in ["leader_spawn", "leader_list", "leader_wait", "leader_send", "leader_renew", "leader_stop"] {
+            assert!(args.iter().any(|arg| arg == &format!("mcp__ccgui__{tool}")),
+                "{tool} must remain available to authorized Leader runs");
+        }
+        assert!(!args.iter().any(|arg| arg == "mcp__ccgui__leader_reclaim"));
         assert!(!args.iter().any(|arg| arg == "mcp__ccgui__send_message"));
         assert!(config["mcpServers"]["ccgui-computer"].is_object());
         assert!(args.windows(2).any(|w| w == ["--permission-mode", "default"]));

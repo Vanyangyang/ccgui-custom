@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import type { Key } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { Key, ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import ArchiveRestore from "lucide-react/dist/esm/icons/archive-restore";
 import Trash2 from "lucide-react/dist/esm/icons/trash-2";
@@ -14,6 +14,9 @@ import { EngineIcon } from "@/components/foundations/icons/engine-icon";
 import { listenSessionsChanged } from "@/lib/events";
 import { ipc, type SessionMeta } from "@/lib/ipc";
 import { useChatStore } from "@/features/chat/store";
+import { useLeaderStore } from "@/features/leader/store";
+import { isDirectChild, type LeaderArchivedGroup, type LeaderBranch, type LeaderIdentity } from "@/features/leader/types";
+import { isWeb } from "@/lib/transport";
 
 const ALL_WORKSPACES = "*";
 
@@ -35,22 +38,38 @@ export function ArchivedSessionsSection() {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<SessionMeta | null>(null);
+  const [deletingGroup, setDeletingGroup] = useState<LeaderArchivedGroup | null>(null);
+  const snapshot = useLeaderStore((s) => s.snapshot);
+  const leaderBusy = useLeaderStore((s) => s.busy);
+  const actionPending = useRef(false);
+  const mounted = useRef(false);
+  const refreshTicket = useRef(0);
 
   const refresh = useCallback(async () => {
+    const ticket = ++refreshTicket.current;
     try {
-      setSessions(await ipc.listArchivedSessions());
+      const [archived] = await Promise.all([ipc.listArchivedSessions(), isWeb ? Promise.resolve() : useLeaderStore.getState().refresh()]);
+      if (!mounted.current || ticket !== refreshTicket.current) return;
+      if (!isWeb && useLeaderStore.getState().error) throw new Error(useLeaderStore.getState().error!);
+      setSessions(archived);
       setError(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (mounted.current && ticket === refreshTicket.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
+      if (mounted.current && ticket === refreshTicket.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
+    mounted.current = true;
     void refresh();
-    const unlisten = listenSessionsChanged(() => void refresh());
+    const unlisten = listenSessionsChanged(() => void refresh()).catch((e) => {
+      if (mounted.current) setError(e instanceof Error ? e.message : String(e));
+      return () => {};
+    });
     return () => {
+      mounted.current = false;
+      ++refreshTicket.current;
       void unlisten.then((off) => off());
     };
   }, [refresh]);
@@ -69,42 +88,52 @@ export function ArchivedSessionsSection() {
     [workspaces],
   );
   const workspacePaths = useMemo(
-    () => [...new Set(sessions.map((session) => session.workspacePath))],
-    [sessions],
+    () => [...new Set([...sessions.map((session) => session.workspacePath), ...(snapshot.archivedGroups ?? []).map((group) => group.root.workspacePath)])],
+    [sessions, snapshot.archivedGroups],
   );
   const grouped = useMemo(() => {
+    const archivedGroups = snapshot.archivedGroups ?? [];
+    const memberKeys = new Set(archivedGroups.flatMap((group) => [group.root, ...group.members].map((member) => JSON.stringify([member.engine, member.sessionId, member.workspacePath]))));
     const filtered =
       workspacePath === ALL_WORKSPACES
         ? sessions
         : sessions.filter((session) => session.workspacePath === workspacePath);
-    const groups = new Map<string, SessionMeta[]>();
+    const groups = new Map<string, { sessions: SessionMeta[]; taskGroups: LeaderArchivedGroup[] }>();
     for (const session of filtered) {
-      const list = groups.get(session.workspacePath) ?? [];
-      list.push(session);
+      if (memberKeys.has(JSON.stringify([session.engine, session.sessionId, session.workspacePath]))) continue;
+      const list = groups.get(session.workspacePath) ?? { sessions: [], taskGroups: [] };
+      list.sessions.push(session);
       groups.set(session.workspacePath, list);
     }
+    for (const group of archivedGroups) {
+      if (workspacePath !== ALL_WORKSPACES && group.root.workspacePath !== workspacePath) continue;
+      const list = groups.get(group.root.workspacePath) ?? { sessions: [], taskGroups: [] };
+      list.taskGroups.push(group); groups.set(group.root.workspacePath, list);
+    }
     return [...groups.entries()];
-  }, [sessions, workspacePath]);
+  }, [sessions, workspacePath, snapshot.archivedGroups]);
 
-  const run = async (session: SessionMeta, action: () => Promise<void>) => {
-    const key = `${session.engine}/${session.sessionId}`;
+  const run = async (key: string, action: () => Promise<void>) => {
+    if (actionPending.current || useLeaderStore.getState().busy) return;
+    actionPending.current = true;
     setBusyKey(key);
     setError(null);
     try {
       await action();
       await refresh();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (mounted.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusyKey(null);
+      actionPending.current = false;
+      if (mounted.current) setBusyKey(null);
     }
   };
 
   const restore = (session: SessionMeta) =>
-    run(session, () => ipc.restoreSession(session.engine, session.sessionId));
+    run(JSON.stringify([session.engine, session.sessionId, session.workspacePath]), () => ipc.restoreSession(session.engine, session.sessionId));
 
   const permanentlyDelete = (session: SessionMeta) =>
-    run(session, async () => {
+    run(JSON.stringify([session.engine, session.sessionId, session.workspacePath]), async () => {
       if (session.remote && session.remotePath) {
         await ipc.deleteRemoteSession(
           session.workspacePath,
@@ -119,6 +148,8 @@ export function ArchivedSessionsSection() {
         await ipc.deleteSession(session.engine, session.sessionId);
       }
     });
+  const runGroup = (group: LeaderArchivedGroup, action: "restore" | "delete") =>
+    run(JSON.stringify(group.root), () => useLeaderStore.getState().groupAction(group.root, action));
 
   return (
     <div className="flex w-full flex-col gap-4">
@@ -168,9 +199,12 @@ export function ArchivedSessionsSection() {
               {workspaceLabels.get(path) || pathName(path) || t("settings.archivedUnknownWorkspace")}
             </SettingsSectionLabel>
             <SettingsCard>
-              {rows.map((session) => {
-                const key = `${session.engine}/${session.sessionId}`;
-                const busy = busyKey === key;
+              {rows.taskGroups.map((group) => <ArchivedLeaderGroupCard key={JSON.stringify(group.root)} group={group}
+                branches={snapshot.branches.filter((branch) => group.branchIds.includes(branch.id))} when={dateFormatter.format(new Date(group.archivedAt))}
+                busy={busyKey != null || leaderBusy} onRestore={() => void runGroup(group, "restore")} onDelete={() => setDeletingGroup(group)} />)}
+              {rows.sessions.map((session) => {
+                const key = JSON.stringify([session.engine, session.sessionId, session.workspacePath]);
+                const busy = busyKey != null || leaderBusy;
                 const when = session.updatedAt
                   ? dateFormatter.format(new Date(session.updatedAt))
                   : "";
@@ -237,6 +271,48 @@ export function ArchivedSessionsSection() {
           }}
         />
       )}
+      {deletingGroup && <ConfirmDialog danger confirmLabel={t("leader.deleteGroup")}
+        message={t("leader.deleteGroupConfirm", { title: deletingGroup.title, count: deletingGroup.branchIds.length })}
+        onCancel={() => setDeletingGroup(null)} onConfirm={() => {
+          const group = deletingGroup; setDeletingGroup(null); void runGroup(group, "delete");
+        }} />}
     </div>
   );
+}
+
+function ArchivedLeaderGroupCard({ group, branches, when, busy, onRestore, onDelete }: {
+  group: LeaderArchivedGroup; branches: LeaderBranch[]; when: string; busy: boolean; onRestore: () => void; onDelete: () => void;
+}) {
+  const { t } = useTranslation();
+  const seen = new Set<string>();
+  const descendants = (parent: LeaderIdentity): ReactNode => branches.filter((branch) => isDirectChild(branch, parent) && !seen.has(branch.id)).map((branch) => {
+    seen.add(branch.id);
+    return <li key={branch.id} className="mt-2 border-l border-separator-border pl-3">
+      <p className="break-words text-body-2-medium text-text-primary">{branch.title} · {branch.engine} · {t(`leader.state.${branch.state}`)}</p>
+      <p className="break-all text-caption-1-medium text-text-tertiary">{t("leader.groupParent", { parent: `${branch.parentEngine}/${branch.parentSessionId}` })}</p>
+      {branch.task && <p className="mt-1 whitespace-pre-wrap break-words text-body-2-regular text-text-secondary">{branch.task}</p>}
+      {branch.error && <p className="mt-1 break-words text-body-2-regular text-text-error-primary">{branch.error}</p>}
+      {branch.result && <details className="mt-1 text-body-2-regular text-text-secondary"><summary>{t("leader.result")}{branch.resultTruncated ? ` · ${t("leader.truncated")}` : ""}</summary><pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words font-sans">{branch.result}</pre></details>}
+      {branch.sessionId && <ul>{descendants({ engine: branch.engine, sessionId: branch.sessionId, workspacePath: branch.workspacePath })}</ul>}
+    </li>;
+  });
+  return <div className="border-b border-separator-border py-3 pr-2.5 last:border-b-0" data-leader-archived-group>
+    <div className="flex items-center gap-3">
+      <EngineIcon engine={group.root.engine} size={18} className="shrink-0 text-foreground-icon-secondary" />
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-body-regular text-text-primary" title={group.title}>{group.title}</p>
+        <p className="text-body-2-regular text-text-secondary">{t("leader.archivedGroup")} · {when}</p>
+      </div>
+      <div className="flex shrink-0 gap-2">
+        <Button size="small" variant="secondary" leadingIcon={ArchiveRestore} disabled={busy || group.deletionStarted === true} onClick={onRestore}>{t("leader.restoreGroup")}</Button>
+        <Button size="small" variant="danger" leadingIcon={Trash2} disabled={busy} onClick={onDelete}>{t(group.deletionStarted ? "leader.retryDeleteGroup" : "leader.deleteGroup")}</Button>
+      </div>
+    </div>
+    {group.deletionStarted && <p role="alert" className="mt-2 text-body-2-regular text-text-error-primary">{t("leader.groupDeletionIncomplete")}</p>}
+    <details className="mt-2 text-body-2-regular text-text-secondary">
+      <summary>{t("leader.groupDetails", { count: group.branchIds.length })}</summary>
+      <p className="mt-2 break-all text-caption-1-medium text-text-tertiary">{group.root.engine}/{group.root.sessionId}</p>
+      <ul>{descendants(group.root)}</ul>
+    </details>
+  </div>;
 }

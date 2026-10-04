@@ -19,6 +19,7 @@ import type { ChatPageDialog } from "./ChatPageDialogs";
 import { useLeaderStore, manageLeader } from "@/features/leader/store";
 import { groupLeaderThreads } from "@/features/leader/tree";
 import { isManagedLeaderSession } from "@/features/leader/event-state";
+import { sameIdentity } from "@/features/leader/types";
 
 /** Sidebar data and actions: the workspace/thread repo list plus thread
  * selection, pin/rename/delete dispatch, workspace add/remove/reorder, and
@@ -254,8 +255,10 @@ export function useChatSidebar({
     (id: string, action: ThreadAction) => {
       const session = sessionById.get(id);
       if (session) {
-        if ((action === "delete" || action === "archive") && leaderSnapshot.branches.some((b) => b.workspacePath === session.workspacePath &&
-          ((b.engine === session.engine && b.sessionId === session.sessionId) || (b.parentEngine === session.engine && b.parentSessionId === session.sessionId)))) {
+        const currentLeaderSnapshot = useLeaderStore.getState().snapshot;
+        if ((action === "delete" || action === "archive") && (currentLeaderSnapshot.leaders.some((leader) => sameIdentity(leader, session)) ||
+          currentLeaderSnapshot.branches.some((b) => b.workspacePath === session.workspacePath &&
+          ((b.engine === session.engine && b.sessionId === session.sessionId) || (b.parentEngine === session.engine && b.parentSessionId === session.sessionId))))) {
           manageLeader({ engine: session.engine, sessionId: session.sessionId, workspacePath: session.workspacePath });
           return;
         }
@@ -275,7 +278,7 @@ export function useChatSidebar({
         closeTab(draft.engine, null, draft.workspacePath);
       }
     },
-    [sessionById, pinSession, archiveSession, setDialog, closeTab, leaderSnapshot],
+    [sessionById, pinSession, archiveSession, setDialog, closeTab],
   );
   // 右键菜单「复制 ID」:写入原生会话 uuid(CLI --resume 可用的那个),与
   // 文件树「复制路径」一致——静默写剪贴板,失败不打扰。
