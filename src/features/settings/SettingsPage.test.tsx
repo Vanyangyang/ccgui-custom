@@ -25,6 +25,57 @@ vi.mock("@/lib/ipc", () => ({
   ),
 }));
 
+const {
+  skillsModuleRequested,
+  skillsModulePrepared,
+  prepareSkillsModule,
+  rejectSkillsModule,
+  skillsModuleGate,
+  releaseSkillsModule,
+  transportInvoke,
+} = vi.hoisted(() => {
+  let prepare!: () => void;
+  let reject!: (reason?: unknown) => void;
+  let release!: () => void;
+  return {
+    skillsModuleRequested: vi.fn(),
+    skillsModulePrepared: new Promise<void>((resolve, rejectPromise) => {
+      prepare = resolve;
+      reject = rejectPromise;
+    }),
+    prepareSkillsModule: () => prepare(),
+    rejectSkillsModule: (reason: unknown) => reject(reason),
+    skillsModuleGate: new Promise<void>((resolve) => {
+      release = resolve;
+    }),
+    releaseSkillsModule: () => release(),
+    transportInvoke: vi.fn(async (_command: string, _args?: unknown) => null),
+  };
+});
+// Keep the real web capability gate; these desktop panes are unrelated to the
+// settings rail and otherwise pull the Markdown renderer into a cold import.
+vi.mock("@/features/skills/InstalledPane", () => ({ InstalledPane: () => null }));
+vi.mock("@/features/skills/DiscoverPane", () => ({ DiscoverPane: () => null }));
+vi.mock("@/features/skills/SkillUsagePane", () => ({ SkillUsagePane: () => null }));
+vi.mock("@/features/skills/SkillsSection", async (importOriginal) => {
+  skillsModuleRequested();
+  try {
+    const module =
+      await importOriginal<typeof import("@/features/skills/SkillsSection")>();
+    prepareSkillsModule();
+    await skillsModuleGate;
+    return module;
+  } catch (error) {
+    rejectSkillsModule(error);
+    throw error;
+  }
+});
+// Skills hub calls use transport.invoke directly, rather than the IPC proxy.
+vi.mock("@/lib/transport", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/transport")>()),
+  invoke: transportInvoke,
+}));
+
 import { settingsRegistry } from "@ccgui/plugin-sdk";
 import i18n from "@/lib/i18n";
 import { useChatStore } from "@/features/chat/store";
@@ -138,6 +189,7 @@ let root: Root;
 
 beforeEach(() => {
   pluginReadArtwork.mockClear();
+  transportInvoke.mockClear();
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -176,6 +228,14 @@ function railRow(label: string): HTMLButtonElement | null {
       (button) => button.textContent?.trim() === label,
     ) ?? null
   );
+}
+
+function expectNoSkillsHubInvokes() {
+  expect(
+    transportInvoke.mock.calls.filter(([command]) =>
+      command.startsWith("skills_hub_"),
+    ),
+  ).toEqual([]);
 }
 
 async function render(engines: EngineInfo[], page = "stub") {
@@ -460,6 +520,8 @@ describe("SettingsPage capabilities rail", () => {
     // React.lazy and their data hooks never run.
     expect(document.body.textContent).toContain("stub page");
     expect(document.body.textContent).not.toContain("我的 Skills");
+    expect(skillsModuleRequested).not.toHaveBeenCalled();
+    expectNoSkillsHubInvokes();
   });
 
   it(
@@ -473,17 +535,27 @@ describe("SettingsPage capabilities rail", () => {
           </MemoryRouter>,
         );
       });
-      // The rail selection is immediate; the body loads lazily (Vitest
-      // transforms the chunk on demand) through the Suspense fallback. jsdom
-      // reports as a web runtime, so the page's own desktop-only gate is the
-      // loaded evidence.
-      const skillsRow = railRow(i18n.t("settings.skills"));
-      expect(skillsRow?.getAttribute("aria-current")).toBe("page");
-      expect(document.body.textContent).toContain(i18n.t("common.loading"));
-      await act(async () => {
-        await vi.dynamicImportSettled();
-      });
-      expect(document.body.textContent).toContain(i18n.t("skills.desktopOnly"));
+      try {
+        // Wait for cold transforms outside act: a test timeout must not leave
+        // an open React act scope that prevents the next test from rendering.
+        // The module gate keeps the real Suspense fallback deterministic.
+        await skillsModulePrepared;
+        expect(skillsModuleRequested).toHaveBeenCalledTimes(1);
+        const skillsRow = railRow(i18n.t("settings.skills"));
+        expect(skillsRow?.getAttribute("aria-current")).toBe("page");
+        expect(document.body.textContent).toContain(i18n.t("common.loading"));
+        expectNoSkillsHubInvokes();
+        await act(async () => {
+          releaseSkillsModule();
+          await vi.dynamicImportSettled();
+        });
+        // jsdom is a web runtime: the real section's capability gate proves
+        // that the production lazy loader rendered the loaded module.
+        expect(document.body.textContent).toContain(i18n.t("skills.desktopOnly"));
+        expectNoSkillsHubInvokes();
+      } finally {
+        releaseSkillsModule();
+      }
     },
     20000,
   );
