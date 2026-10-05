@@ -29,7 +29,7 @@ const { getAppSettings, listPets, webDevices, dshHostStatus, listGrantedRoots } 
   }));
 vi.mock("@/lib/ipc", () => ({
   ipc: new Proxy(
-    { getAppSettings, listPets, webDevices, listGrantedRoots, dshHostStatus },
+    { getAppSettings, refreshAppSettings: getAppSettings, listEngineModels: async () => ({ models: [], authoritative: false }), listPets, webDevices, listGrantedRoots, dshHostStatus },
     {
       get: (target, prop) =>
         prop in target ? Reflect.get(target, prop) : async () => null,
@@ -51,6 +51,7 @@ import { BetaFeaturesSection } from "./BetaFeaturesSection";
 import { builtinSearchEntries } from "./builtin-search";
 import { CliConfigBody } from "./CliConfigBody";
 import { GeneralSection } from "./GeneralSection";
+import { LeaderSection } from "./LeaderSection";
 import { PerformanceDiagnosticsSection } from "./PerformanceDiagnostics";
 import { PetSection } from "./PetSection";
 import { ProxySection } from "./ProxySection";
@@ -135,6 +136,7 @@ function makeCli(engine: EngineId): CliConfigState {
 
 const PAGES: PageSpec[] = [
   { page: "general", render: () => <GeneralSection /> },
+  { page: "leader", render: () => <LeaderSection /> },
   { page: "pet", render: () => <PetSection /> },
   { page: "proxy", render: () => <ProxySection /> },
   { page: "shortcuts", render: () => <ShortcutsSection /> },

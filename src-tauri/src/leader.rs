@@ -24,6 +24,7 @@ const IDLE_ADVISORY_MS: i64 = 300_000;
 const RETIRE_TIMEOUT: Duration = Duration::from_secs(20);
 static MANAGER: OnceLock<Arc<LeaderManager>> = OnceLock::new();
 mod archive;
+mod model_policy;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -99,8 +100,8 @@ pub struct SpawnArgs {
     /// Everything the child receives: it cannot see this conversation, so include the goal,
     /// relevant paths and facts, constraints, and what its final reply should report.
     pub task: String,
-    /// A model id the chosen engine accepts. Omit to use the user's default for that engine;
-    /// an id the engine rejects fails the launch.
+    /// Inspect leader_list modelPolicy before choosing an exact model ID. A denied ID
+    /// fails before launch. Omit to use the effective default in that policy.
     pub model: Option<String>,
     /// Reasoning effort such as low, medium, high, xhigh or max. Omit to use the user's default.
     pub effort: Option<String>,
@@ -1494,11 +1495,12 @@ fn require_main(window: &tauri::WebviewWindow) -> Result<(), String> {
 }
 
 fn role(child: bool) -> String {
-    if child {
+    let description: String = if child {
         "You own this managed chat's assigned task. Work within its scope and report useful results and remaining uncertainty to your parent. Your parent receives only the text of your replies, not your tool output or the files you read, so end with a self-contained report: what you found or changed, how you checked it, and what remains open. Questions or plan approvals you raise wait for the human in this chat's window, not for your parent. If your assigned task benefits from further delegation, briefly explain the split and prefer leader_spawn for substantial or independently trackable work so its status, TTL and results remain visible in the CC GUI task tree. Reserve engine-native internal subagents for brief read-only assistance. Choose useful delegation rather than a fixed number of workers or roles, then integrate and check their results. Each Leader child starts a full session that sees only the task you write. Operate only your own direct children; your direct parent alone may renew or stop this chat. Completion keeps branch records and conversations. The human chooses whole-group archive or deletion in Leader management. Default child TTL is 60 minutes for Claude Code and 30 minutes for Codex. TTL expiry only prompts inspection; it never automatically stops, reassigns, deletes or compresses work.".into()
     } else {
         "You are this chat's Leader, coordinating the user's single task. Before substantial execution, briefly explain the division of work to the user: what you will own, what you will delegate, and why. Inspect the minimum context needed to decide, then delegate useful independent work early. Prefer leader_spawn for substantial or independently trackable work so its status, TTL and results remain visible in the CC GUI task tree. Reserve engine-native internal subagents for brief read-only assistance. You remain responsible for core reasoning and architecture, necessary implementation, integration and acceptance. Choose delegation and model settings to suit the task, not a fixed number of workers or roles. If there is no useful independent piece, briefly explain why and proceed yourself. Each child sees only the task you write, not this conversation, and works on the same workspace files as you and its siblings, so give self-contained scope and coordinate concurrent edits. A child's result is the text of its replies: inspect the actual deliverables and verification evidence, resolve material gaps, and return one integrated report with any remaining uncertainty. A child's completed status alone does not mean the user's task is done. Children do not wake you when they finish: while you need their results in this turn, keep calling leader_wait; otherwise tell the user what is still running. Questions or plan approvals in a child's chat wait for the human in that child's window. You control only your direct children. Completion keeps all branch records and conversations; the human chooses whole-group archive or deletion in Leader management. Default child TTL is 60 minutes for Claude Code and 30 minutes for Codex. TTL expiry only prompts inspection; it never automatically stops, reassigns, deletes or compresses work.".into()
-    }
+    };
+    format!("{description} Before choosing a child model, inspect leader_list modelPolicy: null allowedModels permits any engine model ID, an empty list disables new children for that engine, and a nonempty list permits only its exact IDs, including aliases. Explicit denied choices fail; an omitted model uses the policy defaultModel. Choose a valid engine effort autonomously or omit it for the user's effort default.")
 }
 
 pub fn prepare_run(
@@ -2908,6 +2910,28 @@ impl LeaderManager {
         parent: &LeaderIdentity,
         ids: Option<&[String]>,
     ) -> Result<Vec<Value>, String> {
+        self.views_with_budget(inner, parent, ids, MAX_TOOL_RESPONSE_BYTES - 8192)
+    }
+
+    fn list_response(
+        &self,
+        inner: &Inner,
+        parent: &LeaderIdentity,
+        policy: model_policy::ModelPolicy,
+    ) -> Result<Value, String> {
+        let policy = encoded(&policy)?;
+        let policy_bytes = serde_json::to_vec(&policy).map_err(|e| e.to_string())?.len();
+        let budget = (MAX_TOOL_RESPONSE_BYTES - 8192).saturating_sub(policy_bytes);
+        Ok(json!({"branches":self.views_with_budget(inner,parent,None,budget)?,"modelPolicy":policy}))
+    }
+
+    fn views_with_budget(
+        &self,
+        inner: &Inner,
+        parent: &LeaderIdentity,
+        ids: Option<&[String]>,
+        response_budget: usize,
+    ) -> Result<Vec<Value>, String> {
         let mut records: Vec<&BranchRecord> = match ids {
             Some(ids) => ids
                 .iter()
@@ -2922,7 +2946,7 @@ impl LeaderManager {
         records.sort_by(|a, b| {
             (a.branch.created_at, &a.branch.id).cmp(&(b.branch.created_at, &b.branch.id))
         });
-        let budget = (MAX_TOOL_RESPONSE_BYTES - 8192) / records.len().max(1);
+        let budget = response_budget / records.len().max(1);
         records
             .into_iter()
             .map(|r| {
@@ -3381,13 +3405,7 @@ pub async fn dispatch(
                 return Err("Target engine is disabled or its local CLI is not installed".into());
             }
             let settings = crate::settings::read_settings()?;
-            let model = args.model.clone().or_else(|| {
-                settings
-                    .default_models
-                    .get(&args.engine)
-                    .filter(|s| !s.trim().is_empty())
-                    .cloned()
-            });
+            let model = model_policy::resolve(&settings, &args.engine, args.model.as_deref())?;
             let effort = args.effort.clone().or_else(|| {
                 settings
                     .default_efforts
@@ -3477,9 +3495,11 @@ pub async fn dispatch(
         }
         "leader_list" => {
             manager.checkpoint()?;
+            let settings = crate::settings::read_settings()?;
+            let policy = model_policy::snapshot(&settings)?;
             let inner = manager.inner.lock();
             manager.authorize(&inner, &caller)?;
-            Ok(json!({"branches":manager.views(&inner,&parent,None)?}))
+            manager.list_response(&inner, &parent, policy)
         }
         "leader_wait" => {
             let args: WaitArgs = decode(arguments)?;

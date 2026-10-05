@@ -175,6 +175,18 @@ const LazyMcpSection = lazySection(() =>
     default: module.McpSection,
   })),
 );
+const LazyLeaderSection = lazySection(() =>
+  import("./LeaderSection").then((module) => ({ default: module.LeaderSection })),
+);
+settingsRegistry.register({
+  id: "leader",
+  key: "leader",
+  label: () => i18n.t("settings.leader"),
+  icon: Bot,
+  group: "system",
+  order: 5,
+  component: LazyLeaderSection,
+});
 // 电脑操控入口：暂时隐藏，恢复时取消注释。
 // const LazyComputerUseSection = lazySection(() =>
 //   import("./ComputerUseSection").then((module) => ({

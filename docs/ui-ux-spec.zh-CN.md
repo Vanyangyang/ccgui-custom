@@ -109,6 +109,7 @@
 - **渠道选择后保留当前引擎面板**：`engine-model-panel.tsx` 的 `ChannelPicker` 在选项卸载前将焦点交回同一面板的渠道按钮（`preventScroll: true`），桌面浮层与移动端弹窗共用。不能让选项卸载后的焦点恢复落到首个引擎行，触发 `onFocus` 把 Codex 面板切成 Claude Code；正常的引擎行点击、键盘导航与悬停切换保持不变。
 - disabled 必须改变光标语义（`disabled:cursor-not-allowed` 或 `disabled:cursor-default`）并降低强调（`opacity-50`~`60` 或语义 disabled token），不能只是点不动。
 - **异步动作进行中不可重入**：进行中禁用按钮（或首行拦截 `if (running) return`），避免重复请求。
+- **刷新反馈随视图清理**：`action-feedback.tsx` 卸载时清理已有定时器；请求在离开页面后才成功或失败，也不得重新创建反馈定时器或更新旧视图。回归覆盖晚到的成功与失败。
 - **反馈不改变布局**：图标在默认态与反馈态之间切换时，外层容器尺寸固定（`ActionFeedbackIcon` 用 `iconClassName` 同时约束容器和图标），按钮不能因为换图标而抖动。
 - **动效可降级**：过渡类一律带 `motion-reduce:transition-none`；关键帧动画的降级见 [§8](#8-待收敛)。
 - **同一状态只表达一次**：列表行里「已安装 / 可更新」只给一个信号——市场表的右侧按钮就是该行的状态（`安装` → `更新至 vX` → `已安装`），行内不再重复挂徽标；安装中按钮原地换成进度（`plugins.installingPct`）且保持占位不變（`PluginMarketRow.tsx`）。
@@ -274,6 +275,8 @@ const feedback = useRunningFeedback(store.loading);
 | 报错态「刷新」 | `src/features/files/FileTreeBody.tsx`、`src/features/files/EditorPane.tsx` | **不加反馈** | 纯文本恢复入口，见 §8 |
 | Worktree 状态采集 | `src/components/application/ai-chat/repo-tree.tsx`（`WorktreeGroup`） | **不加反馈** | 展开「WORKTREES」分组时后台刷一次 git status（复用 git store 30s TTL）与 `git_worktree_list`（locked/prunable），没有用户发起的「刷新」按钮；徽标随状态自然更新 |
 | Leader 分支刷新 | `src/features/leader/LeaderManagementHost.tsx` | `useActionFeedback({ spin: true })` | 重读原生分支快照、子聊天最新历史用量与 Claude 有效窗口；请求读取失败走行内反馈，不显示成功对号。成功读取但没有用量报告显示未知 |
+| Leader 模型目录重试 | `src/features/settings/LeaderSection.tsx` | `useActionFeedback({ spin: true })` | 各引擎独立重新读取目录；失败保留已有选择并显示行内错误，成功后错误与重试入口消失，不写入模型范围 |
+| Leader 设置读取重试 | `src/features/settings/LeaderSection.tsx` | `useActionFeedback({ spin: true })` | 仅重读应用设置，读取期间不允许保存；失败不显示成功，离开页面后忽略晚到结果 |
 | 更换密钥 | `src/features/settings/WebAuthCard.tsx` | **不加反馈** | 语义是"轮换"不是"刷新" |
 | 接力引擎列表 | `ccgui-plugin/ccgui-plugin-plan-execute-relay/main.js` | 异步动作期间禁用，失败行内告警 | 独立 ESM 插件的文本动作；不导入宿主私有反馈 hook。刷新仅重读可用引擎、渠道名和模型，不触发模型请求 |
 
@@ -301,6 +304,8 @@ Claude 本机原生订阅渠道在输入框下方独立显示紧凑额度入口�
 
 ## Leader 会话树
 
+- **可用模型设置**：设置 → Leader 为 Claude/Codex 各提供「限制可用模型」开关和模型复选列表，默认不限制。开启后仅勾选模型可用于新建子对话；空选明确提示该引擎不能新建子对话。候选沿用现有引擎目录，并合并自定义模型、默认模型和已保存的选择；目录缺失或读取失败不得删除原选择，失败在页内提示。模型 ID 与长名称允许换行，复选框与开关有明确可访问标签，使用现有设置行、卡片与按钮样式。
+- **模型范围保存与生效**：通过保存按钮提交草稿，期间禁用重复提交；读取/保存失败保留草稿并给出行内错误，不提示假成功，卸载后忽略晚到 UI 更新。保存基于最新设置合并模型范围，保留其他设置。页面说明限制只影响新建子对话，现有子对话和主对话保持原设置；不指定模型时优先使用范围内的默认模型，否则使用首个已选模型。effort 仍由 Leader 自主选择或沿用默认值。模型 ID/别名的含义由对应 CLI 与渠道决定，选中不等于已验证其可用性。
 - Leader 是围绕用户指定的一件任务进行调度的角色；目标、授权范围与完成条件属于当前任务，分工和模型选择由 Leader 根据工作判断。主聊天负责该任务的协调、验收与汇报。
 - 本机已有 Claude / Codex 会话右键可启用 Leader；原生能力负责创建真实子会话与汇总结果。网页和远程会话不显示 Leader 写入入口。
 - 本机 Claude / Codex 的空白新对话同样可在右键菜单中手动启用或停用 Leader；选择仅属于当前引擎与工作区的这一个草稿，侧栏显示独立的 Leader 标记，不成为工作区默认。关闭草稿、新建对话或切换引擎会清除选择；准备发送期间锁定开关，可通过停止取消准备。

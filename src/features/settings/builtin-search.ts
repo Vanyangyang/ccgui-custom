@@ -336,6 +336,14 @@ export const builtinSearchEntries: SettingsSearchEntry[] = [
 
   ...webAccessEntries,
 
+  ...["claude", "codex"].map((engine) => ({
+    page: "leader",
+    anchor: `leaderModels:${engine}`,
+    labelKey: "settings.leaderRestrictModels",
+    sectionKey: `settings.engines.${engine}`,
+    keywords: [engine, "model", "child", "模型", "子任务"],
+  })),
+
   ...ENGINE_IDS.flatMap(cliPageEntries),
 
   ...agentsPromptsEntries,

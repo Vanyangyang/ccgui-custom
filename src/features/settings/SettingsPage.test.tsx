@@ -277,6 +277,7 @@ describe("SettingsPage system rail", () => {
       i18n.t("shortcuts.sectionTitle"),
       i18n.t("settings.agentsPrompts"),
       i18n.t("settings.proxy"),
+      i18n.t("settings.leader"),
     ]);
 
     // 其他 holds the release/feedback pages, the 性能诊断 entry, the

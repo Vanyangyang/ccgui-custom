@@ -354,6 +354,48 @@ fn spawn_with_args(f: &Fixture, args: &SpawnArgs) -> (String, String) {
     }
 }
 
+#[test]
+fn leader_model_policy_changes_do_not_interfere_with_send_settings() {
+    let f = basic();
+    let spawn_args = args("policy-existing-child");
+    let Reservation::Start((id, run)) = f.manager.reserve_spawn(
+        &f.caller, &f.parent, "manual", &spawn_args, encoded(&spawn_args).unwrap(),
+        Some("saved-model".into()), Some("high".into()),
+    ).unwrap() else { panic!("unexpected spawn replay"); };
+    observe(&f, &run, "policy-existing-session", "session", json!("policy-existing-session"), 1);
+    observe(&f, &run, "policy-existing-session", "done", json!({}), 2);
+    f.manager.finish(&run);
+    let settings: crate::settings::AppSettings = serde_json::from_value(json!({"leaderAllowedModels":{"codex":[]}})).unwrap();
+    assert!(model_policy::resolve(&settings, "codex", Some("saved-model")).is_err());
+    let send = SendArgs { branch_id: id, request_id: "policy-followup".into(), message: "Continue the existing task".into() };
+    let Reservation::Start((branch, _)) = f.manager.reserve_send(
+        &f.caller, &f.parent, "manual", &send, encoded(&send).unwrap(),
+    ).unwrap() else { panic!("unexpected send replay"); };
+    assert_eq!(branch.model.as_deref(), Some("saved-model"));
+    assert_eq!(branch.effort.as_deref(), Some("high"));
+    assert_eq!(branch.session_id.as_deref(), Some("policy-existing-session"));
+}
+
+#[test]
+fn leader_model_policy_list_preserves_metadata_and_response_budget() {
+    let f = basic();
+    for index in 0..9 {
+        let (id, _) = spawn(&f, &format!("policy-large-{index}"));
+        f.manager.inner.lock().branches.get_mut(&id).unwrap().branch.result = "😀".repeat(MAX_RESULT_CHARS);
+    }
+    let models: Vec<String> = (0..128).map(|index| format!("{}{index}", "\"".repeat(250))).collect();
+    let settings: crate::settings::AppSettings = serde_json::from_value(json!({
+        "leaderAllowedModels":{"claude":models,"codex":models}
+    })).unwrap();
+    let policy = model_policy::snapshot(&settings).unwrap();
+    let expected = encoded(&policy).unwrap();
+    let response = f.manager.list_response(&f.manager.inner.lock(), &f.parent, policy).unwrap();
+    assert_eq!(response["modelPolicy"], expected);
+    assert_eq!(response["branches"].as_array().unwrap().len(), 9);
+    assert!(serde_json::to_vec(&response).unwrap().len() < MAX_TOOL_RESPONSE_BYTES);
+    assert!(f.manager.inner.lock().branches.values().all(|record| record.branch.result.chars().count() == MAX_RESULT_CHARS));
+}
+
 fn event(run: &str, session: Option<&str>, kind: &str, data: Value, seq: u64) -> Value {
     json!({"runId":run,"engine":"codex","sessionId":session,"kind":kind,"data":data,"seq":seq,"ts":0})
 }

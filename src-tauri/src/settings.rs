@@ -54,6 +54,10 @@ pub struct AppSettings {
     /// picker alongside the CLI's catalog (设置 → CLI → 自定义模型).
     #[serde(default)]
     pub custom_models: HashMap<String, Vec<String>>,
+    /// Models available to NEW Leader children. A missing engine is unrestricted;
+    /// an empty list disables spawning children for that engine.
+    #[serde(default)]
+    pub leader_allowed_models: HashMap<String, Vec<String>>,
     #[serde(default)]
     pub default_efforts: HashMap<String, String>,
     /// Independent Claude Ultracode default, supplied explicitly by chat clients.
@@ -337,6 +341,7 @@ impl Default for AppSettings {
             language: default_language(),
             default_models: HashMap::new(),
             custom_models: HashMap::new(),
+            leader_allowed_models: HashMap::new(),
             default_efforts,
             default_claude_ultracode: false,
             omp_openai_service_tier: None,
@@ -386,6 +391,37 @@ impl AppSettings {
             .get(&bin_override_key(engine))
             .and_then(Value::as_str)
     }
+}
+
+/// Keep exact model IDs (including aliases) and user order: the first entry is
+/// the fallback when the app default is outside the policy. Reject an invalid
+/// policy as a whole, so sanitizing it can never silently remove a restriction.
+pub(crate) fn normalize_leader_allowed_models(
+    policy: &HashMap<String, Vec<String>>,
+) -> Result<HashMap<String, Vec<String>>, String> {
+    let mut normalized = HashMap::new();
+    for (engine, models) in policy {
+        if !matches!(engine.as_str(), "claude" | "codex") {
+            return Err("leaderAllowedModels supports only claude and codex engine keys".into());
+        }
+        if models.len() > 128 {
+            return Err(format!("leaderAllowedModels.{engine} must contain at most 128 model IDs"));
+        }
+        let mut ids = Vec::new();
+        for model in models {
+            let id = model.trim();
+            if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
+                return Err(format!(
+                    "leaderAllowedModels.{engine} model IDs must contain 1..256 UTF-8 bytes after trimming and no control characters"
+                ));
+            }
+            if !ids.iter().any(|existing| existing == id) {
+                ids.push(id.to_owned());
+            }
+        }
+        normalized.insert(engine.clone(), ids);
+    }
+    Ok(normalized)
 }
 
 /// Settings key for an engine's bin override: `{engine}Bin` in camelCase,
@@ -762,6 +798,7 @@ fn persist_settings_to(
     settings: &mut AppSettings,
     path: &std::path::Path,
 ) -> Result<Option<String>, String> {
+    settings.leader_allowed_models = normalize_leader_allowed_models(&settings.leader_allowed_models)?;
     normalize_pet_settings(settings);
     if settings
         .omp_openai_service_tier
@@ -928,6 +965,58 @@ fn announce_settings(app: &tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leader_model_policy_legacy_deserialization_and_round_trip() {
+        let legacy: AppSettings = serde_json::from_value(serde_json::json!({"theme":"dark"})).unwrap();
+        assert!(legacy.leader_allowed_models.is_empty());
+        assert!(AppSettings::default().leader_allowed_models.is_empty());
+        let settings: AppSettings = serde_json::from_value(serde_json::json!({
+            "leaderAllowedModels":{"claude":["sonnet","sonnet[1m]"],"codex":[]}
+        })).unwrap();
+        let serialized = serde_json::to_value(&settings).unwrap();
+        assert_eq!(serialized["leaderAllowedModels"], serde_json::json!({"claude":["sonnet","sonnet[1m]"],"codex":[]}));
+        let restored: AppSettings = serde_json::from_value(serialized).unwrap();
+        assert_eq!(restored.leader_allowed_models, settings.leader_allowed_models);
+    }
+
+    #[test]
+    fn leader_model_policy_normalizes_exact_ids_preserving_fallback_order() {
+        let settings: AppSettings = serde_json::from_value(serde_json::json!({
+            "leaderAllowedModels":{"claude":[" opus ","sonnet[1m]","opus","Sonnet","提供商/model","\u{feff}sonnet","sonnet\u{0085}"],"codex":[]}
+        })).unwrap();
+        let normalized = normalize_leader_allowed_models(&settings.leader_allowed_models).unwrap();
+        assert_eq!(normalized["claude"], ["opus","sonnet[1m]","Sonnet","提供商/model","\u{feff}sonnet","sonnet"]);
+        assert!(normalized["codex"].is_empty());
+        assert_eq!(normalize_leader_allowed_models(&normalized).unwrap(), normalized);
+    }
+
+    #[test]
+    fn leader_model_policy_rejects_invalid_keys_entries_and_bounds_before_write() {
+        let scratch = Scratch::new();
+        let path = scratch.path("settings.json");
+        std::fs::write(&path, "existing settings").unwrap();
+        let cases = [
+            serde_json::json!({"pi":["model"]}),
+            serde_json::json!({"Claude":["sonnet"]}),
+            serde_json::json!({"claude":[""]}),
+            serde_json::json!({"codex":["valid","  "]}),
+            serde_json::json!({"claude":["invalid\nmodel"]}),
+            serde_json::json!({"codex":["bad\u{0000}id"]}),
+            serde_json::json!({"codex":["a".repeat(257)]}),
+            serde_json::json!({"claude":["模".repeat(86)]}),
+            serde_json::json!({"codex":vec!["model";129]}),
+        ];
+        for policy in cases {
+            let mut settings: AppSettings = serde_json::from_value(serde_json::json!({"leaderAllowedModels":policy})).unwrap();
+            let original = settings.leader_allowed_models.clone();
+            assert!(persist_settings_to(&mut settings, &path).unwrap_err().contains("leaderAllowedModels"));
+            assert_eq!(settings.leader_allowed_models, original, "invalid policy cannot be partly sanitized");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "existing settings");
+        }
+        let boundary: HashMap<String, Vec<String>> = HashMap::from([("codex".into(), vec!["x".repeat(256);128])]);
+        assert_eq!(normalize_leader_allowed_models(&boundary).unwrap()["codex"].len(), 1);
+    }
 
     #[test]
     fn claude_ultracode_default_is_false_and_both_values_round_trip() {

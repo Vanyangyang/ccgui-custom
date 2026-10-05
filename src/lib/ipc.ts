@@ -481,6 +481,8 @@ export interface AppSettings {
   defaultModels: Record<string, string>;
   /** Per-engine user-added custom model ids (设置 → CLI → 自定义模型). */
   customModels: Record<string, string[]>;
+  /** Leader child model policy: missing engine is unrestricted; [] blocks new children. */
+  leaderAllowedModels?: Record<string, string[]>;
   defaultEfforts: Record<string, string>;
   /** Starting Ultracode choice for new Claude chats; existing sessions keep their own. */
   defaultClaudeUltracode?: boolean;

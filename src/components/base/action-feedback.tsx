@@ -29,13 +29,20 @@ const SUCCESS_MS = 900;
 function useFeedbackCycle({ spin }: { spin: boolean }) {
   const [feedback, setFeedback] = useState<ActionFeedback>("idle");
   const timers = useRef<number[]>([]);
+  const mounted = useRef(true);
   // Mutated in place (never reassigned) so the unmount cleanup — which sees
   // the same array — also clears timers scheduled after the first click.
   const clearTimers = useCallback(() => {
     for (const id of timers.current) window.clearTimeout(id);
     timers.current.length = 0;
   }, []);
-  useEffect(() => clearTimers, [clearTimers]);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      clearTimers();
+    };
+  }, [clearTimers]);
 
   /** Enter `running` and report when the spin started. */
   const begin = useCallback(() => {
@@ -48,6 +55,9 @@ function useFeedbackCycle({ spin }: { spin: boolean }) {
   /** Leave `running`; a non-failure lands on the check once the spin is up. */
   const settle = useCallback(
     (startedAt: number, failed: boolean) => {
+      // An in-flight read can finish after navigation unmounted the button.
+      // Cleanup already ran, so never create new timers for that old view.
+      if (!mounted.current) return;
       const elapsed = performance.now() - startedAt;
       const delay = spin
         ? // Finish the current lap (and always complete at least one full

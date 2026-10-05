@@ -29,6 +29,20 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.23",
+    date: "2026-10-05",
+    content: {
+      zh: `定制维护版
+- **Leader 可用模型设置**：新增设置 → Leader，可分别限定 Claude/Codex 新子对话能使用的模型；默认不限制，空选可禁止该引擎新建子对话，已有子对话保持原设置。
+- **派发遵守选择范围**：Leader 可查询可用模型与默认值，原生派发拒绝范围外的模型；未指定时优先使用范围内的默认模型，否则使用首个已选模型。effort 仍可自主选择。
+- **可靠保存与反馈**：目录读取失败保留已有选择，保存失败保留草稿；离开页面后晚到的刷新结果不再创建反馈定时器。`,
+      en: `Maintained custom build
+- **Allowed models for Leader**: a new Settings → Leader page limits the models available to new Claude/Codex child chats independently. The default is unrestricted; an empty selection disables new children for that engine. Existing children keep their settings.
+- **Enforced dispatch choices**: Leader can inspect the allowed models and effective defaults, and native dispatch rejects models outside the selection. An omitted model uses the allowed app default or the first selected model. Reasoning effort remains independently selectable.
+- **Reliable saving and feedback**: catalog failures retain saved selections and save failures preserve drafts. Refresh results arriving after navigation no longer create feedback timers.`,
+    },
+  },
+  {
     version: "1.1.1+protected.22",
     date: "2026-10-05",
     content: {

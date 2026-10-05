@@ -166,4 +166,22 @@ describe("action feedback", () => {
     expect(vi.getTimerCount()).toBe(0);
     root = null;
   });
+
+  it.each(["resolve", "reject"] as const)(
+    "does not recreate feedback timers when an action %s after unmount",
+    async (outcome) => {
+      const pending = deferred();
+      await render(<ClickButton action={() => pending.promise} />);
+      click();
+      await act(async () => root!.unmount());
+      root = null;
+      expect(vi.getTimerCount()).toBe(0);
+
+      await act(async () => {
+        if (outcome === "resolve") pending.resolve();
+        else pending.reject(new Error("late failure"));
+      });
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
 });
