@@ -31,6 +31,8 @@ use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
+mod proxy_connect;
+
 /// Pause before redialing after a dropped socket: long enough for the Worker
 /// to finish recycling the old connection, short enough that a phone reload
 /// barely notices.
@@ -43,8 +45,8 @@ const REDIAL_MAX_MS: u64 = 30_000;
 /// switch keeps reading 已连接; a ping that stays unanswered for a whole period
 /// drops the socket so the outer loop redials.
 const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
-/// Deadline for one dial. `connect_async` has no built-in timeout, so a
-/// half-open Worker would otherwise park the agent task in the handshake
+/// Deadline for one dial. The proxy/TLS/WebSocket handshake has no built-in
+/// timeout, so a half-open Worker would park the agent task in the handshake
 /// forever and the stop watch would never be observed; a dial that outlives
 /// this is just a failed attempt and falls into the normal backoff.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -887,10 +889,18 @@ async fn run_agent(
                     // not a reason to stop watching for a fix.
                     let request = agent
                         .into_client_request()
-                        .map_err(|e| format!("中继地址无效：{e}"))?;
-                    tokio_tungstenite::connect_async(request)
-                        .await
-                        .map_err(|e| e.to_string())
+                        .map_err(|_| "中继地址无效".to_string())?;
+                    // Re-read on every attempt so fixing proxy settings also
+                    // recovers an already-running relay. Never dial the relay
+                    // directly or infer a fallback from process proxy env.
+                    let settings = crate::settings::read_settings()
+                        .map_err(|_| "无法读取中继所需的网络代理设置".to_string())?;
+                    proxy_connect::connect(
+                        request,
+                        settings.system_proxy_enabled,
+                        settings.system_proxy_url.as_deref(),
+                    )
+                    .await
                 }
             },
             |attempt, error| {

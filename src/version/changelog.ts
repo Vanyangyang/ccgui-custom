@@ -29,6 +29,18 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.24",
+    date: "2026-10-05",
+    content: {
+      zh: `定制维护版
+- **中继连接遵守应用代理**：远程中继通过设置中的 HTTP 代理建立连接，由代理处理中继域名，修复系统代理未覆盖 WebSocket 导致的连接失败。
+- **代理失败不直连**：代理未启用、地址不支持或连接失败时明确报错并重试；保留正常 TLS 证书校验和既有防直连保护。`,
+      en: `Maintained custom build
+- **Relay connections use the app proxy**: the remote relay connects through the HTTP proxy selected in settings, with the proxy handling the relay hostname. This fixes WebSocket failures when the system proxy did not cover the relay transport.
+- **No direct fallback**: disabled, unsupported or failing proxy settings produce an error and retry. Normal TLS certificate verification and existing direct-connection protection remain in place.`,
+    },
+  },
+  {
     version: "1.1.1+protected.23",
     date: "2026-10-05",
     content: {
