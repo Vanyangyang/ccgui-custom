@@ -4,7 +4,7 @@ import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import { ActionFeedbackIcon, useActionFeedback } from "@/components/base/action-feedback";
 import { Button } from "@/components/base/buttons/button";
 import { Checkbox } from "@/components/base/checkbox/checkbox";
-import { Switch } from "@/components/base/switch/switch";
+import { Collapsible } from "@/components/application/collapsible/collapsible";
 import { SettingsCard, SettingsRow, SettingsSectionLabel } from "@/components/application/settings/settings-rows";
 import { EngineIcon } from "@/components/foundations/icons/engine-icon";
 import { CLI_DISPLAY_NAMES } from "@/components/foundations/icons/engine-brands";
@@ -13,8 +13,14 @@ import { ipc, type AppSettings, type EngineModel } from "@/lib/ipc";
 
 const ENGINES = ["claude", "codex"] as const;
 type LeaderEngine = (typeof ENGINES)[number];
-interface ModelPolicy { restricted: boolean; models: string[] }
+type PolicyMode = "unrestricted" | "restricted" | "disabled";
+interface ModelPolicy { mode: PolicyMode; models: string[] }
 type Draft = Record<LeaderEngine, ModelPolicy>;
+const POLICY_MODES = [
+  ["unrestricted", "settings.leaderModeUnrestricted"],
+  ["restricted", "settings.leaderModeRestricted"],
+  ["disabled", "settings.leaderModeDisabled"],
+] as const;
 
 const CONTROL_CHARACTER = /\p{Cc}/u;
 function normalizedModelId(id: string): string {
@@ -28,13 +34,14 @@ function normalizedModelId(id: string): string {
 
 function policies(settings?: AppSettings): Draft {
   return Object.fromEntries(ENGINES.map((engine) => [engine, {
-    restricted: settings?.leaderAllowedModels?.[engine] !== undefined,
+    mode: settings?.leaderAllowedModels?.[engine] === undefined ? "unrestricted" :
+      settings.leaderAllowedModels[engine].length ? "restricted" : "disabled",
     models: [...new Set((settings?.leaderAllowedModels?.[engine] ?? []).map(normalizedModelId))],
   }])) as Draft;
 }
 
 function policyChanged(a: ModelPolicy, b: ModelPolicy): boolean {
-  return a.restricted !== b.restricted || (a.restricted && JSON.stringify(a.models) !== JSON.stringify(b.models));
+  return a.mode !== b.mode || (a.mode === "restricted" && JSON.stringify(a.models) !== JSON.stringify(b.models));
 }
 
 function EnginePolicyCard({ engine, settings, policy, disabled, onChange }: {
@@ -85,13 +92,24 @@ function EnginePolicyCard({ engine, settings, policy, disabled, onChange }: {
       <SettingsSectionLabel>{engineLabel}</SettingsSectionLabel>
       <SettingsCard>
         <SettingsRow anchor={`leaderModels:${engine}`} label={t("settings.leaderRestrictModels")}
-          labelAdornment={<EngineIcon engine={engine} size={14} />}>
-          <Switch size="sm" aria-label={t("settings.leaderRestrictEngine", { engine: engineLabel })}
-            isDisabled={disabled || loading} isSelected={policy.restricted}
-            onChange={(restricted) => onChange({ restricted, models: policy.models.length ? policy.models :
-              defaultModel ? [defaultModel] : catalog[0] ? [normalizedModelId(catalog[0].id)] : [] })} />
-        </SettingsRow>
+          labelAdornment={<EngineIcon engine={engine} size={14} />} />
         <div className="flex min-w-0 flex-col gap-3 py-3 pr-3">
+          <div role="group" aria-label={t("settings.leaderPolicyForEngine", { engine: engineLabel })}
+            className="flex min-w-0 flex-wrap gap-2">
+            {POLICY_MODES.map(([mode, label]) => <Button key={mode} size="small"
+              variant={policy.mode === mode ? "primary" : "secondary"}
+              aria-pressed={policy.mode === mode} disabled={disabled}
+              onClick={() => onChange({ mode, models: mode === "restricted" && !policy.models.length ?
+                defaultModel ? [defaultModel] : catalog[0] ? [normalizedModelId(catalog[0].id)] : [] : policy.models })}>
+              {t(label)}
+            </Button>)}
+          </div>
+          <p role={policy.mode === "restricted" && policy.models.length === 0 ? "alert" : undefined}
+            className={`text-body-2-regular [overflow-wrap:anywhere] ${policy.mode === "restricted" && policy.models.length === 0 ? "text-text-warning-primary" : "text-text-secondary"}`}>
+            {policy.mode === "unrestricted" ? t("settings.leaderUnrestricted") :
+              policy.mode === "disabled" ? t("settings.leaderDisabledPolicy") :
+                policy.models.length === 0 ? t("settings.leaderEmptyPolicy") : t("settings.leaderModelFallback", { model: fallback })}
+          </p>
           {loading && <p role="status" className="text-body-2-regular text-text-secondary">{t("common.loading")}</p>}
           {error && <div className="flex min-w-0 flex-wrap items-center gap-2">
             <p role="alert" className="min-w-0 break-words text-body-2-regular text-text-error-primary">
@@ -103,19 +121,15 @@ function EnginePolicyCard({ engine, settings, policy, disabled, onChange }: {
               {t("settings.leaderRetry")}
             </Button>
           </div>}
-          {policy.restricted ? <>
-            <div className="flex min-w-0 flex-col gap-2">
-              {choices.map((id) => <Checkbox key={id} size="sm" className="min-w-0 items-start" isDisabled={disabled}
+          <Collapsible open={policy.mode === "restricted"} seconds={0.2}>
+            <div aria-hidden={policy.mode !== "restricted"} className="flex min-w-0 flex-col gap-2">
+              {choices.map((id) => <Checkbox key={id} size="sm" className="min-w-0 items-start" isDisabled={disabled || policy.mode !== "restricted"}
                 aria-label={`${engineLabel}: ${id}`} isSelected={policy.models.includes(id)}
-                onChange={(selected) => onChange({ restricted: true, models: selected ? [...policy.models, id] : policy.models.filter((value) => value !== id) })}>
+                onChange={(selected) => onChange({ mode: "restricted", models: selected ? [...policy.models, id] : policy.models.filter((value) => value !== id) })}>
                 <span className="[overflow-wrap:anywhere]">{!id.trim() || CONTROL_CHARACTER.test(id) ? JSON.stringify(id) : id}</span>
               </Checkbox>)}
             </div>
-            <p role={policy.models.length === 0 ? "alert" : undefined}
-              className={`text-body-2-regular [overflow-wrap:anywhere] ${policy.models.length === 0 ? "text-text-warning-primary" : "text-text-secondary"}`}>
-              {policy.models.length === 0 ? t("settings.leaderEmptyPolicy") : t("settings.leaderModelFallback", { model: fallback })}
-            </p>
-          </> : <p className="text-body-2-regular text-text-secondary">{t("settings.leaderUnrestricted")}</p>}
+          </Collapsible>
         </div>
       </SettingsCard>
     </div>
@@ -154,8 +168,9 @@ export function LeaderSection() {
   useEffect(() => { void loadSettings().catch(() => {}); }, [loadSettings]);
 
   const changed = ENGINES.filter((engine) => policyChanged(draft[engine], policies(settings)[engine]));
+  const invalidDraft = ENGINES.some((engine) => draft[engine].mode === "restricted" && !draft[engine].models.length);
   const save = async () => {
-    if (savePending.current || !settings || !changed.length) return;
+    if (savePending.current || !settings || !changed.length || invalidDraft) return;
     savePending.current = true;
     setSaving(true);
     setError(null);
@@ -165,8 +180,8 @@ export function LeaderSection() {
       if (!mounted.current) return;
       const leaderAllowedModels = { ...latest.leaderAllowedModels };
       for (const engine of changed) {
-        if (draft[engine].restricted) leaderAllowedModels[engine] = [...draft[engine].models];
-        else delete leaderAllowedModels[engine];
+        if (draft[engine].mode === "unrestricted") delete leaderAllowedModels[engine];
+        else leaderAllowedModels[engine] = draft[engine].mode === "disabled" ? [] : [...draft[engine].models];
       }
       await ipc.updateAppSettings({ ...latest, leaderAllowedModels });
       const confirmed = await ipc.refreshAppSettings();
@@ -202,7 +217,7 @@ export function LeaderSection() {
       }} />)}
     <p className="px-3 text-body-2-regular text-text-secondary">{t("settings.leaderModelsNote")}</p>
     <div className="flex flex-wrap items-center gap-3 px-3">
-      <Button size="small" disabled={loading || saving || !settings || !changed.length} onClick={() => void save()}>
+      <Button size="small" disabled={loading || saving || !settings || !changed.length || invalidDraft} onClick={() => void save()}>
         {saving ? t("settings.leaderSaving") : t("common.save")}
       </Button>
       {saved && <p role="status" className="text-body-2-regular text-text-secondary">{t("settings.leaderSaved")}</p>}

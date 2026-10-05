@@ -33,9 +33,13 @@ export const CHANGELOG_DATA: ChangelogEntry[] = [
     date: "2026-10-05",
     content: {
       zh: `定制维护版
+- **Leader 模型策略更清晰**：将不明显的小开关替换为「不限制 / 仅允许所选模型 / 禁用此引擎」三个文字按钮；当前选择高亮显示，可分别禁用 Claude 或 Codex 新子任务。
+- **避免空选误禁用**：指定模型时至少选一个才可保存，禁用使用独立选项；目录加载或失败不再锁住策略选择，已有子任务不受影响。
 - **中继连接遵守应用代理**：远程中继通过设置中的 HTTP 代理建立连接，由代理处理中继域名，修复系统代理未覆盖 WebSocket 导致的连接失败。
 - **代理失败不直连**：代理未启用、地址不支持或连接失败时明确报错并重试；保留正常 TLS 证书校验和既有防直连保护。`,
       en: `Maintained custom build
+- **Clearer Leader model policies**: replace the faint switch with visible Unrestricted, Only selected models, and Disable this engine buttons. The current selection is highlighted, and new Claude or Codex child tasks can be disabled independently.
+- **No accidental disable from an empty selection**: selecting models requires at least one choice before saving; disabling has its own option. Catalog loading or failure no longer blocks policy changes. Existing child tasks are unaffected.
 - **Relay connections use the app proxy**: the remote relay connects through the HTTP proxy selected in settings, with the proxy handling the relay hostname. This fixes WebSocket failures when the system proxy did not cover the relay transport.
 - **No direct fallback**: disabled, unsupported or failing proxy settings produce an error and retry. Normal TLS certificate verification and existing direct-connection protection remain in place.`,
     },

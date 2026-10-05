@@ -27,10 +27,26 @@ function deferred<T>() {
 }
 async function render() { await act(async () => { root.render(<LeaderSection />); }); }
 async function click(element: HTMLElement) { await act(async () => { element.click(); }); }
-function toggle(engine: string) {
-  const element = container.querySelector<HTMLInputElement>(`input[role="switch"][aria-label="${i18n.t("settings.leaderRestrictEngine", { engine: engine === "claude" ? "Claude Code" : "Codex CLI" })}"]`);
-  if (!element) throw new Error(`missing ${engine} switch`);
+type PolicyMode = "unrestricted" | "restricted" | "disabled";
+const MODE_KEYS = {
+  unrestricted: "settings.leaderModeUnrestricted",
+  restricted: "settings.leaderModeRestricted",
+  disabled: "settings.leaderModeDisabled",
+} as const;
+function mode(engine: string, value: PolicyMode) {
+  const group = [...container.querySelectorAll<HTMLElement>('[role="group"]')].find((element) =>
+    element.getAttribute("aria-label") === i18n.t("settings.leaderPolicyForEngine", { engine: engine === "claude" ? "Claude Code" : "Codex CLI" }));
+  const element = [...(group?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find((item) => item.textContent === i18n.t(MODE_KEYS[value]));
+  if (!element) throw new Error(`missing ${engine} ${value} policy button`);
   return element;
+}
+function expectMode(engine: string, selected: PolicyMode) {
+  for (const value of Object.keys(MODE_KEYS) as PolicyMode[]) {
+    expect(mode(engine, value).getAttribute("aria-pressed")).toBe(String(value === selected));
+  }
+}
+function expectModesDisabled(engine: string, disabled: boolean) {
+  for (const value of Object.keys(MODE_KEYS) as PolicyMode[]) expect(mode(engine, value).disabled).toBe(disabled);
 }
 function choice(id: string) {
   const element = [...container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].find((input) => input.getAttribute("aria-label")?.endsWith(`: ${id}`));
@@ -56,15 +72,19 @@ beforeEach(() => {
 afterEach(() => { if (!unmounted) unmount(); container.remove(); vi.useRealTimers(); });
 
 describe("LeaderSection", () => {
-  it("defaults to unrestricted without writing and toggles each engine independently", async () => {
+  it("defaults to unrestricted without writing and selects each engine mode independently", async () => {
     await render();
-    expect(toggle("claude").checked).toBe(false);
-    expect(toggle("codex").checked).toBe(false);
-    await click(toggle("claude"));
+    expectMode("claude", "unrestricted");
+    expectMode("codex", "unrestricted");
+    await click(mode("claude", "restricted"));
+    expectMode("claude", "restricted");
     expect(choice("default-claude").checked).toBe(true);
-    expect(toggle("codex").checked).toBe(false);
-    await click(toggle("codex"));
+    expectMode("codex", "unrestricted");
+    await click(mode("codex", "restricted"));
     expect(choice("codex-first").checked).toBe(true);
+    await click(mode("codex", "disabled"));
+    expectMode("codex", "disabled");
+    expectMode("claude", "restricted");
     expect(updateAppSettings).not.toHaveBeenCalled();
   });
 
@@ -90,13 +110,86 @@ describe("LeaderSection", () => {
     expect(container.textContent).toContain(i18n.t("settings.leaderSaved"));
   });
 
-  it("persists empty restrictions and warns that new children are blocked", async () => {
+  it("reads an empty policy as disabled and persists explicit disabled modes", async () => {
     stored = makeSettings({ leaderAllowedModels: { claude: [] } });
     await render();
-    expect(toggle("claude").checked).toBe(true);
-    expect(container.textContent).toContain(i18n.t("settings.leaderEmptyPolicy"));
-    await click(toggle("codex")); await click(choice("codex-first")); await save();
+    expectMode("claude", "disabled");
+    expectMode("codex", "unrestricted");
+    await click(mode("codex", "disabled")); await save();
     expect(stored.leaderAllowedModels).toEqual({ claude: [], codex: [] });
+    expectMode("claude", "disabled");
+    expectMode("codex", "disabled");
+    expect(container.textContent).toContain(i18n.t("settings.leaderSaved"));
+  });
+
+  it("blocks saving restricted mode with no selected models until explicitly disabled", async () => {
+    await render(); await click(mode("claude", "restricted"));
+    await click(choice("default-claude"));
+    expectMode("claude", "restricted");
+    expect(container.textContent).toContain(i18n.t("settings.leaderEmptyPolicy"));
+    expect(button(i18n.t("common.save")).disabled).toBe(true);
+    await save();
+    expect(updateAppSettings).not.toHaveBeenCalled();
+    await click(mode("claude", "disabled"));
+    expect(button(i18n.t("common.save")).disabled).toBe(false);
+    await save();
+    expect(stored.leaderAllowedModels).toEqual({ claude: [] });
+  });
+
+  it("retains selected model order across unrestricted and disabled draft round trips", async () => {
+    stored = makeSettings({ leaderAllowedModels: { claude: ["custom-claude", "catalog-first"] } });
+    await render();
+    await click(mode("claude", "unrestricted"));
+    expectMode("claude", "unrestricted");
+    await click(mode("claude", "restricted"));
+    expect(choice("custom-claude").checked).toBe(true);
+    expect(choice("catalog-first").checked).toBe(true);
+    expect(choice("default-claude").checked).toBe(false);
+    await click(mode("claude", "disabled"));
+    await click(mode("claude", "restricted"));
+    expect(choice("custom-claude").checked).toBe(true);
+    expect(choice("catalog-first").checked).toBe(true);
+    await click(choice("default-claude")); await save();
+    expect(stored.leaderAllowedModels?.claude).toEqual(["custom-claude", "catalog-first", "default-claude"]);
+  });
+
+  it("allows explicit disabled mode during pending catalog reads and ignores late catalogs for the mode", async () => {
+    const models = deferred<EngineCatalog>();
+    listEngineModels.mockReturnValue(models.promise);
+    await render();
+    expectModesDisabled("claude", false);
+    expectModesDisabled("codex", false);
+    await click(mode("codex", "disabled"));
+    expect(button(i18n.t("common.save")).disabled).toBe(false);
+    await save();
+    expect(stored.leaderAllowedModels).toEqual({ codex: [] });
+    await act(async () => models.resolve(catalog(["late-model"])));
+    expectMode("codex", "disabled");
+    expectMode("claude", "unrestricted");
+    expect(button(i18n.t("common.save")).disabled).toBe(true);
+  });
+
+  it("keeps an empty restricted draft when the catalog arrives later", async () => {
+    stored = makeSettings({ defaultModels: {}, customModels: {} });
+    const models = deferred<EngineCatalog>();
+    listEngineModels.mockReturnValue(models.promise);
+    await render(); await click(mode("codex", "restricted"));
+    expectMode("codex", "restricted");
+    expect(button(i18n.t("common.save")).disabled).toBe(true);
+    await act(async () => models.resolve(catalog(["late-model"])));
+    expectMode("codex", "restricted");
+    expect(choice("late-model").checked).toBe(false);
+    expect(button(i18n.t("common.save")).disabled).toBe(true);
+    expect(updateAppSettings).not.toHaveBeenCalled();
+  });
+
+  it("can save disabled mode when the catalog fails without pretending the catalog succeeded", async () => {
+    listEngineModels.mockRejectedValue(new Error("catalog unavailable"));
+    await render(); await click(mode("codex", "disabled")); await save();
+    expect(stored.leaderAllowedModels).toEqual({ codex: [] });
+    expectMode("codex", "disabled");
+    expect(container.textContent).toContain("catalog unavailable");
+    expect(container.textContent).toContain(i18n.t("settings.leaderSaved"));
   });
 
   it("matches native Unicode whitespace without rewriting a valid BOM-prefixed ID", async () => {
@@ -122,7 +215,7 @@ describe("LeaderSection", () => {
   });
 
   it("merges fresh settings and preserves concurrently changed untouched engine policy", async () => {
-    await render(); await click(toggle("claude"));
+    await render(); await click(mode("claude", "restricted"));
     stored = makeSettings({ theme: "dark", defaultEfforts: { codex: "high" }, leaderAllowedModels: { codex: ["concurrent"] } });
     await save();
     expect(updateAppSettings).toHaveBeenCalledWith(expect.objectContaining({ theme: "dark", defaultEfforts: { codex: "high" }, leaderAllowedModels: { claude: ["default-claude"], codex: ["concurrent"] } }));
@@ -133,7 +226,7 @@ describe("LeaderSection", () => {
 
   it("removes the engine key when unrestricted is saved", async () => {
     stored = makeSettings({ leaderAllowedModels: { claude: ["default-claude"], codex: [] } });
-    await render(); await click(toggle("claude")); await save();
+    await render(); await click(mode("claude", "unrestricted")); await save();
     expect(stored.leaderAllowedModels).toEqual({ codex: [] });
   });
 
@@ -146,7 +239,7 @@ describe("LeaderSection", () => {
     const next = deferred<EngineCatalog>();
     listEngineModels.mockReturnValue(next.promise);
     await click(button(i18n.t("settings.leaderRetry")));
-    expect(toggle("claude").disabled).toBe(true);
+    expectModesDisabled("claude", false);
     await act(async () => next.resolve(catalog(["recovered"])));
     expect(choice("recovered").checked).toBe(false);
     expect(choice("missing-from-cli").checked).toBe(true);
@@ -154,7 +247,7 @@ describe("LeaderSection", () => {
   });
 
   it.each(["read", "write", "confirm"])("retains draft and shows no success on %s failure", async (stage) => {
-    await render(); await click(toggle("claude"));
+    await render(); await click(mode("claude", "restricted"));
     if (stage === "read") refreshAppSettings.mockRejectedValueOnce(new Error("read failed"));
     if (stage === "write") updateAppSettings.mockRejectedValueOnce(new Error("write failed"));
     if (stage === "confirm") refreshAppSettings.mockResolvedValueOnce(stored).mockRejectedValueOnce(new Error("confirm failed"));
@@ -169,18 +262,19 @@ describe("LeaderSection", () => {
 
   it("does not claim success when backend readback did not retain the policy", async () => {
     updateAppSettings.mockResolvedValue(undefined);
-    await render(); await click(toggle("claude")); await save();
+    await render(); await click(mode("claude", "restricted")); await save();
     expect(container.textContent).toContain(i18n.t("settings.leaderSaveMismatch"));
     expect(choice("default-claude").checked).toBe(true);
     expect(container.textContent).not.toContain(i18n.t("settings.leaderSaved"));
   });
 
   it("disables edits during save and waits for confirmed values", async () => {
-    await render(); await click(toggle("claude"));
+    await render(); await click(mode("claude", "restricted"));
     const write = deferred<void>();
     updateAppSettings.mockImplementation((value: AppSettings) => { stored = value; return write.promise; });
     await save();
-    expect(toggle("claude").disabled).toBe(true);
+    expectModesDisabled("claude", true);
+    expectModesDisabled("codex", true);
     expect(choice("default-claude").disabled).toBe(true);
     expect(button(i18n.t("settings.leaderSaving")).disabled).toBe(true);
     expect(container.textContent).not.toContain(i18n.t("settings.leaderSaved"));
@@ -191,10 +285,12 @@ describe("LeaderSection", () => {
   it("recovers failed initial settings read without allowing accidental writes", async () => {
     refreshAppSettings.mockRejectedValueOnce(new Error("settings unavailable"));
     await render();
-    expect(toggle("claude").disabled).toBe(true);
+    expectModesDisabled("claude", true);
+    expectModesDisabled("codex", true);
     expect(button(i18n.t("common.save")).disabled).toBe(true);
     await click(button(i18n.t("settings.leaderRetry")));
-    expect(toggle("claude").disabled).toBe(false);
+    expectModesDisabled("claude", false);
+    expectModesDisabled("codex", false);
     expect(container.textContent).not.toContain("settings unavailable");
   });
 
@@ -212,7 +308,7 @@ describe("LeaderSection", () => {
     refreshAppSettings.mockReturnValueOnce(oldRead.promise).mockResolvedValue(stored);
     listEngineModels.mockImplementationOnce(() => oldCatalog.promise);
     await act(async () => root.render(<StrictMode><LeaderSection /></StrictMode>));
-    await click(toggle("claude"));
+    await click(mode("claude", "restricted"));
     await act(async () => {
       oldRead.resolve(makeSettings({ leaderAllowedModels: { claude: ["old-policy"] } }));
       oldCatalog.resolve(catalog(["old-catalog"]));
@@ -238,7 +334,7 @@ describe("LeaderSection", () => {
   });
 
   it("does not write after leaving the page during the fresh save read", async () => {
-    await render(); await click(toggle("claude"));
+    await render(); await click(mode("claude", "restricted"));
     const read = deferred<AppSettings>(); refreshAppSettings.mockReturnValueOnce(read.promise);
     await save(); unmount();
     await act(async () => read.resolve(stored));
