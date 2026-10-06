@@ -122,7 +122,7 @@ function useGeneralSettingsState() {
   // 「窗口现在有没有系统装饰」= 当前实际生效的标题栏样式，用来判断设置是否
   // 需要重启才生效（restart 按钮的可用态）。仅 Windows 需要。
   useEffect(() => {
-    if (!IS_WINDOWS) return;
+    if (!IS_WINDOWS || isWeb) return;
     let alive = true;
     getCurrentWindow()
       .isDecorated()
@@ -344,7 +344,7 @@ function AppearanceCard({
             <SelectItem id="dark">{t("settings.themeDark")}</SelectItem>
           </Select>
         </SettingsRow>
-        {IS_WINDOWS && (
+      {IS_WINDOWS && !isWeb && (
           <SettingsRow
             anchor="titlebar"
             label={t("settings.titlebar")}

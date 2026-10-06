@@ -36,9 +36,9 @@ const generalEntries: SettingsSearchEntry[] = [
     labelKey: "settings.theme",
     sectionKey: "settings.appearance",
   },
-  // 标题栏样式只在 Windows 渲染（`IS_WINDOWS`）；其他平台不索引，避免搜索结果
+  // 标题栏样式只在原生 Windows 渲染；其他平台不索引，避免搜索结果
   // 命中一个当前平台根本没渲染的行。
-  ...(IS_WINDOWS
+  ...(IS_WINDOWS && !isWeb
     ? [
         {
           page: "general",

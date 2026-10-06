@@ -42,23 +42,19 @@ P2：写入取得 mutation_lock 后，服务端再次用真实设备 ID 查批�
 
 ## 验证与后续
 
-2026-10-05，自动命名任务结束后由本会话串行统一检查。保留其所有变更；lib.rs/web dispatcher 的自动命名命令与 Spellcast 命令、GeneralSection 的 AutoTitleModelSettings 与工作区 Spellcast section、中英文和 UI 规范两项内容均核对存在。未安装依赖、换宿主、申请提权或修改安全设置。
+2026-10-06，用户批准本次有限合成验证在同一原生 PowerShell 后端使用 Full Access。以下四组均串行执行一次并跟到终态，退出码均为 0；没有安装依赖、修改 ACL/网络/凭据、启动真实 Spellcast 服务或调用模型。
 
-| 实际命令 | 结果 |
-| --- | --- |
-| `node node_modules/typescript/bin/tsc --noEmit` | 合并工作区通过，退出0 |
-| `node node_modules/vitest/vitest.mjs run src/features/spellcast/SpellcastSection.test.tsx src/features/spellcast/use-workbench-mutation.test.tsx src/features/spellcast/CanvasWorkbench.test.tsx src/features/settings/auto-title-settings.test.tsx` | 未运行用例。加载 vitest.config.ts 时 esbuild 的 ensureServiceIsRunning → ChildProcess.spawn 发生 `Error: spawn EPERM`（errno -4048）；退出1，0用例不是通过 |
-| `pnpm build` | tsc 阶段通过；加载 vite.config.ts 时同一 esbuild spawn EPERM，Vite 构建未运行，退出1 |
-| `cargo test --offline --lib spellcast`（src-tauri） | 编译器未执行、用例未运行，退出1；stable 工具链 rustc.exe `(never executed)`，`拒绝访问。 (os error 5)` |
-| `cargo test --offline --lib auto_title`（src-tauri） | 同上，未运行用例 |
-| `cargo test --offline --lib engine::side_call`（src-tauri） | 同上，未运行用例 |
-| `node scripts/test-spellcast-in-process.mjs`（先前有界验证） | 在同一宿主、TypeScript JS转换和Vitest threads路径执行3个Spellcast测试文件，14/14通过；不是最终标准CLI/生产构建结果，不含自动命名用例。最后一次在用户要求遇拒绝不绕过之前完成，之后未重复此替代路径 |
-| `pnpm plugin-skill:docs` | 已执行成功；未改变SDK/权限目录，生成物没有本次diff |
+| cwd | 实际命令 | 实际用例 |
+| --- | --- | --- |
+| `G:\VibeProj\spellcast` | `cargo test --offline --locked -p spellcast-bridge --lib canvas_receipt_tests -- --nocapture` | 7 passed，0 failed，0 ignored |
+| `G:\VibeProj\spellcast` | `cargo test --offline --locked -p spellcast-bridge --lib canvas_cleanup_tests -- --nocapture` | 10 passed，0 failed，0 ignored |
+| `G:\VibeProj\ccgui-custom\src-tauri` | `cargo test --offline --lib spellcast::workbench::` | 28 passed，0 failed，0 ignored |
+| `G:\VibeProj\ccgui-custom` | `node node_modules/vitest/vitest.mjs run src/features/spellcast/use-workbench-mutation.test.tsx` | 7 passed，0 failed，0 ignored |
 
-Rust 实际编译诊断 E0277/E0597 是代码问题：带 `State<'_>` 的两个 async 命令直接返回 ApiReply，不满足当前 Tauri 宏的 Result 要求。已核对宏源码并改为 `Result<ApiReply,String>`、显式使用 `state.inner()`；**最终通道仍拒绝启动 rustc，不能宣称这些编译错误已通过回归消除**。
+**共 52 项，仅为上述四组，不是全套验收。** receipt 测试的合成画板为 4,827,245 字节，裸回执为 290 字节，旧响应为 4,828,460 字节。覆盖旧响应与 organize 兼容、持久化和失败回滚、回执校验、超限/取消后的 pending，以及不确定结果不重发。结果不能替代精确提交的 `maint:check`、生产构建或真实已配对设备端到端验收；这些阶段必须分别记录证据。
 
-已有回归代码：只读 Rust 16项、工作台 Rust 22项、Web设备鉴权1项，覆盖未启用/未连接/权限/错误/重定向/体积/ID归属/CAS/幂等/取消/回执故障与锁后撤销。这些 Rust 用例当前未执行。14条已执行前端用例覆盖读取失败与私有错误不展示、项目切换晚到隔离、重复请求、未知回执跨重载保留、查询存储故障不解除 pending、法阵保存不执行、布局只在显式保存时写入等。
+此前受限权限下的启动拒绝属于历史执行环境证据，不再表述为当前测试仍无法运行。范围和原因边界见 [历史执行阻塞记录](./spellcast-execution-blocker.zh-CN.md)。标准 Vitest 入口现已成功，旧 in-process TypeScript 转译诊断脚本已在仓库外备份后移除；三个原始 Spellcast Vitest 测试文件均保留，没有删除测试或降低断言。
 
-真实已启用的原生设备 WS 与 Spellcast 端到端验收尚未执行。所有 fixture 都是合成数据/临时 loopback 和数据库，不访问私人项目数据或执行真实法阵。执行中 HTTP 不能靠撤销回滚；新访问范围与写凭据交接仍按上述方案等待确认。
+有限端到端验收只允许全新临时库和合成项目，不载入真实项目，不调用模型；原有两个已批准设备及测试期间新批准设备的工作台范围仅适用于这次验收，不是长期授权。离线播种可通过 `Bridge::open(Headless, 0, path)`、`project_user_mutate` 和 `canvas_batch_receipt` 完成，不访问鉴权路由、不获取或配置 UI key。项目表与状态使用同一 SQLite 文件；工具关闭并重开核对后释放锁，服务启动时再显式指定 `SPELLCAST_STATE_FILE`。
 
-后续宿主诊断已复现默认命名管道的读写访问拒绝（创建成功、重新打开错误5；有效权限Read允许/Write拒绝），未发现普通Cargo/esbuild配置覆盖。修复涉及同宿主IPC权限兼容性，仍未实施，最终构建/测试未恢复。完整证据及需确认范围见 [执行阻塞记录](./spellcast-execution-blocker.zh-CN.md)。
+离线播种不构造 router，因此不启动 worker。后续 headless server 的标准 router 会启动空合成库上的法阵轮询和反馈 worker；它们与模型 observer 不同，模型 observer 必须保持关闭且不配置 Claude runner。第一轮只做项目读取、历史查看和 Canvas batch/receipt，不做记录或法阵在线写入。真实已配对 UI 端到端验收尚未执行；激活、撤开关、重启关闭核对和合成数据清理由独立受支持执行方式与父助手协调，不能依赖即将退出的 CCGUI 会话继续执行。
