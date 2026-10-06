@@ -29,6 +29,20 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.27",
+    date: "2026-10-06",
+    content: {
+      zh: `定制维护版
+- **默认连接本机 Spellcast**：启动和打开设置 → 工作区 → Spellcast 时探测已运行的 127.0.0.1:47194 服务，提供持久连接开关、连接状态与重新连接；不启动服务、模型、Observer 或法阵。
+- **保留关闭与设备权限**：已保存选择优先于旧环境变量，旧显式关闭迁移后继续关闭。现有及以后批准的网页设备可访问全部项目与画板；匿名 LAN token 无权读写或更改连接设置。关闭和撤销在发送及返回内容前再次检查，已发写入保留回执或未知结果，不自动重发。
+- **明确写入边界**：保留版本/CAS 与紧凑回执；缺少安全窗口 key 时记录和法阵保存仍不可用，不创建或借用凭据。`,
+      en: `Maintained custom build
+- **Connect to local Spellcast by default**: startup and Settings → Workspace → Spellcast probe the already-running service at 127.0.0.1:47194. A persistent switch, connection status and reconnect action are available. Connection management never starts the service, a model, Observer or sigil.
+- **Preserve close choices and device permissions**: saved choices override the legacy environment variable; an explicit legacy close is migrated and retained. Current and future approved web devices can access all projects and boards. Anonymous LAN tokens cannot read, write or change the connection. Close and revocation are rechecked before sending and releasing results; sent writes keep durable receipts or unknown outcomes and are never automatically resent.
+- **Honest write limits**: revision/CAS checks and compact receipts remain. Record and sigil saves stay unavailable without the safe window key; no credentials are created or borrowed.`,
+    },
+  },
+  {
     version: "1.1.1+protected.24",
     date: "2026-10-05",
     content: {

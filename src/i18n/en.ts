@@ -6,8 +6,8 @@ export const en: Messages = {
   spellcast: {
     title: "Spellcast workbench",
     description: "Read explicitly authorized project records, references and revision history from local Spellcast, and inspect links between records and development objects.",
-    boundaries: "This is the optional project read-only mode. Canvas and draft editing have separate workbench interfaces; their additional data and write scope must be confirmed before enabling.",
-    disabled: "Project reading is disabled. Accessible projects and existing browser clients need to be confirmed first; this page cannot extend access.",
+    boundaries: "Approved web devices can read all local project records. Closing the Spellcast connection blocks new reads. Source files are not opened automatically.",
+    disabled: "The Spellcast connection is closed. Reopen it with the connection switch; web devices still require approval.",
     project: "Authorized project", reloadAccess: "Reload access scope", search: "Search project records", status: "Record status", allStatuses: "All statuses",
     readRecords: "Search / refresh", includeArchived: "Include archived records", searchScope: "Search titles, goals, results, boundaries and next steps. Referenced files and attachments are not read.",
     readResult: "Read {{count}} records · Search: {{query}}", noQuery: "No keyword", empty: "No matching records in this scope.",
@@ -24,6 +24,11 @@ export const en: Messages = {
       unavailable: "Cannot read local Spellcast. Check the ccgui connection and local service.", timeout: "Reading local Spellcast timed out. You can refresh again.",
     },
     workbench: {
+      connection: "Connect to Spellcast", connected: "Connected to local Spellcast", disconnected: "Connection enabled; local Spellcast is unavailable", connectionClosed: "Spellcast connection is closed",
+      connectionUnknown: "Cannot confirm the saved connection preference", connectionSaving: "Saving connection preference…", reconnect: "Refresh / reconnect",
+      environmentDisabled: "A legacy environment variable disabled the default connection. Turning this switch on saves an explicit preference that takes priority over the environment variable.",
+      connectionLifecycle: "Closing rejects new and queued requests. Writes already sent may still complete or have an unknown outcome. Pending records are retained so receipts can be checked after reopening. This switch does not start services or models.",
+      connectionSaveFailed: "Could not save the connection preference. The saved selection is unchanged; try again.", connectionUpdatesUnavailable: "Changes from other settings surfaces cannot be received. Refresh to check the connection preference.",
       scope: "This workbench uses existing paired device authorization for local Spellcast's user Canvas and projects. Directory aliases do not imply project access.",
       noExecution: "Saving changes records, Canvas or Sigil drafts only. There is no task delivery, Sigil freeze, start or command execution here.",
       refresh: "Refresh current view", views: "Workbench views", canvas: "Canvas", projects: "Project records", sigils: "Sigil drafts", bubbles: "Bubbles",

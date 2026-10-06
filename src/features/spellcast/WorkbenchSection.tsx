@@ -5,8 +5,10 @@ import { Button } from "@/components/base/buttons/button";
 import { Input } from "@/components/base/input/input";
 import { TextArea } from "@/components/base/input/textarea";
 import { Select, SelectItem } from "@/components/base/select/select";
+import { Switch } from "@/components/base/switch/switch";
 import { ActionFeedbackIcon, useActionFeedback } from "@/components/base/action-feedback";
-import { SpellcastSection as ScopedKnowledgeSection, ProjectWorkbench } from "./SpellcastSection";
+import { listen } from "@/lib/transport";
+import { ProjectWorkbench } from "./SpellcastSection";
 import { spellcastErrorKey, type SpellcastRecord } from "./api";
 import { workbenchApi, workbenchProjectReader, unwrap, type ApiReply, type WorkbenchRead, type WorkbenchStatus, type ProjectSummary, type RecordFields, type SigilSummary, type SigilView, type SigilPlan } from "./workbench-api";
 import { useWorkbenchMutation } from "./use-workbench-mutation";
@@ -59,10 +61,95 @@ export function ReadFeedback({ loading, error, reload }: { loading: boolean; err
 }
 
 export function SpellcastSection() {
-  const read = useWorkbenchRead<WorkbenchStatus>("status");
-  if (!read.data) return <ReadFeedback {...read} />;
-  if (!read.data.enabled) return <ScopedKnowledgeSection />;
-  return <EnabledWorkbench status={read.data} />;
+  const { t } = useTranslation();
+  const [status, setStatus] = useState<WorkbenchStatus | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [subscriptionError, setSubscriptionError] = useState(false);
+  const alive = useRef(false);
+  const epoch = useRef(0);
+  const writing = useRef(false);
+  const refreshAfterSave = useRef(false);
+  const feedback = useActionFeedback({ spin: true });
+  const reload = useCallback(async () => {
+    if (writing.current) { refreshAfterSave.current = true; return; }
+    const turn = ++epoch.current;
+    setLoading(true); setError("");
+    let received = false;
+    try {
+      const next = unwrap(await workbenchApi.status());
+      received = true;
+      if (!alive.current || turn !== epoch.current) return;
+      setStatus(next);
+      // A saved connection preference is valid even when the probe fails,
+      // but a failed reconnect must never receive a success checkmark.
+      if (next.enabled && !next.connected) throw new Error(`[spellcast:${next.connectionError ?? "unavailable"}]`);
+    } catch (cause) {
+      if (alive.current && turn === epoch.current) {
+        setError(spellcastErrorKey(cause));
+        // A settings failure must not leave a writable stale preference.
+        if (!received) setStatus(null);
+      }
+      throw cause;
+    } finally {
+      if (alive.current && turn === epoch.current) setLoading(false);
+    }
+  }, []);
+  useEffect(() => {
+    alive.current = true;
+    void reload().catch(() => {});
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    void listen("settings://changed", () => {
+      if (!disposed) void reload().catch(() => {});
+    }).then(stop => { if (!disposed) unlisten = stop; else stop(); })
+      .catch(() => { if (!disposed) setSubscriptionError(true); });
+    return () => { disposed = true; alive.current = false; epoch.current++; unlisten?.(); };
+  }, [reload]);
+  async function saveEnabled(enabled: boolean) {
+    if (!status || writing.current) return;
+    writing.current = true;
+    const turn = ++epoch.current;
+    setSaving(true); setLoading(false); setError("");
+    try {
+      const next = unwrap(await workbenchApi.setEnabled(enabled));
+      if (alive.current && turn === epoch.current) setStatus(next);
+    } catch (cause) {
+      if (alive.current && turn === epoch.current) {
+        setError(String(cause instanceof Error ? cause.message : cause).startsWith("[spellcast:")
+          ? spellcastErrorKey(cause) : "spellcast.workbench.connectionSaveFailed");
+        if (spellcastErrorKey(cause) === "spellcast.errors.invalid_config") setStatus(null);
+      }
+    } finally {
+      writing.current = false;
+      if (alive.current && turn === epoch.current) {
+        setSaving(false);
+        if (refreshAfterSave.current) { refreshAfterSave.current = false; void reload().catch(() => {}); }
+      }
+    }
+  }
+  const connectionError = status?.enabled && !status.connected
+    ? spellcastErrorKey(`[spellcast:${status.connectionError ?? "unavailable"}]`) : "";
+  return <section className="space-y-4" aria-label={t("spellcast.title")}>
+    <div className="space-y-2">
+      <Switch isSelected={status?.enabled ?? false} isDisabled={!status || saving} onChange={enabled => void saveEnabled(enabled)}>
+        {t("spellcast.workbench.connection")}
+      </Switch>
+      <p role="status" className="text-body-2-regular text-text-secondary">{t(saving ? "spellcast.workbench.connectionSaving"
+        : loading ? "common.loading" : !status ? "spellcast.workbench.connectionUnknown"
+          : status.enabled ? status.connected ? "spellcast.workbench.connected" : "spellcast.workbench.disconnected" : "spellcast.workbench.connectionClosed")}</p>
+      <p className="text-caption-1-regular text-text-tertiary">{t("spellcast.workbench.connectionLifecycle")}</p>
+      {status?.environmentDisabled && <p className="text-body-2-regular text-text-secondary">{t("spellcast.workbench.environmentDisabled")}</p>}
+      <Button size="small" variant="secondary" disabled={loading || saving || feedback.feedback === "running"}
+        onClick={() => void feedback.start(reload).catch(() => {})}>
+        <ActionFeedbackIcon icon={RefreshCw} feedback={feedback.feedback} spin />{t("spellcast.workbench.reconnect")}
+      </Button>
+      {(error || connectionError) && <p role="alert" className="text-notification-error-foreground">{t(error || connectionError)}</p>}
+      {subscriptionError && <p role="alert" className="text-notification-error-foreground">{t("spellcast.workbench.connectionUpdatesUnavailable")}</p>}
+    </div>
+    {status?.enabled && status.connected && !saving && <EnabledWorkbench status={status} />}
+  </section>;
 }
 
 export type MutationController = ReturnType<typeof useWorkbenchMutation>;

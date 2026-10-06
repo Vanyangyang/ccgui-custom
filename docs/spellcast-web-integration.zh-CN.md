@@ -26,15 +26,17 @@ P1：回执读取故障或缺失均保持 outcomeUnknown；浏览器额外防御
 
 P2：写入取得 mutation_lock 后，服务端再次用真实设备 ID 查批准记录，随后才 reserve/POST；撤销后的排队请求不再发出。已经发出的请求可能完成，撤销不回滚它。
 
-## 未启用方案
+## 默认本机连接（protected.27）
 
 网页仍只访问现有 ccgui 认证通道；桌面后端向固定 `http://127.0.0.1:47194` 发出白名单请求。没有任意 URL、路径、HTTP 方法、请求头、文件/命令代理。禁止代理、重定向、自动重试；请求最多 1 MiB、响应最多 2 MiB、总超时 5 秒，错误不返回上游正文。
 
-完整模式仅在本机启动环境 `CCGUI_SPELLCAST_WORKBENCH=1` 时启用；缺失即关闭，没有浏览器启用接口。此前实现的 `CCGUI_SPELLCAST_READ_PROJECTS` 只读 allowlist 保留为可选的较窄模式，不是完整工作台的必需授权体系。
+用户已明确授权当前及以后批准的 ccgui 网页设备持续访问全部本机 Spellcast 项目/画板及已支持的写接口。启动和打开入口通过固定 `/api/projects` GET 探测现有服务，不要求环境变量或逐项目白名单，不启动 Spellcast、Claude、Observer、法阵或模型。
 
-需确认的具体范围：允许现有及后续通过原流程批准的网页设备访问本机全部 Spellcast 项目与用户画板，编辑支持的 Canvas 内容，并显式显示本机气泡。若只允许 dot 的那一个设备，而当前还批准了其他设备，这套设备级授权不能称为仅 dot；需先明确使用原设备列表收敛访问，还是加有限设备范围。本轮未读取设备 Cookie/配对码，也未设置环境变量、改监听/端口/防火墙/部署/设备授权、启动或重启应用、提交或推送。
+连接选择保存在已有 `settings.json` 的 `spellcastConnectionEnabled`：缺失且无旧 env 时默认开启；已保存的 true/false 优先，尤其旧 env=1 不能覆盖用户明确关闭。首次启动仅在该字段缺失且旧 `CCGUI_SPELLCAST_WORKBENCH` 存在时迁移旧值（严格 `1` 为开，其他显式值为关）；以后移除 env 也不会丢失关闭。无 env 不写入默认值。设置文件损坏或无法读取时不能默默重置；接口显示配置错误。开关只原子修改这一字段，保留其他设置，不生成配对 key，不应用代理或启动进程。
 
-确认且原生/构建验收通过后才安排：保持已有认证与 loopback → 在本机启动环境启用开关 → 检查现有单实例后完整重启 → 验证已配对读取/编辑与未批准/撤销设备拒绝 → 显式操作合成测试卡片。移除开关并完整重启可关闭；不能删除未知回执来“重试”。**本轮未执行这些步骤。**
+入口为设置 → 工作区 → Spellcast，显示连接开关、已连接/未连接/已关闭及错误，提供「重新连接」。服务未运行时仍可关闭或保存开启，重新连接仅重读现有服务。旧 `spellcast_status/query` 使用同一动态连接状态、全项目批准范围和返回前检查；`CCGUI_SPELLCAST_READ_PROJECTS` 已不是生产读取门禁，不能旁路关闭。已批准设备可以操作新开关；`update_app_settings` 中该字段的实际变更同样在持久化锁内复用设备批准检查，无关设置权限保持原行为，旧客户端省略字段时保留已有关闭值。
+
+每次 Web 调用使用服务端设备 Cookie 解析身份并查询批准记录；未配对、匿名 LAN token、已撤销设备都被拒绝。读取发送前、释放内容/状态/回执前再次检查设备与开关。写入在写锁后、reservation 后发送前复查。关闭阻止后续新读写与排队写入；已交给 HTTP 客户端的在途写入可能完成，关闭不回滚它。真实结果照常写入 durable receipt，但关闭/撤销后不向设备释放内容，客户端保留 unknown/pending；重新启用并获批准后只核对原 requestId，不自动重发。此次只做源码、合成回归、本地提交和标准检查/构建；安装与真实配对设备验收交独立本地 Codex。
 
 记录/法阵写另需安全凭据交接：上游私有 `x-spellcast-window` 仅由桌面主窗口 IPC `project_window_key` 暴露，没有跨应用交接接口。预留的 `CCGUI_SPELLCAST_WINDOW_KEY` 仅 enabled 时读取，当前未配置或获取任何值；它不接受浏览器输入。OS-owner 项目 key、回发插件 host-link key 和 Agent token 不能替代。上游 headless server 有 `SPELLCAST_PROJECT_UI_KEY` 显式配置，但正在运行的桌面没有同一配置接口，不能据此要求用户换服务或盗取窗口 key。桌面写入仍欠上游安全的本机有限授权/凭据交接接口；本轮未改 Spellcast 源码。
 
@@ -55,6 +57,6 @@ P2：写入取得 mutation_lock 后，服务端再次用真实设备 ID 查批�
 
 此前受限权限下的启动拒绝属于历史执行环境证据，不再表述为当前测试仍无法运行。范围和原因边界见 [历史执行阻塞记录](./spellcast-execution-blocker.zh-CN.md)。标准 Vitest 入口现已成功，旧 in-process TypeScript 转译诊断脚本已在仓库外备份后移除；三个原始 Spellcast Vitest 测试文件均保留，没有删除测试或降低断言。
 
-有限端到端验收只允许全新临时库和合成项目，不载入真实项目，不调用模型；原有两个已批准设备及测试期间新批准设备的工作台范围仅适用于这次验收，不是长期授权。离线播种可通过 `Bridge::open(Headless, 0, path)`、`project_user_mutate` 和 `canvas_batch_receipt` 完成，不访问鉴权路由、不获取或配置 UI key。项目表与状态使用同一 SQLite 文件；工具关闭并重开核对后释放锁，服务启动时再显式指定 `SPELLCAST_STATE_FILE`。
+protected.27 本轮聚合回归：`cargo test --offline --lib spellcast` 退出 0，62 passed/0 failed/0 ignored；`corepack pnpm exec vitest run src/features/spellcast` 退出 0，4 文件/28 passed。覆盖旧工作台/紧凑回执、不重发与 CAS，并新增默认/持久化/旧关闭迁移/配置错误/服务离线与重连/匿名设备/撤销/关闭排队及在途返回/legacy 全项目范围。首次后端运行有一个新增 mock 协议格式错误（61 passed/1 failed），修正合成响应为实际数组协议后全通过，未放宽验收标准。此前 52 项中的上游两组未修改，本轮不重复运行，不能把历史数相加当本轮新结果。
 
-离线播种不构造 router，因此不启动 worker。后续 headless server 的标准 router 会启动空合成库上的法阵轮询和反馈 worker；它们与模型 observer 不同，模型 observer 必须保持关闭且不配置 Claude runner。第一轮只做项目读取、历史查看和 Canvas batch/receipt，不做记录或法阵在线写入。真实已配对 UI 端到端验收尚未执行；激活、撤开关、重启关闭核对和合成数据清理由独立受支持执行方式与父助手协调，不能依赖即将退出的 CCGUI 会话继续执行。
+标准 `maint:check` 含原生 Spellcast 阶段；检查记录与 `maint:build` 必须属于同一精确 clean HEAD，结果分别保存在 `artifacts/custom-verification.json`、`custom-check.log`、`custom-build.json` 和 `custom-build.log`。不执行旧临时启动/部署脚本，不自安装、重启或推送。标准安装由独立本地 Codex 执行；真实配对设备和新包原生窗口的端到端验收尚未在本轮执行，合成测试不能替代它们。

@@ -3,7 +3,7 @@ import type { RecordFilters, SpellcastHistory, SpellcastObject, SpellcastRecord 
 
 export interface ApiError { code: string; retryable: boolean; outcomeUnknown: boolean; requestId?: string }
 export type ApiReply<T> = { ok: true; data: T } | { ok: false; error: ApiError };
-export interface WorkbenchStatus { enabled: boolean; recordWriteAvailable: boolean; sigilWriteAvailable: boolean }
+export interface WorkbenchStatus { enabled: boolean; connected: boolean; environmentDisabled: boolean; connectionError?: string; recordWriteAvailable: boolean; sigilWriteAvailable: boolean }
 export interface ProjectSummary { id: string; name: string; revision: number; archived: boolean }
 export type WorkbenchRead = { op: "projects" | "canvas" | "sigils" | "bubble_events" }
   | ({ op: "records"; projectId: string } & RecordFilters)
@@ -50,6 +50,7 @@ export type WorkbenchMutation = { requestId: string } & (
 export type MutationInput = WorkbenchMutation extends infer T ? T extends { requestId: string } ? Omit<T, "requestId"> : never : never;
 export const workbenchApi = {
   status: () => invoke<ApiReply<WorkbenchStatus>>("spellcast_workbench_status"),
+  setEnabled: (enabled: boolean) => invoke<ApiReply<WorkbenchStatus>>("spellcast_workbench_set_enabled", { enabled }),
   read: <T,>(request: WorkbenchRead) => invoke<ApiReply<T>>("spellcast_workbench_read", { request }),
   mutate: (request: WorkbenchMutation) => invoke<ApiReply<unknown>>("spellcast_workbench_mutate", { request }),
 };

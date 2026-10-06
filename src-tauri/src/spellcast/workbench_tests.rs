@@ -11,6 +11,8 @@ use tokio::{net::TcpListener, task::JoinHandle};
 
 #[path = "workbench_receipt_tests.rs"]
 mod canvas_receipts;
+#[path = "workbench_connection_tests.rs"]
+mod connection_tests;
 
 const PROJECT: &str = "9383728d-de19-450b-a53c-000000000001";
 const OTHER: &str = "9383728d-de19-450b-a53c-000000000002";
@@ -197,7 +199,7 @@ async fn spellcast_workbench_disabled_has_no_network_or_ledger_side_effects() {
     let access = fixture.access(false, true);
     assert_eq!(
         access.info().data.unwrap(),
-        json!({"enabled":false,"recordWriteAvailable":false,"sigilWriteAvailable":false})
+        json!({"enabled":false,"connected":false,"environmentDisabled":false,"recordWriteAvailable":false,"sigilWriteAvailable":false})
     );
     for request in [
         json!({"op":"projects"}),
@@ -903,18 +905,14 @@ async fn spellcast_workbench_rechecks_approval_after_reservation_before_post() {
         let checks = AtomicUsize::new(0);
         let reply = access
             .mutate_authorized(mutation(bubble("revoked-at-send")), || {
-                checks.fetch_add(1, Ordering::SeqCst) == 0
+                checks.fetch_add(1, Ordering::SeqCst) < 2
             })
             .await;
-        assert_eq!(checks.load(Ordering::SeqCst), 2);
+        assert_eq!(checks.load(Ordering::SeqCst), 4);
         assert!(!reply.ok);
         assert_eq!(
             code(&reply),
-            if fail_commit {
-                "ledger_unavailable"
-            } else {
-                "device_unauthorized"
-            }
+            "device_unauthorized"
         );
         assert_eq!(reply.error.unwrap().outcome_unknown, fail_commit);
         let repeated = access.mutate(mutation(bubble("revoked-at-send"))).await;

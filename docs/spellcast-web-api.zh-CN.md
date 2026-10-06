@@ -6,13 +6,16 @@ Canvas batch 上游传输固定为 `POST /api/canvas/batch?response=receipt`，�
 
 | 命令 | args | 行为 |
 | --- | --- | --- |
-| `spellcast_workbench_status` | `{}` | `{enabled,recordWriteAvailable,sigilWriteAvailable}`；不访问上游 |
+| `spellcast_workbench_status` | `{}` | `{enabled,connected,environmentDisabled,connectionError?,recordWriteAvailable,sigilWriteAvailable}`；启用时只以固定项目 GET 探测现有服务，离线为 connected=false |
+| `spellcast_workbench_set_enabled` | `{enabled:boolean}` | 仅保存本机持久连接开关并返回同一状态；网页必须为已批准设备，不接收 URL、凭据或启动选项 |
 | `spellcast_workbench_read` | `{request:Read}` | 固定、有界查询 |
 | `spellcast_workbench_mutate` | `{request:Mutation}` | 一次显式新建/编辑，持久防重 |
 
 成功 `{ok:true,data:...}`；失败 `{ok:false,error:{code,retryable,outcomeUnknown,requestId?}}`。网页将未知/非法参数转为 invalid_request；原生参数反序列化属于外层 IPC 错误。客户端仅本地化已知码，不展示上游错误/凭据/raw request。retryable 不授权自动重发写入。
 
 ## Read 白名单
+
+`spellcast_status/query` 保留旧返回形状，生产读取使用相同的全项目批准范围和动态连接门禁。每次调用与释放内容、状态和回执前都检查当前设备批准与开关；关闭不停止已发出的 HTTP 请求，不回滚已提交写入。已发写入在关闭/撤销后不释放内容，仍保留持久回执及客户端未知结果；重新启用/批准后只查原回执。共享 `update_app_settings` 只有连接字段的实际变更增加同一批准设备检查，无关设置权限不变。
 
 | op | 参数 | data |
 | --- | --- | --- |

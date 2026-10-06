@@ -220,9 +220,14 @@ pub fn run() {
             // otherwise every provider mutation panics with "state() called
             // before manage()".
             app.manage(config::ConfigStore::default());
-            // Explicit launch grants only; absence leaves all Spellcast project reads disabled.
-            app.manage(spellcast::SpellcastAccess::from_env());
+            // Persistent default-on local connection; this never starts Spellcast
+            // or a model. Only the fixed, safe projects GET probes a running service.
             app.manage(spellcast::workbench::WorkbenchAccess::from_env());
+            let connection_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let access = connection_app.state::<spellcast::workbench::WorkbenchAccess>();
+                let _ = access.status_authorized(|| true).await;
+            });
             app.manage(Arc::clone(&claude_quota::STATE));
             claude_quota::install_events(app.handle());
             // Virtual cursor overlay + its loopback control channel: the
@@ -388,6 +393,7 @@ pub fn run() {
             spellcast::spellcast_status,
             spellcast::spellcast_query,
             spellcast::workbench::spellcast_workbench_status,
+            spellcast::workbench::spellcast_workbench_set_enabled,
             spellcast::workbench::spellcast_workbench_read,
             spellcast::workbench::spellcast_workbench_mutate,
             // 窗口

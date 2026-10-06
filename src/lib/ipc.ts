@@ -505,6 +505,8 @@ export interface AppSettings {
   codexHome?: string | null;
   /** Allow writer-conflict routing to Codex Desktop. Legacy absent = off. */
   codexDesktopHandoffEnabled?: boolean;
+  /** Local Spellcast connection; omitted defaults on, explicit false persists. */
+  spellcastConnectionEnabled?: boolean | null;
   /** Max sessions listed per workspace in the sidebar (default 5). */
   sidebarThreadLimit: number;
   /** UI font: "" = 系统默认 (bundled stack + system fallback), "custom" =

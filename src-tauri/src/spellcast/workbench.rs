@@ -1,4 +1,4 @@
-//! Default-off workbench access; device approval is checked by the Web dispatcher.
+//! Default-on local connection; device approval is checked throughout Web requests.
 //!
 //! Only explicit draft/editor operations exist here. No observer submission,
 //! host routing, filesystem resources, or sigil lifecycle/execution routes.
@@ -24,7 +24,7 @@ const ERROR_RESPONSE_LIMIT: usize = 4 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct WorkbenchAccess {
-    enabled: bool,
+    connection: super::connection::ConnectionPolicy,
     credential: Option<HeaderValue>,
     client: Result<reqwest::Client, ()>,
     origin: Url,
@@ -64,7 +64,11 @@ impl Failure {
 
 impl WorkbenchAccess {
     pub fn from_env() -> Self {
-        let enabled = std::env::var("CCGUI_SPELLCAST_WORKBENCH").ok().as_deref() == Some("1");
+        let connection = super::connection::ConnectionPolicy::production();
+        if connection.migrate_legacy().is_err() {
+            eprintln!("[spellcast] could not persist the legacy connection choice");
+        }
+        let enabled = connection.choice().is_ok_and(|(enabled, _)| enabled);
         // Disabled startup does not inspect the optional credential at all.
         let credential = if enabled {
             std::env::var("CCGUI_SPELLCAST_WINDOW_KEY")
@@ -74,7 +78,9 @@ impl WorkbenchAccess {
         } else {
             None
         };
-        Self::new(enabled, credential, ORIGIN, None, TIMEOUT)
+        let mut access = Self::new(enabled, credential, ORIGIN, None, TIMEOUT);
+        access.connection = connection;
+        access
     }
 
     fn new(
@@ -85,7 +91,7 @@ impl WorkbenchAccess {
         timeout: Duration,
     ) -> Self {
         Self {
-            enabled,
+            connection: super::connection::ConnectionPolicy::Fixed(enabled),
             credential,
             client: reqwest::Client::builder()
                 .no_proxy()
@@ -101,22 +107,199 @@ impl WorkbenchAccess {
     }
 
     pub fn info(&self) -> ApiReply {
-        ApiReply::success(json!({"enabled": self.enabled,
-            "recordWriteAvailable": self.enabled && self.credential.is_some(),
-            "sigilWriteAvailable": self.enabled && self.credential.is_some()}))
+        let (enabled, environment_disabled) = match self.connection.choice() {
+            Ok(choice) => choice,
+            Err(_) => return Failure::known("invalid_config").reply(None),
+        };
+        ApiReply::success(json!({"enabled": enabled, "connected":false,
+            "environmentDisabled":environment_disabled,
+            "recordWriteAvailable": enabled && self.credential.is_some(),
+            "sigilWriteAvailable": enabled && self.credential.is_some()}))
+    }
+
+    fn guard<F: Fn() -> bool>(&self, authorization: &F) -> Result<(), Failure> {
+        if !authorization() {
+            return Err(Failure::known("device_unauthorized"));
+        }
+        match self.connection.choice() {
+            Ok((true, _)) => Ok(()),
+            Ok((false, _)) => Err(Failure::known("disabled")),
+            Err(_) => Err(Failure::known("invalid_config")),
+        }
+    }
+
+    pub async fn status_authorized<F: Fn() -> bool + Send + Sync>(
+        &self,
+        authorization: F,
+    ) -> ApiReply {
+        if !authorization() {
+            return Failure::known("device_unauthorized").reply(None);
+        }
+        let mut info = self.info();
+        if !info.ok
+            || info
+                .data
+                .as_ref()
+                .is_some_and(|data| data["enabled"] == false)
+        {
+            return if authorization() {
+                self.info()
+            } else {
+                Failure::known("device_unauthorized").reply(None)
+            };
+        }
+        // A safe GET checks only the already-running service. No execution route,
+        // subprocess, retry, or service launcher belongs to connection management.
+        let probe = self
+            .read_authorized(WorkbenchRead::Projects {}, &authorization)
+            .await;
+        if !authorization() {
+            return Failure::known("device_unauthorized").reply(None);
+        }
+        // Discard the old snapshot if closed while the GET was in flight.
+        info = self.info();
+        if let Some(data) = info.data.as_mut() {
+            if data["enabled"] == true {
+                data["connected"] = json!(probe.ok);
+                if let Some(error) = probe.error {
+                    data["connectionError"] = json!(error.code);
+                }
+            }
+        }
+        info
+    }
+
+    pub async fn set_enabled_authorized<F: Fn() -> bool + Send + Sync>(
+        &self,
+        enabled: bool,
+        authorization: F,
+    ) -> ApiReply {
+        if let Err(code) = self.connection.set(enabled, &authorization) {
+            return Failure::known(code).reply(None);
+        }
+        self.status_authorized(authorization).await
+    }
+
+    pub async fn legacy_status_authorized<F: Fn() -> bool + Send + Sync>(
+        &self,
+        authorization: F,
+    ) -> Result<super::AccessInfo, String> {
+        if !authorization() {
+            return Err(super::error("device_unauthorized"));
+        }
+        let (enabled, _) = self
+            .connection
+            .choice()
+            .map_err(|_| super::error("invalid_config"))?;
+        if !enabled {
+            let (enabled, _) = self
+                .connection
+                .choice()
+                .map_err(|_| super::error("invalid_config"))?;
+            if !authorization() {
+                return Err(super::error("device_unauthorized"));
+            }
+            return Ok(super::AccessInfo {
+                enabled,
+                projects: vec![],
+            });
+        }
+        let data = legacy_reply(
+            self.read_authorized(WorkbenchRead::Projects {}, &authorization)
+                .await,
+        )?;
+        let projects = data["projects"]
+            .as_array()
+            .ok_or_else(|| super::error("invalid_response"))?
+            .iter()
+            .map(|project| super::ProjectInfo {
+                project_id: project["id"].as_str().unwrap_or_default().to_owned(),
+                label: project["name"].as_str().unwrap_or_default().to_owned(),
+            })
+            .collect();
+        self.guard(&authorization)
+            .map_err(|failure| super::error(failure.code))?;
+        Ok(super::AccessInfo {
+            enabled: true,
+            projects,
+        })
+    }
+
+    pub async fn legacy_query_authorized<F: Fn() -> bool + Send + Sync>(
+        &self,
+        request: super::ReadRequest,
+        authorization: F,
+    ) -> Result<Value, String> {
+        self.guard(&authorization)
+            .map_err(|failure| super::error(failure.code))?;
+        request.validate()?;
+        let request = match request.view {
+            super::ReadView::Records => WorkbenchRead::Records {
+                project_id: request.project_id,
+                query: request.query,
+                status: request.status,
+                include_archived: request.include_archived,
+            },
+            super::ReadView::Objects => WorkbenchRead::Objects {
+                project_id: request.project_id,
+            },
+            super::ReadView::Record => WorkbenchRead::Record {
+                project_id: request.project_id,
+                id: request.id.unwrap(),
+            },
+            super::ReadView::History => WorkbenchRead::History {
+                project_id: request.project_id,
+                id: request.id.unwrap(),
+            },
+        };
+        legacy_reply(self.read_authorized(request, authorization).await)
     }
 
     pub async fn read(&self, request: WorkbenchRead) -> ApiReply {
-        if !self.enabled {
-            return Failure::known("disabled").reply(None);
+        self.read_authorized(request, || true).await
+    }
+
+    pub async fn read_authorized<F: Fn() -> bool + Send + Sync>(
+        &self,
+        request: WorkbenchRead,
+        authorization: F,
+    ) -> ApiReply {
+        let request_id = match &request {
+            WorkbenchRead::MutationStatus { request_id } => Some(request_id.clone()),
+            _ => None,
+        };
+        let reply = self.read_checked(request, &authorization).await;
+        match self.guard(&authorization) {
+            Ok(()) => reply,
+            Err(mut failure) => {
+                failure.unknown = request_id.is_some();
+                failure.reply(request_id.as_deref())
+            }
+        }
+    }
+
+    async fn read_checked<F: Fn() -> bool + Send + Sync>(
+        &self,
+        request: WorkbenchRead,
+        authorization: F,
+    ) -> ApiReply {
+        if let Err(failure) = self.guard(&authorization) {
+            return failure.reply(None);
         }
         if let WorkbenchRead::MutationStatus { request_id } = &request {
             if !valid_request_id(request_id) {
                 return Failure::known("invalid_request").reply(None);
             }
-            return match self.receipt(request_id) {
+            let receipt = match self.receipt(request_id) {
                 Ok(Some(reply)) => reply,
                 Ok(None) => Failure::uncertain("not_found").reply(Some(request_id)),
+                Err(mut failure) => {
+                    failure.unknown = true;
+                    failure.reply(Some(request_id))
+                }
+            };
+            return match self.guard(&authorization) {
+                Ok(()) => receipt,
                 Err(mut failure) => {
                     failure.unknown = true;
                     failure.reply(Some(request_id))
@@ -127,6 +310,9 @@ impl WorkbenchAccess {
             Ok(value) => value,
             Err(failure) => return failure.reply(None),
         };
+        if let Err(failure) = self.guard(&authorization) {
+            return failure.reply(None);
+        }
         let body = match self.http(Method::GET, url, None, false, None).await {
             Ok(body) => body,
             Err(mut failure) => {
@@ -134,8 +320,12 @@ impl WorkbenchAccess {
                 return failure.reply(None);
             }
         };
-        match project_read(&request, old_request.as_ref(), &body) {
+        let result = match project_read(&request, old_request.as_ref(), &body) {
             Ok(value) => ApiReply::success(value),
+            Err(failure) => failure.reply(None),
+        };
+        match self.guard(&authorization) {
+            Ok(()) => result,
             Err(failure) => failure.reply(None),
         }
     }
@@ -152,9 +342,31 @@ impl WorkbenchAccess {
     where
         F: Fn() -> bool + Send + Sync,
     {
+        let request_id = request.request_id().to_owned();
+        let reply = self.mutate_checked(request, &authorization).await;
+        match self.guard(&authorization) {
+            Ok(()) => reply,
+            Err(mut failure) => {
+                // Do not release content/receipts after close or revocation. The
+                // durable outcome remains intact, and callers must not resend.
+                failure.unknown = reply.ok
+                    || reply
+                        .error
+                        .as_ref()
+                        .is_some_and(|error| error.outcome_unknown);
+                failure.reply(Some(&request_id))
+            }
+        }
+    }
+
+    async fn mutate_checked<F: Fn() -> bool + Send + Sync>(
+        &self,
+        request: WorkbenchMutation,
+        authorization: F,
+    ) -> ApiReply {
         let request_id = request.request_id();
-        if !self.enabled {
-            return Failure::known("disabled").reply(Some(request_id));
+        if let Err(failure) = self.guard(&authorization) {
+            return failure.reply(Some(request_id));
         }
         if !request.valid() {
             return Failure::known("invalid_request").reply(Some(request_id));
@@ -179,8 +391,8 @@ impl WorkbenchAccess {
         let _guard = self.mutation_lock.lock().await;
         // A server-owned checker closes the revoke-while-queued race. Native IPC
         // supplies true; no request field can alter this authorization callback.
-        if !authorization() {
-            return Failure::known("device_unauthorized").reply(Some(request_id));
+        if let Err(failure) = self.guard(&authorization) {
+            return failure.reply(Some(request_id));
         }
         match self.reserve(request_id, &hash) {
             Ok(Some(reply)) => return reply,
@@ -189,8 +401,8 @@ impl WorkbenchAccess {
         }
         // Approval may be revoked during durable reservation. Recheck directly
         // before handing the request to the HTTP client; no await separates them.
-        if !authorization() {
-            let reply = Failure::known("device_unauthorized").reply(Some(request_id));
+        if let Err(failure) = self.guard(&authorization) {
+            let reply = failure.reply(Some(request_id));
             return if self.finish(request_id, &reply).is_ok() {
                 reply
             } else {
@@ -579,6 +791,19 @@ impl WorkbenchAccess {
     }
 }
 
+fn legacy_reply(reply: ApiReply) -> Result<Value, String> {
+    if reply.ok {
+        return reply.data.ok_or_else(|| super::error("invalid_response"));
+    }
+    Err(super::error(
+        reply
+            .error
+            .as_ref()
+            .map(|error| error.code.as_str())
+            .unwrap_or("invalid_response"),
+    ))
+}
+
 fn cached_receipt(
     request_id: &str,
     state: &str,
@@ -944,8 +1169,20 @@ fn canvas_operation_kinds(operation: &CanvasOperation) -> &'static [TargetKind] 
 }
 
 #[tauri::command]
-pub fn spellcast_workbench_status(state: tauri::State<'_, WorkbenchAccess>) -> ApiReply {
-    state.info()
+pub async fn spellcast_workbench_status(
+    state: tauri::State<'_, WorkbenchAccess>,
+) -> Result<ApiReply, String> {
+    Ok(state.status_authorized(|| true).await)
+}
+#[tauri::command]
+pub async fn spellcast_workbench_set_enabled(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, WorkbenchAccess>,
+    enabled: bool,
+) -> Result<ApiReply, String> {
+    let reply = state.set_enabled_authorized(enabled, || true).await;
+    crate::settings::announce_settings(&app);
+    Ok(reply)
 }
 #[tauri::command]
 pub async fn spellcast_workbench_read(

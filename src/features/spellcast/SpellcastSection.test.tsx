@@ -38,7 +38,7 @@ describe("Spellcast project reads", () => {
   it("disabled does not query any project or fetch local URLs", async () => {
     invoke.mockResolvedValue({ enabled: false, projects: [] });
     const fetch = vi.spyOn(globalThis, "fetch");
-    await mount(); expect(container.textContent).toContain("尚未启用"); expect(queries()).toHaveLength(0); expect(fetch).not.toHaveBeenCalled(); fetch.mockRestore();
+    await mount(); expect(container.textContent).toContain("连接已关闭"); expect(queries()).toHaveLength(0); expect(fetch).not.toHaveBeenCalled(); fetch.mockRestore();
   });
   it("renders escaped original content and references without opening originals", async () => {
     defaults(); await mount();

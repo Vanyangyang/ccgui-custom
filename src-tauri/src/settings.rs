@@ -77,6 +77,10 @@ pub struct AppSettings {
     /// Missing in legacy settings is off; this does not grant permissions.
     #[serde(default)]
     pub codex_desktop_handoff_enabled: bool,
+    /// Missing means default-on (or a legacy launch-env choice); explicit false
+    /// is durable and cannot be overridden by the old env=1 opt-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spellcast_connection_enabled: Option<bool>,
     /// Require a pairing key before the bridge serves a browser (设置 → 远程
     /// 访问 → 启用授权). Off by default: on the LAN the token URL is enough.
     #[serde(default)]
@@ -358,6 +362,7 @@ impl Default for AppSettings {
             codex_service_tier: None,
             codex_home: None,
             codex_desktop_handoff_enabled: false,
+            spellcast_connection_enabled: None,
             sidebar_thread_limit: default_sidebar_thread_limit(),
             font_family: String::new(),
             font_file: String::new(),
@@ -765,10 +770,20 @@ pub fn get_app_settings() -> Result<AppSettings, String> {
 #[tauri::command]
 pub fn update_app_settings<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
-    mut settings: AppSettings,
+    settings: AppSettings,
+) -> Result<(), String> {
+    update_settings_authorized(app, settings, || true)
+}
+
+pub(crate) fn update_settings_authorized<R: tauri::Runtime, F: Fn() -> bool>(
+    app: tauri::AppHandle<R>, mut settings: AppSettings, authorization: F,
 ) -> Result<(), String> {
     let prev_home = read_settings().ok().and_then(|s| s.codex_home);
-    let result = persist_settings(&mut settings);
+    let warning = {
+        let _guard = settings_write_lock();
+        persist_settings_authorized_to(&mut settings, &crate::paths::settings_path(), authorization)?
+    };
+    let result = warning.map_or(Ok(()), Err);
     // Other surfaces (the composer's proxy toggle) follow along without
     // re-reading settings.json.
     let _ = app.emit("settings://changed", ());
@@ -784,6 +799,15 @@ pub fn update_app_settings<R: tauri::Runtime>(
         }
     }
     result
+}
+
+fn persist_settings_authorized_to<F: Fn() -> bool>(settings: &mut AppSettings, path: &std::path::Path, authorization: F) -> Result<Option<String>, String> {
+    let saved = crate::spellcast::connection::saved(path).map_err(|_| "[spellcast:invalid_config]".to_string())?;
+    if settings.spellcast_connection_enabled.is_some()
+        && settings.spellcast_connection_enabled != saved && !authorization() {
+        return Err("[spellcast:device_unauthorized]".into());
+    }
+    persist_settings_to(settings, path)
 }
 
 /// Validate + persist + apply. The public command keeps reporting rejected
@@ -813,6 +837,11 @@ fn persist_settings_to(
     path: &std::path::Path,
 ) -> Result<Option<String>, String> {
     settings.leader_allowed_models = normalize_leader_allowed_models(&settings.leader_allowed_models)?;
+    // Old clients omitting the new field must not erase an explicit close.
+    if settings.spellcast_connection_enabled.is_none() {
+        settings.spellcast_connection_enabled = crate::spellcast::connection::saved(path)
+            .map_err(|_| "[spellcast:invalid_config]".to_string())?;
+    }
     normalize_pet_settings(settings);
     crate::auto_title::config::normalize(settings);
     if settings
@@ -969,7 +998,7 @@ pub fn rotate_web_auth_key(app: &tauri::AppHandle) -> Result<(), String> {
 
 /// Through the sink: the webview *and* every browser attached over the bridge
 /// must see the new code, or a phone would keep showing one that is spent.
-fn announce_settings(app: &tauri::AppHandle) {
+pub(crate) fn announce_settings(app: &tauri::AppHandle) {
     use crate::event_sink::Emit;
     use tauri::Manager;
     app.state::<crate::AppState>()
@@ -1045,6 +1074,50 @@ mod tests {
             assert_eq!(settings.default_claude_ultracode, enabled);
             assert_eq!(serde_json::to_value(&settings).unwrap()["defaultClaudeUltracode"], enabled);
         }
+    }
+
+    #[test]
+    fn spellcast_connection_defaults_preserve_absence_and_round_trip_explicit_false() {
+        let mut settings: AppSettings = serde_json::from_value(serde_json::json!({"theme":"dark"})).unwrap();
+        assert_eq!(settings.spellcast_connection_enabled, None);
+        let scratch = Scratch::new(); let path = scratch.path("settings.json");
+        settings.spellcast_connection_enabled = Some(false);
+        persist_settings_to(&mut settings, &path).unwrap();
+        let saved: AppSettings = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.spellcast_connection_enabled, Some(false));
+        let mut old_client: AppSettings = serde_json::from_value(serde_json::json!({"theme":"light"})).unwrap();
+        persist_settings_to(&mut old_client, &path).unwrap();
+        assert_eq!(old_client.spellcast_connection_enabled, Some(false));
+        assert_eq!(crate::spellcast::connection::saved(&path).unwrap(), Some(false));
+    }
+
+    #[test]
+    fn spellcast_connection_change_requires_approval_without_restricting_unrelated_web_settings() {
+        let scratch = Scratch::new(); let path = scratch.path("settings.json");
+        std::fs::write(&path, "{\"spellcastConnectionEnabled\":false,\"theme\":\"dark\"}").unwrap();
+        let db = crate::db::Db::open_at(std::path::Path::new(":memory:")).unwrap();
+        db.web_device_touch("synthetic-device", "fixture", 1).unwrap();
+        let approved = || db.web_device_get("synthetic-device").unwrap().is_some_and(|device| device.approved_at.is_some());
+        let mut desired = AppSettings { spellcast_connection_enabled: Some(true), ..Default::default() };
+        assert_eq!(persist_settings_authorized_to(&mut desired, &path, &approved).unwrap_err(), "[spellcast:device_unauthorized]");
+        assert_eq!(crate::spellcast::connection::saved(&path).unwrap(), Some(false));
+        let mut unrelated = AppSettings { theme: "light".into(), ..Default::default() };
+        assert!(persist_settings_authorized_to(&mut unrelated, &path, || false).is_ok());
+        assert_eq!(crate::spellcast::connection::saved(&path).unwrap(), Some(false));
+        db.web_device_approve("synthetic-device", 2).unwrap();
+        assert!(persist_settings_authorized_to(&mut desired, &path, &approved).is_ok());
+        db.web_device_revoke("synthetic-device").unwrap();
+        desired.spellcast_connection_enabled = Some(false);
+        assert_eq!(persist_settings_authorized_to(&mut desired, &path, approved).unwrap_err(), "[spellcast:device_unauthorized]");
+        assert_eq!(crate::spellcast::connection::saved(&path).unwrap(), Some(true));
+    }
+
+    #[test]
+    fn spellcast_connection_bad_config_cannot_be_silently_reset_by_old_client() {
+        let scratch = Scratch::new(); let path = scratch.path("settings.json");
+        std::fs::write(&path, "{\"spellcastConnectionEnabled\":\"off\"}").unwrap();
+        assert!(persist_settings_to(&mut AppSettings::default(), &path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"spellcastConnectionEnabled\":\"off\"}");
     }
 
     #[test]

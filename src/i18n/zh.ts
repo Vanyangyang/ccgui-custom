@@ -5,8 +5,8 @@ export const zh = {
   spellcast: {
     title: "Spellcast 工作台",
     description: "读取本机 Spellcast 中已明确授权的项目记录、来源引用和版本历史，并查看记录与开发对象的关系。",
-    boundaries: "当前为可选的项目只读模式。完整工作台另有 Canvas 与草稿编辑接口，需要先确认新增数据和写入范围再启用。",
-    disabled: "尚未启用项目读取。需要先确认可访问的项目及现有网页客户端范围；本页不会扩大授权。",
+    boundaries: "已批准的网页设备可读取本机全部项目记录；关闭 Spellcast 连接后停止新读取。来源文件不会自动打开。",
+    disabled: "Spellcast 连接已关闭。可在本页连接开关重新开启；网页设备仍须获得批准。",
     project: "已授权项目", reloadAccess: "重新读取授权范围", search: "检索项目记录", status: "记录状态", allStatuses: "全部状态",
     readRecords: "检索 / 刷新", includeArchived: "包含归档记录", searchScope: "检索标题、目标、结果、边界和下一步；来源文件与正文附件不会被读取。",
     readResult: "已读取 {{count}} 条记录 · 检索：{{query}}", noQuery: "未设关键词", empty: "当前范围没有匹配的记录。",
@@ -23,6 +23,11 @@ export const zh = {
       unavailable: "无法读取本机 Spellcast；请检查 ccgui 连接和本机服务。", timeout: "读取本机 Spellcast 超时；可再次刷新。",
     },
     workbench: {
+      connection: "连接 Spellcast", connected: "已连接本机 Spellcast", disconnected: "连接已开启，本机 Spellcast 暂不可用", connectionClosed: "Spellcast 连接已关闭",
+      connectionUnknown: "无法确认已保存的连接设置", connectionSaving: "正在保存连接设置…", reconnect: "刷新 / 重新连接",
+      environmentDisabled: "旧环境变量暂时关闭了默认连接；开启此开关会保存明确选择，并优先于环境变量。",
+      connectionLifecycle: "关闭会拒绝新的和排队中的请求；已发出的写入仍可能完成或结果未知。待核对记录会保留，重新开启后可核对回执。连接开关不启动服务或模型。",
+      connectionSaveFailed: "连接设置保存失败；已保存的选择保持不变，请重试。", connectionUpdatesUnavailable: "无法接收其他页面的设置变化；请用刷新核对连接设置。",
       scope: "此工作台使用现有已配对设备授权，显示本机 Spellcast 用户画板与项目，不按目录别名推断项目权限。",
       noExecution: "保存只修改记录、画板或法阵草稿；本页不提供任务发送、法阵冻结、启动或命令执行。",
       refresh: "刷新当前视图", views: "工作台视图", canvas: "Canvas", projects: "项目记录", sigils: "法阵草稿", bubbles: "气泡",

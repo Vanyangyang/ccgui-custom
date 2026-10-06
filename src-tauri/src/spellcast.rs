@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, time::Duration};
 
 pub mod workbench;
+pub(crate) mod connection;
 
 const READ_PROJECTS_ENV: &str = "CCGUI_SPELLCAST_READ_PROJECTS";
 const ORIGIN: &str = "http://127.0.0.1:47194";
@@ -390,16 +391,16 @@ fn network_error(source: reqwest::Error) -> String {
 }
 
 #[tauri::command]
-pub fn spellcast_status(state: tauri::State<'_, SpellcastAccess>) -> Result<AccessInfo, String> {
-    state.info()
+pub async fn spellcast_status(state: tauri::State<'_, workbench::WorkbenchAccess>) -> Result<AccessInfo, String> {
+    state.legacy_status_authorized(|| true).await
 }
 
 #[tauri::command]
 pub async fn spellcast_query(
-    state: tauri::State<'_, SpellcastAccess>,
+    state: tauri::State<'_, workbench::WorkbenchAccess>,
     request: ReadRequest,
-) -> Result<QueryResult, String> {
-    state.query(request).await
+) -> Result<serde_json::Value, String> {
+    state.legacy_query_authorized(request, || true).await
 }
 
 #[cfg(test)]
