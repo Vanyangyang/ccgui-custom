@@ -44,6 +44,10 @@ P2：写入取得 mutation_lock 后，服务端再次用真实设备 ID 查批�
 
 ## 验证与后续
 
+protected.29 最小 schema 修复：protected.28 实际公网只读验收在解除尺寸阻塞后仍失败，不能计为 Canvas 验收通过。本轮唯一一次本地 GET 使用 8 MiB 硬限及 5 秒网络超时，3,481,716 字节仅在内存检查；只输出结构字段/类型/数量与验证路径，未输出或保存整板正文/图片/messages/上下文/凭据。结构中 90 个对象的 50 个内容版本触发 ccgui 的统一正数断言，和上游 legacy node/reply 可从 0 开始的设计不符。此问题不涉及扩大项目授权或放宽 canonical 项目归属检查。
+
+`tests/fixtures/spellcast/legacy-global-canvas.json` 全部为人为合成 ID、正文、坐标及引用，只保留零版本与全局无 project_id 的契约结构；没有真实内容入库。原生回归先证明旧代码返回 invalid_response（1 failed、退出 101），再验证精确的 legacy 0 兼容及不重编号/丢对象，同时保留错误 schema、重复身份、私有字段投影和现有写入保护。预算、关闭/撤销、compact receipt 与 unknown 不重发继续跑既有合成测试。修复后的真实公网/原生 UI 验收由独立安装后的现有入口完成，不以本轮 mock 或构建通过代替。
+
 2026-10-06，用户批准本次有限合成验证在同一原生 PowerShell 后端使用 Full Access。以下四组均串行执行一次并跟到终态，退出码均为 0；没有安装依赖、修改 ACL/网络/凭据、启动真实 Spellcast 服务或调用模型。
 
 | cwd | 实际命令 | 实际用例 |

@@ -29,6 +29,18 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.29",
+    date: "2026-10-06",
+    content: {
+      zh: `定制维护版
+- **兼容真实 legacy Canvas 版本**：Spellcast 旧节点/回复可能从第 0 版开始；读取仅在关联对象存在且同为第 0 版时接受，保留全部对象和真实版本，不补造项目 ID 或把版本改为 1。原生对象仍要求正数版本，其他 schema、设备/关闭与项目检查保持。
+- **保留写入边界**：第 0 版旧内容可读；当前批注写入仍要求正数版本，界面明确说明并禁用该批注操作。Canvas 8 MiB、其他读取/写回执 2 MiB、投影与 unknown 不重发保持不变。`,
+      en: `Maintained custom build
+- **Accept valid legacy Canvas revisions**: old Spellcast nodes/replies can start at revision 0. Reads accept zero only when the exact referenced node/reply exists at revision 0. All objects and their real versions remain intact, without invented project IDs or rebasing to 1. Native objects still require positive revisions; other schema, device/close and project checks remain.
+- **Preserve write boundaries**: legacy revision-0 content is readable. Annotation writes still require a positive revision, and the UI explains and disables that unavailable operation. Canvas 8 MiB, other reads/write receipts 2 MiB, projections and unknown-outcome no-replay behavior are unchanged.`,
+    },
+  },
+  {
     version: "1.1.1+protected.28",
     date: "2026-10-06",
     content: {

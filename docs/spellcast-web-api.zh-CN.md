@@ -31,6 +31,8 @@ Canvas batch 上游传输固定为 `POST /api/canvas/batch?response=receipt`，�
 
 记录/对象/历史核对项目、ID、revision 与重复项；剥离 updated_by、actor、planning 等元数据。Canvas 剥离 messages、origin/source/context、host、提案请求和作品资源；法阵不返回 run/executor/delivery/private output。引用只作为文字返回，不抓取 URI。
 
+protected.29 的 Canvas 读取兼容 Spellcast 0.4.28 `CanvasLayout::sync` 契约：legacy node/reply 对象的 `content_revision` 直接沿用关联节点/回复的实际版本，合法旧数据可为 0。只在相同 ID 的关联 node/reply 存在且实际版本也为 0 时接受对象版本 0；保留全部对象与原版本，不重编号、不补造 project_id。其他原生对象仍要求正数版本；关联缺失/版本不一致、重复/无效 ID、缺失/null/负数/错误类型仍拒绝整次读取，不返回部分内容。全局 Canvas 的 node/reply 不要求项目 ID，canonical 项目记录的归属验证保持原样。批注写入既有正数 anchor 约束未改，UI 对第 0 版旧内容禁用添加批注并说明原因；placement CAS 保持独立。
+
 ## Mutation 白名单
 
 所有操作必须带调用方稳定的 requestId。浏览器先持久保留 ID，再发送。

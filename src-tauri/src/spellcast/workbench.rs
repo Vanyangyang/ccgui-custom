@@ -980,13 +980,38 @@ fn project_read(
                 valid_canvas_id,
             ) || !unique(board.nodes.iter().map(|o| o.id.as_str()), valid_canvas_id)
                 || !unique(board.replies.iter().map(|o| o.id.as_str()), valid_canvas_id)
-                || board.canvas.objects.iter().any(|o| o.content_revision == 0)
                 || board.canvas.annotations.iter().any(|a| {
                     !valid_canvas_id(&a.anchor.object_id)
                         || a.anchor.content_revision == 0
                         || a.revision == 0
                 })
             {
+                return Err(Failure::known("invalid_response"));
+            }
+            // Spellcast 0.4.28 CanvasLayout::sync mirrors a legacy node/reply's
+            // actual revision, including its valid zero starting version. Never
+            // rebase it or drop the object: accept zero only with the exact
+            // existing zero-version reference. Native objects still start at 1.
+            let zero_nodes: HashSet<&str> = board
+                .nodes
+                .iter()
+                .filter(|node| node.revision == 0)
+                .map(|node| node.id.as_str())
+                .collect();
+            let zero_replies: HashSet<&str> = board
+                .replies
+                .iter()
+                .filter(|reply| reply.revision == 0)
+                .map(|reply| reply.id.as_str())
+                .collect();
+            if board.canvas.objects.iter().any(|object| {
+                object.content_revision == 0
+                    && !match &object.content {
+                        ContentView::Node { id } => zero_nodes.contains(id.as_str()),
+                        ContentView::Reply { id } => zero_replies.contains(id.as_str()),
+                        _ => false,
+                    }
+            }) {
                 return Err(Failure::known("invalid_response"));
             }
             for object in &mut board.canvas.objects {

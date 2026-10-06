@@ -1,6 +1,6 @@
 # CC GUI 界面与交互规范（UI/UX Spec）
 
-> **版本**：v0.82（随实现增量维护）
+> **版本**：v0.83（随实现增量维护）
 > **适用范围**：`src/styles`、`src/components`、`src/features` 中所有用户可见的界面与交互
 > **关联代码**：`src/styles/theme.css`（设计 token）、`src/styles/typography.css`（文本样式）、`src/components/base/*`（基础组件）、`src/i18n/{zh,en}.ts`（文案）
 
@@ -61,6 +61,8 @@
 - **回归**：`tests/browser/sidebar-collapse.html` 逐帧采样「WORKTREES」分组与 worktree 子行的展开/收起高度——每个方向必须经过 ≥3 个中间帧、收起期间行仍在 DOM（只有首尾两个值＝直接跳变）；`ai-chat-sidebar.test.tsx` 覆盖收起后 300ms 才卸载。
 
 ## 3. 状态与可用性
+
+- **Spellcast legacy 第 0 版内容**：合法且关联版本一致的旧 node/reply 原样显示第 0 版及其内容，不改成第 1 版、不隐藏对象、不要求全局画板对象补项目 ID。当前批注写入要求正数内容版本，第 0 版对象的「添加批注」禁用并常驻解释；其他内容与布局使用原有独立 CAS，窗口写权不变。回归：`CanvasWorkbench.legacy.test.tsx` 与原生合成 legacy schema fixture。
 
 - **Spellcast Canvas 超限反馈**：Canvas GET 独立固定 8 MiB（8,388,608 字节）预算，失败显示该准确上限及「停止读取、未显示部分内容」，不提示不存在的缩小整板检索参数。其他项目/记录/法阵读取及写回执的 2 MiB 预算、图片及字段投影保持不变。刷新失败清空旧快照；配置关闭/设备撤销仍阻止释放读取结果。回归：`workbench-read-budget.test.tsx`、原生 Canvas budget 合成回归；不新增刷新入口或大 UI。
 
@@ -331,6 +333,7 @@ Claude 本机原生订阅渠道在输入框下方独立显示紧凑额度入口�
 
 | 版本 | 时间 | 内容 |
 |---|---|---|
+| v0.83 | 2026-10-06 | 兼容合法 legacy node/reply 第 0 版读取并原样显示；仅接受精确关联版本，原生/项目 schema 保持；对现有不可用的第 0 版批注写入禁用并说明，布局 CAS 独立 |
 | v0.82 | 2026-10-06 | Canvas GET 独立 8 MiB 固定预算，超限准确报数并停止读取、不显示部分内容；其他读取/写回执及投影边界保持，未新增 UI 入口 |
 | v0.81 | 2026-10-06 | Spellcast 默认开启连接，常驻持久化开关、状态和刷新 / 重连；离线可关闭，配置错误禁用，保存和设置事件隔离晚到请求；关闭保留未知写入回执，不启动服务、模型或执行任务 |
 | v0.80 | 2026-10-06 | 自动命名模型下拉支持独立来源与模型联合选择，保留不可用来源，按来源显示 effort；Windows WebUI 隐藏原生标题栏与重启控件并阻止原生窗口 API 调用 |

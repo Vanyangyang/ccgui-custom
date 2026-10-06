@@ -24,6 +24,7 @@ export const zh = {
     },
     workbench: {
       canvasReadTooLarge: "画板响应超过 8 MiB（8,388,608 字节）读取上限，已停止读取，未显示部分内容。",
+      legacyAnnotationUnavailable: "此旧节点或回复的内容版本为 0，可正常读取；当前批注写入要求正数内容版本，本页暂不支持为它添加批注。",
       connection: "连接 Spellcast", connected: "已连接本机 Spellcast", disconnected: "连接已开启，本机 Spellcast 暂不可用", connectionClosed: "Spellcast 连接已关闭",
       connectionUnknown: "无法确认已保存的连接设置", connectionSaving: "正在保存连接设置…", reconnect: "刷新 / 重新连接",
       environmentDisabled: "旧环境变量暂时关闭了默认连接；开启此开关会保存明确选择，并优先于环境变量。",

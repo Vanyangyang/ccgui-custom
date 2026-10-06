@@ -15,6 +15,8 @@ mod canvas_receipts;
 mod connection_tests;
 #[path = "workbench_canvas_budget_tests.rs"]
 mod canvas_budget;
+#[path = "workbench_canvas_schema_tests.rs"]
+mod canvas_schema;
 
 const PROJECT: &str = "9383728d-de19-450b-a53c-000000000001";
 const OTHER: &str = "9383728d-de19-450b-a53c-000000000002";

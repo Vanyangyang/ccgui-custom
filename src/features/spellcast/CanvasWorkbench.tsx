@@ -69,7 +69,8 @@ export default function CanvasWorkbench({ mutation }: { mutation: MutationContro
         {object.content.type === "node" && <p className="whitespace-pre-wrap break-words">{read.data.nodes.find(node => node.id === (object.content as { id: string }).id)?.body}</p>}
         {object.content.type !== "text" && <p className="text-caption-1-regular text-text-tertiary">{t("spellcast.workbench.otherContent")}</p>}
         <TextArea label={t("spellcast.workbench.annotation")} value={annotation} onChange={setAnnotation} />
-        <Button size="small" variant="secondary" disabled={mutation.blocked || !annotation.trim()}
+        {object.content_revision === 0 && <p className="text-caption-1-regular text-text-tertiary">{t("spellcast.workbench.legacyAnnotationUnavailable")}</p>}
+        <Button size="small" variant="secondary" disabled={mutation.blocked || !annotation.trim() || object.content_revision === 0}
           onClick={() => void send([{ op: "annotate", id: crypto.randomUUID(), expected_revision: 0, anchor: { object_id: object.id, content_revision: object.content_revision }, text: annotation }])}>{t("spellcast.workbench.addAnnotation")}</Button>
       </div>}
       <form className="space-y-2" onSubmit={event => { event.preventDefault(); if (!mutation.blocked && title.trim()) void send([{ op: "create", id: crypto.randomUUID(), content: { type: "text", title, text }, placement: { x: 0, y: 0 } }]); }}>
