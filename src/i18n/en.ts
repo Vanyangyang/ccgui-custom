@@ -24,6 +24,7 @@ export const en: Messages = {
       unavailable: "Cannot read local Spellcast. Check the ccgui connection and local service.", timeout: "Reading local Spellcast timed out. You can refresh again.",
     },
     workbench: {
+      canvasReadTooLarge: "The Canvas response exceeds the 8 MiB (8,388,608-byte) read limit. Reading stopped; no partial content is shown.",
       connection: "Connect to Spellcast", connected: "Connected to local Spellcast", disconnected: "Connection enabled; local Spellcast is unavailable", connectionClosed: "Spellcast connection is closed",
       connectionUnknown: "Cannot confirm the saved connection preference", connectionSaving: "Saving connection preference…", reconnect: "Refresh / reconnect",
       environmentDisabled: "A legacy environment variable disabled the default connection. Turning this switch on saves an explicit preference that takes priority over the environment variable.",

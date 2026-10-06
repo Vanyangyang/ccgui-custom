@@ -18,6 +18,9 @@ use std::{collections::HashSet, path::PathBuf, time::Duration};
 
 const ORIGIN: &str = "http://127.0.0.1:47194";
 const RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
+// Only the full Canvas GET needs a larger fixed wire budget. Field projections
+// and every non-Canvas read / mutation response keep their existing limits.
+const CANVAS_READ_LIMIT: usize = 8 * 1024 * 1024;
 const REQUEST_LIMIT: usize = 1024 * 1024;
 const LEDGER_LIMIT: i64 = 10_000;
 const ERROR_RESPONSE_LIMIT: usize = 4 * 1024;
@@ -313,7 +316,15 @@ impl WorkbenchAccess {
         if let Err(failure) = self.guard(&authorization) {
             return failure.reply(None);
         }
-        let body = match self.http(Method::GET, url, None, false, None).await {
+        let response_limit = if matches!(&request, WorkbenchRead::Canvas {}) {
+            CANVAS_READ_LIMIT
+        } else {
+            RESPONSE_LIMIT
+        };
+        let body = match self
+            .http(Method::GET, url, None, false, None, response_limit)
+            .await
+        {
             Ok(body) => body,
             Err(mut failure) => {
                 failure.unknown = false;
@@ -416,6 +427,7 @@ impl WorkbenchAccess {
                 Some(payload),
                 request.needs_credential(),
                 Some(&request),
+                RESPONSE_LIMIT,
             )
             .await
         {
@@ -601,6 +613,7 @@ impl WorkbenchAccess {
         body: Option<Vec<u8>>,
         credential: bool,
         mutation_request: Option<&WorkbenchMutation>,
+        response_limit: usize,
     ) -> Result<Vec<u8>, Failure> {
         let mutation = method == Method::POST;
         let client = self
@@ -667,7 +680,7 @@ impl WorkbenchAccess {
         }
         if response
             .content_length()
-            .is_some_and(|size| size > RESPONSE_LIMIT as u64)
+            .is_some_and(|size| size > response_limit as u64)
         {
             return Err(Failure {
                 code: "response_too_large",
@@ -676,7 +689,7 @@ impl WorkbenchAccess {
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(network)? {
-            if chunk.len() > RESPONSE_LIMIT - bytes.len() {
+            if chunk.len() > response_limit - bytes.len() {
                 return Err(Failure {
                     code: "response_too_large",
                     unknown: mutation,

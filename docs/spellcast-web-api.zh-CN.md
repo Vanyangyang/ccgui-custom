@@ -23,7 +23,7 @@ Canvas batch 上游传输固定为 `POST /api/canvas/batch?response=receipt`，�
 | records | projectId/query?/status?/includeArchived? | `{view:'records',records}` |
 | objects | projectId | `{view:'objects',objects}` |
 | record / history | projectId/id | `{view,record/history}` |
-| canvas | 无 | `{canvas:{revision,objects,items,compositions,annotations},nodes,replies}`，仅固定可见 DTO |
+| canvas | 无 | `{canvas:{revision,objects,items,compositions,annotations},nodes,replies}`，仅固定可见 DTO；此 GET 独立固定 8 MiB 传输预算 |
 | sigils | 无 | `{sigils:[{id,title,state,revision,steps}]}` |
 | sigil | id | `{sigil:{id,plan,state,revision},lights}` |
 | bubble_events | since? | `{events:[{seq,kind,at_ms,bubble_id}],last_seq}`，不是存活气泡目录 |
@@ -64,7 +64,9 @@ SigilPlan：title/goal/repository/base_ref/location/worktree_path/materials:[{ob
 
 ## 冲突、防重与失败
 
-未知 op/字段直接拒绝，不接受 url/path/headers/method/source_id/origin/bindings 等任意传输输入。固定 loopback，无代理/重定向/自动重试，请求≤1 MiB、响应≤2 MiB、超时5秒。没有文件、HTML、shell 或模型转发。
+未知 op/字段直接拒绝，不接受 url/path/headers/method/source_id/origin/bindings 等任意传输输入。固定 loopback，无代理/重定向/自动重试，请求≤1 MiB、超时5秒。只有 `WorkbenchRead::Canvas` GET 响应使用固定 8 MiB（8,388,608 字节）；其他读取、所有 POST/compact receipt 响应仍≤2 MiB，错误正文仍≤4 KiB。预算仅由私有 helper 的内部调用方选择，客户端不能指定。Content-Length 预检及流式累计均超过才拒绝，精确等于预算可继续做完整 JSON/schema/版本验证；拒绝不返回部分内容。不新增文件、HTML、shell 或模型转发。
+
+Canvas 的较大传输预算不改变字段投影及单图片限制（仅安全 inline PNG/JPEG/WebP，base64 数据字段≤2 MiB），也不自动展开 source_table/source_skeleton/block、交互作品或私有来源/宿主字段。它不是对象数量或图片像素限制，真实浏览器渲染仍需安装后只读验收；本轮使用合成/mock，没有重新读取真实整板。记录/法阵窗口写权保持现状。
 
 写入串行且锁后重查设备。先持久 reserve pending，随后最多一次 HTTP；同 ID/同内容返缓存，异内容冲突，pending/unknown 不重发。超时/断开/无效成功响应/取消/回执 commit 失败都保留未知；回执读取错误或缺失不能解除 pending。固定应用目录 SQLite 10,000 项后拒绝，不淘汰旧 ID。关闭页面、重开或刷新不会重放。Canvas proposed/dismissed 映射 conflict，不当作应用成功；记录/法阵沿用上游 CAS/request_id。成功响应必须满足 ID/revision/目标集合预期。
 

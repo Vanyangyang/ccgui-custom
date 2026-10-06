@@ -24,6 +24,7 @@ export function workbenchErrorKey(code: string): string {
 
 export function useWorkbenchRead<T>(request: WorkbenchRead | "status") {
   const signature = JSON.stringify(request);
+  const canvasRead = request !== "status" && request.op === "canvas";
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
@@ -37,9 +38,15 @@ export function useWorkbenchRead<T>(request: WorkbenchRead | "status") {
     try {
       const result = unwrap(signature === '"status"' ? await workbenchApi.status() as ApiReply<T> : await workbenchApi.read<T>(JSON.parse(signature) as WorkbenchRead));
       if (alive.current && turn === generation.current) setData(result);
-    } catch (cause) { if (alive.current && turn === generation.current) setError(spellcastErrorKey(cause)); throw cause; }
+    } catch (cause) {
+      if (alive.current && turn === generation.current) {
+        const key = spellcastErrorKey(cause);
+        setError(canvasRead && key === "spellcast.errors.response_too_large" ? "spellcast.workbench.canvasReadTooLarge" : key);
+      }
+      throw cause;
+    }
     finally { if (alive.current && turn === generation.current) { reading.current = false; setLoading(false); } }
-  }, [signature]);
+  }, [signature, canvasRead]);
   useEffect(() => {
     alive.current = true; reading.current = false;
     void reload().catch(() => {});

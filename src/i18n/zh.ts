@@ -23,6 +23,7 @@ export const zh = {
       unavailable: "无法读取本机 Spellcast；请检查 ccgui 连接和本机服务。", timeout: "读取本机 Spellcast 超时；可再次刷新。",
     },
     workbench: {
+      canvasReadTooLarge: "画板响应超过 8 MiB（8,388,608 字节）读取上限，已停止读取，未显示部分内容。",
       connection: "连接 Spellcast", connected: "已连接本机 Spellcast", disconnected: "连接已开启，本机 Spellcast 暂不可用", connectionClosed: "Spellcast 连接已关闭",
       connectionUnknown: "无法确认已保存的连接设置", connectionSaving: "正在保存连接设置…", reconnect: "刷新 / 重新连接",
       environmentDisabled: "旧环境变量暂时关闭了默认连接；开启此开关会保存明确选择，并优先于环境变量。",

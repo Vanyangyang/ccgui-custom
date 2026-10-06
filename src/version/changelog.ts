@@ -29,6 +29,18 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.28",
+    date: "2026-10-06",
+    content: {
+      zh: `定制维护版
+- **Canvas 独立读取预算**：整板读取使用固定 8 MiB 上限，保留长度预检、流式累计硬限、5 秒超时及关闭/设备撤销检查。项目、记录、法阵读取和全部写响应/回执仍为 2 MiB；字段投影与图片限制保持不变。
+- **准确的超限反馈**：Canvas 超限明确显示 8 MiB（8,388,608 字节），停止读取且不显示部分内容；记录/法阵窗口写权保持原状态。`,
+      en: `Maintained custom build
+- **Separate Canvas read budget**: full-board reads have a fixed 8 MiB limit, retaining Content-Length checks, streamed byte accounting, the 5-second timeout and close/device-revocation checks. Project, record and sigil reads plus all write responses/receipts keep the 2 MiB limit. Field projections and image limits are unchanged.
+- **Accurate oversize feedback**: Canvas errors state the 8 MiB (8,388,608-byte) limit. Reading stops without showing partial content. Record/sigil window-write authorization is unchanged.`,
+    },
+  },
+  {
     version: "1.1.1+protected.27",
     date: "2026-10-06",
     content: {

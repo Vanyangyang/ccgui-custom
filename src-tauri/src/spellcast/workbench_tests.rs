@@ -13,6 +13,8 @@ use tokio::{net::TcpListener, task::JoinHandle};
 mod canvas_receipts;
 #[path = "workbench_connection_tests.rs"]
 mod connection_tests;
+#[path = "workbench_canvas_budget_tests.rs"]
+mod canvas_budget;
 
 const PROJECT: &str = "9383728d-de19-450b-a53c-000000000001";
 const OTHER: &str = "9383728d-de19-450b-a53c-000000000002";
@@ -734,7 +736,7 @@ async fn spellcast_workbench_structured_upstream_errors_and_response_caps() {
             code(
                 &fixture
                     .access(true, false)
-                    .read(read(json!({"op":"canvas"})))
+                    .read(read(json!({"op":"projects"})))
                     .await
             ),
             "response_too_large"
