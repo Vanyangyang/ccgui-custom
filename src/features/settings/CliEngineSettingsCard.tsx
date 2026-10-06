@@ -35,6 +35,7 @@ import { cx } from "@/utils/cx";
 import { Badge, ChannelAvatar, ROW } from "./CliChannelRow";
 import { notifyCliConfigChanged, PSEUDO_LOCAL, type EngineId } from "./providers";
 import type { CliConfigState } from "./useCliConfig";
+import { CodexDesktopHandoffRow } from "./CodexDesktopHandoffRow";
 
 /** AppSettings bin-override field per engine (dsh's picker stays in
  *  DshConnectionCard, next to the host settings it interacts with). */
@@ -579,6 +580,7 @@ export function CliEngineSettingsCard({
       {engine !== "dsh" && <OfficialRow cli={cli} onEdit={onEditOfficial} />}
       {engine !== "dsh" && engine !== "codex" && <BinPathRow engine={engine as BinEngine} />}
       {engine === "codex" && <CodexHomeRow />}
+      {engine === "codex" && <CodexDesktopHandoffRow />}
       <CustomModelsRow engine={engine} />
     </SettingsCard>
   );

@@ -400,6 +400,18 @@ export interface EngineCatalog {
   remote?: boolean;
 }
 
+/** Callable naming models from local CLI channels, independent of chat picks. */
+export interface AutoTitleModel {
+  engine: string;
+  provider: string;
+  id: string;
+  name: string;
+  resolvedModel: string | null;
+  supportsEffort: boolean;
+  /** Narrower native capability, when a source cannot accept all shared levels. */
+  effortLevels?: string[];
+}
+
 export interface SendResult {
   runId: string;
   sessionId: string | null;
@@ -491,6 +503,8 @@ export interface AppSettings {
   codexServiceTier?: "default" | "priority" | null;
   /** Codex config/session home (`CODEX_HOME`); null uses ~/.codex. */
   codexHome?: string | null;
+  /** Allow writer-conflict routing to Codex Desktop. Legacy absent = off. */
+  codexDesktopHandoffEnabled?: boolean;
   /** Max sessions listed per workspace in the sidebar (default 5). */
   sidebarThreadLimit: number;
   /** UI font: "" = 系统默认 (bundled stack + system fallback), "custom" =
@@ -528,8 +542,12 @@ export interface AppSettings {
    *  (设置 → 通用 → 行为); null/absent = off. A manual customTitle is never
    *  overwritten. */
   autoTitleEnabled?: boolean | null;
-  /** Model for that call: "sonnet" | "haiku"; null/absent = "sonnet". */
+  /** Independent naming source; null/absent = legacy "claude". */
+  autoTitleEngine?: string | null;
+  /** Raw CLI model id for naming; null/absent = legacy "sonnet". */
   autoTitleModel?: string | null;
+  /** Independent naming effort; null/absent = legacy "low". */
+  autoTitleEffort?: string | null;
   /** Beta entry points (设置 → 其他 → 内测功能): feature id -> enabled.
    *  Missing/false = the entry stays hidden (default off). */
   betaFeatures?: Record<string, boolean> | null;
@@ -1325,6 +1343,7 @@ export const ipc = {
    *  Rejects with a `SuggestTitleErrorCode` string. */
   suggestSessionTitle: (engine: string, sessionId: string) =>
     invoke<SuggestedSessionTitle>("suggest_session_title", { engine, sessionId }),
+  autoTitleModels: () => invoke<AutoTitleModel[]>("auto_title_models"),
   /** Remember the model id this session ran ("provider/model", as the picker
    * spells it) — the engine's own transcript keeps only the bare name, so
    * this is what survives a restart or another client. */

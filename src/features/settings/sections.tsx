@@ -170,6 +170,13 @@ const LazySkillsSection = lazySection(() =>
     default: module.SkillsSection,
   })),
 );
+const LazySpellcastSection = lazySection(() =>
+  import("@/features/spellcast/WorkbenchSection").then((module) => ({ default: module.SpellcastSection })),
+);
+settingsRegistry.register({
+  id: "spellcast", key: "spellcast", label: () => i18n.t("spellcast.title"),
+  icon: Sparkles, group: "workspace", order: 3, component: LazySpellcastSection,
+});
 const LazyMcpSection = lazySection(() =>
   import("@/features/mcp/McpSection").then((module) => ({
     default: module.McpSection,

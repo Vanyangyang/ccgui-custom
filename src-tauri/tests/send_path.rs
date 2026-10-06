@@ -1704,8 +1704,20 @@ async fn wait_for_terminal(events: &Arc<Mutex<Vec<Value>>>, run: &str) -> Value 
     terminal.unwrap()
 }
 
+#[cfg(windows)]
+fn enable_desktop_handoff(fixture: &TestHarness) {
+    let mut settings = ccgui_next_lib::settings::read_settings().unwrap_or_default();
+    settings.codex_desktop_handoff_enabled = true;
+    std::fs::write(
+        fixture.root().join(".ccgui-next/settings.json"),
+        serde_json::to_vec(&settings).unwrap(),
+    )
+    .unwrap();
+}
+
 /// Codex Desktop holds the thread, so the fake app-server cannot resume it:
-/// the send goes to Desktop and the run follows Desktop's turn to its end. A
+/// the send fails closed by default; with explicit opt-in it goes to Desktop
+/// and the run follows Desktop's turn to its end. A
 /// request Desktop cannot honor and a stop during the turn each end with
 /// their own banner and never resend.
 #[cfg(windows)]
@@ -1736,6 +1748,32 @@ async fn a_thread_held_by_codex_desktop_continues_there() {
         )
     };
 
+    send("desktop-disabled", None).await.unwrap();
+    let terminal = wait_for_terminal(&events, "desktop-disabled").await;
+    assert_eq!(terminal["kind"], "error");
+    assert!(
+        terminal["data"]
+            .as_str()
+            .unwrap()
+            .starts_with("[codex-desktop:disabled]"),
+        "{terminal}"
+    );
+    assert!(desktop.sends.lock().unwrap().is_empty());
+    assert!(!events.lock().unwrap().iter().any(|event| {
+        event["runId"] == "desktop-disabled"
+            && matches!(event["kind"].as_str(), Some("handoff" | "done"))
+    }));
+    wait_until("the disabled run to drain", || {
+        app.state::<AppState>()
+            .processes
+            .0
+            .lock()
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+
+    enable_desktop_handoff(&fixture);
     send("desktop-handoff", None).await.unwrap();
     let terminal = wait_for_terminal(&events, "desktop-handoff").await;
     assert_eq!(terminal["kind"], "done", "unexpected end: {terminal}");
@@ -1780,7 +1818,7 @@ async fn a_thread_held_by_codex_desktop_continues_there() {
     assert!(terminal["data"].as_str().unwrap().starts_with("[codex-desktop:images]"), "{terminal}");
     assert_eq!(desktop.sends.lock().unwrap().len(), 1);
 
-    // A stop after delivery ends this run and says Desktop's turn goes on.
+    // A stop after delivery ends following without asserting Desktop finished.
     // The fake now repeats the finished turn, which predates this delivery,
     // so the run is still waiting on Desktop when the stop arrives.
     send("desktop-stop", None).await.unwrap();
@@ -1809,6 +1847,7 @@ async fn a_thread_held_by_another_client_is_not_handed_to_desktop() {
     let workspace = fixture.root().join("ws").to_string_lossy().to_string();
     let (app, events) = build_app(&fixture);
     let desktop = FakeDesktop::serve(&fixture, THREAD, "notLoaded", Vec::new());
+    enable_desktop_handoff(&fixture);
     engine::send_message(
         app.state::<AppState>(), "codex".into(), workspace, Some(THREAD.into()), "继续".into(),
         None, None, None, Some("bypass".into()), None, Some("held-elsewhere".into()), None,

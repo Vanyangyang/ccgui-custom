@@ -1,18 +1,24 @@
-//! One-shot, isolated Claude completion for host features (auto_title).
+//! One-shot, isolated completions for host features (auto_title).
 //!
-//! Same binary, channel env and channel settings overlay as a chat send, so
+//! Claude uses the same binary, channel env and settings overlay as a chat send, so
 //! routing, auth and the user's proxy settings apply exactly as they do to a
 //! conversation. Everything a conversation carries beyond that is switched
 //! off: no session file (it would surface as a sidebar row and trigger its
 //! own naming), no hooks (user SessionStart hooks would run and inject their
 //! context on every call), no MCP servers, skills or tools. The answer comes
-//! back through `--json-schema` structured output.
+//! back through `--json-schema` structured output. Codex uses a pure Responses
+//! request with no tools; Pi uses an isolated print transport. Both keep their
+//! authentication/routing and parsing inside their own modules below.
 
 use super::{claude_channel, command_for_binary, BuiltCommand};
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+mod codex;
+mod pi;
 
 /// Stdout cap: a structured answer is a few hundred bytes; anything far past
 /// that is not an answer worth parsing.
@@ -29,15 +35,52 @@ impl Drop for StagedFiles {
     }
 }
 
-pub(crate) struct ClaudeSideCall<'a> {
+pub(crate) struct StructuredCall<'a> {
     pub system_prompt: &'a str,
     /// Written to stdin as the single user message.
     pub input: &'a str,
     pub json_schema: &'a Value,
-    /// Selector as the chat picker spells it ("sonnet", "haiku", a full id).
+    /// Source-native selector (a Claude alias, Codex id or Pi provider/model).
     pub model: &'a str,
     pub effort: &'a str,
     pub timeout: Duration,
+}
+
+pub(crate) fn resolve_model(
+    selector: &str,
+    provider: Option<&Value>,
+    env: &HashMap<String, String>,
+) -> Option<String> {
+    claude_channel::resolve_model(Some(selector), provider, env)
+}
+
+/// Capability of the resolved model, rather than its remappable family alias.
+/// Unknown relay models get no effort override; their CLI/channel default wins.
+pub(crate) fn model_supports_effort(model: &str) -> bool {
+    let model = model.strip_suffix("[1m]").unwrap_or(model);
+    if matches!(model, "sonnet" | "opus" | "fable") {
+        return true;
+    }
+    // First effort-capable releases. Newer releases in these families retain
+    // effort; Haiku and older models do not. Aliases use the installed CLI.
+    for (family, first_minor) in [("opus", 5), ("sonnet", 6), ("fable", 0)] {
+        if let Some(version) = model.strip_prefix(&format!("claude-{family}-")) {
+            let mut parts = version.split('-');
+            let major = parts.next().and_then(|s| s.parse::<u32>().ok());
+            let minor = parts
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            return major.is_some_and(|major| major > 4 || (major == 4 && minor >= first_minor));
+        }
+    }
+    false
+}
+
+fn effective_effort<'a>(call: &'a StructuredCall<'_>, model: Option<&str>) -> Option<&'a str> {
+    model
+        .filter(|m| model_supports_effort(m))
+        .map(|_| super::claude::normalize_effort(call.effort.trim()).unwrap_or("low"))
 }
 
 #[derive(Debug)]
@@ -52,7 +95,7 @@ pub(crate) struct SideCallOutput {
 /// never logged: stderr may echo prompt content or channel credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SideCallError {
-    /// Claude is disabled in 设置 → CLI, or its channel cannot be resolved.
+    /// The selected source is disabled, unsupported or cannot resolve routing/auth.
     Unavailable,
     Timeout,
     /// The CLI ran but produced no usable structured result.
@@ -61,10 +104,29 @@ pub(crate) enum SideCallError {
 }
 
 pub(crate) async fn claude_structured(
-    call: ClaudeSideCall<'_>,
+    call: StructuredCall<'_>,
 ) -> Result<SideCallOutput, SideCallError> {
     let (built, cwd) = build(&call)?;
     run_built(built, &cwd, call.input, call.timeout).await
+}
+
+pub(crate) async fn structured(
+    engine: &str,
+    call: StructuredCall<'_>,
+) -> Result<SideCallOutput, SideCallError> {
+    tokio::time::timeout(call.timeout, async {
+        match engine {
+            "claude" => claude_structured(call).await,
+            "codex" if call.model.is_empty() => {
+                let catalog = super::models::local_catalog("codex").await.map_err(|_| SideCallError::Unavailable)?;
+                let model = catalog.models.first().ok_or(SideCallError::Unavailable)?;
+                codex::structured(StructuredCall { model: &model.id, ..call }).await
+            }
+            "codex" => codex::structured(call).await,
+            "pi" => pi::structured(call).await,
+            _ => Err(SideCallError::Unavailable),
+        }
+    }).await.map_err(|_| SideCallError::Timeout)?
 }
 
 async fn run_built(
@@ -77,7 +139,7 @@ async fn run_built(
     run(built.command, cwd, input, timeout).await
 }
 
-fn build(call: &ClaudeSideCall<'_>) -> Result<(BuiltCommand, std::path::PathBuf), SideCallError> {
+fn build(call: &StructuredCall<'_>) -> Result<(BuiltCommand, std::path::PathBuf), SideCallError> {
     let unavailable = |stage: &str, error: String| {
         eprintln!("[side-call] claude {stage}: {error}");
         SideCallError::Unavailable
@@ -85,7 +147,7 @@ fn build(call: &ClaudeSideCall<'_>) -> Result<(BuiltCommand, std::path::PathBuf)
     crate::config::ensure_engine_enabled("claude").map_err(|e| unavailable("disabled", e))?;
     let provider =
         crate::config::resolve_provider("claude", None).map_err(|e| unavailable("channel", e))?;
-    let channel_env = provider
+    let mut channel_env = provider
         .as_ref()
         .map(|p| crate::provider_files::channel_env("claude", p))
         .transpose()
@@ -93,12 +155,7 @@ fn build(call: &ClaudeSideCall<'_>) -> Result<(BuiltCommand, std::path::PathBuf)
         .unwrap_or_default();
     let settings = crate::settings::read_settings().unwrap_or_default();
     let bin = super::engine_bin(&settings, "claude");
-    let model = claude_channel::resolve_model(Some(call.model), provider.as_ref(), &channel_env);
-
-    let mut command = isolated_command(&bin, call, model.as_deref());
-    for (key, value) in &channel_env {
-        command.env(key, value);
-    }
+    let (command, model) = channel_command(&bin, call, provider.as_ref(), &mut channel_env);
     let mut built = BuiltCommand {
         command,
         stdin_payload: None,
@@ -138,9 +195,29 @@ fn build(call: &ClaudeSideCall<'_>) -> Result<(BuiltCommand, std::path::PathBuf)
     Ok((built, cwd))
 }
 
+fn channel_command(
+    bin: &str,
+    call: &StructuredCall<'_>,
+    provider: Option<&Value>,
+    channel_env: &mut HashMap<String, String>,
+) -> (tokio::process::Command, Option<String>) {
+    let model = resolve_model(call.model, provider, channel_env);
+    // The process and staged settings must agree. Unsupported models must
+    // not inherit the parent's or channel's effort override.
+    channel_env.remove("CLAUDE_CODE_EFFORT_LEVEL");
+    if let Some(effort) = effective_effort(call, model.as_deref()) {
+        channel_env.insert("CLAUDE_CODE_EFFORT_LEVEL".into(), effort.into());
+    }
+    let mut command = isolated_command(bin, call, model.as_deref());
+    for (key, value) in channel_env.iter() {
+        command.env(key, value);
+    }
+    (command, model)
+}
+
 fn isolated_command(
     bin: &str,
-    call: &ClaudeSideCall<'_>,
+    call: &StructuredCall<'_>,
     model: Option<&str>,
 ) -> tokio::process::Command {
     let mut command = command_for_binary(bin);
@@ -155,8 +232,6 @@ fn isolated_command(
         "--disable-slash-commands",
         "--tools",
         "",
-        "--effort",
-        call.effort,
         "--system-prompt",
         call.system_prompt,
         "--json-schema",
@@ -165,7 +240,11 @@ fn isolated_command(
     if let Some(model) = model {
         command.arg("--model").arg(model);
     }
-    command.env("CLAUDE_CODE_EFFORT_LEVEL", call.effort);
+    command.env_remove("CLAUDE_CODE_EFFORT_LEVEL");
+    if let Some(effort) = effective_effort(call, model) {
+        command.arg("--effort").arg(effort);
+        command.env("CLAUDE_CODE_EFFORT_LEVEL", effort);
+    }
     command
 }
 
@@ -235,10 +314,21 @@ async fn read_capped(
 }
 
 async fn run(
+    command: tokio::process::Command,
+    cwd: &Path,
+    input: &str,
+    timeout: Duration,
+) -> Result<SideCallOutput, SideCallError> {
+    run_with_parser("claude", command, cwd, input, timeout, parse_result).await
+}
+
+pub(super) async fn run_with_parser(
+    engine: &str,
     mut command: tokio::process::Command,
     cwd: &Path,
     input: &str,
     timeout: Duration,
+    parse: fn(&[u8]) -> Result<SideCallOutput, SideCallError>,
 ) -> Result<SideCallOutput, SideCallError> {
     command
         .current_dir(cwd)
@@ -252,7 +342,7 @@ async fn run(
     #[cfg(windows)]
     super::hide_console(&mut command);
     let child = command.spawn().map_err(|e| {
-        eprintln!("[side-call] claude spawn failed: {e}");
+        eprintln!("[side-call] {engine} spawn failed: {e}");
         SideCallError::Unavailable
     })?;
     let mut process = ProcessGuard::new(child);
@@ -299,16 +389,16 @@ async fn run(
     };
     if !status.success() {
         eprintln!(
-            "[side-call] claude exited {status} (stderr {} bytes)",
+            "[side-call] {engine} exited {status} (stderr {} bytes)",
             stderr.len()
         );
         return Err(SideCallError::Failed);
     }
-    let parsed = parse_result(&stdout);
+    let parsed = parse(&stdout);
     if parsed.is_err() {
         // Exit status and the stderr length only: stderr may quote the prompt.
         eprintln!(
-            "[side-call] claude exited {} without a structured result (stderr {} bytes)",
+            "[side-call] {engine} exited {} without a structured result (stderr {} bytes)",
             status,
             stderr.len()
         );
@@ -348,6 +438,99 @@ mod tests {
     use std::io::{Read, Write};
 
     const FIXTURE: &str = "engine::side_call::tests::fake_claude_process";
+
+    #[test]
+    fn naming_settings_reach_actual_command_and_override_channel_effort() {
+        use crate::auto_title::config::NamingConfig;
+        let schema = serde_json::json!({"type": "object"});
+        let provider = serde_json::json!({"settingsConfig": {}});
+        for (model, effort, resolved, expected_effort) in [
+            (None, None, "sonnet", Some("low")),
+            (
+                Some("opus"),
+                Some("xhigh"),
+                "claude-opus-5-5",
+                Some("xhigh"),
+            ),
+            (Some("opus"), Some("ultra"), "claude-opus-5-5", Some("max")),
+            (Some("bogus"), Some("bogus"), "sonnet", Some("low")),
+            (Some("haiku"), Some("max"), "claude-haiku-4-5", None),
+            (Some("sonnet"), Some("high"), "claude-sonnet-4-5", None),
+            (Some("opus"), Some("high"), "gemini-3.8-flash", None),
+        ] {
+            let settings = crate::settings::AppSettings {
+                auto_title_enabled: Some(false),
+                auto_title_model: model.map(str::to_string),
+                auto_title_effort: effort.map(str::to_string),
+                default_models: HashMap::from([("claude".into(), "chat-model".into())]),
+                default_efforts: HashMap::from([("claude".into(), "medium".into())]),
+                ..Default::default()
+            };
+            let naming = NamingConfig::from_settings(&settings);
+            let call = naming.request("fixture conversation", &schema);
+            let mut env = HashMap::from([
+                (
+                    format!("ANTHROPIC_DEFAULT_{}_MODEL", naming.model.to_uppercase()),
+                    resolved.to_string(),
+                ),
+                ("CLAUDE_CODE_EFFORT_LEVEL".into(), "medium".into()),
+            ]);
+            let (command, actual_model) =
+                channel_command("fixture-claude", &call, Some(&provider), &mut env);
+            let args: Vec<_> = command
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let value = |flag: &str| {
+                args.iter()
+                    .position(|a| a == flag)
+                    .map(|i| args[i + 1].as_str())
+            };
+            assert_eq!(actual_model.as_deref(), Some(resolved));
+            assert_eq!(value("--model"), Some(resolved));
+            assert_eq!(value("--effort"), expected_effort);
+            assert_eq!(
+                env.get("CLAUDE_CODE_EFFORT_LEVEL").map(String::as_str),
+                expected_effort
+            );
+            let process_env = command
+                .as_std()
+                .get_envs()
+                .find(|(k, _)| *k == "CLAUDE_CODE_EFFORT_LEVEL")
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_str().unwrap());
+            assert_eq!(process_env, expected_effort);
+            assert!(args.iter().any(|a| a == "--no-session-persistence"));
+            assert_eq!(settings.auto_title_enabled, Some(false));
+            assert_eq!(settings.default_models["claude"], "chat-model");
+            assert_eq!(settings.default_efforts["claude"], "medium");
+        }
+    }
+
+    #[test]
+    fn resolved_model_capabilities_exclude_haiku_old_releases_and_unknown_relays() {
+        for model in [
+            "haiku",
+            "claude-haiku-4-5-20251001",
+            "claude-sonnet-4-5",
+            "claude-opus-4-1",
+            "relay-sonnet",
+            "default",
+        ] {
+            assert!(!model_supports_effort(model), "{model}");
+        }
+        for model in [
+            "sonnet",
+            "opus",
+            "fable",
+            "claude-sonnet-4-6",
+            "claude-opus-4-5-20251101",
+            "claude-opus-5-5[1m]",
+        ] {
+            assert!(model_supports_effort(model), "{model}");
+        }
+    }
 
     struct FixtureDir(PathBuf);
 
@@ -510,7 +693,7 @@ mod tests {
         let schema =
             serde_json::json!({"type": "object", "properties": {"title": {"type": "string"}}});
         for model in ["sonnet", "haiku", "relay-sonnet"] {
-            let call = ClaudeSideCall {
+            let call = StructuredCall {
                 system_prompt: "fixture system prompt",
                 input: "fixture input",
                 json_schema: &schema,
@@ -539,7 +722,11 @@ mod tests {
             assert_eq!(value("--tools"), "");
             assert_eq!(value("--json-schema"), schema.to_string());
             assert_eq!(value("--model"), model);
-            assert_eq!(value("--effort"), "low");
+            if model_supports_effort(model) {
+                assert_eq!(value("--effort"), "low");
+            } else {
+                assert!(!args.iter().any(|arg| arg == "--effort"));
+            }
             assert_eq!(value("--system-prompt"), call.system_prompt);
             assert!(!args.iter().any(|arg| arg.contains("dangerously")
                 || arg == "--resume"

@@ -2,8 +2,8 @@
 //!
 //! Codex lets one process write a thread at a time. While Codex Desktop has a
 //! thread loaded, this app's own app-server cannot resume it and fails with
-//! `thread <id> already has an active writer`. An ordinary chat send then gives
-//! the message to Desktop instead, over the local channel Desktop serves its
+//! `thread <id> already has an active writer`. With Desktop hand-off enabled,
+//! an ordinary chat send gives the message to Desktop over the channel it serves its
 //! own `codex_app` tools on, and follows the Desktop turn by polling
 //! `read_thread`. Desktop runs the turn with its own model, effort and
 //! permissions; this app only reports status and shows what the turn produced.
@@ -50,6 +50,7 @@ static LAST_PIPE: Mutex<Option<String>> = Mutex::new(None);
 /// Banner codes. The frontend localizes `[codex-desktop:<code>]`; the English
 /// text stays for readers without the UI (Leader results, chat relays).
 pub(super) mod code {
+    pub const DISABLED: &str = "disabled";
     pub const IMAGES: &str = "images";
     pub const SETTINGS: &str = "settings";
     pub const UNAVAILABLE: &str = "unavailable";
@@ -69,6 +70,7 @@ pub(super) mod code {
 /// then Desktop's own words on the next line when it gave any.
 pub(super) fn banner(code: &str, detail: Option<&str>) -> String {
     let text = match code {
+        code::DISABLED => "Another execution host is using this thread. Codex Desktop hand-off is disabled in CC GUI, so the message was not handed over. Continue in that host, or close the thread there and retry.",
         code::IMAGES => "This thread is open in Codex Desktop, which can't take messages with images from CC GUI. Send it in Codex Desktop.",
         code::SETTINGS => "This thread is open in Codex Desktop. Plan mode, Manual permission, Leader roles, computer use and tool limits only apply when CC GUI runs the thread itself, so the message was not handed over.",
         code::UNAVAILABLE => "Another Codex client is using this thread, and no running Codex Desktop could take the message. Continue in that client, or close the thread there and retry.",
@@ -78,10 +80,10 @@ pub(super) fn banner(code: &str, detail: Option<&str>) -> String {
         code::UNKNOWN => "CC GUI can't confirm that Codex Desktop received the message. It was not resent, so it won't run twice; check the thread in Codex Desktop.",
         code::FAILED => "The turn failed in Codex Desktop.",
         code::INTERRUPTED => "The turn was stopped in Codex Desktop.",
-        code::STOPPED => "Stopped following in CC GUI. The turn keeps running in Codex Desktop; stop it there if needed.",
-        code::TIMEOUT => "Codex Desktop is still working, and CC GUI stopped following. See the result in Codex Desktop.",
+        code::STOPPED => "Stopped following in CC GUI. CC GUI can't confirm that the turn has finished; it may continue in Codex Desktop. Check the thread there and stop it if needed.",
+        code::TIMEOUT => "CC GUI stopped following after 30 minutes and can't confirm that the turn has finished. The original task may continue in Codex Desktop; check the thread there.",
         code::NOT_STARTED => "Codex Desktop received the message but hasn't started on it. Check the thread in Codex Desktop.",
-        code::LOST => "Lost the connection to Codex Desktop after it received the message. See the result in Codex Desktop.",
+        code::LOST => "Lost the connection to Codex Desktop after it received the message. CC GUI can't confirm that the turn has finished; check the thread in Codex Desktop.",
         _ => "Codex Desktop could not take the message.",
     };
     match detail.map(str::trim).filter(|detail| !detail.is_empty()) {

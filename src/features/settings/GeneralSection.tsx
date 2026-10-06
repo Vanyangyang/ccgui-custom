@@ -13,7 +13,7 @@ import {
   SettingsRow,
   SettingsSectionLabel,
 } from "@/components/application/settings/settings-rows";
-import { ipc, type AppSettings } from "@/lib/ipc";
+import { ipc, type AppSettings, type AutoTitleModel } from "@/lib/ipc";
 import { IS_WINDOWS, isWeb, pickFile } from "@/lib/platform";
 import { applyTheme } from "./theme";
 import {
@@ -29,6 +29,7 @@ import {
 import { changeZoom, onZoomChange, readZoomPct, ZOOM_MAX, ZOOM_MIN, ZOOM_STEP } from "@/lib/zoom";
 import { PromptHistoryManager, PromptHistoryToggleRow } from "./PromptHistorySettings";
 import { useChatStore } from "@/features/chat/store";
+import { AutoTitleModelSettings } from "./AutoTitleModelSettings";
 
 export const LANGUAGE_STORAGE_KEY = "ccgui-next.language";
 
@@ -71,6 +72,7 @@ function useGeneralSettingsState() {
   const [decorated, setDecorated] = useState<boolean | null>(null);
   const [restartPending, setRestartPending] = useState(false);
   const restartInFlight = useRef(false);
+  const namingSaveQueue = useRef<Promise<unknown>>(Promise.resolve());
 
   useEffect(() => {
     let cancelled = false;
@@ -210,16 +212,22 @@ function useGeneralSettingsState() {
     void save({ thinkingAutoCollapse: autoCollapse });
   };
   // Only the host reads these (after each turn), so no store mirror.
+  const saveNaming = (patch: Partial<AppSettings>) => {
+    // Serialize rapid naming picks: each merge reads the preceding saved value.
+    namingSaveQueue.current = namingSaveQueue.current.then(() => save(patch));
+  };
   const onAutoTitleEnabledChange = (autoTitleEnabled: boolean) => {
     if (!settings) return;
-    setSettings({ ...settings, autoTitleEnabled });
-    void save({ autoTitleEnabled });
+    saveNaming({ autoTitleEnabled });
   };
-  const onAutoTitleModelChange = (key: Key | null) => {
+  const onAutoTitleModelChange = (model: AutoTitleModel) => {
+    if (!settings) return;
+    saveNaming({ autoTitleEngine: model.engine, autoTitleModel: model.id });
+  };
+  const onAutoTitleEffortChange = (key: Key | null) => {
     if (!settings || key == null) return;
-    const autoTitleModel = String(key);
-    setSettings({ ...settings, autoTitleModel });
-    void save({ autoTitleModel });
+    const autoTitleEffort = String(key);
+    saveNaming({ autoTitleEffort });
   };
   /** Font mode commits (默认 / 系统 / 自定义): apply to the document root at
    *  once (bootstrap re-reads the mirror on the next launch) and persist.
@@ -281,6 +289,7 @@ function useGeneralSettingsState() {
     onThinkingAutoCollapseChange,
     onAutoTitleEnabledChange,
     onAutoTitleModelChange,
+    onAutoTitleEffortChange,
     onFontModeChange,
     onFontFilePick,
   };
@@ -540,12 +549,14 @@ function BehaviorCard({
   onThinkingAutoCollapseChange,
   onAutoTitleEnabledChange,
   onAutoTitleModelChange,
+  onAutoTitleEffortChange,
 }: {
   settings: AppSettings;
   onSendShortcutChange: (key: Key | null) => void;
   onThinkingAutoCollapseChange: (autoCollapse: boolean) => void;
   onAutoTitleEnabledChange: (enabled: boolean) => void;
-  onAutoTitleModelChange: (key: Key | null) => void;
+  onAutoTitleModelChange: (model: AutoTitleModel) => void;
+  onAutoTitleEffortChange: (key: Key | null) => void;
 }) {
   const { t } = useTranslation();
   const autoTitleEnabled = settings.autoTitleEnabled ?? false;
@@ -596,24 +607,8 @@ function BehaviorCard({
             onChange={onAutoTitleEnabledChange}
           />
         </SettingsRow>
-        {/* Disabled rather than hidden while off: the row stays put (no layout
-            jump on toggle) and settings search can always land on it. */}
-        <SettingsRow
-          anchor="autoTitleModel"
-          label={t("settings.autoTitleModel")}
-          description={t("settings.autoTitleModelDesc")}
-        >
-          <Select
-            aria-label={t("settings.autoTitleModel")}
-            isDisabled={!autoTitleEnabled}
-            selectedKey={settings.autoTitleModel || "sonnet"}
-            onSelectionChange={onAutoTitleModelChange}
-            triggerClassName={SELECT_TRIGGER}
-          >
-            <SelectItem id="sonnet">{t("settings.autoTitleModelSonnet")}</SelectItem>
-            <SelectItem id="haiku">{t("settings.autoTitleModelHaiku")}</SelectItem>
-          </Select>
-        </SettingsRow>
+        <AutoTitleModelSettings settings={settings}
+          onModelChange={onAutoTitleModelChange} onEffortChange={onAutoTitleEffortChange} />
         <PromptHistoryToggleRow />
       </SettingsCard>
     </div>
@@ -641,6 +636,7 @@ export function GeneralSection() {
     onThinkingAutoCollapseChange,
     onAutoTitleEnabledChange,
     onAutoTitleModelChange,
+    onAutoTitleEffortChange,
     fontBusy,
     onFontModeChange,
     onFontFilePick,
@@ -681,6 +677,7 @@ export function GeneralSection() {
           onThinkingAutoCollapseChange={onThinkingAutoCollapseChange}
           onAutoTitleEnabledChange={onAutoTitleEnabledChange}
           onAutoTitleModelChange={onAutoTitleModelChange}
+          onAutoTitleEffortChange={onAutoTitleEffortChange}
         />
       )}
       {settings && <PromptHistoryManager />}

@@ -103,7 +103,14 @@ const generalEntries: SettingsSearchEntry[] = [
     anchor: "autoTitleModel",
     labelKey: "settings.autoTitleModel",
     sectionKey: "settings.behavior",
-    keywords: ["title", "sonnet", "haiku", "标题"],
+    keywords: ["title", "claude", "sonnet", "haiku", "opus", "fable", "codex", "openai", "gpt", "provider", "供应商", "来源", "标题"],
+  },
+  {
+    page: "general",
+    anchor: "autoTitleEffort",
+    labelKey: "settings.autoTitleEffort",
+    sectionKey: "settings.behavior",
+    keywords: ["title", "effort", "命名", "努力", "推理"],
   },
   {
     page: "general",
@@ -219,6 +226,7 @@ function cliPageEntries(engine: EngineId): SettingsSearchEntry[] {
   }
   if (engine === "codex") {
     rows.push({ anchor: "cliHomePath", labelKey: "settings.cliCustomHome" });
+    rows.push({ anchor: "codexDesktopHandoffEnabled", labelKey: "settings.codexDesktopHandoffEnabled" });
   } else if (engine !== "dsh") {
     rows.push({ anchor: "cliBinPath", labelKey: "settings.cliCustomPath" });
   }
@@ -243,7 +251,13 @@ function cliPageEntries(engine: EngineId): SettingsSearchEntry[] {
     rows.push({ anchor: "piAuthCustom", labelKey: "settings.piAuthCustomTitle" });
   }
   rows.push({ anchor: "cliChannels", labelKey: "settings.cliChannels" });
-  return rows.map((row) => ({ page: `cli:${engine}`, ...row }));
+  return rows.map((row) => ({
+    page: `cli:${engine}`,
+    ...row,
+    ...(row.anchor === "codexDesktopHandoffEnabled"
+      ? { keywords: ["codex", "desktop", "handoff", "writer", "交接", "占用", "桌面"] }
+      : {}),
+  }));
 }
 
 /** 智能体与提示词 (`AgentsPromptsSection.tsx`): the two panes; the tab itself is

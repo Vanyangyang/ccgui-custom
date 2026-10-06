@@ -26,7 +26,7 @@
         theme: "light", titlebar: "native", language: preferences.get("ccgui-next.language"),
         sidebarThreadLimit: 5, fontFamily: "", fontFile: "", codeFontFamily: "", codeFontFile: "",
         composerSendShortcut: "enter", thinkingAutoCollapse: true, customModels: {},
-        autoTitleEnabled: false, autoTitleModel: "sonnet",
+        autoTitleEnabled: false, autoTitleEngine: "claude", autoTitleModel: "sonnet", autoTitleEffort: "low",
       },
       session: {
         engine: "claude", sessionId: "fixture-auto-title", workspacePath: "/fixture",
@@ -52,9 +52,16 @@
       async invoke(command, args = {}) {
         switch (command) {
           case "get_app_settings": return structuredClone(state.settings);
+          case "auto_title_models": return [
+            { id: "sonnet", name: "Sonnet", resolvedModel: "sonnet", supportsEffort: true },
+            { id: "opus", name: "Opus", resolvedModel: "opus", supportsEffort: true },
+            { id: "fable", name: "Fable", resolvedModel: "fable", supportsEffort: true },
+            { id: "haiku", name: "Haiku", resolvedModel: "haiku", supportsEffort: false },
+            { engine: "codex", provider: "OpenAI", id: "gpt-6.1-sol", name: "GPT-6.1 Sol", resolvedModel: "gpt-6.1-sol", supportsEffort: true },
+          ];
           case "update_app_settings":
             Object.assign(state.settings, args.settings);
-            log(command, { autoTitleEnabled: state.settings.autoTitleEnabled, autoTitleModel: state.settings.autoTitleModel });
+            log(command, { autoTitleEnabled: state.settings.autoTitleEnabled, autoTitleEngine: state.settings.autoTitleEngine, autoTitleModel: state.settings.autoTitleModel, autoTitleEffort: state.settings.autoTitleEffort });
             return null;
           case "suggest_session_title": {
             const outcome = state.outcome;

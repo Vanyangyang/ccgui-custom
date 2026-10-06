@@ -747,8 +747,10 @@ async fn handle_socket(ctx: WebCtx, socket: WebSocket, device: String, remote: b
                         if req.kind != "invoke" { continue; }
                         let app = ctx.app.clone();
                         let out = out_tx.clone();
+                        // Carry the server-resolved cookie identity; never accept an identity in args.
+                        let device = device.clone();
                         tokio::spawn(async move {
-                            let frame = match dispatch(&app, &req.cmd, req.args).await {
+                            let frame = match dispatch(&app, &req.cmd, req.args, &device).await {
                                 Ok(payload) => json!({"type": "response", "id": req.id, "ok": true, "payload": payload}),
                                 Err(error) => json!({"type": "response", "id": req.id, "ok": false, "error": error}),
                             };

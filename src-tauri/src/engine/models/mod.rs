@@ -54,6 +54,10 @@ pub(crate) fn resolve_claude_launch_model(selector: &str) -> String {
     claude::resolve_launch_model(selector)
 }
 
+pub(crate) fn is_claude_alias(selector: &str) -> bool {
+    claude::CLI_ALIASES.iter().any(|(id, _)| *id == selector)
+}
+
 use serde::Serialize;
 
 /// Catalog probe budget; with extension boot skipped the call lands in ~1s,
@@ -165,12 +169,18 @@ pub async fn list_engine_models(
             }
         }
     }
-    match engine.as_str() {
+    local_catalog(&engine).await
+}
+
+/// Local CLI catalog shared by chat and host features. Remote workspace
+/// catalogs must continue to go through `list_engine_models` above.
+pub(crate) async fn local_catalog(engine: &str) -> Result<EngineCatalog, String> {
+    match engine {
         "codex" => Ok(codex_catalog().await),
         "kimi" => Ok(kimi_catalog().await),
         "grok" => Ok(grok_catalog()),
         "claude" => Ok(claude_catalog()),
-        "pi" | "omp" => Ok(pi_family_catalog(&engine).await),
+        "pi" | "omp" => Ok(pi_family_catalog(engine).await),
         "dsh" => dsh_catalog().await,
         "agy" => Ok(agy_catalog().await),
         "opencode" => Ok(opencode_catalog().await),
@@ -180,6 +190,145 @@ pub async fn list_engine_models(
         // picker from the configured provider channels.
         _ => Ok(EngineCatalog::authoritative(Vec::new())),
     }
+}
+
+/// The naming picker lists only Pi models the CLI can authenticate, without
+/// merging unauthenticated configuration entries or starting user extensions.
+pub(crate) async fn pi_naming_catalog() -> Result<Vec<(EngineModel, bool)>, String> {
+    let context = PiNamingContext::load()?;
+    let cwd = pi_naming_directory()?;
+    let _cleanup = PiNamingDirectory(cwd.clone());
+    pi_naming_catalog_for(&context, &cwd, PROBE_TIMEOUT)
+        .await
+        .map_err(|error| format!("Pi naming catalog: {error:?}"))
+}
+
+struct PiNamingDirectory(std::path::PathBuf);
+
+impl Drop for PiNamingDirectory {
+    fn drop(&mut self) {
+        super::cleanup_staged_files(std::slice::from_ref(&self.0));
+    }
+}
+
+/// The catalog and request share one channel snapshot. Pi channels support
+/// native environment overrides, not the other engines' config documents.
+pub(crate) struct PiNamingContext {
+    pub bin: String,
+    pub env: std::collections::HashMap<String, String>,
+}
+
+impl PiNamingContext {
+    pub(crate) fn load() -> Result<Self, String> {
+        crate::config::ensure_engine_enabled("pi")?;
+        let settings = crate::settings::read_settings()?;
+        let provider = crate::config::resolve_provider("pi", None)?;
+        Ok(Self {
+            bin: super::engine_bin(&settings, "pi"),
+            env: match provider.as_ref() {
+                Some(provider) => pi_naming_channel_env(provider)?,
+                None => Default::default(),
+            },
+        })
+    }
+}
+
+fn pi_naming_channel_env(
+    provider: &serde_json::Value,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let unsupported = ["apiKey", "baseUrl", "model", "auth", "config", "models"];
+    if unsupported.iter().any(|key| provider.get(*key).is_some())
+        || provider.get("settingsConfig").is_some_and(|settings| {
+            !settings
+                .as_object()
+                .is_some_and(|object| object.keys().all(|key| key == "env"))
+        })
+    {
+        return Err("Pi naming cannot apply this channel configuration".into());
+    }
+    let env = crate::provider_files::channel_env("pi", provider)?;
+    // A selected channel whose routing cannot be applied must not run on
+    // native credentials instead. Refuse discarded/unsupported env entries.
+    for source in [provider.get("env"), provider.pointer("/settingsConfig/env")]
+        .into_iter()
+        .flatten()
+    {
+        let source = source
+            .as_object()
+            .ok_or("Pi channel env must be an object")?;
+        if source.iter().any(|(key, value)| {
+            !value.is_null()
+                && !value.as_str().is_some_and(|s| s.trim().is_empty())
+                && !env.contains_key(key)
+        }) {
+            return Err("Pi naming cannot apply this channel environment".into());
+        }
+    }
+    if env.is_empty() {
+        return Err("Pi naming channel has no native environment overrides".into());
+    }
+    Ok(env)
+}
+
+pub(crate) fn pi_naming_directory() -> Result<std::path::PathBuf, String> {
+    let cwd = crate::paths::app_home()
+        .join("side-call")
+        .join(format!("pi-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&cwd).map_err(|_| "Cannot create private Pi naming directory")?;
+    Ok(cwd)
+}
+
+pub(crate) async fn pi_naming_catalog_for(
+    context: &PiNamingContext,
+    cwd: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Result<Vec<(EngineModel, bool)>, super::side_call::SideCallError> {
+    let text = run_probe_with_env(
+        &context.bin,
+        &[
+            "--list-models",
+            "--no-extensions",
+            "--offline",
+            "--no-tools",
+            "--no-session",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
+            "--no-themes",
+            "--no-approve",
+        ],
+        &context.env,
+        cwd,
+        timeout.min(PROBE_TIMEOUT),
+    )
+    .await?;
+    Ok(pi::parse_list_models_with_effort(&text))
+}
+
+/// Naming-only probes use the same bounded process-tree runner as requests.
+/// Ordinary chat model probes retain their existing behavior above.
+async fn run_probe_with_env(
+    bin: &str,
+    args: &[&str],
+    env: &std::collections::HashMap<String, String>,
+    cwd: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Result<String, super::side_call::SideCallError> {
+    fn parse(
+        stdout: &[u8],
+    ) -> Result<super::side_call::SideCallOutput, super::side_call::SideCallError> {
+        let text =
+            std::str::from_utf8(stdout).map_err(|_| super::side_call::SideCallError::BadOutput)?;
+        Ok(super::side_call::SideCallOutput {
+            structured: serde_json::Value::String(text.into()),
+            usage: None,
+        })
+    }
+    let mut command = super::command_for_binary(bin);
+    command.args(args).envs(env);
+    super::side_call::run_with_parser("pi-models", command, cwd, "", timeout, parse)
+        .await
+        .map(|result| result.structured.as_str().unwrap_or_default().to_string())
 }
 
 /// DSH has no CLI-side catalog: the model list lives on the running host
@@ -348,7 +497,7 @@ fn grok_catalog() -> EngineCatalog {
     EngineCatalog::authoritative(grok::grok_local_models())
 }
 
-fn claude_catalog() -> EngineCatalog {
+pub(crate) fn claude_catalog() -> EngineCatalog {
     // CLI-sourced, and every entry is something `claude --model`
     // resolves — authoritative, so the frontend resets stale stored
     // picks (e.g. leftovers from the removed channel probe). The binary
@@ -529,6 +678,134 @@ pub(super) fn with_default_first(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pi_naming_channel_applies_only_native_env_and_refuses_unroutable_channels() {
+        let provider = serde_json::json!({"name":"fixture","settingsConfig":{"env":{"PI_CODING_AGENT_DIR":"fixture-home","OPENAI_API_KEY":"fixture-key"}},"env":{"XAI_API_KEY":"fixture-other-key"}});
+        let env = pi_naming_channel_env(&provider).unwrap();
+        assert_eq!(
+            env.get("PI_CODING_AGENT_DIR").map(String::as_str),
+            Some("fixture-home")
+        );
+        assert_eq!(
+            env.get("OPENAI_API_KEY").map(String::as_str),
+            Some("fixture-key")
+        );
+        assert_eq!(
+            env.get("XAI_API_KEY").map(String::as_str),
+            Some("fixture-other-key")
+        );
+        for provider in [
+            serde_json::json!({"name":"empty"}),
+            serde_json::json!({"apiKey":"fixture-key","baseUrl":"https://fixture.invalid"}),
+            serde_json::json!({"settingsConfig":{"config":"native document"}}),
+            serde_json::json!({"settingsConfig":{"env":[]}}),
+            serde_json::json!({"env":{"OPENAI_API_KEY":{}}}),
+            serde_json::json!({"env":{"OPENAI_API_KEY":"fixture-key","NODE_OPTIONS":"fixture-loader"}}),
+        ] {
+            assert!(pi_naming_channel_env(&provider).is_err());
+        }
+    }
+
+    #[test]
+    fn private_pi_naming_directory_is_removed_when_its_guard_drops() {
+        let cwd = std::env::temp_dir().join(format!("ccgui-pi-naming-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&cwd).unwrap();
+        {
+            let _guard = PiNamingDirectory(cwd.clone());
+            std::fs::write(cwd.join("fixture"), "test").unwrap();
+        }
+        assert!(!cwd.exists());
+    }
+
+    // Spawn the test binary as a CLI fixture. The harness diagnostics are
+    // deliberately mixed with its table, just like Pi's empty-auth message.
+    #[test]
+    fn fake_pi_models_process() {
+        let Ok(mode) = std::env::var("CCGUI_PI_PROBE_FIXTURE") else {
+            return;
+        };
+        if mode == "hang" {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            return;
+        }
+        use std::io::Read;
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input).unwrap();
+        assert!(input.is_empty());
+        if mode == "empty" {
+            println!(
+                "No models available. Use /login to log into a provider via OAuth or API key. See:"
+            );
+        } else {
+            let model = std::env::var("CCGUI_PI_CHANNEL_MODEL").unwrap();
+            println!("fixture {model} 128K 8K yes no");
+        }
+    }
+
+    #[tokio::test]
+    async fn naming_probe_uses_channel_env_and_empty_catalog_stays_empty() {
+        let cwd = std::env::temp_dir().join(format!("ccgui-pi-probe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&cwd).unwrap();
+        let _guard = PiNamingDirectory(cwd.clone());
+        let bin = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let args = [
+            "--exact",
+            "engine::models::tests::fake_pi_models_process",
+            "--nocapture",
+        ];
+        for mode in ["table", "empty"] {
+            let env = std::collections::HashMap::from([
+                ("CCGUI_PI_PROBE_FIXTURE".into(), mode.into()),
+                ("CCGUI_PI_CHANNEL_MODEL".into(), "channel-model".into()),
+            ]);
+            let output =
+                run_probe_with_env(&bin, &args, &env, &cwd, std::time::Duration::from_secs(5))
+                    .await
+                    .unwrap();
+            let models = pi::parse_list_models_with_effort(&output);
+            if mode == "empty" {
+                assert!(models.is_empty());
+            } else {
+                assert_eq!(models.len(), 1);
+                assert_eq!(models[0].0.id, "fixture/channel-model");
+                assert!(models[0].1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn naming_probe_enforces_its_budget() {
+        let cwd =
+            std::env::temp_dir().join(format!("ccgui-pi-probe-timeout-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&cwd).unwrap();
+        let _guard = PiNamingDirectory(cwd.clone());
+        let bin = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let env =
+            std::collections::HashMap::from([("CCGUI_PI_PROBE_FIXTURE".into(), "hang".into())]);
+        let result = run_probe_with_env(
+            &bin,
+            &[
+                "--exact",
+                "engine::models::tests::fake_pi_models_process",
+                "--nocapture",
+            ],
+            &env,
+            &cwd,
+            std::time::Duration::from_millis(100),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(super::super::side_call::SideCallError::Timeout)
+        ));
+    }
 
     #[test]
     fn top_level_model_stops_at_first_table() {

@@ -7,6 +7,7 @@ import {
   applyPlanSettled,
 } from "./plan-review";
 import { errorText } from "@/lib/errors";
+import { desktopTaskMayContinue } from "../run-error";
 import { dedupeTabs, persistTabs, sessionKey } from "./persistence";
 import {
   EMPTY_SESSION,
@@ -780,6 +781,9 @@ function onError(
   // and the scheduled flush must not write them in after the fact.
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
   const pending = drainPending(key);
+  // Ending a Desktop follow does not release its task. Leave queued messages
+  // for an explicit user action until they have checked the external backend.
+  const desktopUnconfirmed = event.engine === "codex" && desktopTaskMayContinue(event.data);
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
     let messages = settleLiveRows(
@@ -821,7 +825,7 @@ function onError(
           handoff: null,
           nativeActivity: null,
           followUpAt: null,
-          queueParked: false,
+          queueParked: desktopUnconfirmed,
           interruptRequestedAt: null,
           lastInterruptAt: null,
           settledRunIds: rememberSettledRun(cur, event.runId),
@@ -845,7 +849,7 @@ function onError(
   // stuck until it was sent or cleared by hand. A stop is still the user's
   // own call: that queue stays parked (a kill via `interrupted`, an interrupt
   // that left the run alive via `queueParked`).
-  if (!prev.interrupted && !prev.queueParked) deps.drainQueue(key);
+  if (!prev.interrupted && !prev.queueParked && !desktopUnconfirmed) deps.drainQueue(key);
 }
 
 /** Patch the grant state of one card row, located by its message seq. */

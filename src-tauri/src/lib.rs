@@ -40,6 +40,7 @@ pub mod quit_guard;
 pub mod relay;
 pub mod settings;
 pub mod skills_hub;
+pub mod spellcast;
 pub mod slash_commands;
 mod startup;
 #[cfg(windows)]
@@ -219,6 +220,9 @@ pub fn run() {
             // otherwise every provider mutation panics with "state() called
             // before manage()".
             app.manage(config::ConfigStore::default());
+            // Explicit launch grants only; absence leaves all Spellcast project reads disabled.
+            app.manage(spellcast::SpellcastAccess::from_env());
+            app.manage(spellcast::workbench::WorkbenchAccess::from_env());
             app.manage(Arc::clone(&claude_quota::STATE));
             claude_quota::install_events(app.handle());
             // Virtual cursor overlay + its loopback control channel: the
@@ -381,6 +385,11 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            spellcast::spellcast_status,
+            spellcast::spellcast_query,
+            spellcast::workbench::spellcast_workbench_status,
+            spellcast::workbench::spellcast_workbench_read,
+            spellcast::workbench::spellcast_workbench_mutate,
             // 窗口
             settings::restart_app,
             // Private desktop chat relay; only the main webview may answer.
@@ -501,6 +510,7 @@ pub fn run() {
             history::reader::pin_session,
             history::reader::rename_session,
             auto_title::suggest_session_title,
+            auto_title::auto_title_models,
             history::reader::remember_session_model,
             history::reader::remember_session_effort,
             history::reader::remember_claude_ultracode,

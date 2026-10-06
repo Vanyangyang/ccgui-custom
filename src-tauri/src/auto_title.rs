@@ -15,6 +15,7 @@
 //! - The write is conditional, in one transaction: a custom title set, the
 //!   session archived, or its transcript moved on since the read discards it.
 
+pub(crate) mod config;
 mod excerpt;
 pub(crate) mod origin;
 mod validate;
@@ -25,6 +26,9 @@ pub use origin::test_support;
 use crate::db::Db;
 use crate::engine::side_call::{self, SideCallError};
 use crate::event_sink::EventSink;
+use config::NamingConfig;
+#[cfg(test)]
+use config::{DEFAULT_EFFORT, DEFAULT_MODEL};
 use rusqlite::OptionalExtension;
 use serde::Serialize;
 use serde_json::Value;
@@ -43,8 +47,6 @@ const PROMPT: &str = include_str!("auto_title/naming.md");
 const DEBOUNCE: Duration = Duration::from_secs(4);
 const MODEL_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_ACK_SKIPS: i64 = 2;
-const DEFAULT_MODEL: &str = "sonnet";
-const EFFORT: &str = "low";
 const EXISTING_TITLES: usize = 30;
 
 /// Concurrent namer processes across all sessions, including user-requested
@@ -193,9 +195,9 @@ impl Titler {
         if settings.auto_title_enabled != Some(true) {
             return;
         }
-        let model = naming_model(&settings);
+        let config = NamingConfig::from_settings(&settings);
         let short: String = session_id.chars().take(8).collect();
-        match evaluate_for_origin(&self.db, &self.sink, source, &model).await {
+        match evaluate_for_origin(&self.db, &self.sink, source, &config).await {
             Ok(Evaluation { decision, .. }) => {
                 let outcome = match decision {
                     validate::Decision::Keep => "kept",
@@ -213,14 +215,9 @@ impl Titler {
     }
 }
 
-fn naming_model(settings: &crate::settings::AppSettings) -> String {
-    settings
-        .auto_title_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .unwrap_or(DEFAULT_MODEL)
-        .to_string()
+#[tauri::command]
+pub async fn auto_title_models() -> Result<Vec<config::NamingModel>, String> {
+    config::models(&crate::settings::read_settings()?).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -273,9 +270,9 @@ async fn evaluate(
     engine: &str,
     session_id: &str,
     mode: Mode,
-    model: &str,
+    config: &NamingConfig,
 ) -> Result<Evaluation, Stop> {
-    evaluate_inner(db, sink, engine, session_id, mode, model, None).await
+    evaluate_inner(db, sink, engine, session_id, mode, config, None).await
 }
 
 /// Automatic naming retains the trusted run identity and cancellation marker
@@ -284,7 +281,7 @@ async fn evaluate_for_origin(
     db: &Arc<Db>,
     sink: &Arc<EventSink>,
     origin: &origin::SettledOrigin,
-    model: &str,
+    config: &NamingConfig,
 ) -> Result<Evaluation, Stop> {
     evaluate_inner(
         db,
@@ -292,7 +289,7 @@ async fn evaluate_for_origin(
         &origin.engine,
         &origin.session_id,
         Mode::Auto,
-        model,
+        config,
         Some(origin),
     )
     .await
@@ -329,7 +326,7 @@ async fn evaluate_inner(
     engine: &str,
     session_id: &str,
     mode: Mode,
-    model: &str,
+    config: &NamingConfig,
     origin: Option<&origin::SettledOrigin>,
 ) -> Result<Evaluation, Stop> {
     check_origin_cancelled(origin)?;
@@ -372,15 +369,7 @@ async fn evaluate_inner(
     }
     let schema = answer_schema();
     check_prepared_origin(&prepared, origin)?;
-    let answer = side_call::claude_structured(side_call::ClaudeSideCall {
-        system_prompt: PROMPT,
-        input: &prepared.input,
-        json_schema: &schema,
-        model,
-        effort: EFFORT,
-        timeout: MODEL_TIMEOUT,
-    })
-    .await;
+    let answer = side_call::structured(&config.engine, config.request(&prepared.input, &schema)).await;
     drop(_permit);
     check_prepared_origin(&prepared, origin)?;
     let answer = answer.map_err(|error| {
@@ -908,14 +897,14 @@ pub async fn suggest_session_title(
     session_id: String,
 ) -> Result<TitleSuggestion, String> {
     let settings = crate::settings::read_settings().unwrap_or_default();
-    let model = naming_model(&settings);
+    let config = NamingConfig::from_settings(&settings);
     match evaluate(
         &state.db,
         &state.sink,
         &engine,
         &session_id,
         Mode::Suggest,
-        &model,
+        &config,
     )
     .await
     {

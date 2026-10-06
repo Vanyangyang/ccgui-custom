@@ -36,7 +36,7 @@ if (!globalThis.localStorage) {
 
 const { ipc } = await import("@/lib/ipc");
 const { useChatStore } = await import("./store");
-const { handleEngineEvents } = await import("./store/engine-events");
+const { handleEngineEvents, settledRuns } = await import("./store/engine-events");
 type EngineEventDeps = import("./store/engine-events").EngineEventDeps;
 const { sessionKey } = await import("./store/persistence");
 const { runRouting } = await import("./store/stream");
@@ -83,6 +83,41 @@ beforeEach(() => {
 });
 
 describe("a turn handed to Codex Desktop", () => {
+  it.each(["timeout", "stopped", "lost", "unknown", "not_started"])(
+    "%s ends following as an error and parks the queue while Desktop's task is unconfirmed",
+    async (code) => {
+      useChatStore.getState().startNewChat(WS);
+      await useChatStore.getState().send("继续", []);
+      const drainQueue = vi.fn();
+      const handlers = { ...deps(), drainQueue };
+      handleEngineEvents([ev("session", 1, "tid-1"), ev("handoff", 2, handoff("running")), ev("delta", 3, "部分回复 🧭")], handlers);
+      const banner = `[codex-desktop:${code}] Following stopped; completion is unconfirmed.`;
+      handleEngineEvents([ev("error", 4, banner)], handlers);
+      const session = useChatStore.getState().bySession[NATIVE]!;
+      expect(session.error).toBe(banner);
+      expect(session.streaming).toBe(false);
+      expect(session.handoff).toBeNull();
+      expect(session.queueParked).toBe(true);
+      expect(session.messages.at(-1)).toMatchObject({ text: "部分回复 🧭", model: "gpt-6.1-sol" });
+      expect(settledRuns.get(runId)).toBe("error");
+      expect(drainQueue).not.toHaveBeenCalled();
+      // A late local Done cannot erase the warning or claim external success.
+      handleEngineEvents([ev("done", 5, { usage: null })], handlers);
+      expect(useChatStore.getState().bySession[NATIVE]?.error).toBe(banner);
+      expect(settledRuns.get(runId)).toBe("error");
+      expect(drainQueue).not.toHaveBeenCalled();
+    },
+  );
+
+  it("a confirmed Desktop failure retains the ordinary error queue behavior", async () => {
+    useChatStore.getState().startNewChat(WS);
+    await useChatStore.getState().send("继续", []);
+    const drainQueue = vi.fn();
+    handleEngineEvents([ev("session", 1, "tid-1"), ev("handoff", 2, handoff("running")),
+      ev("error", 3, "[codex-desktop:failed] The turn failed in Codex Desktop.")], { ...deps(), drainQueue });
+    expect(drainQueue).toHaveBeenCalledWith(NATIVE);
+    expect(useChatStore.getState().bySession[NATIVE]?.queueParked).toBe(false);
+  });
   it("shows Desktop's stage and labels its rows with Desktop's settings", async () => {
     useChatStore.getState().startNewChat(WS);
     await useChatStore.getState().send("好的", []);
@@ -183,7 +218,7 @@ describe("localizeRunError", () => {
   });
 
   it("has a message in both languages for every code the backend sends", () => {
-    const codes = ["images", "settings", "unavailable", "elsewhere", "workspace", "rejected", "unknown",
+    const codes = ["disabled", "images", "settings", "unavailable", "elsewhere", "workspace", "rejected", "unknown",
       "failed", "interrupted", "stopped", "timeout", "not_started", "lost"];
     for (const messages of [zh, en]) {
       expect(Object.keys(messages.chat.codexDesktop).sort()).toEqual([...codes].sort());

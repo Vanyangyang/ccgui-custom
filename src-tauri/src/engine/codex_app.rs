@@ -130,8 +130,8 @@ struct TurnView {
     /// Workspace snapshot for the review record (the turn handlers have no
     /// access to the request, so the driver seeds it here).
     workspace: String,
-    /// An ordinary chat send: if Codex Desktop holds the thread, the turn is
-    /// handed to it instead of failing (see `codex_desktop`).
+    /// An ordinary chat send: if Codex Desktop holds the thread, the turn
+    /// may be handed to it when the user enables it (see `codex_desktop`).
     desktop_handoff: bool,
 }
 
@@ -1326,20 +1326,51 @@ async fn drive(
         handshake_and_turn(&mut spawned.server, core, state, view, req, killed, decision).await;
     teardown(&mut spawned.child).await;
     view.exit_unconfirmed = !matches!(spawned.child.try_wait(), Ok(Some(_)));
+    route_resume_result(
+        result,
+        req,
+        view.desktop_handoff,
+        decision.is_some(),
+        &spawned.stderr_buf,
+        || crate::settings::read_settings().map(|settings| settings.codex_desktop_handoff_enabled),
+        || continue_in_desktop(core, state, view, req, killed),
+    )
+    .await
+}
+
+/// Keep the settings read and Desktop execution lazy: a native success or an
+/// unrelated failure must never discover Desktop or hand it a message.
+async fn route_resume_result<S, F, Fut>(
+    result: Result<(), String>,
+    req: &SendRequest,
+    ordinary_chat: bool,
+    decision: bool,
+    stderr_buf: &Mutex<String>,
+    settings: S,
+    handoff: F,
+) -> Result<(), String>
+where
+    S: FnOnce() -> Result<bool, String>,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
     match result {
         Ok(()) => Ok(()),
         // The resume failed before any turn existed, so nothing ran here.
         Err(error)
-            if view.desktop_handoff
-                && decision.is_none()
+            if ordinary_chat
+                && !decision
                 && req
                     .session_id
                     .as_deref()
                     .is_some_and(|thread| codex_desktop::held_elsewhere(&error, thread)) =>
         {
-            continue_in_desktop(core, state, view, req, killed).await
+            if !settings().unwrap_or(false) {
+                return Err(codex_desktop::banner(codex_desktop::code::DISABLED, None));
+            }
+            handoff().await
         }
-        Err(error) => Err(terminal_message(error, &spawned.stderr_buf)),
+        Err(error) => Err(terminal_message(error, stderr_buf)),
     }
 }
 
@@ -1364,7 +1395,51 @@ async fn continue_in_desktop(
     req: &SendRequest,
     killed: &AtomicBool,
 ) -> Result<(), String> {
-    use codex_desktop::{banner, code, Desktop, Follow, Settled, Stage, Step, Unreachable};
+    continue_in_desktop_using(core, state, view, req, killed, |thread_id| async move {
+        codex_desktop::Desktop::find(&thread_id).await
+    })
+    .await
+}
+
+/// The execution boundary is injectable for tests; production always uses the
+/// real Desktop channel. No mock needs to discover or write a local pipe.
+trait DesktopChannel: Send + Sync {
+    fn read(
+        &self,
+    ) -> impl std::future::Future<Output = Result<codex_desktop::Snapshot, codex_desktop::LinkError>>
+           + Send;
+    fn send(
+        &self,
+        prompt: &str,
+    ) -> impl std::future::Future<Output = Result<(), codex_desktop::LinkError>> + Send;
+}
+
+impl DesktopChannel for codex_desktop::Desktop {
+    async fn read(&self) -> Result<codex_desktop::Snapshot, codex_desktop::LinkError> {
+        self.read().await
+    }
+
+    async fn send(&self, prompt: &str) -> Result<(), codex_desktop::LinkError> {
+        self.send(prompt).await
+    }
+}
+
+async fn continue_in_desktop_using<F, Fut, D>(
+    core: &TurnCore,
+    state: &mut TurnState,
+    view: &mut TurnView,
+    req: &SendRequest,
+    killed: &AtomicBool,
+    mut find: F,
+) -> Result<(), String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<
+        Output = Result<(D, codex_desktop::Snapshot), codex_desktop::Unreachable>,
+    >,
+    D: DesktopChannel,
+{
+    use codex_desktop::{banner, code, Follow, Settled, Stage, Step, Unreachable};
     let thread_id = req
         .session_id
         .as_deref()
@@ -1399,7 +1474,7 @@ async fn continue_in_desktop(
         );
     };
     report(state, Stage::Delivering);
-    let Some(found) = unless_killed(Desktop::find(thread_id), killed).await else {
+    let Some(found) = unless_killed(find(thread_id.to_string()), killed).await else {
         return Ok(());
     };
     let (mut desktop, at_delivery) = match found {
@@ -1471,7 +1546,7 @@ async fn continue_in_desktop(
                     }
                     // Desktop may have restarted its channel under a new name.
                     if let Some(Ok((found, _))) =
-                        unless_killed(Desktop::find(thread_id), killed).await
+                        unless_killed(find(thread_id.to_string()), killed).await
                     {
                         desktop = found;
                     }
@@ -2298,6 +2373,348 @@ mod tests {
 
     fn parked(rpc_id: Value, ids: Value) -> Value {
         json!({ "rpcId": rpc_id, "ids": ids })
+    }
+
+    fn desktop_request() -> SendRequest {
+        SendRequest {
+            claude_ultracode: None,
+            host_instructions: None,
+            session_id: Some("desktop-thread".into()),
+            workspace: "G:/Work".into(),
+            prompt: "继续 🧭".into(),
+            images: Vec::new(),
+            model: None,
+            effort: None,
+            service_tier: None,
+            permission: Some("bypass".into()),
+            additional_dirs: Vec::new(),
+            provider_id: None,
+            computer_use: None,
+            allowed_tools: None,
+        }
+    }
+
+    fn writer_conflict() -> Result<(), String> {
+        Err("rpc:-32600:thread desktop-thread already has an active writer".into())
+    }
+
+    #[tokio::test]
+    async fn desktop_route_fails_closed_without_executing_handoff() {
+        for settings in [Ok(false), Err("unreadable settings".into())] {
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let result = route_resume_result(
+                writer_conflict(),
+                &desktop_request(),
+                true,
+                false,
+                &Mutex::new(String::new()),
+                || settings,
+                || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(()) }
+                },
+            )
+            .await;
+            assert!(result.unwrap_err().starts_with("[codex-desktop:disabled]"));
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_route_only_executes_for_an_enabled_exact_ordinary_writer_conflict() {
+        for (result, ordinary, decision, session, expected_calls) in [
+            (writer_conflict(), true, false, Some("desktop-thread"), 1),
+            (writer_conflict(), false, false, Some("desktop-thread"), 0),
+            (writer_conflict(), true, true, Some("desktop-thread"), 0),
+            (writer_conflict(), true, false, Some("other-thread"), 0),
+            (writer_conflict(), true, false, None, 0),
+            (
+                Err("rpc:-32600:thread not found".into()),
+                true,
+                false,
+                Some("desktop-thread"),
+                0,
+            ),
+            (Ok(()), true, false, Some("desktop-thread"), 0),
+        ] {
+            let request = SendRequest {
+                session_id: session.map(str::to_string),
+                ..desktop_request()
+            };
+            let settings_reads = std::sync::atomic::AtomicUsize::new(0);
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let native_succeeded = result.is_ok();
+            let result = route_resume_result(
+                result,
+                &request,
+                ordinary,
+                decision,
+                &Mutex::new(String::new()),
+                || {
+                    settings_reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(true)
+                },
+                || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    async { Err("mock handoff outcome".into()) }
+                },
+            )
+            .await;
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+            assert_eq!(settings_reads.load(Ordering::SeqCst), expected_calls);
+            if expected_calls == 1 {
+                assert_eq!(result, Err("mock handoff outcome".into()));
+            } else if native_succeeded {
+                assert_eq!(result, Ok(()));
+            } else {
+                assert!(!result.unwrap_err().contains("[codex-desktop:"));
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockDesktop {
+        sends: Arc<std::sync::atomic::AtomicUsize>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+        snapshot: codex_desktop::Snapshot,
+        stop_after_send: Option<Arc<AtomicBool>>,
+    }
+
+    impl DesktopChannel for MockDesktop {
+        async fn read(&self) -> Result<codex_desktop::Snapshot, codex_desktop::LinkError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(self.snapshot.clone())
+        }
+
+        async fn send(&self, prompt: &str) -> Result<(), codex_desktop::LinkError> {
+            assert_eq!(prompt, "继续 🧭");
+            self.sends.fetch_add(1, Ordering::SeqCst);
+            if let Some(killed) = &self.stop_after_send {
+                killed.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    fn mock_desktop(turn_status: &str) -> MockDesktop {
+        MockDesktop {
+            sends: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            stop_after_send: None,
+            snapshot: codex_desktop::Snapshot {
+                status: if turn_status == "inProgress" {
+                    "active"
+                } else {
+                    "idle"
+                }
+                .into(),
+                cwd: "G:/Work".into(),
+                turns: vec![codex_desktop::Turn {
+                    id: "delivered-turn".into(),
+                    status: turn_status.into(),
+                    error: None,
+                    items: vec![
+                        json!({"type": "functionCallOutput", "id": "delivery", "name": "send_message_to_thread"}),
+                    ],
+                }],
+                ..Default::default()
+            },
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn desktop_opt_in_keeps_safety_restrictions_before_sending() {
+        for (request, status, cwd, expected_code, expected_finds) in [
+            (
+                SendRequest {
+                    images: vec!["shot.png".into()],
+                    ..desktop_request()
+                },
+                "idle",
+                "G:/Work",
+                "images",
+                0,
+            ),
+            (
+                SendRequest {
+                    permission: Some("manual".into()),
+                    ..desktop_request()
+                },
+                "idle",
+                "G:/Work",
+                "settings",
+                0,
+            ),
+            (desktop_request(), "notLoaded", "G:/Work", "elsewhere", 1),
+            (desktop_request(), "idle", "G:/Elsewhere", "workspace", 1),
+        ] {
+            let (core, _, _) = test_core();
+            let mut state = TurnState::new(request.session_id.clone());
+            let mut view = TurnView::default();
+            let killed = Arc::new(AtomicBool::new(false));
+            let desktop = mock_desktop("completed");
+            let finds = std::sync::atomic::AtomicUsize::new(0);
+            let result = route_resume_result(
+                writer_conflict(),
+                &request,
+                true,
+                false,
+                &Mutex::new(String::new()),
+                || Ok(true),
+                || {
+                    continue_in_desktop_using(
+                        &core,
+                        &mut state,
+                        &mut view,
+                        &request,
+                        &killed,
+                        |_| {
+                            finds.fetch_add(1, Ordering::SeqCst);
+                            let found = desktop.clone();
+                            async move {
+                                Ok((
+                                    found,
+                                    codex_desktop::Snapshot {
+                                        status: status.into(),
+                                        cwd: cwd.into(),
+                                        ..Default::default()
+                                    },
+                                ))
+                            }
+                        },
+                    )
+                },
+            )
+            .await;
+            assert!(result
+                .unwrap_err()
+                .starts_with(&format!("[codex-desktop:{expected_code}]")));
+            assert_eq!(finds.load(Ordering::SeqCst), expected_finds);
+            assert_eq!(desktop.sends.load(Ordering::SeqCst), 0);
+            assert_eq!(desktop.reads.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn desktop_follow_timeout_settles_as_error_without_done_or_resend() {
+        let request = desktop_request();
+        let (core, registry, emitter) = test_core();
+        let mut state = TurnState::new(request.session_id.clone());
+        let mut view = TurnView::default();
+        let entry = registry.get("test-run").unwrap();
+        assert!(entry.child.is_none(), "following must remain a virtual run");
+        let killed = entry.killed;
+        let desktop = mock_desktop("inProgress");
+        let started = Instant::now();
+        let result = route_resume_result(
+            writer_conflict(),
+            &request,
+            true,
+            false,
+            &Mutex::new(String::new()),
+            || Ok(true),
+            || {
+                continue_in_desktop_using(&core, &mut state, &mut view, &request, &killed, |_| {
+                    let found = desktop.clone();
+                    async move {
+                        Ok((
+                            found,
+                            codex_desktop::Snapshot {
+                                status: "idle".into(),
+                                cwd: "G:/Work".into(),
+                                ..Default::default()
+                            },
+                        ))
+                    }
+                })
+            },
+        )
+        .await;
+        let notice = result.as_ref().unwrap_err();
+        assert!(notice.starts_with("[codex-desktop:timeout]"));
+        assert!(notice.contains("can't confirm") && notice.contains("may continue"));
+        assert!(started.elapsed() >= PROMPT_TIMEOUT);
+        assert_eq!(desktop.sends.load(Ordering::SeqCst), 1);
+        assert!(desktop.reads.load(Ordering::SeqCst) > 0);
+        settle(
+            &core,
+            &mut state,
+            &mut view,
+            result,
+            &killed,
+            4_000_000_099,
+            request.session_id,
+        )
+        .await;
+        let events = flushed(&core, &emitter);
+        assert_eq!(events.iter().filter(|(kind, _)| kind == "error").count(), 1);
+        assert!(!events.iter().any(|(kind, _)| kind == "done"));
+        assert!(registry.get("test-run").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn desktop_stop_only_settles_the_virtual_follow_run() {
+        let request = desktop_request();
+        let (core, registry, emitter) = test_core();
+        let mut state = TurnState::new(request.session_id.clone());
+        let mut view = TurnView::default();
+        let entry = registry.get("test-run").unwrap();
+        assert!(entry.child.is_none());
+        let killed = entry.killed.clone();
+        let mut unrelated = entry;
+        unrelated.pid += 1;
+        unrelated.run_id = "unrelated-run".into();
+        unrelated.killed = Arc::new(AtomicBool::new(false));
+        registry.insert("unrelated-run".into(), unrelated);
+        let mut desktop = mock_desktop("inProgress");
+        desktop.stop_after_send = Some(killed.clone());
+        let result =
+            continue_in_desktop_using(&core, &mut state, &mut view, &request, &killed, |_| {
+                let found = desktop.clone();
+                async move {
+                    Ok((
+                        found,
+                        codex_desktop::Snapshot {
+                            status: "idle".into(),
+                            cwd: "G:/Work".into(),
+                            ..Default::default()
+                        },
+                    ))
+                }
+            })
+            .await;
+        assert_eq!(
+            result,
+            Ok(()),
+            "the stop notice was dispatched before settle"
+        );
+        settle(
+            &core,
+            &mut state,
+            &mut view,
+            result,
+            &killed,
+            4_000_000_099,
+            request.session_id,
+        )
+        .await;
+        let events = flushed(&core, &emitter);
+        let errors: Vec<_> = events.iter().filter(|(kind, _)| kind == "error").collect();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0]
+            .1
+            .as_str()
+            .unwrap()
+            .starts_with("[codex-desktop:stopped]"));
+        assert!(!events.iter().any(|(kind, _)| kind == "done"));
+        assert_eq!(desktop.sends.load(Ordering::SeqCst), 1);
+        assert_eq!(desktop.reads.load(Ordering::SeqCst), 0);
+        assert!(registry.get("test-run").is_none());
+        assert!(!registry
+            .get("unrelated-run")
+            .unwrap()
+            .killed
+            .load(Ordering::SeqCst));
     }
 
     #[cfg(target_os = "macos")]

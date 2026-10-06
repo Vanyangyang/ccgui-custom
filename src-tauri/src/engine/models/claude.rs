@@ -114,7 +114,7 @@ fn embedded_registry(bin: &std::path::Path) -> Option<EmbeddedRegistry> {
 /// extra "configured" row). "fable" only exists on newer CLI builds — the
 /// catalog is advisory, an unresolvable pick fails at launch with the CLI's
 /// own error.
-const CLI_ALIASES: &[(&str, &str)] = &[
+pub(super) const CLI_ALIASES: &[(&str, &str)] = &[
     ("default", "Default"),
     ("opus", "Opus"),
     ("fable", "Fable"),

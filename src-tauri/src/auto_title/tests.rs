@@ -654,7 +654,7 @@ async fn cancelled_origins_are_rejected_at_the_evaluator_entry() {
         let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(turn_interrupted));
         let origin = origin::SettledOrigin::new_for_test("claude", "s1", WS, killed, interrupted);
         assert!(matches!(
-            evaluate_for_origin(&fx.db, &fx.sink, &origin, DEFAULT_MODEL).await,
+            evaluate_for_origin(&fx.db, &fx.sink, &origin, &NamingConfig::from_settings(&Default::default())).await,
             Err(Stop::Skipped("cancelled"))
         ));
         let count: i64 = fx
@@ -687,7 +687,7 @@ async fn an_origin_for_another_workspace_is_rejected_at_the_evaluator_entry() {
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
     );
     assert!(matches!(
-        evaluate_for_origin(&fx.db, &fx.sink, &origin, DEFAULT_MODEL).await,
+        evaluate_for_origin(&fx.db, &fx.sink, &origin, &NamingConfig::from_settings(&Default::default())).await,
         Err(Stop::Skipped("stale"))
     ));
     let count: i64 = fx
@@ -1007,12 +1007,12 @@ async fn real_namer_follows_the_naming_rules() {
     ];
     for (name, input, expected) in cases {
         let current = input["current_title"].as_str().unwrap().to_string();
-        let answer = side_call::claude_structured(side_call::ClaudeSideCall {
+        let answer = side_call::claude_structured(side_call::StructuredCall {
             system_prompt: PROMPT,
             input: &input.to_string(),
             json_schema: &schema,
             model: DEFAULT_MODEL,
-            effort: EFFORT,
+            effort: DEFAULT_EFFORT,
             timeout: MODEL_TIMEOUT,
         })
         .await

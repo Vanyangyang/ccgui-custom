@@ -73,6 +73,10 @@ pub struct AppSettings {
     /// CODEX_HOME already present in the process environment at launch.
     #[serde(default)]
     pub codex_home: Option<String>,
+    /// Explicit opt-in for ordinary chat writer-conflict handoffs to Desktop.
+    /// Missing in legacy settings is off; this does not grant permissions.
+    #[serde(default)]
+    pub codex_desktop_handoff_enabled: bool,
     /// Require a pairing key before the bridge serves a browser (设置 → 远程
     /// 访问 → 启用授权). Off by default: on the LAN the token URL is enough.
     #[serde(default)]
@@ -188,13 +192,19 @@ pub struct AppSettings {
     #[serde(default)]
     pub pet_position: Option<PetPosition>,
     /// Name sessions in the background after each completed reply
-    /// (auto_title). Off by default: every evaluation is a Claude request.
+    /// (auto_title). Off by default: every evaluation is a model request.
     /// None (also an explicit null from the frontend) = off.
     #[serde(default)]
     pub auto_title_enabled: Option<bool>,
-    /// Claude model selector for naming; None = "sonnet".
-    #[serde(default)]
+    /// Naming source, independently of chat. None keeps the legacy Claude source.
+    #[serde(default, deserialize_with = "crate::auto_title::config::optional_string")]
+    pub auto_title_engine: Option<String>,
+    /// Model selector for naming; None uses the source's default model.
+    #[serde(default, deserialize_with = "crate::auto_title::config::optional_string")]
     pub auto_title_model: Option<String>,
+    /// Independent naming effort. None = legacy "low"; unsupported models omit it.
+    #[serde(default, deserialize_with = "crate::auto_title::config::optional_string")]
+    pub auto_title_effort: Option<String>,
     /// Per-engine binary overrides. flatten keeps the legacy flat shape
     /// (`"claudeBin": …`) the frontend depends on; keys stay camelCase and
     /// unknown extra fields round-trip untouched.
@@ -347,6 +357,7 @@ impl Default for AppSettings {
             omp_openai_service_tier: None,
             codex_service_tier: None,
             codex_home: None,
+            codex_desktop_handoff_enabled: false,
             sidebar_thread_limit: default_sidebar_thread_limit(),
             font_family: String::new(),
             font_file: String::new(),
@@ -379,7 +390,9 @@ impl Default for AppSettings {
             pet_scale: default_pet_scale(),
             pet_position: None,
             auto_title_enabled: None,
+            auto_title_engine: None,
             auto_title_model: None,
+            auto_title_effort: None,
             bin_overrides: HashMap::new(),
         }
     }
@@ -536,6 +549,7 @@ pub fn read_settings() -> Result<AppSettings, String> {
     let mut settings: AppSettings =
         serde_json::from_str(&content).map_err(|e| format!("parse {}: {e}", path.display()))?;
     normalize_pet_settings(&mut settings);
+    crate::auto_title::config::normalize(&mut settings);
     Ok(settings)
 }
 
@@ -800,6 +814,7 @@ fn persist_settings_to(
 ) -> Result<Option<String>, String> {
     settings.leader_allowed_models = normalize_leader_allowed_models(&settings.leader_allowed_models)?;
     normalize_pet_settings(settings);
+    crate::auto_title::config::normalize(settings);
     if settings
         .omp_openai_service_tier
         .as_deref()
@@ -1033,6 +1048,32 @@ mod tests {
     }
 
     #[test]
+    fn codex_desktop_handoff_defaults_off_and_persists_explicit_choice() {
+        assert!(!AppSettings::default().codex_desktop_handoff_enabled);
+        let legacy: AppSettings = serde_json::from_value(serde_json::json!({"theme":"dark"})).unwrap();
+        assert!(!legacy.codex_desktop_handoff_enabled);
+        let scratch = Scratch::new();
+        let path = scratch.path("settings.json");
+        for enabled in [true, false] {
+            let mut settings = AppSettings {
+                codex_desktop_handoff_enabled: enabled,
+                auto_title_model: Some("haiku".into()),
+                auto_title_effort: Some("low".into()),
+                bin_overrides: HashMap::from([("futurePreference".into(), serde_json::json!({"keep":true}))]),
+                ..Default::default()
+            };
+            assert_eq!(persist_settings_to(&mut settings, &path).unwrap(), None);
+            let saved = std::fs::read_to_string(&path).unwrap();
+            let json: serde_json::Value = serde_json::from_str(&saved).unwrap();
+            assert_eq!(json["codexDesktopHandoffEnabled"], enabled);
+            let reopened: AppSettings = serde_json::from_str(&saved).unwrap();
+            assert_eq!(reopened.codex_desktop_handoff_enabled, enabled);
+            assert_eq!(reopened.auto_title_model.as_deref(), Some("haiku"));
+            assert_eq!(reopened.bin_overrides["futurePreference"], serde_json::json!({"keep":true}));
+        }
+    }
+
+    #[test]
     fn bin_override_key_camel_cases_hyphenated_engine_ids() {
         assert_eq!(bin_override_key("claude"), "claudeBin");
         assert_eq!(bin_override_key("qoder"), "qoderBin");
@@ -1216,6 +1257,34 @@ mod tests {
         )
         .unwrap();
         assert!(!scratch.path("settings.json").exists());
+    }
+
+    #[test]
+    fn naming_picks_persist_and_reopen_without_enabling_or_changing_chat() {
+        let scratch = Scratch::new();
+        let path = scratch.path("settings.json");
+        for (model, effort, expected_model, expected_effort) in [
+            ("opus", "xhigh", "opus", "xhigh"),
+            ("haiku", "max", "haiku", "max"),
+            ("sonnet", "ultra", "sonnet", "max"),
+            ("bad", "bad", "sonnet", "low"),
+        ] {
+            let mut settings = AppSettings {
+                auto_title_enabled: Some(false),
+                auto_title_model: Some(model.into()),
+                auto_title_effort: Some(effort.into()),
+                default_models: HashMap::from([("claude".into(), "haiku".into())]),
+                default_efforts: HashMap::from([("claude".into(), "medium".into())]),
+                ..Default::default()
+            };
+            assert_eq!(persist_settings_to(&mut settings, &path).unwrap(), None);
+            let reopened: AppSettings = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(reopened.auto_title_model.as_deref(), Some(expected_model));
+            assert_eq!(reopened.auto_title_effort.as_deref(), Some(expected_effort));
+            assert_eq!(reopened.auto_title_enabled, Some(false));
+            assert_eq!(reopened.default_models["claude"], "haiku");
+            assert_eq!(reopened.default_efforts["claude"], "medium");
+        }
     }
 
     #[test]

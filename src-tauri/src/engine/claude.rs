@@ -30,7 +30,7 @@ pub struct ClaudeEngine {
     quota_stamp: Mutex<Option<(String, std::path::PathBuf)>>,
 }
 
-pub(super) fn normalize_effort(effort: &str) -> Result<&str, String> {
+pub(crate) fn normalize_effort(effort: &str) -> Result<&str, String> {
     match effort {
         "ultra" => Ok("max"), // Legacy GUI value was never a native effort.
         "low" | "medium" | "high" | "xhigh" | "max" => Ok(effort),

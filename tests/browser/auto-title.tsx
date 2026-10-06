@@ -100,7 +100,9 @@ function Fixture() {
           displayedTitle: state.session.customTitle || state.session.title,
           manualTitle: state.session.customTitle,
           autoTitleEnabled: state.settings.autoTitleEnabled,
+          autoTitleEngine: state.settings.autoTitleEngine,
           autoTitleModel: state.settings.autoTitleModel,
+          autoTitleEffort: state.settings.autoTitleEffort,
           suggestions: state.suggestions,
           renameWrites: state.renames,
         }, null, 2)}</pre>

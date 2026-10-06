@@ -109,6 +109,13 @@ pub(super) async fn run_list_models(bin: &str, extra: &[&str]) -> Result<Vec<Eng
 /// Parse the `--list-models` table: strips ANSI escapes, skips the header
 /// and separator rows, dedupes on the `provider/model` selector.
 pub fn parse_list_models(stdout: &str) -> Vec<EngineModel> {
+    parse_list_models_with_effort(stdout)
+        .into_iter()
+        .map(|(model, _)| model)
+        .collect()
+}
+
+pub(super) fn parse_list_models_with_effort(stdout: &str) -> Vec<(EngineModel, bool)> {
     let mut models = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for raw_line in stdout.lines() {
@@ -117,11 +124,19 @@ pub fn parse_list_models(stdout: &str) -> Vec<EngineModel> {
             continue;
         }
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 2 {
+        // A diagnostic such as "No models available" is not a catalog row.
+        if parts.len() < 6 {
             continue;
         }
         let (provider, model) = (parts[0], parts[1]);
         if provider == "provider" && model == "model" {
+            continue;
+        }
+        if parse_token_count(parts[2]).is_none()
+            || parse_token_count(parts[3]).is_none()
+            || !matches!(parts[4], "yes" | "no")
+            || !matches!(parts[5], "yes" | "no")
+        {
             continue;
         }
         // Skip separators and other noise; provider names may be Unicode.
@@ -135,13 +150,16 @@ pub fn parse_list_models(stdout: &str) -> Vec<EngineModel> {
         if !seen.insert(id.clone()) {
             continue;
         }
-        models.push(EngineModel {
-            id,
-            name: None,
-            description: None,
-            provider: provider.to_string(),
-            context_window: parts.get(2).and_then(|raw| parse_token_count(raw)),
-        });
+        models.push((
+            EngineModel {
+                id,
+                name: None,
+                description: None,
+                provider: provider.to_string(),
+                context_window: parts.get(2).and_then(|raw| parse_token_count(raw)),
+            },
+            parts[4] == "yes",
+        ));
     }
     models
 }
@@ -221,6 +239,18 @@ kimi-code      k3             262.1K    32.8K    yes       no
         assert_eq!(parse_token_count("1M"), Some(1_000_000));
         assert_eq!(parse_token_count("8192"), Some(8192));
         assert_eq!(parse_token_count("—"), None);
+    }
+
+    #[test]
+    fn unavailable_diagnostics_are_not_models() {
+        assert!(parse_list_models("No models available. Use /login to log into a provider via OAuth or API key. See:\nWarning: authentication is missing\n").is_empty());
+        assert!(parse_list_models("No models available\nprovider model context max-out thinking vision\nopenai unavailable — — yes yes\nopenai malformed 128K 8K maybe yes\n").is_empty());
+        let models = parse_list_models_with_effort(
+            "openai gpt-6.1-sol 272K 32K yes yes\nother plain-model 128K 8K no yes\n",
+        );
+        assert_eq!(models.len(), 2);
+        assert!(models[0].1);
+        assert!(!models[1].1);
     }
 
     #[test]
