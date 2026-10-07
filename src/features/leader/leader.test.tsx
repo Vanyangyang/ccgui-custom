@@ -21,7 +21,8 @@ import { startLeaderRuntime } from "./runtime";
 import { LeaderManagementHost } from "./LeaderManagementHost";
 import type { LeaderArchivedGroup, LeaderBranch, LeaderSnapshot } from "./types";
 
-vi.mock("@/lib/transport", () => ({ isWeb: false, invoke: vi.fn(), listen: vi.fn(async () => () => {}) }));
+const runtime = vi.hoisted(() => ({ web: false }));
+vi.mock("@/lib/transport", () => ({ get isWeb() { return runtime.web; }, invoke: vi.fn(), listen: vi.fn(async () => () => {}) }));
 vi.mock("@/lib/ipc", () => ({ ipc: { loadSessionPage: vi.fn(), officialConfigRead: vi.fn(async () => [{ path: "/global/.claude/settings.json", exists: true, format: "json", content: '{"autoCompactWindow":750000}' }]), rescanSessions: vi.fn(async () => {}), usageRecord: vi.fn(async () => {}), computerUseSetActive: vi.fn(async () => {}), remoteControlActive: vi.fn(async () => false), listPlanReviews: vi.fn(async () => []) } }));
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (key: string, options?: { title?: string; count?: number; time?: string; tokens?: string; max?: string; percent?: string }) =>
@@ -41,6 +42,8 @@ let node: HTMLDivElement, root: Root;
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   vi.clearAllMocks(); localStorage.clear(); runRouting.clear(); settledRuns.clear();
+  runtime.web = false;
+  vi.mocked(listen).mockReset().mockResolvedValue(() => {});
   resetPluginBusForTests();
   vi.mocked(ipc.loadSessionPage).mockReset().mockResolvedValue({ messages: [], subagentHistory: [], nextBefore: null });
   vi.mocked(ipc.officialConfigRead).mockReset().mockResolvedValue([{ path: "/global/.claude/settings.json", exists: true, format: "json", content: '{"autoCompactWindow":750000}' }]);
@@ -296,6 +299,131 @@ describe("Leader TTL and context management display", () => {
 function deps(): EngineEventDeps {
   return { set: useChatStore.setState, get: useChatStore.getState, drainQueue: () => {}, markUnseenIfBackground: () => {}, upsertSessionMeta: (meta) => upsertSessionMetaInto(useChatStore.setState, meta) };
 }
+describe("Leader over the remote browser transport", () => {
+  beforeEach(() => { runtime.web = true; });
+
+  it("offers mode, child management and group actions for host-local sessions", async () => {
+    await act(async () => root.render(<ThreadContextMenu menu={{ x: 0, y: 0, threadId: "claude/root" }} onClose={() => {}} />));
+    const menu = document.body.querySelector('[role="menu"]')!;
+    for (const label of ["leader.disable", "leader.manage", "leader.archiveGroup", "leader.deleteGroup"]) expect(menu.textContent).toContain(label);
+    await act(async () => root.render(<ThreadContextMenu menu={{ x: 0, y: 0, threadId: "codex/child" }} onClose={() => {}} />));
+    expect(document.body.querySelector('[role="menu"]')!.textContent).toContain("leader.manage");
+    await act(async () => useLeaderStore.setState({ managing: parent }));
+    await act(async () => root.render(<LeaderManagementHost />));
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    expect(dialog.querySelector('input[type="number"]')).toBeTruthy();
+    for (const label of ["leader.renew", "leader.stop", "leader.archiveGroup", "leader.deleteGroup"]) expect(dialog.textContent).toContain(label);
+    const renew = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "leader.renew")!;
+    vi.mocked(invoke).mockResolvedValueOnce(branch("child")).mockResolvedValueOnce(snapshot());
+    await act(async () => renew.click());
+    expect(invoke).toHaveBeenCalledWith("leader_branch_action", { parentEngine: "claude", parentSessionId: "root", workspacePath: "/branches", branchId: "child", action: "renew" });
+  });
+
+  it.each(["remote", "unsupported"])("keeps mode unavailable for %s sessions", async (kind) => {
+    const identity = { ...parent, engine: kind === "unsupported" ? "pi" : "claude" };
+    useLeaderStore.setState({ snapshot: { leaders: [], branches: [] } });
+    useChatStore.setState({ sessions: [{ ...identity, remote: kind === "remote", title: "session", customTitle: null, filePath: "", fileSize: 0, fileMtimeMs: 0,
+      preview: "", createdAt: 1, updatedAt: 1, messageCount: 0, pinned: false }] });
+    await act(async () => root.render(<ThreadContextMenu menu={{ x: 0, y: 0, threadId: `${identity.engine}/${identity.sessionId}` }} onClose={() => {}} />));
+    expect(document.body.querySelector('[role="menu"]')?.textContent).not.toContain("leader.enable");
+  });
+
+  it("refreshes and changes mode through IPC, retaining server authority errors", async () => {
+    await useLeaderStore.getState().refresh();
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("leader_snapshot", {});
+    const next = { leaders: [], branches: [] };
+    vi.mocked(invoke).mockResolvedValueOnce(next);
+    await useLeaderStore.getState().setMode(parent, false);
+    expect(invoke).toHaveBeenLastCalledWith("leader_set_mode", { ...parent, enabled: false });
+    expect(useLeaderStore.getState().snapshot).toBe(next);
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("Leader workspace authority rejected"));
+    await expect(useLeaderStore.getState().setMode(parent, true)).rejects.toThrow("workspace authority rejected");
+    expect(useLeaderStore.getState()).toMatchObject({ error: "Leader workspace authority rejected", busy: false });
+  });
+
+  it.each(["stop", "renew", "reclaim"] as const)("dispatches %s only for a direct child", async (action) => {
+    const result = { ...branch("child"), state: action === "reclaim" ? "reclaimed" as const : "stopped" as const };
+    vi.mocked(invoke).mockResolvedValueOnce(result).mockResolvedValueOnce(snapshot());
+    await useLeaderStore.getState().act(parent, "child", action);
+    expect(invoke).toHaveBeenNthCalledWith(1, "leader_branch_action", { parentEngine: "claude", parentSessionId: "root", workspacePath: "/branches", branchId: "child", action });
+    expect(invoke).toHaveBeenNthCalledWith(2, "leader_snapshot", {});
+    vi.mocked(invoke).mockClear();
+    await expect(useLeaderStore.getState().act({ ...parent, sessionId: "sibling" }, "child", action)).rejects.toThrow();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it.each(["archive", "restore", "delete"] as const)("dispatches whole-group %s", async (action) => {
+    const refreshSessions = vi.spyOn(useChatStore.getState(), "refreshSessions").mockResolvedValue();
+    const next: LeaderSnapshot = { leaders: [parent], branches: [] };
+    vi.mocked(invoke).mockResolvedValueOnce(next);
+    await useLeaderStore.getState().groupAction(parent, action);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("leader_group_action", { ...parent, action });
+    expect(useLeaderStore.getState().snapshot).toBe(next);
+    expect(refreshSessions).toHaveBeenCalledTimes(action === "restore" ? 1 : 0);
+  });
+});
+
+describe("Leader runtime connection lifecycle", () => {
+  it.each([false, true])("loads initially and reconciles changed and connected snapshots (web=%s)", async (web) => {
+    runtime.web = web;
+    const callbacks = new Map<string, (event: { payload: unknown }) => void>();
+    const unlisteners = [vi.fn(), vi.fn()];
+    vi.mocked(listen).mockImplementation(async (name, callback) => {
+      callbacks.set(name, callback);
+      return unlisteners[callbacks.size - 1];
+    });
+    const initial: LeaderSnapshot = { leaders: [parent], branches: [] };
+    vi.mocked(invoke).mockResolvedValueOnce(initial);
+    const off = startLeaderRuntime();
+    try {
+      await vi.waitFor(() => expect(useLeaderStore.getState().snapshot).toBe(initial));
+      expect([...callbacks.keys()]).toEqual(["leader://changed", "transport://connected"]);
+      expect(invoke).toHaveBeenCalledExactlyOnceWith("leader_snapshot", {});
+      const changed = snapshot();
+      vi.mocked(invoke).mockResolvedValueOnce(changed);
+      callbacks.get("leader://changed")!({ payload: null });
+      await vi.waitFor(() => expect(useLeaderStore.getState().snapshot).toBe(changed));
+      vi.mocked(invoke).mockRejectedValueOnce(new Error("web bridge disconnected"));
+      callbacks.get("leader://changed")!({ payload: null });
+      await vi.waitFor(() => expect(useLeaderStore.getState().error).toBe("web bridge disconnected"));
+      const reconnected: LeaderSnapshot = { ...changed, branches: [...changed.branches, branch("reconnected")] };
+      vi.mocked(invoke).mockResolvedValueOnce(reconnected);
+      callbacks.get("transport://connected")!({ payload: "1.1.1" });
+      await vi.waitFor(() => expect(useLeaderStore.getState().snapshot).toBe(reconnected));
+      expect(useLeaderStore.getState().error).toBeNull();
+    } finally { off(); }
+    unlisteners.forEach((unlisten) => expect(unlisten).toHaveBeenCalledOnce());
+    vi.mocked(invoke).mockClear();
+    callbacks.forEach((callback) => callback({ payload: null }));
+    expect(invoke).not.toHaveBeenCalled();
+    const afterUnmount = branch(`after-unmount-${web}`);
+    useLeaderStore.setState({ snapshot: { leaders: [parent], branches: [afterUnmount] } });
+    useChatStore.setState({ bySession: { [`codex/${afterUnmount.id}`]: { ...EMPTY_SESSION } } });
+    useLeaderStore.setState({ snapshot: { leaders: [parent], branches: [] } });
+    expect(useChatStore.getState().bySession[`codex/${afterUnmount.id}`]).toBeTruthy();
+  });
+
+  it("cleans both asynchronous subscriptions after disposal without starting an initial request", async () => {
+    const pending: Array<(off: () => void) => void> = [];
+    vi.mocked(listen).mockImplementation(() => new Promise((resolve) => { pending.push(resolve); }));
+    const unlisteners = [vi.fn(), vi.fn()];
+    const off = startLeaderRuntime(); off();
+    pending.forEach((resolve, index) => resolve(unlisteners[index]));
+    await Promise.resolve();
+    unlisteners.forEach((unlisten) => expect(unlisten).toHaveBeenCalledOnce());
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("cleans the remaining subscription when the connection listener fails", async () => {
+    const unlisten = vi.fn();
+    vi.mocked(listen).mockResolvedValueOnce(unlisten).mockRejectedValueOnce(new Error("connection listener failed"));
+    const off = startLeaderRuntime();
+    await vi.waitFor(() => expect(useLeaderStore.getState().error).toContain("connection listener failed"));
+    off();
+    expect(unlisten).toHaveBeenCalledOnce();
+  });
+});
+
 describe("native-managed background events", () => {
   it("adopts two same-engine children without taking a foreground draft or opening tabs", () => {
     const draft = { ...EMPTY_SESSION, messages: [{ seq: 1, role: "user", text: "my unsent task", ts: null }] };

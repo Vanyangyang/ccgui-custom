@@ -52,7 +52,8 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); node.remove(); vi.restoreAllMocks(); });
 
 describe("manual unsent Leader draft", () => {
-  it("toggles through the actual menu and shows the sidebar badge while preserving ordinary delete", async () => {
+  it.each([false, true])("toggles through the actual menu and shows the sidebar badge while preserving ordinary delete (web=%s)", async (web) => {
+    runtime.web = web;
     await act(async () => root.render(<>{menu()}<Sidebar /></>));
     expect(mode()?.textContent).toBe("leader.enable");
     expect(buttons().some((b) => b.textContent === "chat.deleteSession")).toBe(true);
@@ -75,11 +76,11 @@ describe("manual unsent Leader draft", () => {
     expect(state().bySession[key].leaderOnStart).toBe(true);
   });
 
-  it.each(["remote", "unsupported", "web", "unregistered", "pending-child"])("does not offer mode for %s", async (kind) => {
+  it.each(["remote", "unsupported", "unregistered", "pending-child"])("does not offer mode for %s", async (kind) => {
+    runtime.web = true;
     let id = key;
     if (kind === "remote") useChatStore.setState({ workspaces: [{ ...workspace, meta: { wsl: null } }] });
     if (kind === "unsupported") { id = sessionKey("pi", null, workspace.path); useChatStore.setState({ openTabs: [{ ...tab, engine: "pi" }] }); }
-    if (kind === "web") runtime.web = true;
     if (kind === "unregistered") useChatStore.setState({ workspaces: [] });
     if (kind === "pending-child") id = "leader-branch:pending";
     await act(async () => root.render(menu(id)));
@@ -89,7 +90,8 @@ describe("manual unsent Leader draft", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
-  it.each(["claude", "codex"])("sends one first %s Leader command with all task settings and preserves adoption", async (engine) => {
+  it.each([["claude", false], ["codex", false], ["claude", true], ["codex", true]] as const)("sends one first %s Leader command with all task settings and preserves adoption (web=%s)", async (engine, web) => {
+    runtime.web = web;
     const selected = { ...tab, engine, model: "picked-model", effort: "xhigh" as const, provider: "picked-provider" };
     const draftKey = sessionKey(engine, null, workspace.path);
     useChatStore.setState({ active: selected, openTabs: [selected], activeEngine: engine, drafts: { [draftKey]: "unsent next text" },

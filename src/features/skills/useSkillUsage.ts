@@ -6,6 +6,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { skillsHubApi } from "./api";
+import { useSkillSync } from "./use-skill-sync";
 import type { SkillActivityEntry, SkillUsageResult } from "./types";
 
 export interface SkillUsageStore {
@@ -65,6 +66,7 @@ export function useSkillUsage(active: boolean): SkillUsageStore {
     }
   }, []);
 
+  useSkillSync(active, refresh, setUsageError);
   useEffect(() => {
     if (active) void refresh(false);
   }, [active, refresh]);

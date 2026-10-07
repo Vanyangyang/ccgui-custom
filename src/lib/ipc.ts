@@ -946,8 +946,16 @@ let settingsPromise: Promise<AppSettings> | null = null;
 // Backend writes that bypass update_app_settings (pet scale / position /
 // visibility) broadcast this event; drop the shared cache in every window so
 // a later read-modify-write save cannot resurrect the pre-write values.
-void listen("settings://changed", () => {
-  settingsPromise = null;
+let cacheDisposed = false;
+const cacheUnlisteners: Array<() => void> = [];
+for (const event of ["settings://changed", "transport://connected"]) {
+  void listen(event, () => { settingsPromise = null; }).then((off) => {
+    if (cacheDisposed) off(); else cacheUnlisteners.push(off);
+  }).catch(() => { /* A later explicit refresh still invalidates the cache. */ });
+}
+if (import.meta.hot) import.meta.hot.dispose(() => {
+  cacheDisposed = true;
+  cacheUnlisteners.splice(0).forEach((off) => off());
 });
 
 function fetchAppSettings(): Promise<AppSettings> {
@@ -1481,7 +1489,7 @@ export const ipc = {
     ),
   /** Absolute prompts directories for a workspace root (settings display). */
   promptsDirs: (path: string) => invoke<PromptDirs>("prompts_dirs", { path }),
-  // granted directories (desktop-only commands; the settings list hides on web)
+  // Host directory grants, shared by desktop and approved Web clients.
   listGrantedRoots: () => invoke<string[]>("list_granted_roots"),
   /** Directory a grant for `path` would cover (path itself when a dir, else
    * its parent) — the grant card shows this before the user approves. */
@@ -1594,12 +1602,13 @@ export const ipc = {
   performanceDiagnosticsSetEnabled: (enabled: boolean) => invoke<boolean>("performance_diagnostics_set_enabled", { enabled }),
   // plugins
   pluginList: () => invoke<PluginInfo[]>("plugin_list"),
-  pluginInstallFromPath: (path: string) =>
-    invoke<PluginInfo>("plugin_install_from_path", { path }),
+  pluginInstallFromPath: (path: string, requestId?: string) =>
+    invoke<PluginInfo>("plugin_install_from_path", { path, ...(requestId ? { requestId } : {}) }),
   pluginUninstall: (id: string, deleteData: boolean) =>
     invoke<void>("plugin_uninstall", { id, deleteData }),
   pluginSetEnabled: (id: string, enabled: boolean) =>
     invoke<PluginInfo>("plugin_set_enabled", { id, enabled }),
+  pluginReload: (id: string) => invoke<PluginInfo>("plugin_reload", { id }),
   pluginQuarantine: (id: string, error: string) =>
     invoke<PluginInfo>("plugin_quarantine", { id, error }),
   pluginReadFile: (id: string, name: string) =>
@@ -1615,16 +1624,15 @@ export const ipc = {
     invoke<void>("plugin_storage_set", { id, key, value }),
   pluginStorageDelete: (id: string, key: string) =>
     invoke<void>("plugin_storage_delete", { id, key }),
-  // plugin marketplace (Phase 3, plan §6) — install is desktop-only on the
-  // web bridge; fetch/checkUpdates ride the read-only whitelist.
+  // Plugin marketplace: host-managed lifecycle shared with approved Web clients.
   pluginFetchIndex: (force = false) =>
     invoke<MarketPlugin[]>("plugin_fetch_index", { force }),
   /** Long-form intro (README.md from the plugin repo's default branch) for
    *  the market detail page. Fetched on open, cached backend-side for 1h. */
   pluginFetchMarketReadme: (id: string) =>
     invoke<string>("plugin_fetch_market_readme", { id }),
-  pluginInstallFromMarketplace: (id: string) =>
-    invoke<PluginInfo>("plugin_install_from_marketplace", { id }),
+  pluginInstallFromMarketplace: (id: string, requestId?: string) =>
+    invoke<PluginInfo>("plugin_install_from_marketplace", { id, ...(requestId ? { requestId } : {}) }),
   pluginCheckUpdates: () => invoke<PluginUpdate[]>("plugin_check_updates"),
   /** 内置「插件开发」skill 的落盘：幂等地同步进各引擎的 skills 根（Claude /
    *  Codex / ~/.agents）。插件中心的「创建插件」在开新会话前调一次，这样
@@ -1641,8 +1649,7 @@ export const ipc = {
   webRelayStop: () => invoke<void>("web_relay_stop"),
   /** Is a browser driving this machine through the relay right now? */
   remoteControlActive: () => invoke<boolean>("remote_control_active"),
-  /** Replace the pairing key now instead of waiting for the automatic
-   *  rotation. Desktop-only — a phone rotating it would lock others out. */
+  /** Replace the pairing key now; existing device approvals remain valid. */
   rotateWebPairKey: () => invoke<string>("rotate_web_pair_key"),
   /** Write the deploy pack (source + wrangler project + how-to) to `path` as a
    *  STORE-only zip; resolves with the relay key baked into it. */

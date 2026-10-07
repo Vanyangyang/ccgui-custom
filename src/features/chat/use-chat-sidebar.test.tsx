@@ -13,6 +13,8 @@ import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
 import { useChatStore } from "./store";
 import { useChatSidebar } from "./use-chat-sidebar";
 import { useLeaderStore } from "@/features/leader/store";
+import { pickDirectory } from "@/lib/platform";
+import { WorkspaceSection } from "@/components/application/ai-chat/workspace-sections";
 
 vi.mock("@/lib/ipc", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc")>()),
@@ -29,6 +31,7 @@ vi.mock("@/lib/events", () => ({
   listenComputerUseEscape: vi.fn(async () => () => {}),
 }));
 vi.mock("@/lib/platform", () => ({
+  isWeb: true,
   pickDirectory: vi.fn(async () => null),
 }));
 // 聚焦助手自带 rAF 重试窗口，单测里只关心语义。
@@ -113,6 +116,23 @@ describe("useChatSidebar repo mapping", () => {
     expect(captured).toHaveLength(1);
     expect(captured[0]?.threadLimit).toBe(7);
     expect(captured[0]?.threads.map((t) => t.id)).toEqual(["codex/s-1"]);
+  });
+
+  it("offers the remote add button and registers the chosen host path, preserving cancellation", async () => {
+    const originalAdd = useChatStore.getState().addWorkspace;
+    const add = vi.fn(async () => {});
+    await act(async () => useChatStore.setState({ addWorkspace: add }));
+    vi.mocked(pickDirectory).mockClear().mockResolvedValueOnce("G:/host/project").mockResolvedValueOnce(null);
+    try {
+      await act(async () => root.render(<><Harness /><WorkspaceSection repos={[]} collapsedGroups={new Set()} isRepoExpanded={() => false} onToggleRepo={() => {}} onAddWorkspace={() => sidebar.handleAddWorkspace()} /></>));
+      const button = container.querySelector<HTMLButtonElement>('button[aria-label="添加工作区"]')!;
+      expect(button).toBeTruthy();
+      await act(async () => button.click());
+      expect(pickDirectory).toHaveBeenCalledWith("添加工作区");
+      expect(add).toHaveBeenCalledExactlyOnceWith("G:/host/project");
+      await act(async () => button.click());
+      expect(add).toHaveBeenCalledTimes(1);
+    } finally { await act(async () => useChatStore.setState({ addWorkspace: originalAdd })); }
   });
 
   it("pending 新对话出现在对应工作区线程列表顶部", async () => {

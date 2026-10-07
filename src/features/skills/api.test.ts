@@ -7,8 +7,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.hoisted(() => vi.fn());
+const runtime = vi.hoisted(() => ({ web: false }));
 
-vi.mock("@/lib/transport", () => ({ isWeb: false, invoke }));
+vi.mock("@/lib/transport", () => ({ get isWeb() { return runtime.web; }, invoke }));
 vi.mock("@/components/application/ai-chat/slash-commands", () => ({
   invalidateSlashCommandCatalog: vi.fn(),
 }));
@@ -27,8 +28,9 @@ const discovered: DiscoveredSkill = {
   repoBranch: "main",
 };
 
-describe("skills hub invoke args", () => {
+describe.each([false, true])("skills hub invoke args (web=%s)", (web) => {
   beforeEach(() => {
+    runtime.web = web;
     invoke.mockReset();
     invoke.mockResolvedValue({ ok: true });
   });

@@ -1,10 +1,23 @@
-import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { ipc, type AppSettings, type DshHostStatus } from "@/lib/ipc";
 import { pickFile } from "@/lib/platform";
 import { useCliUpdateFlow, type CliUpdateFlow } from "./useCliUpdateFlow";
 import { useCliVersionStatus } from "./useCliVersionStatus";
+import { listen } from "@/lib/transport";
+import { subscribeTauriEvent } from "@/hooks/use-tauri-event";
+
+function useDshChanges(refresh: () => void) {
+  useEffect(() => {
+    const offConfig = subscribeTauriEvent(() => listen<{ engine: string }>("engine-config://changed", (event) => {
+      if (event.payload.engine === "dsh") refresh();
+    }));
+    const offSettings = subscribeTauriEvent(() => listen("settings://changed", () => refresh()));
+    const offConnected = subscribeTauriEvent(() => listen("transport://connected", () => refresh()));
+    return () => { offConfig(); offSettings(); offConnected(); };
+  }, [refresh]);
+}
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 3080;
@@ -80,6 +93,9 @@ function deriveDshView(
  * would keep the app awake for nothing.
  */
 function useDshHostProbe() {
+  const mounted = useRef(true);
+  const sequence = useRef(0);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; sequence.current += 1; }; }, []);
   const [status, setStatus] = useState<DshHostStatus | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
   // Busy flags per action so buttons disable independently.
@@ -91,50 +107,56 @@ function useDshHostProbe() {
   const [connOpen, setConnOpen] = useState<boolean | null>(null);
 
   const refreshStatus = useCallback(async (manual = false) => {
+    const ticket = ++sequence.current;
+    const active = () => mounted.current && sequence.current === ticket;
     if (manual) setChecking(true);
     try {
       const next = await ipc.dshHostStatus();
+      if (!active()) return;
       setStatus(next);
       setProbeError(null);
       setConnOpen((open) => open ?? (!next.running || next.autoStart === false));
     } catch (e) {
-      setProbeError(String(e));
+      if (active()) setProbeError(String(e));
     } finally {
-      setChecking(false);
+      if (active()) setChecking(false);
     }
   }, []);
 
   const start = useCallback(async () => {
+    const ticket = ++sequence.current;
     setStarting(true);
     try {
       const next = await ipc.dshHostStart();
-      setStatus(next);
-      setProbeError(null);
+      if (mounted.current && sequence.current === ticket) { setStatus(next); setProbeError(null); }
     } catch (e) {
-      setProbeError(String(e));
+      if (mounted.current && sequence.current === ticket) setProbeError(String(e));
     } finally {
-      setStarting(false);
+      if (mounted.current) setStarting(false);
     }
   }, []);
 
   const stop = useCallback(async () => {
+    const ticket = ++sequence.current;
     setStopping(true);
     try {
       await ipc.dshHostStop();
+      if (!mounted.current || sequence.current !== ticket) return;
       setStatus((s) => (s ? { ...s, running: false, ownership: null, describe: null } : s));
       setProbeError(null);
       // Confirm against the real probe (stop may have missed an adopted host).
       void refreshStatus();
     } catch (e) {
-      setProbeError(String(e));
+      if (mounted.current && sequence.current === ticket) setProbeError(String(e));
     } finally {
-      setStopping(false);
+      if (mounted.current) setStopping(false);
     }
   }, [refreshStatus]);
 
   useEffect(() => {
     void refreshStatus();
   }, [refreshStatus]);
+  useDshChanges(refreshStatus);
 
   return {
     status,
@@ -156,24 +178,35 @@ function useDshHostProbe() {
  * apply each patch onto a fresh read instead of persisting the whole object.
  */
 function useDshSettings() {
+  const mounted = useRef(true);
+  const sequence = useRef(0);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
 
-  useEffect(() => {
-    void ipc.getAppSettings().then(setSettings).catch(() => {});
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; sequence.current += 1; }; }, []);
+  const refresh = useCallback(() => {
+    const ticket = ++sequence.current;
+    void ipc.getAppSettings().then((next) => {
+      if (mounted.current && sequence.current === ticket) setSettings(next);
+    }).catch(() => {});
   }, []);
+  useEffect(refresh, [refresh]);
+  useDshChanges(refresh);
 
   const save = useCallback(async (patch: Partial<AppSettings>) => {
     try {
       const latest = await ipc.getAppSettings();
       const next = { ...latest, ...patch };
       await ipc.updateAppSettings(next);
-      setSettings(next);
+      if (!mounted.current) return;
+      // A settings broadcast may race this write response: re-read instead of
+      // publishing the pre-write snapshot over another client's newer config.
+      refresh();
       setSaveError(null);
     } catch (e) {
-      setSaveError(String(e));
+      if (mounted.current) setSaveError(String(e));
     }
-  }, []);
+  }, [refresh]);
 
   return { settings, saveError, save };
 }

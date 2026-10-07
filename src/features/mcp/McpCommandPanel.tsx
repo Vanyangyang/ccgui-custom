@@ -18,7 +18,6 @@ import {
   type ActionFeedback,
 } from "@/components/base/action-feedback";
 import { ModalShell } from "@/components/dialogs";
-import { LocalOnlyNotice } from "@/components/application/settings/local-only-notice";
 import { isWeb } from "@/lib/transport";
 import { useChatStore } from "@/features/chat/store";
 import { McpDetailDialog } from "./McpDetailDialog";
@@ -399,25 +398,21 @@ function PanelBody() {
         }}
       />
 
-      {isWeb ? (
-        <LocalOnlyNotice message={t("mcp.desktopOnly")} />
-      ) : (
-        <PanelContent
-          engine={engine}
-          label={label}
-          loading={store.loading}
-          hasInventory={Boolean(store.inventory)}
-          error={store.error}
-          toggleError={toggleError}
-          probeError={probeError}
-          checkedAt={checkedAt}
-          pendingId={store.pendingId}
-          selectedId={selected?.id ?? null}
-          workspacePath={workspacePath}
-          onOpen={setSelected}
-          onToggle={handleToggle}
-        />
-      )}
+      <PanelContent
+        engine={engine}
+        label={label}
+        loading={store.loading}
+        hasInventory={Boolean(store.inventory)}
+        error={store.error}
+        toggleError={toggleError}
+        probeError={probeError}
+        checkedAt={checkedAt}
+        pendingId={store.pendingId}
+        selectedId={selected?.id ?? null}
+        workspacePath={workspacePath}
+        onOpen={setSelected}
+        onToggle={handleToggle}
+      />
 
       {selected ? (
         <McpDetailDialog

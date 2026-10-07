@@ -2,7 +2,6 @@ import { useTranslation } from "react-i18next";
 import Check from "lucide-react/dist/esm/icons/check";
 import Loader2 from "lucide-react/dist/esm/icons/loader-2";
 import { Button } from "@/components/base/buttons/button";
-import { isWeb } from "@/lib/platform";
 import type { MarketPlugin } from "@/lib/ipc";
 import { githubAvatarUrl, githubLoginFor, isOfficialPlugin } from "./catalog";
 import { PluginAvatar } from "./PluginAvatar";
@@ -62,8 +61,6 @@ function MarketRowAction({
       <Button
         variant="primary"
         size="small"
-        disabled={isWeb}
-        title={isWeb ? t("plugins.market.desktopOnly") : undefined}
         onClick={() => void install(entry.id)}
       >
         {t("plugins.hub.updateTo", { version: update.latestVersion })}
@@ -91,8 +88,7 @@ function MarketRowAction({
     <Button
       variant="primary"
       size="small"
-      disabled={isWeb}
-      title={isWeb ? t("plugins.market.desktopOnly") : t("plugins.hub.install")}
+      title={t("plugins.hub.install")}
       onClick={() => void install(entry.id)}
     >
       {t("plugins.hub.install")}

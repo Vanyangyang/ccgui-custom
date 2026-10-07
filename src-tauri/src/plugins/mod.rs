@@ -27,6 +27,57 @@ pub use state::{PluginInfo, PluginRecord, PluginsState, KV_TOMBSTONE_TTL_SECS};
 use std::path::Path;
 use std::sync::Arc;
 
+/// Invalidation only: frontends read the committed host snapshot. `reload`
+/// additionally replaces an active bundle after install or an explicit retry.
+pub(crate) fn emit_changed(emitter: &dyn crate::event_sink::Emit, id: Option<&str>, reload: bool) {
+    emitter.emit_json(
+        "plugins://changed",
+        &serde_json::json!({ "id": id, "reload": reload }).to_string(),
+    );
+}
+
+/// An install owns its progress stream even when two devices install at once.
+/// Keep the legacy payload when no request id was supplied by an older client.
+pub(crate) fn install_sink(
+    emitter: Arc<dyn crate::event_sink::Emit>,
+    request_id: Option<String>,
+) -> Result<Arc<crate::event_sink::EventSink>, String> {
+    if let Some(id) = &request_id {
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err("invalid plugin install requestId".into());
+        }
+    }
+    struct InstallEmitter {
+        emitter: Arc<dyn crate::event_sink::Emit>,
+        request_id: Option<String>,
+    }
+    impl crate::event_sink::Emit for InstallEmitter {
+        fn emit_json(&self, name: &str, raw_json: &str) {
+            if name == crate::event_sink::INSTALL_PROGRESS_EVENT {
+                if let Some(id) = &self.request_id {
+                    if let Ok(mut payload) = serde_json::from_str::<serde_json::Value>(raw_json) {
+                        payload["requestId"] = serde_json::Value::String(id.clone());
+                        self.emitter.emit_json(name, &payload.to_string());
+                        return;
+                    }
+                }
+            }
+            self.emitter.emit_json(name, raw_json);
+        }
+    }
+    Ok(crate::event_sink::EventSink::new(Arc::new(
+        InstallEmitter {
+            emitter,
+            request_id,
+        },
+    )))
+}
+
 /// Files a plugin may ask the host to read (plugin_read_file whitelist).
 const READABLE_FILES: &[&str] = &["main.js", "styles.css", "manifest.json"];
 
@@ -39,11 +90,12 @@ pub fn plugin_list(db: tauri::State<'_, Arc<crate::db::Db>>) -> Result<Vec<Plugi
 pub async fn plugin_install_from_path(
     state: tauri::State<'_, crate::AppState>,
     path: String,
+    request_id: Option<String>,
 ) -> Result<PluginInfo, String> {
     // spawn_blocking: sync commands execute on Tauri's main thread (see
     // cc_switch.rs), and the recursive copy below must not stall IPC there.
-    let sink = Arc::clone(&state.sink);
-    tauri::async_runtime::spawn_blocking(move || {
+    let sink = install_sink(state.emitters.clone(), request_id)?;
+    let result = tauri::async_runtime::spawn_blocking(move || {
         fs::install_from(
             &state::plugins_dir(),
             &state::state_path(),
@@ -53,7 +105,15 @@ pub async fn plugin_install_from_path(
         )
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+    .and_then(|result| result);
+    // Copy/rename/state writes can fail after changing part of the host state.
+    emit_changed(
+        state.emitters.as_ref(),
+        result.as_ref().ok().map(|info| info.id.as_str()),
+        true,
+    );
+    result
 }
 
 fn uninstall_at(
@@ -94,17 +154,20 @@ fn uninstall_at(
 
 #[tauri::command]
 pub fn plugin_uninstall(
+    state: tauri::State<'_, crate::AppState>,
     db: tauri::State<'_, Arc<crate::db::Db>>,
     id: String,
     delete_data: bool,
 ) -> Result<(), String> {
-    uninstall_at(
+    let result = uninstall_at(
         &db,
         &state::plugins_dir(),
         &state::state_path(),
         &id,
         delete_data,
-    )
+    );
+    emit_changed(state.emitters.as_ref(), Some(&id), false);
+    result
 }
 
 fn set_enabled_at(
@@ -132,21 +195,53 @@ fn set_enabled_at(
 }
 
 #[tauri::command]
-pub fn plugin_set_enabled(id: String, enabled: bool) -> Result<PluginInfo, String> {
-    set_enabled_at(&state::plugins_dir(), &state::state_path(), &id, enabled)
+pub fn plugin_set_enabled(
+    state: tauri::State<'_, crate::AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<PluginInfo, String> {
+    let result = set_enabled_at(&state::plugins_dir(), &state::state_path(), &id, enabled);
+    emit_changed(state.emitters.as_ref(), Some(&id), enabled);
+    result
 }
 
 #[tauri::command]
-pub fn plugin_quarantine(id: String, error: String) -> Result<PluginInfo, String> {
+pub fn plugin_reload(
+    state: tauri::State<'_, crate::AppState>,
+    id: String,
+) -> Result<PluginInfo, String> {
+    let result = reload_at(&state::plugins_dir(), &state::state_path(), &id);
+    emit_changed(state.emitters.as_ref(), Some(&id), true);
+    result
+}
+
+fn reload_at(plugins_dir: &Path, state_path: &Path, id: &str) -> Result<PluginInfo, String> {
+    manifest::require_valid_id(id)?;
+    // A reload must not create a state-only ghost record for an unknown id.
+    if !plugins_dir.join(id).exists() && !state::read_state(state_path)?.plugins.contains_key(id) {
+        return Err(format!("{id}: plugin not installed"));
+    }
+    let info = set_enabled_at(plugins_dir, state_path, id, true)?;
+    crate::plugin_caps::kill_tracked_children(id);
+    Ok(info)
+}
+
+#[tauri::command]
+pub fn plugin_quarantine(
+    state: tauri::State<'_, crate::AppState>,
+    id: String,
+    error: String,
+) -> Result<PluginInfo, String> {
     manifest::require_valid_id(&id)?;
-    let record = state::update_record(&state::state_path(), &id, |record| {
+    let result = state::update_record(&state::state_path(), &id, |record| {
         record.quarantined = true;
         record.last_error = Some(error.clone());
-    })?;
+    });
     // Quarantine takes effect immediately for lifecycle="plugin" children
     // too — they belong to the quarantined plugin's runtime.
     crate::plugin_caps::kill_tracked_children(&id);
-    Ok(fs::info_for(&state::plugins_dir(), &id, &record))
+    emit_changed(state.emitters.as_ref(), Some(&id), false);
+    result.map(|record| fs::info_for(&state::plugins_dir(), &id, &record))
 }
 
 /// Artwork bytes for the installed-plugin UI (the market/installed row icon
@@ -253,7 +348,107 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::test_support::{valid_manifest, write_plugin, Scratch};
-    use super::{fs, set_enabled_at, uninstall_at};
+    use super::{emit_changed, fs, install_sink, reload_at, set_enabled_at, uninstall_at};
+
+    #[test]
+    fn concurrent_install_sinks_keep_request_ids_and_legacy_payloads_separate() {
+        struct Recorder(std::sync::Mutex<Vec<serde_json::Value>>);
+        impl crate::event_sink::Emit for Recorder {
+            fn emit_json(&self, name: &str, raw_json: &str) {
+                assert_eq!(name, crate::event_sink::INSTALL_PROGRESS_EVENT);
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_str(raw_json).unwrap());
+            }
+        }
+        let recorder = std::sync::Arc::new(Recorder(std::sync::Mutex::new(Vec::new())));
+        let first = install_sink(recorder.clone(), Some("first-request".into())).unwrap();
+        let second = install_sink(recorder.clone(), Some("second-request".into())).unwrap();
+        let legacy = install_sink(recorder.clone(), None).unwrap();
+        first.emit_install_progress(crate::event_sink::InstallProgress {
+            done: 10,
+            total: 100,
+            finished: false,
+        });
+        second.emit_install_progress(crate::event_sink::InstallProgress {
+            done: 90,
+            total: 100,
+            finished: false,
+        });
+        legacy.emit_install_progress(crate::event_sink::InstallProgress {
+            done: 50,
+            total: 100,
+            finished: true,
+        });
+        let events = recorder.0.lock().unwrap();
+        assert_eq!(events[0]["requestId"], "first-request");
+        assert_eq!(events[0]["done"], 10);
+        assert_eq!(events[1]["requestId"], "second-request");
+        assert_eq!(events[1]["done"], 90);
+        assert!(events[2].get("requestId").is_none());
+        for invalid in ["", "a/b", "a b", "🚫"] {
+            assert!(install_sink(recorder.clone(), Some(invalid.into())).is_err());
+        }
+        assert!(install_sink(recorder.clone(), Some("x".repeat(129))).is_err());
+    }
+
+    #[test]
+    fn change_events_carry_only_snapshot_invalidation_and_bundle_reload_intent() {
+        struct Recorder(std::sync::Mutex<Vec<(String, serde_json::Value)>>);
+        impl crate::event_sink::Emit for Recorder {
+            fn emit_json(&self, name: &str, raw_json: &str) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((name.to_string(), serde_json::from_str(raw_json).unwrap()));
+            }
+        }
+        let recorder = Recorder(std::sync::Mutex::new(Vec::new()));
+        emit_changed(&recorder, Some("demo"), true);
+        emit_changed(&recorder, Some("demo"), false);
+        emit_changed(&recorder, None, true);
+        assert_eq!(
+            *recorder.0.lock().unwrap(),
+            vec![
+                (
+                    "plugins://changed".into(),
+                    serde_json::json!({"id":"demo","reload":true})
+                ),
+                (
+                    "plugins://changed".into(),
+                    serde_json::json!({"id":"demo","reload":false})
+                ),
+                (
+                    "plugins://changed".into(),
+                    serde_json::json!({"id":null,"reload":true})
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn reload_rejects_unknown_plugins_and_clears_the_installed_plugins_quarantine() {
+        let scratch = Scratch::new();
+        let plugins_dir = scratch.path("plugins");
+        let state_path = scratch.path("plugins.json");
+        assert!(reload_at(&plugins_dir, &state_path, "missing")
+            .unwrap_err()
+            .contains("not installed"));
+        assert!(!state_path.exists());
+        let source = scratch.path("src-reload");
+        write_plugin(&source, &valid_manifest("reload-plugin"));
+        fs::install_from(&plugins_dir, &state_path, &source, "local", |_| {}).unwrap();
+        super::state::update_record(&state_path, "reload-plugin", |record| {
+            record.quarantined = true;
+            record.last_error = Some("old failure".into());
+        })
+        .unwrap();
+        let info = reload_at(&plugins_dir, &state_path, "reload-plugin").unwrap();
+        assert!(info.enabled);
+        assert!(!info.quarantined);
+        assert!(info.last_error.is_none());
+    }
 
     #[tokio::test]
     async fn disable_and_uninstall_kill_lifecycle_plugin_children() {

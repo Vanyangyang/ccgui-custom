@@ -1283,6 +1283,7 @@ pub(crate) fn add_workspace_inner(
         )
         .map_err(|e| e.to_string())?;
     }
+    state.sink.emit_sessions_changed();
     super::scanner::spawn_scan(Arc::clone(&state.db), Arc::clone(&state.sink));
     Ok(Workspace {
         id,
@@ -1319,6 +1320,8 @@ pub fn set_workspace_group(
         rusqlite::params![id, group_id],
     )
     .map_err(|e| e.to_string())?;
+    drop(conn);
+    state.sink.emit_sessions_changed();
     Ok(())
 }
 
@@ -1335,6 +1338,8 @@ pub fn reorder_workspaces(
         )
         .map_err(|e| e.to_string())?;
     }
+    drop(conn);
+    state.sink.emit_sessions_changed();
     Ok(())
 }
 

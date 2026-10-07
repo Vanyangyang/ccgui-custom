@@ -786,7 +786,7 @@ pub(crate) fn update_settings_authorized<R: tauri::Runtime, F: Fn() -> bool>(
     let result = warning.map_or(Ok(()), Err);
     // Other surfaces (the composer's proxy toggle) follow along without
     // re-reading settings.json.
-    let _ = app.emit("settings://changed", ());
+    announce_settings(&app);
     // persist_settings reports committed-with-warnings as Err; the home change
     // is already on disk by then, so gate on the value, not on result.
     if prev_home != settings.codex_home {
@@ -1001,12 +1001,14 @@ pub fn rotate_web_auth_key(app: &tauri::AppHandle) -> Result<(), String> {
 
 /// Through the sink: the webview *and* every browser attached over the bridge
 /// must see the new code, or a phone would keep showing one that is spent.
-pub(crate) fn announce_settings(app: &tauri::AppHandle) {
+pub(crate) fn announce_settings<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use crate::event_sink::Emit;
     use tauri::Manager;
-    app.state::<crate::AppState>()
-        .emitters
-        .emit_json("settings://changed", "null");
+    if let Some(state) = app.try_state::<crate::AppState>() {
+        state.emitters.emit_json("settings://changed", "null");
+    } else {
+        let _ = app.emit("settings://changed", ());
+    }
 }
 
 #[cfg(test)]
@@ -1097,18 +1099,21 @@ mod tests {
     #[test]
     fn spellcast_connection_generation_survives_old_clients_and_changes_on_reopen() {
         let scratch=Scratch::new(); let path=scratch.path("settings.json");
-        let policy=crate::spellcast::connection::ConnectionPolicy::Persistent { path:path.clone(),legacy:None };
+        let generation = || {
+            let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            saved["spellcastConnectionGeneration"].as_str().unwrap().to_owned()
+        };
         let mut settings=AppSettings { spellcast_connection_enabled:Some(true), ..Default::default() };
         persist_settings_authorized_to(&mut settings,&path,||true).unwrap();
-        let original=policy.generation().unwrap(); assert!(!original.is_empty());
+        let original=generation(); assert!(!original.is_empty());
         let mut old_client=AppSettings::default();
         persist_settings_authorized_to(&mut old_client,&path,||false).unwrap();
-        assert_eq!(policy.generation().unwrap(),original);
+        assert_eq!(generation(),original);
         settings.spellcast_connection_enabled=Some(false);
         persist_settings_authorized_to(&mut settings,&path,||true).unwrap();
         settings.spellcast_connection_enabled=Some(true);
         persist_settings_authorized_to(&mut settings,&path,||true).unwrap();
-        assert_ne!(policy.generation().unwrap(),original);
+        assert_ne!(generation(),original);
     }
 
     #[test]

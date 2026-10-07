@@ -7,7 +7,14 @@ import {
   type WorktreeCreateStage,
   type WorktreeErrorKind,
 } from "@/lib/ipc";
-import { listen } from "@/lib/transport";
+import { invoke, listen } from "@/lib/transport";
+
+export type HostWorktreeProgress = WorktreeCreateProgress & { revision?: number };
+export interface WorktreeCreationSnapshot {
+  args: WorktreeCreateArgs;
+  progress: HostWorktreeProgress;
+  active: boolean;
+}
 
 /** 进行中的创建阶段（后端 validate/fetch/add/register）之外，前端只关心
  *  「还在跑」；failed/canceled 是终态，行保留到用户关闭。 */
@@ -25,6 +32,9 @@ export interface PendingCreation {
   /** 重试快照：参数原样重放，仅换新的 creationId。 */
   args: WorktreeCreateArgs;
   openSessionAfter: boolean;
+  hostRevision?: number;
+  /** Transport loss/host restart: reread disk before offering an explicit retry. */
+  uncertain?: boolean;
 }
 
 interface WorktreePrefs {
@@ -90,17 +100,120 @@ interface WorktreeStore {
   retry: (creationId: string) => void;
   dismiss: (creationId: string) => void;
   setPrefs: (patch: Partial<WorktreePrefs>) => void;
-  applyProgress: (progress: WorktreeCreateProgress) => void;
+  applyProgress: (progress: HostWorktreeProgress) => void;
+  applySnapshot: (snapshot: WorktreeCreationSnapshot[]) => void;
 }
 
-let eventsReady: Promise<unknown> | null = null;
+let eventsReady: Promise<void> | null = null;
+let runtimeGeneration = 0;
+let runtimeOwners = 0;
+let unlisteners: Array<() => void> = [];
+let snapshotTicket = 0;
+const settledIds = new Set<string>();
+
+function rememberSettled(id: string) {
+  settledIds.add(id);
+  if (settledIds.size > 256) settledIds.delete(settledIds.values().next().value!);
+}
+
+async function refreshActualWorktrees(repoPaths: string[], isCurrent: () => boolean): Promise<void> {
+  const states = await Promise.allSettled([...new Set(repoPaths)].map((repo) => ipc.gitWorktreeList(repo)));
+  if (!isCurrent()) return;
+  // A removed/unavailable repo must not erase the known lock state of another
+  // repo. Reconcile only entries that git could actually return this time.
+  const locked = { ...useWorktreeStore.getState().lockedPaths };
+  const missing = { ...useWorktreeStore.getState().missingPaths };
+  for (const result of states) {
+    if (result.status !== "fulfilled") continue;
+    for (const entry of result.value) {
+    delete locked[entry.path];
+    delete missing[entry.path];
+    if (entry.locked) locked[entry.path] = entry.lockReason ?? "";
+    if (entry.prunable && !entry.isMain) missing[entry.path] = true;
+    }
+  }
+  useWorktreeStore.getState().setGitStates(locked, missing);
+}
+
+/** A snapshot never replays a create command. Revisions fence late snapshots. */
+export async function refreshWorktreeSnapshot(): Promise<void> {
+  const ticket = ++snapshotTicket;
+  const before = new Map(useWorktreeStore.getState().pending.map((row) => [row.creationId, row]));
+  const snapshot = await invoke<WorktreeCreationSnapshot[]>("git_worktree_creation_snapshot");
+  if (ticket !== snapshotTicket) return;
+  useWorktreeStore.getState().applySnapshot(snapshot);
+  const known = new Set(snapshot.map((entry) => entry.progress.creationId));
+  const lost = useWorktreeStore.getState().pending.filter((row) => !known.has(row.creationId)
+    && before.get(row.creationId) === row && (row.hostRevision !== undefined || row.uncertain));
+  if (lost.length) {
+    // The registry may have restarted or evicted old results. Show uncertainty,
+    // and inspect actual git state; absence from a snapshot never means failure.
+    useWorktreeStore.setState((state) => ({ pending: state.pending.map((row) => lost.includes(row)
+      ? { ...row, stage: "failed", errorKind: undefined, uncertain: true } : row) }));
+  }
+  if (ticket !== snapshotTicket) return;
+  const { useChatStore } = await import("@/features/chat/store");
+  if (ticket !== snapshotTicket) return;
+  await useChatStore.getState().refreshWorkspaces();
+  if (ticket !== snapshotTicket) return;
+  const parentPaths = (useChatStore.getState().workspaces ?? [])
+    .filter((workspace) => workspace.kind !== "worktree").map((workspace) => workspace.path);
+  await refreshActualWorktrees([...parentPaths, ...snapshot.map((entry) => entry.args.repoPath),
+    ...lost.map((row) => row.args.repoPath)], () => ticket === snapshotTicket);
+}
+
+export function stopWorktreeRuntime(): void {
+  runtimeGeneration++;
+  snapshotTicket++;
+  eventsReady = null;
+  unlisteners.splice(0).forEach((off) => off());
+  window.removeEventListener("pagehide", stopWorktreeRuntime);
+}
+
+/** Mount in the shared app so a second client sees creations before starting one. */
+export function startWorktreeRuntime(): () => void {
+  runtimeOwners++;
+  if (runtimeOwners === 1) window.addEventListener("pageshow", resumeWorktreeRuntime);
+  ensureWorktreeEvents();
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    if (--runtimeOwners === 0) {
+      window.removeEventListener("pageshow", resumeWorktreeRuntime);
+      stopWorktreeRuntime();
+    }
+  };
+}
+
+function resumeWorktreeRuntime() {
+  if (runtimeOwners > 0) ensureWorktreeEvents();
+}
 
 /** 进度事件订阅只挂一次（模块级单例）；ChatPage 挂载与 store 首次使用
  *  都会触发，重复调用复用同一个 Promise。 */
 export function ensureWorktreeEvents(): void {
-  eventsReady ??= listen<WorktreeCreateProgress>("worktree://create-progress", (e) => {
-    useWorktreeStore.getState().applyProgress(e.payload);
-  }).catch(() => undefined);
+  if (eventsReady) return;
+  const generation = ++runtimeGeneration;
+  const refresh = () => { void refreshWorktreeSnapshot().catch(() => { /* Reconnect retries the read; no commands are replayed. */ }); };
+  window.addEventListener("pagehide", stopWorktreeRuntime, { once: true });
+  eventsReady = Promise.all([
+    listen<HostWorktreeProgress>("worktree://create-progress", ({ payload }) => {
+      if (generation !== runtimeGeneration) return;
+      useWorktreeStore.getState().applyProgress(payload);
+      if (!useWorktreeStore.getState().pending.some((row) => row.creationId === payload.creationId)
+        && !settledIds.has(payload.creationId)) refresh();
+    }),
+    listen("transport://connected", () => { if (generation === runtimeGeneration) refresh(); }),
+    listen("worktree://changed", () => {
+      if (generation !== runtimeGeneration) return;
+      refresh();
+    }),
+  ].map(async (setup) => {
+    const off = await setup;
+    if (generation !== runtimeGeneration) off(); else unlisteners.push(off);
+  })).then(() => { if (generation === runtimeGeneration) refresh(); })
+    .catch(() => { if (generation === runtimeGeneration) stopWorktreeRuntime(); });
 }
 
 function newCreationId(): string {
@@ -119,12 +232,12 @@ export const useWorktreeStore = create<WorktreeStore>((set, get) => {
         set((s) => ({
           pending: s.pending.map((p) =>
             p.creationId === pending.creationId
-              ? { ...p, stage: "failed" as const, errorKind: "unknown" as const }
+              ? { ...p, stage: "failed" as const, errorKind: undefined, uncertain: true }
               : p,
           ),
         }));
       }
-    });
+    }).finally(() => { void refreshWorktreeSnapshot().catch(() => {}); });
   };
 
   return {
@@ -204,11 +317,14 @@ export const useWorktreeStore = create<WorktreeStore>((set, get) => {
     retry: (creationId) => {
       const failed = get().pending.find((p) => p.creationId === creationId);
       if (!failed || (failed.stage !== "failed" && failed.stage !== "canceled")) return;
+      rememberSettled(creationId);
       set((s) => ({ pending: s.pending.filter((p) => p.creationId !== creationId) }));
-      launch({ ...failed, creationId: newCreationId(), stage: "validate", errorKind: undefined, error: undefined });
+      launch({ ...failed, creationId: newCreationId(), stage: "validate", errorKind: undefined,
+        error: undefined, hostRevision: undefined, uncertain: false });
     },
 
     dismiss: (creationId) => {
+      rememberSettled(creationId);
       set((s) => ({ pending: s.pending.filter((p) => p.creationId !== creationId) }));
     },
 
@@ -224,8 +340,10 @@ export const useWorktreeStore = create<WorktreeStore>((set, get) => {
 
     applyProgress: (progress) => {
       const target = get().pending.find((p) => p.creationId === progress.creationId);
-      if (!target) return;
+      if (!target || (progress.revision !== undefined && target.hostRevision !== undefined
+        && progress.revision < target.hostRevision)) return;
       if (progress.stage === "done") {
+        rememberSettled(progress.creationId);
         set((s) => ({ pending: s.pending.filter((p) => p.creationId !== progress.creationId) }));
         // 注册已在后端落库：重读工作区让侧栏出现子行；按需在该 worktree
         // 里开新会话（先清场再激活，对齐 center-surfaces 契约）。动态引入
@@ -251,10 +369,28 @@ export const useWorktreeStore = create<WorktreeStore>((set, get) => {
                 detail: progress.message,
                 errorKind: progress.errorKind,
                 error: progress.error,
+                hostRevision: progress.revision ?? p.hostRevision,
+                uncertain: false,
               }
             : p,
         ),
       }));
+    },
+
+    applySnapshot: (snapshot) => {
+      for (const entry of snapshot) {
+        const id = entry.progress.creationId;
+        if (settledIds.has(id)) continue;
+        if (!get().pending.some((row) => row.creationId === id)) {
+          if (entry.progress.stage === "done") { rememberSettled(id); continue; }
+          set((state) => ({ pending: [...state.pending, {
+            creationId: id, parentWorkspaceId: entry.args.parentWorkspaceId,
+            parentPath: entry.args.repoPath, branch: entry.args.branch, args: entry.args,
+            stage: entry.progress.stage, openSessionAfter: false,
+          }] }));
+        }
+        get().applyProgress(entry.progress);
+      }
     },
   };
 });

@@ -1,6 +1,7 @@
 import { ipc, type Workspace } from "@/lib/ipc";
 import { dismissCenterSurfaces } from "@/features/chat/center-surfaces";
 import { sessionKey, useChatStore, type ActiveSession } from "@/features/chat/store";
+import i18n from "@/lib/i18n";
 
 /**
  * 插件中心「创建插件」的入口动作：开一个新会话，把内置插件开发 skill 的调用
@@ -8,8 +9,8 @@ import { sessionKey, useChatStore, type ActiveSession } from "@/features/chat/st
  *
  * skill 本体随应用分发，启动时已同步进各引擎的 skills 根（src-tauri/src/
  * creator_skill.rs）；这里再 best-effort 同步一次，覆盖「用户删掉了它」或
- * 「引擎是本应用启动之后才装的」这两种情况。装不上也不静默：失败写日志，
- * 界面照常开新会话（引擎找不到该 skill 时用户会看到引擎自己的报错）。
+ * 「引擎是本应用启动之后才装的」这两种情况。补装失败会给出可见反馈，
+ * 界面照常开新会话以保留用户的工作流。
  */
 
 /** `/` 选择器插入的 token（与 slash-command-menu 的 `/${name} ` 一致）。 */
@@ -36,9 +37,16 @@ export function startCreatorChat(workspacePath: string): string {
       );
       if (!report || report.source === null || !ready) {
         console.warn("[creator-skill] not available for any engine", report);
+        window.alert(i18n.t("plugins.hub.creatorSkillUnavailable"));
+      } else {
+        const errors = report.targets.flatMap((target) => target.error ? [target.error] : []);
+        if (errors.length) window.alert(i18n.t("plugins.hub.creatorSkillInstallFailed", { error: errors.join("\n") }));
       }
     })
-    .catch((error) => console.warn("[creator-skill] install failed", error));
+    .catch((error) => {
+      console.warn("[creator-skill] install failed", error);
+      window.alert(i18n.t("plugins.hub.creatorSkillInstallFailed", { error: String(error) }));
+    });
   dismissCenterSurfaces();
   const { startNewChat, activeEngine, setDraft } = useChatStore.getState();
   startNewChat(workspacePath);

@@ -3,6 +3,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { isWeb, serverVersion, webToken } from "./transport";
+import i18n from "./i18n";
 
 export { isWeb } from "./transport";
 
@@ -93,12 +94,23 @@ export async function pickFile(
 }
 
 /**
- * Save dialog: where an exported file should be written. Desktop-only — web
- * mode has no filesystem dialog, so it returns null and the caller stays
- * silent rather than inventing a path.
+ * Save on the host: native dialog on desktop, explicit absolute host path
+ * and overwrite confirmation from the browser.
  */
 export async function pickSavePath(title: string, defaultPath: string): Promise<string | null> {
-  if (isWeb) return null;
+  if (isWeb) {
+    while (true) {
+      const entered = window.prompt(`${title}\n\n${i18n.t("settings.remoteSavePathPrompt", { filename: defaultPath })}`, defaultPath);
+      const path = entered?.trim();
+      if (!path) return null;
+      const absolute = /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("/") || /^\\\\[^\\/]+[\\/][^\\/]+/.test(path);
+      if (!absolute || /[\u0000\r\n]/.test(path) || /[\\/]$/.test(path)) {
+        window.alert(i18n.t("settings.remoteSavePathInvalid"));
+        continue;
+      }
+      return window.confirm(i18n.t("settings.remoteSavePathConfirm", { path })) ? path : null;
+    }
+  }
   return (await saveDialog({ title, defaultPath })) ?? null;
 }
 /**

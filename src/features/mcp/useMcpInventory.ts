@@ -7,6 +7,7 @@
  * never be overwritten by a late response.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@/lib/transport";
 import { mcpApi, McpHubError } from "./api";
 import type { McpConfigEntry, McpInventory } from "./types";
 
@@ -57,7 +58,15 @@ export function useMcpInventory(workspacePath: string | null): McpInventoryStore
   }, [workspacePath]);
 
   useEffect(() => {
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    for (const event of ["mcp://changed", "transport://connected"]) {
+      void listen(event, () => { if (!disposed) void reload(); })
+        .then((off) => { if (disposed) off(); else unlisteners.push(off); })
+        .catch((error) => { if (!disposed) setError(String(error)); });
+    }
     void reload();
+    return () => { disposed = true; unlisteners.forEach((off) => off()); };
   }, [reload]);
 
   const setEnabled = useCallback(

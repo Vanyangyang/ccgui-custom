@@ -3,16 +3,20 @@ import type { WorktreeCreateArgs, WorktreeCreateProgress } from "@/lib/ipc";
 
 const createMock = vi.fn();
 const cancelMock = vi.fn();
+const listMock = vi.fn();
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     gitWorktreeCreate: (...args: unknown[]) => createMock(...args),
     gitWorktreeCreateCancel: (...args: unknown[]) => cancelMock(...args),
+    gitWorktreeList: (...args: unknown[]) => listMock(...args),
   },
 }));
 
 const listenMock = vi.fn();
+const invokeMock = vi.fn();
 vi.mock("@/lib/transport", () => ({
   listen: (...args: unknown[]) => listenMock(...args),
+  invoke: (...args: unknown[]) => invokeMock(...args),
 }));
 
 const refreshWorkspacesMock = vi.fn();
@@ -22,6 +26,7 @@ vi.mock("@/features/chat/store", () => ({
     getState: () => ({
       refreshWorkspaces: refreshWorkspacesMock,
       startNewChat: startNewChatMock,
+      workspaces: [],
     }),
   },
 }));
@@ -32,7 +37,8 @@ vi.mock("@/features/chat/center-surfaces", () => ({
 }));
 
 // vi.mock 提升后静态导入拿到的是 mock 版。
-import { useWorktreeStore } from "./store";
+import { useWorktreeStore, refreshWorktreeSnapshot, startWorktreeRuntime, stopWorktreeRuntime,
+  type WorktreeCreationSnapshot } from "./store";
 
 const ARGS: WorktreeCreateArgs = {
   repoPath: "/repo/app",
@@ -61,11 +67,14 @@ function startOne(openSessionAfter = true): string {
 
 describe("worktree store", () => {
   beforeEach(() => {
+    stopWorktreeRuntime();
     localStorage.clear();
     useWorktreeStore.setState({ pending: [], prefs: { location: null, openSessionAfter: true } });
     createMock.mockReset().mockResolvedValue(undefined);
     cancelMock.mockReset().mockResolvedValue(undefined);
     listenMock.mockReset().mockResolvedValue(() => {});
+    invokeMock.mockReset().mockResolvedValue([]);
+    listMock.mockReset().mockResolvedValue([]);
     refreshWorkspacesMock.mockReset().mockResolvedValue(undefined);
     startNewChatMock.mockReset();
     dismissCenterSurfacesMock.mockReset();
@@ -176,5 +185,88 @@ describe("worktree store", () => {
     const raw = localStorage.getItem("ccgui-next.worktreePrefs:v1");
     expect(raw).toBeTruthy();
     expect(JSON.parse(raw!)).toEqual({ location: "/custom/dir", openSessionAfter: false });
+  });
+
+  const snapshot = (id: string, stage: WorktreeCreateProgress["stage"], revision: number): WorktreeCreationSnapshot => ({
+    args: ARGS, progress: { creationId: id, stage, revision },
+    active: !["done", "failed", "canceled"].includes(stage),
+  });
+
+  it("a second client imports active work then settles without opening a chat or creating again", async () => {
+    useWorktreeStore.getState().applySnapshot([snapshot("other-client", "fetch", 10)]);
+    expect(useWorktreeStore.getState().pending[0]).toMatchObject({
+      creationId: "other-client", stage: "fetch", hostRevision: 10, openSessionAfter: false,
+    });
+    useWorktreeStore.getState().cancel("other-client");
+    expect(cancelMock).toHaveBeenCalledWith("other-client");
+    useWorktreeStore.getState().applySnapshot([snapshot("other-client", "done", 11)]);
+    await vi.waitFor(() => expect(refreshWorkspacesMock).toHaveBeenCalled());
+    expect(useWorktreeStore.getState().pending).toEqual([]);
+    expect(startNewChatMock).not.toHaveBeenCalled();
+    expect(createMock).not.toHaveBeenCalled();
+  });
+
+  it("late snapshots cannot roll back newer events or revive completed and dismissed rows", () => {
+    useWorktreeStore.getState().applySnapshot([snapshot("late", "fetch", 20)]);
+    useWorktreeStore.getState().applyProgress({ creationId: "late", stage: "register", revision: 22 });
+    useWorktreeStore.getState().applySnapshot([snapshot("late", "add", 21)]);
+    expect(useWorktreeStore.getState().pending[0].stage).toBe("register");
+    useWorktreeStore.getState().applyProgress({ creationId: "late", stage: "done", revision: 23 });
+    useWorktreeStore.getState().applySnapshot([snapshot("late", "fetch", 20)]);
+    expect(useWorktreeStore.getState().pending).toEqual([]);
+    useWorktreeStore.getState().applySnapshot([snapshot("dismissed-host", "failed", 24)]);
+    useWorktreeStore.getState().dismiss("dismissed-host");
+    useWorktreeStore.getState().applySnapshot([snapshot("dismissed-host", "failed", 24)]);
+    expect(useWorktreeStore.getState().pending).toEqual([]);
+  });
+
+  it("initial mount and reconnect read snapshots, with subscription cleanup", async () => {
+    const handlers = new Map<string, (event: { payload: unknown }) => void>();
+    const offs: ReturnType<typeof vi.fn>[] = [];
+    listenMock.mockImplementation(async (name: string, callback: (event: { payload: unknown }) => void) => {
+      handlers.set(name, callback);
+      const off = vi.fn(); offs.push(off); return off;
+    });
+    invokeMock.mockResolvedValue([snapshot("initial-host", "add", 30)]);
+    const stop = startWorktreeRuntime();
+    await vi.waitFor(() => expect(useWorktreeStore.getState().pending[0]?.stage).toBe("add"));
+    invokeMock.mockResolvedValue([snapshot("initial-host", "canceled", 31)]);
+    handlers.get("transport://connected")!({ payload: null });
+    await vi.waitFor(() => expect(useWorktreeStore.getState().pending[0]?.stage).toBe("canceled"));
+    expect(invokeMock).toHaveBeenCalledWith("git_worktree_creation_snapshot");
+    expect(createMock).not.toHaveBeenCalled();
+    stop();
+    expect(offs).toHaveLength(3);
+    expect(offs.every((off) => off.mock.calls.length === 1)).toBe(true);
+  });
+
+  it("a disconnected create is recovered from host state without resending the command", async () => {
+    createMock.mockRejectedValueOnce(new Error("connection closed"));
+    const id = startOne();
+    invokeMock.mockResolvedValue([snapshot(id, "fetch", 40)]);
+    await vi.waitFor(() => expect(useWorktreeStore.getState().pending[0]?.stage).toBe("fetch"));
+    expect(useWorktreeStore.getState().pending[0].uncertain).toBe(false);
+    expect(createMock).toHaveBeenCalledTimes(1);
+    expect(createMock).toHaveBeenCalledWith(id, ARGS);
+  });
+
+  it("missing registry state shows uncertainty and reads actual worktrees without retrying", async () => {
+    useWorktreeStore.getState().applySnapshot([snapshot("lost-host", "add", 50)]);
+    listMock.mockResolvedValue([{ path: ARGS.worktreePath, branch: ARGS.branch, head: "abc", isMain: false, locked: false, prunable: true }]);
+    await refreshWorktreeSnapshot();
+    expect(useWorktreeStore.getState().pending[0]).toMatchObject({ stage: "failed", uncertain: true });
+    expect(listMock).toHaveBeenCalledWith(ARGS.repoPath);
+    expect(useWorktreeStore.getState().missingPaths[ARGS.worktreePath]).toBe(true);
+    expect(createMock).not.toHaveBeenCalled();
+  });
+
+  it("a snapshot response arriving after cleanup cannot import a row", async () => {
+    let resolve!: (value: WorktreeCreationSnapshot[]) => void;
+    invokeMock.mockReturnValue(new Promise<WorktreeCreationSnapshot[]>((done) => { resolve = done; }));
+    const read = refreshWorktreeSnapshot();
+    stopWorktreeRuntime();
+    resolve([snapshot("after-cleanup", "add", 60)]);
+    await read;
+    expect(useWorktreeStore.getState().pending).toEqual([]);
   });
 });

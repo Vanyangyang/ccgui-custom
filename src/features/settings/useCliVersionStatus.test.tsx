@@ -5,12 +5,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   cliVersionStatus: vi.fn(),
   cliUpdate: vi.fn(),
+  invoke: vi.fn(),
+  listen: vi.fn(),
+  listenCliUpdateProgress: vi.fn(),
 }));
 vi.mock("@/lib/ipc", () => ({ ipc: mocks }));
+vi.mock("@/lib/transport", () => ({ invoke: mocks.invoke, listen: mocks.listen }));
+vi.mock("@/lib/events", () => ({ listenCliUpdateProgress: mocks.listenCliUpdateProgress }));
 
 import type { CliVersionStatus } from "@/lib/ipc";
 import type { EngineId } from "./providers";
 import { useCliVersionStatus, type CliVersionStatusView } from "./useCliVersionStatus";
+import type { CliUpdateSnapshot } from "./useCliVersionStatus";
+import type { CliUpdateProgress } from "@/lib/events";
 
 // React 18's act() requires this flag to be set by the test environment.
 declare global {
@@ -53,6 +60,9 @@ describe("useCliVersionStatus session store", () => {
   beforeEach(() => {
     mocks.cliVersionStatus.mockReset();
     mocks.cliUpdate.mockReset();
+    mocks.invoke.mockReset().mockResolvedValue(null);
+    mocks.listen.mockReset().mockResolvedValue(() => {});
+    mocks.listenCliUpdateProgress.mockReset().mockResolvedValue(() => {});
     container = document.createElement("div");
     document.body.appendChild(container);
     root = null;
@@ -145,5 +155,31 @@ describe("useCliVersionStatus session store", () => {
     expect(latest.updating).toBe(false);
     // No re-probe after a failed install.
     expect(mocks.cliVersionStatus.mock.calls.length).toBe(probesBefore);
+  });
+
+  it("does not clear new running progress with an older null snapshot", async () => {
+    const stale = Promise.withResolvers<CliUpdateSnapshot | null>();
+    const running: CliUpdateSnapshot = { engine: "dsh", runId: "new-run", status: "running", sequence: 1, logs: [], error: null, version: null };
+    mocks.invoke.mockReturnValueOnce(stale.promise).mockResolvedValue(running);
+    mocks.cliVersionStatus.mockResolvedValue(versionStatus("dsh"));
+    let progress: ((events: CliUpdateProgress[]) => void) | undefined;
+    mocks.listenCliUpdateProgress.mockImplementation((cb) => { progress = cb; return Promise.resolve(() => {}); });
+    await render("dsh");
+    await act(async () => { progress?.([{ engine: "dsh", runId: "new-run", phase: "started", sequence: 1, line: null, exitOk: null }]); });
+    await act(async () => { stale.resolve(null); });
+    expect(latest.updating).toBe(true);
+    expect(latest.updateSnapshot?.runId).toBe("new-run");
+    expect(mocks.invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps another client's new run busy when the local update response finishes", async () => {
+    mocks.cliVersionStatus.mockResolvedValue(versionStatus("omp"));
+    await render("omp");
+    const next: CliUpdateSnapshot = { engine: "omp", runId: "other-new-run", status: "running", sequence: 4, logs: [], error: null, version: null };
+    mocks.invoke.mockResolvedValue(next);
+    mocks.cliUpdate.mockResolvedValue({ ok: true, version: "2.0" });
+    await act(async () => { await latest.update("my-finished-run"); });
+    expect(latest.updating).toBe(true);
+    expect(latest.updateSnapshot?.runId).toBe("other-new-run");
   });
 });

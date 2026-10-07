@@ -52,9 +52,9 @@ const {
     transportInvoke: vi.fn(async (_command: string, _args?: unknown) => null),
   };
 });
-// Keep the real web capability gate; these desktop panes are unrelated to the
-// settings rail and otherwise pull the Markdown renderer into a cold import.
-vi.mock("@/features/skills/InstalledPane", () => ({ InstalledPane: () => null }));
+// Keep the real Skills tab shell; pane data is unrelated to the settings rail
+// and otherwise pulls the Markdown renderer into a cold import.
+vi.mock("@/features/skills/InstalledPane", () => ({ InstalledPane: () => <div data-testid="installed-skills-pane" /> }));
 vi.mock("@/features/skills/DiscoverPane", () => ({ DiscoverPane: () => null }));
 vi.mock("@/features/skills/SkillUsagePane", () => ({ SkillUsagePane: () => null }));
 vi.mock("@/features/skills/SkillsSection", async (importOriginal) => {
@@ -74,6 +74,7 @@ vi.mock("@/features/skills/SkillsSection", async (importOriginal) => {
 vi.mock("@/lib/transport", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/transport")>()),
   invoke: transportInvoke,
+  listen: vi.fn(async () => () => {}),
 }));
 
 import { settingsRegistry } from "@ccgui/plugin-sdk";
@@ -550,9 +551,8 @@ describe("SettingsPage capabilities rail", () => {
           releaseSkillsModule();
           await vi.dynamicImportSettled();
         });
-        // jsdom is a web runtime: the real section's capability gate proves
-        // that the production lazy loader rendered the loaded module.
-        expect(document.body.textContent).toContain(i18n.t("skills.desktopOnly"));
+        expect(document.body.textContent).toContain(i18n.t("skills.tabs.installed"));
+        expect(document.querySelector('[data-testid="installed-skills-pane"]')).toBeTruthy();
         expectNoSkillsHubInvokes();
       } finally {
         releaseSkillsModule();

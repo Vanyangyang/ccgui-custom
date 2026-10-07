@@ -73,8 +73,8 @@ export const zh = {
     },
   },
   leader: {
-    draftUnavailable: "Leader 草稿需要桌面应用中的已注册本地工作区，以及 Claude 或 Codex。请检查工作区后重试。",
-    desktopOnly: "Leader 管理仅支持桌面应用。", parentOnly: "只有直属父会话可以管理此分支。",
+    draftUnavailable: "Leader 草稿需要主机上的已注册本地工作区，以及 Claude 或 Codex。请检查工作区后重试。",
+    parentOnly: "只有直属父会话可以管理此分支。",
     badge: "Leader", enable: "启用 Leader", disable: "停用 Leader", manage: "管理分支", goParent: "前往父会话",
     disableBlocked: "有子分支时不能停用 Leader；可在根会话管理整个任务组。",
     toggleChildren: "展开或收起 {{count}} 个子分支", managementHint: "此父会话管理直属子分支。到期或空闲表示需要检查；已完成分支与结果持续保留，直到你主动归档或删除整个任务组。等待审批单独显示。",
@@ -286,8 +286,6 @@ export const zh = {
     grantTitleAction: "需要权限",
     grantUnavailable:
       "该操作（如终端命令）不涉及目录授权，无法在此一键允许。可将权限模式切换为「全部跳过」后重新发送，或让 Agent 改用工作区内的方式。",
-    grantWebUnavailable:
-      "远程连接不能扩大文件系统的授权范围，目录授权只能在桌面端确认。请在桌面端处理该请求，或将权限模式切换为「全部跳过」后重新发送。",
     grantDismiss: "知道了",
     questionTitle: "需要你的选择",
     questionSubmit: "提交",
@@ -580,6 +578,13 @@ export const zh = {
     metaEffort: "推理档位 {{effort}}",
   },
   settings: {
+    cliUpdateOutcomeUnknown: "重新连接后无法确认这次安装的结果；请检查已安装版本后再重试。",
+    cliUpdateFailed: "CLI 安装/更新未成功完成。",
+    webDeviceActionFailed: "设备操作未完成。设备可能已不存在，请刷新后重试。",
+    webAuthRotateFailed: "未获取到新的配对码，请重试。",
+    remoteSavePathPrompt: "请输入主机上的绝对保存路径（例如 C:/exports/{{filename}} 或 /home/user/{{filename}}）。文件将保存在主机上，不会下载到当前浏览器。",
+    remoteSavePathInvalid: "请输入有效的主机绝对文件路径。",
+    remoteSavePathConfirm: "将文件保存到主机路径：{{path}}\n\n如果该文件已存在，将覆盖其内容。是否继续？",
     title: "设置",
     backToApp: "返回应用",
     searchPlaceholder: "搜索设置…",
@@ -972,7 +977,7 @@ export const zh = {
     cliVersionUpToDate: "已是最新",
     cliUpdateTo: "更新至 {{version}}",
     cliUpdateTitle: "CLI 一键安装",
-    cliUpdateDialogDesc: "确认执行计划后开始安装，并查看实时日志。",
+    cliUpdateDialogDesc: "确认执行计划后在主机上安装或升级，并查看实时日志。升级可能影响正在运行的会话，请先确认这些任务可以继续或已结束。",
     cliUpdatePlanning: "正在生成执行计划…",
     cliUpdateEngine: "引擎：{{engine}}",
     cliUpdateActionInstall: "安装",
@@ -1264,6 +1269,7 @@ export const zh = {
     newFile: "新文件",
   },
   worktree: {
+    stateUnavailable: "创建状态无法确认，请核对实际 Worktree 列表后再重试。",
     // 侧栏
     groupLabel: "Worktrees · {{count}}",
     newWorktree: "新建 Worktree…",
@@ -1411,6 +1417,7 @@ export const zh = {
     days: "{{count}}天",
   },
   plugins: {
+    installHostPathTitle: "请输入桌面主机上的插件目录绝对路径",
     conversationMode: {
       recoveryRequired: "此会话仍有未完成的插件任务。请重新启用对应插件，恢复或停止任务后再返回普通对话或关闭标签。",
       busy: "请等待当前回复与发送队列完成后再切换会话模式",
@@ -1428,6 +1435,9 @@ export const zh = {
     stateFailed: "加载失败",
     stateIncompatible: "版本不兼容",
     hub: {
+      installHost: "从主机目录安装",
+      creatorSkillUnavailable: "插件开发 skill 未能安装到任何引擎，请检查主机资源和引擎目录。",
+      creatorSkillInstallFailed: "插件开发 skill 补装失败：{{error}}",
       title: "插件",
       marketTab: "市场",
       installedTab: "已安装",
@@ -2109,7 +2119,6 @@ export const zh = {
       overwriteBody: "更新会用上游版本覆盖这些修改；若要保留修改，请先手动备份。",
       overwriteConfirm: "覆盖并更新",
     },
-    desktopOnly: "桌面端可用；远程网页不支持本地文件管理。",
   },
   mcp: {
     searchPlaceholder: "搜索服务名",
@@ -2140,7 +2149,6 @@ export const zh = {
     },
     transportUnknown: "未声明传输方式",
     notInstalled: "该 CLI 未安装：配置仍可查看，新会话安装后按配置生效。",
-    desktopOnly: "远程网页不支持本机 MCP 配置的读取与写入；请在桌面应用里管理。",
     count: "配置 {{config}} 项 · 运行时 {{runtime}} 项",
     tabCount: "{{count}} 项配置",
     filter: {

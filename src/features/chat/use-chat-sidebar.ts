@@ -8,7 +8,7 @@ import { usePluginHubStore } from "@/features/plugins/hub/store";
 import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/ai-chat-sidebar";
 import { ARCHIVED_SECTION_ID } from "@/components/application/ai-chat/use-sidebar-state";
 import { worktreeMetaOf, type SessionMeta, type Workspace } from "@/lib/ipc";
-import { isWeb, pickDirectory } from "@/lib/platform";
+import { pickDirectory } from "@/lib/platform";
 import { recentPointerAnchor } from "@/lib/pointer-anchor";
 import { parseDraftSessionKey, sessionKey, useChatStore, sortedWorkspaceGroups } from "./store";
 import { dismissCenterSurfaces } from "./center-surfaces";
@@ -217,8 +217,6 @@ export function useChatSidebar({
   }, [workspaces, archivedIds, workspaceAliases]);
 
   const handleAddWorkspace = useCallback(() => {
-    // 移动端/网页访问模式没有目录选择器，侧栏也不渲染添加入口。
-    if (isWeb) return;
     void pickDirectory(t("chat.addWorkspace"))
       .then((path) => {
         if (path) void addWorkspace(path);

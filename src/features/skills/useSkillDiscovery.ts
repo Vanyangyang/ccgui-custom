@@ -5,6 +5,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { skillsHubApi } from "./api";
+import { useSkillSync } from "./use-skill-sync";
 import type { DiscoveredSkill, SkillRepo, SkillTargetId } from "./types";
 
 export interface SkillDiscoveryStore {
@@ -46,23 +47,27 @@ export function useSkillDiscovery(active: boolean): SkillDiscoveryStore {
   const [installingKey, setInstallingKey] = useState<string | null>(null);
 
   const sequence = useRef(0);
+  const reposSequence = useRef(0);
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
       sequence.current += 1;
+      reposSequence.current += 1;
     };
   }, []);
 
   const loadRepos = useCallback(async () => {
+    const current = ++reposSequence.current;
+    const canCommit = () => mounted.current && reposSequence.current === current;
     setReposLoading(true);
     try {
       const payload = await skillsHubApi.repos();
-      if (!mounted.current) return;
+      if (!canCommit()) return;
       setRepos(payload.repos ?? []);
     } finally {
-      if (mounted.current) setReposLoading(false);
+      if (canCommit()) setReposLoading(false);
     }
   }, []);
 
@@ -125,6 +130,12 @@ export function useSkillDiscovery(active: boolean): SkillDiscoveryStore {
       setSearchLoading((value) => (canCommit() ? false : value));
     }
   }, []);
+
+  const syncRepos = useCallback(async () => {
+    setDiscoverError(null);
+    await loadRepos();
+  }, [loadRepos]);
+  useSkillSync(active, syncRepos, setDiscoverError);
 
   // Repo list + the first popular load happen when the pane opens; the
   // discover tree scan stays explicit ("检查仓库" button) because it hits

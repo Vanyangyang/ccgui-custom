@@ -1,7 +1,6 @@
 /**
- * MCP transport: `mcp_inventory` / `mcp_set_enabled` with normalized errors.
- * Both commands are desktop-only (the web bridge does not dispatch them), so
- * the page shows a local-management notice under `isWeb`.
+ * MCP transport: inventory, configuration toggles and explicit connection
+ * probes use the host commands through desktop IPC or the authenticated bridge.
  */
 import { invoke } from "@/lib/transport";
 import type {

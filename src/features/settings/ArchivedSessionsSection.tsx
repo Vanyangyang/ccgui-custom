@@ -16,7 +16,7 @@ import { ipc, type SessionMeta } from "@/lib/ipc";
 import { useChatStore } from "@/features/chat/store";
 import { useLeaderStore } from "@/features/leader/store";
 import { isDirectChild, type LeaderArchivedGroup, type LeaderBranch, type LeaderIdentity } from "@/features/leader/types";
-import { isWeb } from "@/lib/transport";
+import { listen } from "@/lib/transport";
 
 const ALL_WORKSPACES = "*";
 
@@ -48,9 +48,9 @@ export function ArchivedSessionsSection() {
   const refresh = useCallback(async () => {
     const ticket = ++refreshTicket.current;
     try {
-      const [archived] = await Promise.all([ipc.listArchivedSessions(), isWeb ? Promise.resolve() : useLeaderStore.getState().refresh()]);
+      const [archived] = await Promise.all([ipc.listArchivedSessions(), useLeaderStore.getState().refresh()]);
       if (!mounted.current || ticket !== refreshTicket.current) return;
-      if (!isWeb && useLeaderStore.getState().error) throw new Error(useLeaderStore.getState().error!);
+      if (useLeaderStore.getState().error) throw new Error(useLeaderStore.getState().error!);
       setSessions(archived);
       setError(null);
     } catch (e) {
@@ -62,15 +62,18 @@ export function ArchivedSessionsSection() {
 
   useEffect(() => {
     mounted.current = true;
+    let disposed = false;
     void refresh();
-    const unlisten = listenSessionsChanged(() => void refresh()).catch((e) => {
-      if (mounted.current) setError(e instanceof Error ? e.message : String(e));
-      return () => {};
-    });
+    const unlisteners: Array<() => void> = [];
+    for (const subscription of [listenSessionsChanged(() => { if (!disposed) void refresh(); }), listen("transport://connected", () => { if (!disposed) void refresh(); })]) {
+      void subscription.then((off) => { if (disposed) off(); else unlisteners.push(off); })
+        .catch((e) => { if (!disposed) setError(e instanceof Error ? e.message : String(e)); });
+    }
     return () => {
+      disposed = true;
       mounted.current = false;
       ++refreshTicket.current;
-      void unlisten.then((off) => off());
+      unlisteners.forEach((off) => off());
     };
   }, [refresh]);
 

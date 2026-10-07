@@ -7,7 +7,6 @@ import Trash2 from "lucide-react/dist/esm/icons/trash-2";
 import { ActionFeedbackIcon, useActionFeedback } from "@/components/base/action-feedback";
 import { Switch } from "@/components/base/switch/switch";
 import { ConfirmDialog } from "@/components/dialogs";
-import { isWeb } from "@/lib/platform";
 import type { PluginInfo, PluginUpdate } from "@/lib/ipc";
 import { cx } from "@/utils/cx";
 import { PluginAvatar } from "./PluginAvatar";
@@ -174,8 +173,7 @@ function PluginRowActions({
       {update && (
         <button
           type="button"
-          disabled={!!installing || isWeb}
-          title={isWeb ? t("plugins.market.desktopOnly") : undefined}
+          disabled={!!installing}
           onClick={() => void install(plugin.id)}
           className="flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg bg-background-secondary-default px-3 py-1.5 text-body-2-medium text-text-primary transition-colors hover:bg-background-secondary-hover disabled:cursor-not-allowed disabled:opacity-60"
         >
@@ -185,15 +183,15 @@ function PluginRowActions({
           {t("plugins.hub.updateTo", { version: update.latestVersion })}
         </button>
       )}
-      {failed && (
+      {(plugin.enabled || failed) && (
         <button
           type="button"
           aria-label={t("plugins.reload")}
-          title={isWeb ? t("plugins.market.desktopOnly") : t("plugins.reloadHint")}
-          disabled={isWeb || retrying}
+          title={t("plugins.reloadHint")}
+          disabled={retrying}
           onClick={() => {
             if (retrying) return;
-            void retryAction.start(() => retry(plugin));
+            void retryAction.start(() => retry(plugin), () => usePluginsStore.getState().error != null);
           }}
           className={ICON_BUTTON}
         >
@@ -217,8 +215,7 @@ function PluginRowActions({
         <button
           type="button"
           aria-label={t("plugins.uninstall")}
-          title={isWeb ? t("plugins.market.desktopOnly") : t("plugins.uninstall")}
-          disabled={isWeb}
+          title={t("plugins.uninstall")}
           onClick={onRequestUninstall}
           className={ICON_BUTTON}
         >
@@ -228,7 +225,7 @@ function PluginRowActions({
       <Switch
         size="sm"
         aria-label={plugin.name}
-        isDisabled={isWeb}
+        isDisabled={retrying}
         isSelected={plugin.enabled}
         onChange={(next) => void setEnabled(plugin, next)}
       />

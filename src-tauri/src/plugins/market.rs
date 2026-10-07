@@ -535,7 +535,8 @@ fn write_artwork(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Core of plugin_install_from_marketplace, split from the Tauri command so
-/// tests and the (desktop-only) bridge ruling stay simple: download every
+/// tests can use isolated storage and native/web callers share the same host
+/// validation: download every
 /// pinned asset into a temp tree, cross-check the manifest against the
 /// index, then hand the verified tree to the install transaction.
 pub(crate) async fn install_from_marketplace(
@@ -664,9 +665,12 @@ async fn install_from_marketplace_at(
 pub async fn plugin_install_from_marketplace(
     state: tauri::State<'_, crate::AppState>,
     id: String,
+    request_id: Option<String>,
 ) -> Result<PluginInfo, String> {
-    let sink = Arc::clone(&state.sink);
-    install_from_marketplace(&sink, &id).await
+    let sink = super::install_sink(state.emitters.clone(), request_id)?;
+    let result = install_from_marketplace(&sink, &id).await;
+    super::emit_changed(state.emitters.as_ref(), Some(&id), true);
+    result
 }
 
 #[cfg(test)]

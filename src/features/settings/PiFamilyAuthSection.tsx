@@ -18,7 +18,7 @@
  * After every write `notifyCliConfigChanged()` re-probes the chat model
  * catalogs — the CLIs filter available models by stored credentials.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
 import { ConfirmDialog } from "@/components/dialogs";
@@ -41,6 +41,8 @@ import { extractProviderBlock, removeProviderBlock, replaceProviderBlock } from 
 import { launchPiFamilyLogin } from "./piFamilyLogin";
 import { PiFamilyOauthSection } from "./PiFamilyOauthSection";
 import { notifyCliConfigChanged } from "./providers";
+import { listen } from "@/lib/transport";
+import { subscribeTauriEvent } from "@/hooks/use-tauri-event";
 
 /** All credential-store / custom-provider state and handlers. Kept JSX-free so
  *  the component below only composes the three groups and their dialogs. */
@@ -50,6 +52,14 @@ function usePiFamilyAuthState(
 ) {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const mounted = useRef(true);
+  const sequence = useRef(0);
+  const generation = useRef(0);
+  useEffect(() => {
+    mounted.current = true;
+    generation.current += 1;
+    return () => { mounted.current = false; sequence.current += 1; generation.current += 1; };
+  }, [engine]);
   const [snapshot, setSnapshot] = useState<PiFamilyAuthListResult | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -78,22 +88,38 @@ function usePiFamilyAuthState(
   const storePath = snapshot?.store.path ?? "";
 
   const refresh = useCallback(async () => {
+    const ticket = ++sequence.current;
+    const active = () => mounted.current && sequence.current === ticket;
     try {
       const [authResult, modelsResult] = await Promise.all([
         ipc.piFamilyAuthList(engine),
         ipc.piFamilyModelsConfigRead(engine),
       ]);
+      if (!active()) return;
       setSnapshot(authResult);
       setModelsConfig(modelsResult);
       setLoadError(null);
     } catch (error) {
-      setLoadError(String(error));
+      if (active()) setLoadError(String(error));
     }
   }, [engine]);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    const offConfig = subscribeTauriEvent(() => listen<{ engine: string }>("engine-config://changed", (event) => {
+      if (mounted.current && event.payload.engine === engine) {
+        notifyCliConfigChanged();
+        void refresh();
+      }
+    }));
+    const offConnected = subscribeTauriEvent(() => listen("transport://connected", () => {
+      if (mounted.current) { notifyCliConfigChanged(); void refresh(); }
+    }));
+    return () => { offConfig(); offConnected(); };
+  }, [engine, refresh]);
 
   // OAuth completes in the terminal, so the credential store changes behind
   // this component's back: refresh on window focus (event-driven, no polling).
@@ -166,6 +192,8 @@ function usePiFamilyAuthState(
 
   const handleSave = useCallback(
     async (provider: PiFamilyAuthUiProvider) => {
+      const ticket = generation.current;
+      const active = () => mounted.current && generation.current === ticket;
       const key = draftKey.trim();
       if (!key) {
         // Empty = cancel, leave the credential untouched.
@@ -176,30 +204,35 @@ function usePiFamilyAuthState(
       setActionError(null);
       try {
         await ipc.piFamilyAuthSetApiKey(engine, provider.id, key);
+        if (!active()) return;
         // Credentials gate the CLI's live model catalog — make the chat
         // pickers re-probe.
         notifyCliConfigChanged();
         closeEditor();
         await refresh();
       } catch (error) {
-        setActionError(String(error));
+        if (active()) setActionError(String(error));
       } finally {
-        setSaving(false);
+        if (active()) setSaving(false);
       }
     },
     [engine, draftKey, closeEditor, refresh],
   );
 
   const handleDelete = useCallback(async () => {
+    const ticket = generation.current;
+    const active = () => mounted.current && generation.current === ticket;
     if (!deleteTarget) {
       return;
     }
     try {
       await ipc.piFamilyAuthDeleteCredential(engine, deleteTarget.id);
+      if (!active()) return;
       notifyCliConfigChanged();
       setDeleteTarget(null);
       await refresh();
     } catch (error) {
+      if (!active()) return;
       setDeleteTarget(null);
       setActionError(String(error));
     }
@@ -255,6 +288,8 @@ function usePiFamilyAuthState(
   );
 
   const handleCustomProviderSave = useCallback(async () => {
+    const ticket = generation.current;
+    const active = () => mounted.current && generation.current === ticket;
     if (!customEditingId || !modelsConfig?.text) {
       return;
     }
@@ -273,17 +308,20 @@ function usePiFamilyAuthState(
         return;
       }
       await ipc.piFamilyModelsConfigWrite(engine, nextText);
+      if (!active()) return;
       notifyCliConfigChanged();
       closeCustomProviderEditor();
       await refresh();
     } catch (error) {
-      setCustomError(String(error));
+      if (active()) setCustomError(String(error));
     } finally {
-      setCustomSaving(false);
+      if (active()) setCustomSaving(false);
     }
   }, [closeCustomProviderEditor, customDraft, customEditingId, engine, modelsConfig, refresh, t]);
 
   const handleCustomProviderDelete = useCallback(async () => {
+    const ticket = generation.current;
+    const active = () => mounted.current && generation.current === ticket;
     const target = customDeleteTarget;
     if (!target || !modelsConfig?.text) {
       return;
@@ -299,6 +337,7 @@ function usePiFamilyAuthState(
       }
       const nextText = removeProviderBlock(modelsConfig.text, block, format);
       await ipc.piFamilyModelsConfigWrite(engine, nextText);
+      if (!active()) return;
       notifyCliConfigChanged();
       setCustomDeleteTarget(null);
       if (customEditingId === target.id) {
@@ -306,10 +345,11 @@ function usePiFamilyAuthState(
       }
       await refresh();
     } catch (error) {
+      if (!active()) return;
       setCustomDeleteTarget(null);
       setCustomError(String(error));
     } finally {
-      setCustomSaving(false);
+      if (active()) setCustomSaving(false);
     }
   }, [closeCustomProviderEditor, customDeleteTarget, customEditingId, engine, modelsConfig, refresh, t]);
 
@@ -328,19 +368,22 @@ function usePiFamilyAuthState(
   }
 
   const handleModelsSave = useCallback(async () => {
+    const ticket = generation.current;
+    const active = () => mounted.current && generation.current === ticket;
     setModelsSaving(true);
     setModelsError(null);
     try {
       await ipc.piFamilyModelsConfigWrite(engine, modelsDraft);
+      if (!active()) return;
       // Custom providers join the CLI's model catalog too.
       notifyCliConfigChanged();
       setModelsEditorOpen(false);
       setModelsDraft("");
       await refresh();
     } catch (error) {
-      setModelsError(String(error));
+      if (active()) setModelsError(String(error));
     } finally {
-      setModelsSaving(false);
+      if (active()) setModelsSaving(false);
     }
   }, [engine, modelsDraft, refresh]);
 
@@ -349,6 +392,7 @@ function usePiFamilyAuthState(
   const handleLaunchLogin = useCallback(
     (provider: PiFamilyOauthProvider) => {
       void launchPiFamilyLogin(engine, provider.loginArg).then((launched) => {
+        if (!mounted.current) return;
         if (launched) {
           navigate("/");
         } else {

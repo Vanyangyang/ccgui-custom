@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import CircleAlert from "lucide-react/dist/esm/icons/circle-alert";
 import Copy from "lucide-react/dist/esm/icons/copy";
@@ -11,7 +11,8 @@ import {
 } from "@/components/application/settings/settings-rows";
 import { ipc } from "@/lib/ipc";
 import { listenSettingsChanged } from "@/lib/events";
-import { useTauriEvent } from "@/hooks/use-tauri-event";
+import { listen } from "@/lib/transport";
+import { errorText } from "@/lib/errors";
 
 /**
  * 授权开关 + pairing key. These are settings-level: they belong to the relay,
@@ -23,27 +24,43 @@ export function WebAuthCard() {
   const [authEnabled, setAuthEnabled] = useState(false);
   const [authKey, setAuthKey] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const mounted = useRef(false);
+  const revision = useRef(0);
+  const actionPending = useRef(false);
 
   /** Re-read the switch and the code from the backend: it rotates the key on
    *  its own (after a pairing, and on a timer), so the cached copy is exactly
    *  what must not be trusted here. */
   const refreshAuth = useCallback(
-    () =>
-      ipc
-        .refreshAppSettings()
-        .then((s) => {
-          setAuthEnabled(s.webAuthEnabled ?? false);
-          setAuthKey(s.webAuthKey ?? "");
-        })
-        .catch(() => {}),
+    async () => {
+      const ticket = ++revision.current;
+      try {
+        const settings = await ipc.refreshAppSettings();
+        if (!mounted.current || ticket !== revision.current) return;
+        setAuthEnabled(settings.webAuthEnabled ?? false);
+        setAuthKey(settings.webAuthKey ?? "");
+        setError(null);
+      } catch (error) {
+        if (mounted.current && ticket === revision.current) setError(errorText(error));
+      }
+    },
     [],
   );
 
   // The pairing key rotates by itself (after a pairing, and on a timer), so
   // this card re-reads settings whenever anything writes them.
-  useTauriEvent(() => listenSettingsChanged(refreshAuth));
   useEffect(() => {
+    mounted.current = true;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    const refresh = () => { if (!disposed) void refreshAuth(); };
+    for (const subscription of [listenSettingsChanged(refresh), listen("transport://connected", refresh)]) {
+      void subscription.then((off) => { if (disposed) off(); else unlisteners.push(off); })
+        .catch((error) => { if (!disposed) setError(errorText(error)); });
+    }
     void refreshAuth();
+    return () => { disposed = true; mounted.current = false; ++revision.current; unlisteners.forEach((off) => off()); };
   }, [refreshAuth]);
 
   /** Turning the switch on drops stored approvals and lets the backend mint
@@ -51,6 +68,10 @@ export function WebAuthCard() {
    *  screen always shows the one a phone has to type. */
   const setAuth = useCallback(
     async (enabled: boolean) => {
+      if (actionPending.current) return;
+      actionPending.current = true;
+      ++revision.current;
+      setError(null);
       setAuthBusy(true);
       try {
         const latest = await ipc.getAppSettings();
@@ -59,9 +80,12 @@ export function WebAuthCard() {
           webAuthEnabled: enabled,
           webAuthKey: null,
         });
-        await refreshAuth();
+        if (mounted.current) await refreshAuth();
+      } catch (error) {
+        if (mounted.current) { ++revision.current; setError(errorText(error)); }
       } finally {
-        setAuthBusy(false);
+        actionPending.current = false;
+        if (mounted.current) setAuthBusy(false);
       }
     },
     [refreshAuth],
@@ -71,15 +95,25 @@ export function WebAuthCard() {
    *  someone else" moment. The backend rotates it after every pairing and on a
    *  timer anyway; this just brings that forward. */
   const rotateKey = useCallback(() => {
+    if (actionPending.current) return;
+    actionPending.current = true;
+    const ticket = ++revision.current;
+    setError(null);
     setAuthBusy(true);
     void ipc
       .rotateWebPairKey()
       .then((key) => {
-        if (key) setAuthKey(key);
+        if (!key) throw new Error(t("settings.webAuthRotateFailed"));
+        if (mounted.current && ticket === revision.current) setAuthKey(key);
       })
-      .catch(() => {})
-      .finally(() => setAuthBusy(false));
-  }, []);
+      .catch((error) => { if (mounted.current) { ++revision.current; setError(errorText(error)); } })
+      .finally(() => { actionPending.current = false; if (mounted.current) setAuthBusy(false); });
+  }, [t]);
+
+  const copyKey = async () => {
+    try { await navigator.clipboard.writeText(authKey); if (mounted.current) setError(null); }
+    catch (error) { if (mounted.current) setError(errorText(error)); }
+  };
 
   // The box is always there — with the switch off it shows a dash
   // placeholder so the card keeps its shape and the reader sees that
@@ -103,6 +137,9 @@ export function WebAuthCard() {
           {authEnabled ? t("settings.webAuthDisable") : t("settings.webAuthEnable")}
         </Button>
       </SettingsRow>
+      {error && <div role="alert" className="flex items-center gap-2 pt-2 text-body-2-regular text-text-error-primary">
+        <span>{error}</span><Button size="small" variant="secondary" disabled={authBusy} onClick={() => void refreshAuth()}>{t("common.refresh")}</Button>
+      </div>}
       <div className="flex w-full flex-1 items-center justify-center pt-3 pr-3 pb-3">
         <div className="flex h-9 w-fit items-center rounded-2lg bg-background-tertiary-default pr-1 pl-1">
           {/* Refresh mirrors the copy button: same size, same hover,
@@ -128,7 +165,7 @@ export function WebAuthCard() {
             title={t("settings.webAuthCopy")}
             disabled={!canCopyKey}
             onClick={() => {
-              if (canCopyKey) void navigator.clipboard.writeText(authKey);
+              if (canCopyKey) void copyKey();
             }}
             className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-foreground-icon-secondary transition-colors hover:bg-background-secondary-hover hover:text-foreground-icon-primary disabled:cursor-default disabled:text-foreground-icon-quaternary disabled:hover:bg-transparent"
           >

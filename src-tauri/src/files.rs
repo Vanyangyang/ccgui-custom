@@ -142,13 +142,15 @@ pub fn grant_scope(path: String) -> Result<String, String> {
 }
 
 /// Persist a user-approved directory as an allowed root for every file
-/// command. Desktop-only by design: the web-access bridge must not widen
-/// the filesystem boundary from a remote client, so web.rs has no route
-/// for this command.
+/// command. The native UI and authenticated remote UI both show the resolved
+/// scope before calling this; the web dispatcher rechecks remote authorization.
 #[tauri::command]
-pub fn grant_root(db: tauri::State<'_, Arc<crate::db::Db>>, path: String) -> Result<(), String> {
+pub fn grant_root(state: tauri::State<'_, crate::AppState>, path: String) -> Result<(), String> {
     let dir = grant_dir_for(&path)?;
-    db.add_granted_root(&dir.to_string_lossy())
+    state.db.add_granted_root(&dir.to_string_lossy())?;
+    use crate::event_sink::Emit;
+    state.emitters.emit_json("granted-roots://changed", "null");
+    Ok(())
 }
 
 #[tauri::command]
@@ -158,10 +160,13 @@ pub fn list_granted_roots(db: tauri::State<'_, Arc<crate::db::Db>>) -> Result<Ve
 
 #[tauri::command]
 pub fn revoke_granted_root(
-    db: tauri::State<'_, Arc<crate::db::Db>>,
+    state: tauri::State<'_, crate::AppState>,
     path: String,
 ) -> Result<(), String> {
-    db.remove_granted_root(path.trim())
+    state.db.remove_granted_root(path.trim())?;
+    use crate::event_sink::Emit;
+    state.emitters.emit_json("granted-roots://changed", "null");
+    Ok(())
 }
 
 #[tauri::command]

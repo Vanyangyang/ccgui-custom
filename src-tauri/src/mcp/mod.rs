@@ -287,16 +287,28 @@ pub(crate) async fn mcp_inventory(
 /// 切换一个配置条目的启用状态：版本比对 → 原子替换 → 回读实际状态。
 #[tauri::command]
 pub(crate) async fn mcp_set_enabled(
-    db: tauri::State<'_, Arc<crate::db::Db>>,
+    state: tauri::State<'_, crate::AppState>,
     request: McpSetEnabledRequest,
 ) -> Result<McpConfigEntry, McpError> {
-    let workspace = validate_workspace(request.workspace.as_deref(), &db)?;
-    write_enabled(
+    set_enabled_and_announce(&state.db, state.emitters.as_ref(), request)
+}
+
+fn set_enabled_and_announce(
+    db: &crate::db::Db,
+    emitter: &dyn crate::event_sink::Emit,
+    request: McpSetEnabledRequest,
+) -> Result<McpConfigEntry, McpError> {
+    let workspace = validate_workspace(request.workspace.as_deref(), db)?;
+    let result = write_enabled(
         &request.entry_id,
         request.enabled,
         &request.version,
         workspace.as_deref(),
-    )
+    );
+    // A write can succeed before rereading the entry fails. Invalidate on every
+    // completed write attempt, without implying success or exposing config data.
+    emitter.emit_json("mcp://changed", "null");
+    result
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -327,6 +339,55 @@ pub(crate) fn parse_json(text: &str, path: &str) -> Result<Value, McpError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct ChangedEvents(std::sync::Mutex<Vec<(String, String)>>);
+
+    impl crate::event_sink::Emit for ChangedEvents {
+        fn emit_json(&self, name: &str, payload: &str) {
+            self.0.lock().unwrap().push((name.into(), payload.into()));
+        }
+    }
+
+    #[test]
+    fn set_enabled_broadcasts_invalidation_on_success_and_failed_write_attempt() {
+        let dir = crate::plugins::test_support::Scratch::new();
+        let db = crate::db::Db::open_at(std::path::Path::new(":memory:")).unwrap();
+        db.add_granted_root(&dir.0.to_string_lossy()).unwrap();
+        let config_dir = dir.path(".codex");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let path = config_dir.join("config.toml");
+        let original = "[mcp_servers.alpha]\ncommand = \"node\"\nenv = { API_KEY = \"secret\" }\n";
+        std::fs::write(&path, original).unwrap();
+        let desktop = Arc::new(ChangedEvents::default());
+        let remote = Arc::new(ChangedEvents::default());
+        let emitter = crate::event_sink::BroadcastEmit::new(desktop.clone());
+        emitter.add(remote.clone());
+        let request = || McpSetEnabledRequest {
+            entry_id: "codex_project:alpha".into(),
+            enabled: false,
+            version: file_hash(original.as_bytes()),
+            workspace: Some(dir.0.to_string_lossy().into_owned()),
+        };
+        let changed = set_enabled_and_announce(&db, emitter.as_ref(), request()).unwrap();
+        assert!(!changed.enabled);
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        assert!(persisted.contains("enabled = false"));
+        let conflict = set_enabled_and_announce(&db, emitter.as_ref(), request()).unwrap_err();
+        assert_eq!(conflict.code, "conflict");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), persisted);
+        let expected = vec![("mcp://changed".into(), "null".into()); 2];
+        assert_eq!(*desktop.0.lock().unwrap(), expected);
+        assert_eq!(*remote.0.lock().unwrap(), expected);
+
+        // A rejected workspace never enters the write path or broadcasts.
+        let outside = crate::plugins::test_support::Scratch::new();
+        let mut denied = request();
+        denied.workspace = Some(outside.0.to_string_lossy().into_owned());
+        assert!(set_enabled_and_announce(&db, emitter.as_ref(), denied).is_err());
+        assert_eq!(desktop.0.lock().unwrap().len(), 2);
+        assert_eq!(remote.0.lock().unwrap().len(), 2);
+    }
 
     #[test]
     fn runtime_snapshot_is_workspace_scoped_and_marks_session_end() {

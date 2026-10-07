@@ -293,9 +293,7 @@ const skillsEntries: SettingsSearchEntry[] = (
 /** 工作区与数据 → 工作区 (`WorkspacesSection.tsx`): its three sections (分组 /
  *  项目 / 已授权目录); their rows are the user's own workspaces. 项目 and
  *  已授权目录 only render once there is something to show — a hit then still
- *  opens the page, it just has nothing to flash. 已授权目录 is native-only:
- *  the web bridge never routes `grant_root` (`GrantedRootsCard` skips the
- *  section), so indexing it there would point at a row that cannot exist. */
+ *  opens the page, it just has nothing to flash. */
 const workspaceEntries: SettingsSearchEntry[] = [
   {
     page: "workspaces",
@@ -303,15 +301,7 @@ const workspaceEntries: SettingsSearchEntry[] = [
     labelKey: "settings.workspaceGroups",
   },
   { page: "workspaces", anchor: "projects", labelKey: "settings.projects" },
-  ...(isWeb
-    ? []
-    : [
-        {
-          page: "workspaces",
-          anchor: "grantedRoots",
-          labelKey: "settings.grantedRoots",
-        } satisfies SettingsSearchEntry,
-      ]),
+  { page: "workspaces", anchor: "grantedRoots", labelKey: "settings.grantedRoots" },
 ];
 
 export const builtinSearchEntries: SettingsSearchEntry[] = [

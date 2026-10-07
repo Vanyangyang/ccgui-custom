@@ -210,7 +210,8 @@ fn require_agent_grant(grants: &[String], plugin_id: &str) -> Result<(), String>
 
 /// 插件只能中断自己启动的 run：run id 内嵌属主前缀（见 plugin_agent_start）。
 fn plugin_owns_run_id(plugin_id: &str, run_id: &str) -> bool {
-    run_id.starts_with(&format!("pa-{plugin_id}-"))
+    run_id.strip_prefix(&format!("pa-{plugin_id}-")).is_some_and(|suffix|
+        suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 fn plugin_agent_run_id(plugin_id: &str, request_id: Option<&str>) -> Result<String, String> {
@@ -228,7 +229,7 @@ fn plugin_agent_run_id(plugin_id: &str, request_id: Option<&str>) -> Result<Stri
 
 /// 插件 agent 轮次（manifest 权限 `agent`）：经宿主引擎管线拉起一个 agent
 /// 进程——渠道注入、事件流、进程注册与聊天发送完全同构。事件走独立的
-/// `plugin-agent://event` 流；桌面专属，与 exec 系列一样不进 web dispatch。
+/// `plugin-agent://event` 流；桌面与已授权远程端共用相同 manifest grant 校验。
 #[tauri::command]
 pub(crate) async fn plugin_agent_start(
     app: tauri::AppHandle,
@@ -1113,13 +1114,15 @@ mod tests {
     fn exec_grant_shape_validation() {
         assert!(plugin_owns_run_id(
             "release-poster",
-            "pa-release-poster-abc123"
+            "pa-release-poster-0123456789abcdef0123456789abcdef"
         ));
         assert!(!plugin_owns_run_id(
             "release-poster",
             "pa-other-plugin-abc123"
         ));
         assert!(!plugin_owns_run_id("release-poster", "run-abc123"));
+        assert!(!plugin_owns_run_id("foo", "pa-foo-bar-0123456789abcdef0123456789abcdef"));
+        assert!(!plugin_owns_run_id("foo", "pa-foo-short"));
         assert!(is_valid_exec_grant("exec:npm"));
         assert!(is_valid_exec_grant("exec:tokentracker-cli"));
         assert!(is_valid_exec_grant("exec:tool_v2.1"));

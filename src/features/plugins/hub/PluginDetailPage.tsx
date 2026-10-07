@@ -13,7 +13,7 @@ import Trash2 from "lucide-react/dist/esm/icons/trash-2";
 import { Button } from "@/components/base/buttons/button";
 import { CenteredSpinner } from "@/components/base/empty-state";
 import { ConfirmDialog } from "@/components/dialogs";
-import { isWeb, openExternal } from "@/lib/platform";
+import { openExternal } from "@/lib/platform";
 import {
   ipc,
   type MarketPlugin,
@@ -293,6 +293,8 @@ export function PluginDetailPage({
   const installing = useMarketplaceStore((s) => (s.installing?.id === id ? s.installing : null));
   const update = useMarketplaceStore((s) => s.updates.find((u) => u.id === id));
   const uninstall = usePluginsStore((s) => s.uninstall);
+  const managementError = usePluginsStore((s) => s.error);
+  const installError = useMarketplaceStore((s) => s.error);
   const settingsKey = usePluginSettingsKey(id);
   const readme = useMarketReadme(entry);
   const [confirming, setConfirming] = useState(false);
@@ -330,6 +332,11 @@ export function PluginDetailPage({
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex w-full max-w-[1080px] flex-col gap-6 px-6 py-6">
+          {(managementError || installError) && (
+            <div role="alert" className="rounded-xl bg-background-secondary-default px-4 py-2 text-body-medium text-text-error-primary">
+              {managementError || installError}
+            </div>
+          )}
           <PluginDetailHeader
             id={id}
             model={model}
@@ -376,8 +383,9 @@ export function PluginDetailPage({
           onCancel={() => setConfirming(false)}
           onConfirm={() => {
             setConfirming(false);
-            onClose();
-            void uninstall(installed, false);
+            void uninstall(installed, false).then(() => {
+              if (!usePluginsStore.getState().error) onClose();
+            });
           }}
         />
       )}
@@ -493,8 +501,6 @@ function PluginHeaderActions({
         <Button
           variant="primary"
           leadingIcon={Download}
-          disabled={isWeb}
-          title={isWeb ? t("plugins.market.desktopOnly") : undefined}
           onClick={onInstall}
         >
           {t("plugins.hub.install")}
@@ -504,8 +510,7 @@ function PluginHeaderActions({
         <Button
           variant="primary"
           leadingIcon={Download}
-          disabled={!!installing || isWeb}
-          title={isWeb ? t("plugins.market.desktopOnly") : undefined}
+          disabled={!!installing}
           onClick={onInstall}
         >
           {t("plugins.hub.updateTo", { version: update.latestVersion })}
@@ -520,8 +525,6 @@ function PluginHeaderActions({
         <Button
           variant="danger"
           leadingIcon={Trash2}
-          disabled={isWeb}
-          title={isWeb ? t("plugins.market.desktopOnly") : undefined}
           onClick={onRequestUninstall}
         >
           {t("plugins.uninstall")}

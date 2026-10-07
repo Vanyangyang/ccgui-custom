@@ -39,6 +39,7 @@ export function WebRelayDeployCard({
    *  lives next to the token and is only useful while one is in the field. */
   const [accountId, setAccountId] = useState("");
   const [deployBusy, setDeployBusy] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
   const [deployStatus, setDeployStatus] = useState<{ ok: boolean; text: string } | null>(null);
 
   /** Deploy the Worker into the user's account and fill both fields from the
@@ -79,9 +80,10 @@ export function WebRelayDeployCard({
    *  the user can read it and `npx wrangler deploy` it themselves. */
   const exportDeployPack = useCallback(() => {
     void (async () => {
-      const path = await pickSavePath(t("settings.webRelayExportSource"), "ccgui-relay.zip");
-      if (!path) return;
+      setExportBusy(true);
       try {
+        const path = await pickSavePath(t("settings.webRelayExportSource"), "ccgui-relay.zip");
+        if (!path) return;
         const key = await ipc.relayDeployPack(path, relayKey.trim() || null);
         // The pack carries a key; adopt it when the field was still empty so
         // GUI and pack never disagree.
@@ -92,6 +94,8 @@ export function WebRelayDeployCard({
           ok: false,
           text: error instanceof Error ? error.message : String(error),
         });
+      } finally {
+        setExportBusy(false);
       }
     })();
   }, [relayKey, onRelayKeyChange, t]);
@@ -114,7 +118,7 @@ export function WebRelayDeployCard({
         }
       >
         <div className="flex items-center gap-2">
-          <Button size="small" variant="secondary" onClick={exportDeployPack}>
+          <Button size="small" variant="secondary" disabled={exportBusy} onClick={exportDeployPack}>
             {t("settings.webRelayExportSource")}
           </Button>
           <Button

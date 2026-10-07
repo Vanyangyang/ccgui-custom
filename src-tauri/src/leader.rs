@@ -2648,7 +2648,12 @@ pub async fn leader_group_action(
     action: String,
 ) -> Result<LeaderSnapshot, String> {
     require_main(&window)?;
-    archive::group_action(&state.db, engine, session_id, workspace_path, action).await
+    group_action(&state.db, engine, session_id, workspace_path, action).await
+}
+
+/// Shared by the native window and the authenticated web dispatcher.
+pub(crate) async fn group_action(db: &Db, engine: String, session_id: String, workspace_path: String, action: String) -> Result<LeaderSnapshot, String> {
+    archive::group_action(db, engine, session_id, workspace_path, action).await
 }
 
 #[tauri::command]
@@ -2657,6 +2662,10 @@ pub fn leader_snapshot(
     _state: tauri::State<'_, crate::AppState>,
 ) -> Result<LeaderSnapshot, String> {
     require_main(&window)?;
+    snapshot()
+}
+
+pub(crate) fn snapshot() -> Result<LeaderSnapshot, String> {
     manager()?.snapshot()
 }
 
@@ -2670,8 +2679,12 @@ pub fn leader_set_mode(
     enabled: bool,
 ) -> Result<LeaderSnapshot, String> {
     require_main(&window)?;
+    set_mode(&state.db, engine, session_id, workspace_path, enabled)
+}
+
+pub(crate) fn set_mode(db: &Db, engine: String, session_id: String, workspace_path: String, enabled: bool) -> Result<LeaderSnapshot, String> {
     let parent = identity(&engine, &session_id, &workspace_path);
-    validate_parent(&state.db, &parent, false)?;
+    validate_parent(db, &parent, false)?;
     let manager = manager()?;
     let mut inner = manager.inner.lock();
     archive::ensure_available(&inner, &engine, &session_id, None)?;
@@ -2699,7 +2712,7 @@ pub fn leader_set_mode(
     }) {
         return Err("This managed chat is being retired or has been reclaimed".into());
     }
-    let conn = state.db.0.lock();
+    let conn = db.0.lock();
     if enabled {
         conn.execute(
             "INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES(?1,?2,?3,1)
@@ -3339,6 +3352,10 @@ pub async fn leader_branch_action(
     ttl_seconds: Option<u64>,
 ) -> Result<LeaderBranch, String> {
     require_main(&window)?;
+    branch_action(&state.db, parent_engine, parent_session_id, workspace_path, branch_id, action, ttl_seconds).await
+}
+
+pub(crate) async fn branch_action(db: &Db, parent_engine: String, parent_session_id: String, workspace_path: String, branch_id: String, action: String, ttl_seconds: Option<u64>) -> Result<LeaderBranch, String> {
     if action == "reclaim" {
         return Err("Use whole-group deletion in Leader management; individual branch deletion is unavailable".into());
     }
@@ -3350,7 +3367,7 @@ pub async fn leader_branch_action(
             && r.branch.workspace_path == workspace_path
             && !fenced(&r.branch.state)
     });
-    validate_parent(&state.db, &parent, managed)?;
+    validate_parent(db, &parent, managed)?;
     {
         let inner = manager.inner.lock();
         manager.child(&inner, &parent, &branch_id)?;

@@ -27,8 +27,9 @@ vi.mock("./api", () => ({
 
 // ipc.ts subscribes to settings://changed at module scope; the stub keeps
 // that subscription inert (the real transport needs Tauri internals).
+const runtime = vi.hoisted(() => ({ web: false }));
 vi.mock("@/lib/transport", () => ({
-  isWeb: false,
+  get isWeb() { return runtime.web; },
   listen: async () => () => {},
 }));
 
@@ -193,6 +194,7 @@ let container: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  runtime.web = false;
   api.inventory.mockReset();
   api.setEnabled.mockReset();
   api.probe.mockReset();
@@ -263,7 +265,8 @@ describe("McpSection", () => {
     expect(document.body.textContent).toContain("当前引擎不支持运行时查询");
   });
 
-  it("toggles a writable entry without opening its detail dialog", async () => {
+  it.each([false, true])("toggles a writable entry without opening its detail dialog (web=%s)", async (web) => {
+    runtime.web = web;
     await renderSection();
     const betaRow = [...document.querySelectorAll("li")].find((row) =>
       row.textContent?.includes("beta"),
@@ -285,6 +288,25 @@ describe("McpSection", () => {
         heading.textContent?.includes("beta 详情"),
       ),
     ).toBe(false);
+  });
+
+  it("loads remote inventory and probes only on explicit request, preserving failures", async () => {
+    runtime.web = true;
+    useChatStore.setState({ active: { engine: "claude", sessionId: "remote", workspacePath: "/ws" } });
+    await renderSection();
+    expect(api.inventory).toHaveBeenCalledWith("/ws");
+    expect(document.body.textContent).toContain("配置清单");
+    expect(api.probe).not.toHaveBeenCalled();
+    await act(async () => buttonExact("检测全部").click());
+    expect(api.probe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "claude_user:alpha" }), "/ws");
+    expect(document.body.textContent).toContain("已连接 · 1 个工具");
+    api.probe.mockRejectedValueOnce(new Error("remote probe rejected"));
+    await act(async () => buttonExact("检测全部").click());
+    expect(document.body.textContent).toContain("remote probe rejected");
+    api.setEnabled.mockRejectedValueOnce(new Error("config changed externally"));
+    const beta = [...document.querySelectorAll("li")].find((row) => row.textContent?.includes("beta"))!;
+    await act(async () => beta.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    expect(document.body.textContent).toContain("config changed externally");
   });
 
   it("distinguishes a source parse error from an empty config list", async () => {

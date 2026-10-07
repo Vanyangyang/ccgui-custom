@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type Dispatch,
   type SetStateAction,
@@ -22,6 +23,7 @@ import {
 } from "./providers";
 import type { ProviderFormValue } from "./ProviderDialog";
 import { errorText } from "@/lib/errors";
+import { listen } from "@/lib/transport";
 /** Add (no entry) or edit (with entry) dialog state. */
 type DialogState = { entry?: ProviderEntry } | null;
 
@@ -79,16 +81,24 @@ export function useCliConfig(engine: EngineId): CliConfigState {
   const [pendingDelete, setPendingDelete] = useState<ProviderEntry | null>(null);
   const [officialEditing, setOfficialEditing] = useState(false);
   const [ccStatus, setCcStatus] = useState<CcSwitchStatus | null>(null);
+  const configRead = useRef(0);
+  const mounted = useRef(false);
+  const reloadConfig = useCallback(async () => {
+    const ticket = ++configRead.current;
+    const next = await ipc.getCliConfig();
+    if (mounted.current && ticket === configRead.current) setConfig(next);
+  }, []);
   useEffect(() => {
     let cancelled = false;
-    ipc
-      .getCliConfig()
-      .then((c) => {
-        if (!cancelled) setConfig(c);
-      })
-      .catch((e) => {
-        if (!cancelled) setError(errorText(e));
-      });
+    mounted.current = true;
+    const unlisteners: Array<() => void> = [];
+    const refresh = () => { void reloadConfig().catch((e) => { if (!cancelled) setError(errorText(e)); }); };
+    for (const event of ["engine-config://changed", "transport://connected"]) {
+      void listen(event, () => { if (!cancelled) refresh(); })
+        .then((off) => { if (cancelled) off(); else unlisteners.push(off); })
+        .catch((e) => { if (!cancelled) setError(errorText(e)); });
+    }
+    refresh();
     ipc
       .checkCcSwitch()
       .then((s) => {
@@ -97,8 +107,11 @@ export function useCliConfig(engine: EngineId): CliConfigState {
       .catch(() => {});
     return () => {
       cancelled = true;
+      mounted.current = false;
+      ++configRead.current;
+      unlisteners.forEach((off) => off());
     };
-  }, []);
+  }, [reloadConfig]);
 
   // Mutations go through one funnel: run → tell the chat tree → re-read.
   // Re-reading after each write keeps the UI on the backend's persisted
@@ -108,7 +121,7 @@ export function useCliConfig(engine: EngineId): CliConfigState {
     try {
       const result = await fn();
       notifyCliConfigChanged();
-      setConfig(await ipc.getCliConfig());
+      await reloadConfig();
       setError(null);
       return result;
     } catch (e) {
@@ -117,7 +130,7 @@ export function useCliConfig(engine: EngineId): CliConfigState {
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [reloadConfig]);
 
   const section = config?.[engine];
   // Unset current uses the CLI's own configuration without a channel overlay.

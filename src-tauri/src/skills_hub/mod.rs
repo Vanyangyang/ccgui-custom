@@ -181,8 +181,20 @@ pub(crate) async fn skills_hub_query(mode: String, params: Value) -> Result<Valu
 
 /// Skills Hub 变更端点。
 #[tauri::command]
-pub(crate) async fn skills_hub_mutate(action: String, payload: Value) -> Result<Value, HubError> {
-    match action.as_str() {
+pub(crate) async fn skills_hub_mutate(
+    state: tauri::State<'_, crate::AppState>,
+    action: String,
+    payload: Value,
+) -> Result<Value, HubError> {
+    mutate_and_announce(state.emitters.as_ref(), &action, payload).await
+}
+
+async fn mutate_and_announce(
+    emitter: &dyn crate::event_sink::Emit,
+    action: &str,
+    payload: Value,
+) -> Result<Value, HubError> {
+    let result = match action {
         "install" => {
             let skill = payload.get("skill").cloned().unwrap_or(Value::Null);
             let targets = string_array_param(&payload, "targets")
@@ -219,11 +231,15 @@ pub(crate) async fn skills_hub_mutate(action: String, payload: Value) -> Result<
             &js_string(payload.get("name")),
         )
         .map_err(HubError::from),
-        _ => Err(HubError::from(SkillError::coded(
+        _ => return Err(HubError::from(SkillError::coded(
             "invalid_input",
             "Unknown skills action",
         ))),
-    }
+    };
+    // Multi-target copies, restore moves, or registry writes may have taken
+    // effect before a later step fails. Both attached UIs must reread then too.
+    emitter.emit_json("skills://changed", "null");
+    result
 }
 
 #[cfg(test)]

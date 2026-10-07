@@ -23,7 +23,6 @@ import { CenteredSpinner, EmptyState } from "@/components/base/empty-state";
 import { Chip } from "@/components/base/chips/chip";
 import { EngineIcon } from "@/components/foundations/icons/engine-icon";
 import { ActionFeedbackIcon, useActionFeedback, type ActionFeedback } from "@/components/base/action-feedback";
-import { LocalOnlyNotice } from "@/components/application/settings/local-only-notice";
 import { useChatStore } from "@/features/chat/store";
 import { isWeb } from "@/lib/transport";
 import { cx } from "@/utils/cx";
@@ -593,7 +592,6 @@ function ConfigSection({
 }
 
 export function McpSection() {
-  const { t } = useTranslation();
   const activeWorkspace = useChatStore((state) => state.active?.workspacePath ?? null);
   const store = useMcpInventory(activeWorkspace);
   const [engineId, setEngineId] = useState<McpEngineId>(
@@ -651,11 +649,6 @@ export function McpSection() {
     if (refreshAction.feedback === "running") return;
     void refreshAction.start(() => store.reload()).catch(() => undefined);
   };
-
-  // Desktop-only (web dispatch excludes mcp_inventory / mcp_set_enabled).
-  if (isWeb) {
-    return <LocalOnlyNotice message={t("mcp.desktopOnly")} />;
-  }
 
   return (
     <div className="flex w-full flex-col gap-4">

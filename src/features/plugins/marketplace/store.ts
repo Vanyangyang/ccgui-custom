@@ -1,8 +1,8 @@
 import { create } from "zustand";
 import { ipc, type MarketPlugin, type PluginUpdate } from "@/lib/ipc";
 import { listenPluginInstallProgress } from "@/lib/events";
-import { reloadPlugin } from "../runtime/loader";
-import { usePluginsStore } from "../manager/usePlugins";
+import { ensurePluginSync, usePluginsStore } from "../manager/usePlugins";
+import { createPluginInstallRequestId } from "../manager/install-request";
 
 /**
  * Marketplace state (plan §6.3): the GitHub index listing, the update check
@@ -52,27 +52,24 @@ export const useMarketplaceStore = create<MarketplaceStore>((set, get) => ({
   install: async (id) => {
     if (get().installing) return; // one at a time: progress is a single channel
     set({ installing: { id, done: 0, total: 0 }, error: null });
-    const unlisten = await listenPluginInstallProgress((p) => {
-      set((state) =>
-        state.installing ? { installing: { ...state.installing, done: p.done, total: p.total } } : state,
-      );
-    });
+    const requestId = createPluginInstallRequestId();
+    let unlisten: (() => void) | undefined;
     try {
-      const info = await ipc.pluginInstallFromMarketplace(id);
-      // Fresh installs default to enabled; a re-install (update) keeps the
-      // user's flag — either way an enabled plugin activates immediately.
-      // reloadPlugin (not loadPlugin): an update targets an id that is very
-      // likely already active, and loadPlugin early-returns for those, so the
-      // new bytes only took effect after a manual disable/enable or app
-      // restart. Reload unloads the running instance first, then activates
-      // the freshly read bundle — registries are built for that overwrite.
-      if (info.enabled) await reloadPlugin({ info });
+      await ensurePluginSync();
+      unlisten = await listenPluginInstallProgress((p) => {
+        if (p.requestId !== requestId) return;
+        set((state) =>
+          state.installing ? { installing: { ...state.installing, done: p.done, total: p.total } } : state,
+        );
+      });
+      await ipc.pluginInstallFromMarketplace(id, requestId);
+      // Runtime replacement is owned by the host's shared change event.
       await usePluginsStore.getState().refresh();
       await get().checkUpdates();
     } catch (error) {
       set({ error: String(error) });
     } finally {
-      unlisten();
+      unlisten?.();
       set({ installing: null });
     }
   },

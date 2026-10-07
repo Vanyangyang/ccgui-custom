@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { invoke, isWeb } from "@/lib/transport";
+import { invoke } from "@/lib/transport";
 import { errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
 import { isDirectChild, leaderGroupRoot, leaderGroupBranches, sameIdentity, type LeaderBranch, type LeaderIdentity, type LeaderSnapshot } from "./types";
@@ -22,7 +22,6 @@ let revision = 0;
 export const useLeaderStore = create<LeaderStore>((set, get) => ({
   snapshot: { leaders: [], branches: [] }, error: null, managing: null, busy: false,
   refresh: async () => {
-    if (isWeb) { set({ error: i18n.t("leader.desktopOnly") }); return; }
     const ticket = ++revision;
     try {
       const snapshot = await invoke<LeaderSnapshot>("leader_snapshot", {});
@@ -31,7 +30,6 @@ export const useLeaderStore = create<LeaderStore>((set, get) => ({
   },
   setMode: async (parent, enabled) => {
     if (get().busy) throw new Error(i18n.t("leader.busy"));
-    if (isWeb) { const error = i18n.t("leader.desktopOnly"); set({ error }); throw new Error(error); }
     ++revision;
     set({ busy: true, error: null });
     try {
@@ -43,7 +41,6 @@ export const useLeaderStore = create<LeaderStore>((set, get) => ({
   },
   act: async (parent, branchId, action, ttlSeconds) => {
     if (get().busy) throw new Error(i18n.t("leader.busy"));
-    if (isWeb) { const error = i18n.t("leader.desktopOnly"); set({ error }); throw new Error(error); }
     const branch = get().snapshot.branches.find((b) => b.id === branchId);
     if (!branch || !isDirectChild(branch, parent)) { const error = i18n.t("leader.parentOnly"); set({ error }); throw new Error(error); }
     ++revision;
@@ -83,7 +80,6 @@ export const useLeaderStore = create<LeaderStore>((set, get) => ({
   },
   groupAction: async (root, action) => {
     if (get().busy) throw new Error(i18n.t("leader.busy"));
-    if (isWeb) { const error = i18n.t("leader.desktopOnly"); set({ error }); throw new Error(error); }
     if (!sameIdentity(root, leaderGroupRoot(get().snapshot, root))) {
       const error = i18n.t("leader.rootOnly"); set({ error }); throw new Error(error);
     }

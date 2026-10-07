@@ -37,6 +37,7 @@ const WORKSPACE: Workspace = {
 describe("creator chat entry", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.spyOn(window, "alert").mockImplementation(() => {});
     usePluginHubStore.setState({ open: true, active: true, view: "market" });
     useChatStore.setState({
       activeEngine: "claude",
@@ -88,6 +89,7 @@ describe("creator chat entry", () => {
       "[creator-skill] install failed",
       expect.any(Error),
     );
+    expect(window.alert).toHaveBeenCalledOnce();
     warn.mockRestore();
   });
 
@@ -105,6 +107,7 @@ describe("creator chat entry", () => {
       "[creator-skill] not available for any engine",
       expect.objectContaining({ source: null }),
     );
+    expect(window.alert).toHaveBeenCalledOnce();
     warn.mockRestore();
   });
 });

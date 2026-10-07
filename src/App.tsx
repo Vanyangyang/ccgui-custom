@@ -18,6 +18,8 @@ import PetOverlayApp from "@/features/pet/PetOverlayApp";
 import { PetRuntime } from "@/features/pet/PetRuntime";
 import { startCrossSessionRuntime } from "@/features/chat/cross-session";
 import { startLeaderRuntime } from "@/features/leader/runtime";
+import { startCollaborationRuntime } from "@/features/chat/collaboration-runtime";
+import { startWorktreeRuntime } from "@/features/worktree/store";
 import { LeaderManagementHost } from "@/features/leader/LeaderManagementHost";
 
 // Settings is a rare route; load it on demand so startup ships less JS.
@@ -54,6 +56,8 @@ function MainApp() {
   useEffect(() => startPluginSystem(), []);
   useEffect(() => startCrossSessionRuntime(), []);
   useEffect(() => startLeaderRuntime(), []);
+  useEffect(() => startCollaborationRuntime(), []);
+  useEffect(() => startWorktreeRuntime(), []);
   // Intercept the window close button so quitting needs a confirmation.
   useEffect(() => installCloseConfirm(), []);
   // Global keyboard-shortcut runtime: one dispatcher handler binding the

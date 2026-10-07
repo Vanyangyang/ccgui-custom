@@ -714,8 +714,8 @@ pub async fn send_message(
     .await
 }
 
-/// First-turn Leader selection is a native main-window action. It is never
-/// reachable through the public send helper, MCP, plugins, or web dispatch.
+/// First-turn Leader selection from the native main window. The authenticated
+/// web dispatcher shares the validated body; public send/MCP/plugins cannot opt in.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn send_leader_message(
@@ -761,6 +761,27 @@ async fn send_leader_message_inner(
     if window_label != "main" {
         return Err("Leader controls are available only in the main local window".into());
     }
+    send_leader_message_authorized(state, engine, workspace_path, session_id, prompt,
+        image_paths, model, effort, permission, provider_id, run_id, computer_use, claude_ultracode).await
+}
+
+/// Caller must authenticate the human control surface before entering here.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_leader_message_authorized(
+    state: &crate::AppState,
+    engine: String,
+    workspace_path: String,
+    session_id: Option<String>,
+    prompt: String,
+    image_paths: Option<Vec<String>>,
+    model: Option<String>,
+    effort: Option<String>,
+    permission: Option<String>,
+    provider_id: Option<String>,
+    run_id: Option<String>,
+    computer_use: Option<bool>,
+    claude_ultracode: Option<bool>,
+) -> Result<SendResult, String> {
     if session_id.is_some() {
         return Err("First-turn Leader selection requires a fresh chat".into());
     }
@@ -1920,6 +1941,27 @@ pub async fn respond_plan_review(
     decision: plan_review::PlanDecision,
     feedback: Option<String>,
 ) -> Result<PlanRespondOutcome, String> {
+    let result = respond_plan_review_inner(&state, plan_id.clone(), expected_revision, decision, feedback).await;
+    announce_plan_review(&state, &plan_id, expected_revision);
+    result
+}
+
+fn announce_plan_review(state: &crate::AppState, plan_id: &str, revision: i64) {
+    if let Ok(Some(review)) = plan_review::get_review(&state.db, plan_id, revision) {
+        use crate::event_sink::Emit;
+        state.emitters.emit_json("plan-review://changed", &serde_json::json!({
+            "engine": review.engine, "sessionId": review.session_id,
+        }).to_string());
+    }
+}
+
+async fn respond_plan_review_inner(
+    state: &crate::AppState,
+    plan_id: String,
+    expected_revision: i64,
+    decision: plan_review::PlanDecision,
+    feedback: Option<String>,
+) -> Result<PlanRespondOutcome, String> {
     let claimed = match plan_review::submit_decision(
         &state.db,
         &plan_id,
@@ -1932,6 +1974,7 @@ pub async fn respond_plan_review(
         }
         plan_review::SubmitOutcome::Claimed { previous } => previous,
     };
+    announce_plan_review(state, &plan_id, expected_revision);
     let fail = |message: String| -> Result<PlanRespondOutcome, String> {
         // 提交权已抢占但路由/写入失败:退回待审,决策意图留存待恢复。
         plan_review::revert_submission(&state.db, &plan_id, expected_revision, claimed)?;
@@ -3679,6 +3722,24 @@ mod plan_respond_tests {
         }
     }
 
+    #[tokio::test]
+    async fn deferred_plan_notifies_other_control_surfaces_without_resuming_the_run() {
+        use tauri::Listener;
+        let (app, db) = build_state("defer-shared");
+        plan_review::record_review(&db, &review("plan-shared", "sess-shared")).unwrap();
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured = events.clone();
+        app.listen_any("plan-review://changed", move |event| {
+            captured.lock().unwrap().push(serde_json::from_str(event.payload()).unwrap());
+        });
+        let result = respond_plan_review(app.state(), "plan-shared".into(), 1,
+            PlanDecision::Defer, None).await.unwrap();
+        assert!(matches!(result, PlanRespondOutcome::Applied { review } if review.status == plan_review::PlanStatus::Deferred));
+        let captured = events.lock().unwrap();
+        assert_eq!(captured.len(), 2, "both submitting and final DB state must invalidate other surfaces");
+        assert!(captured.iter().all(|event| event == &json!({"engine":"dsh","sessionId":"sess-shared"})));
+    }
+
     /// 停车一个 native_request 上下文并(可选)接一根真实 stdin。
     fn park(
         app: &tauri::App<tauri::test::MockRuntime>,
@@ -3720,7 +3781,7 @@ mod plan_respond_tests {
         );
     }
 
-    /// cat 子进程把收到的帧落进文件,返回 (child, stdin, 输出路径)。
+    /// A byte-preserving child copies received frames into a file on either OS.
     fn spawn_frame_sink(
         tag: &str,
     ) -> (
@@ -3733,9 +3794,19 @@ mod plan_respond_tests {
             std::process::id()
         ));
         let out_file = std::fs::File::create(&out_path).unwrap();
-        let mut child = tokio::process::Command::new("cat")
-            .stdin(std::process::Stdio::piped())
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = tokio::process::Command::new("powershell.exe");
+            command.args(["-NoProfile", "-NonInteractive", "-Command",
+                "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())"]);
+            command.creation_flags(0x08000000);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = tokio::process::Command::new("cat");
+        let mut child = command.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::from(out_file))
+            .kill_on_drop(true)
             .spawn()
             .unwrap();
         let stdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take()));

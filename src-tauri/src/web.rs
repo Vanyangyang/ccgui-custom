@@ -237,8 +237,8 @@ pub fn web_devices(app: tauri::AppHandle) -> Result<Vec<WebDevice>, String> {
 }
 
 /// Mint a fresh pairing key on demand — the same path the automatic rotation
-/// takes (one-time use, then a timer). Desktop-only: a phone that could rotate
-/// the key would lock every other device out.
+/// takes (one-time use, then a timer). Existing approved devices stay connected;
+/// only clients still entering the old pairing code need the replacement.
 #[tauri::command]
 pub fn rotate_web_pair_key(app: tauri::AppHandle) -> Result<String, String> {
     crate::settings::rotate_web_auth_key(&app)?;

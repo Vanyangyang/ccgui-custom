@@ -270,12 +270,15 @@ fn mutate_section(
 
 #[tauri::command]
 pub fn upsert_provider(
+    state: tauri::State<'_, crate::AppState>,
     store: tauri::State<'_, ConfigStore>,
     engine: String,
     id: String,
     json: Value,
 ) -> Result<(), String> {
-    upsert_provider_inner(&store, engine, id, json)
+    let result = upsert_provider_inner(&store, engine.clone(), id, json);
+    announce_config(state.emitters.as_ref(), &engine);
+    result
 }
 
 fn upsert_provider_inner(
@@ -292,11 +295,14 @@ fn upsert_provider_inner(
 
 #[tauri::command]
 pub fn delete_provider(
+    state: tauri::State<'_, crate::AppState>,
     store: tauri::State<'_, ConfigStore>,
     engine: String,
     id: String,
 ) -> Result<(), String> {
-    delete_provider_inner(&store, engine, id)
+    let result = delete_provider_inner(&store, engine.clone(), id);
+    announce_config(state.emitters.as_ref(), &engine);
+    result
 }
 
 fn delete_provider_inner(store: &ConfigStore, engine: String, id: String) -> Result<(), String> {
@@ -316,11 +322,14 @@ fn delete_provider_inner(store: &ConfigStore, engine: String, id: String) -> Res
 /// provider was deleted in between).
 #[tauri::command]
 pub fn set_engine_enabled(
+    state: tauri::State<'_, crate::AppState>,
     store: tauri::State<'_, ConfigStore>,
     engine: String,
     enabled: bool,
 ) -> Result<(), String> {
-    set_engine_enabled_inner(&store, engine, enabled)
+    let result = set_engine_enabled_inner(&store, engine.clone(), enabled);
+    announce_config(state.emitters.as_ref(), &engine);
+    result
 }
 
 fn set_engine_enabled_inner(
@@ -348,11 +357,14 @@ fn set_engine_enabled_inner(
 
 #[tauri::command]
 pub fn set_current_provider(
+    state: tauri::State<'_, crate::AppState>,
     store: tauri::State<'_, ConfigStore>,
     engine: String,
     id: String,
 ) -> Result<(), String> {
-    set_current_provider_inner(&store, engine, id)
+    let result = set_current_provider_inner(&store, engine.clone(), id);
+    announce_config(state.emitters.as_ref(), &engine);
+    result
 }
 
 fn set_current_provider_inner(
@@ -381,11 +393,12 @@ fn set_current_provider_inner(
 
 #[tauri::command]
 pub fn reorder_providers(
+    state: tauri::State<'_, crate::AppState>,
     store: tauri::State<'_, ConfigStore>,
     engine: String,
     ids: Vec<String>,
 ) -> Result<(), String> {
-    mutate_section(&store, &engine, |section| {
+    let result = mutate_section(&store, &engine, |section| {
         // Rebuild map in requested order; keep unknown ids at the end.
         let mut ordered = serde_json::Map::new();
         let mut remaining: Vec<(String, Value)> =
@@ -401,7 +414,13 @@ pub fn reorder_providers(
         }
         section.providers = ordered;
         Ok(())
-    })
+    });
+    announce_config(state.emitters.as_ref(), &engine);
+    result
+}
+
+fn announce_config(emitter: &dyn crate::event_sink::Emit, engine: &str) {
+    emitter.emit_json("engine-config://changed", &serde_json::json!({"engine":engine}).to_string());
 }
 
 #[cfg(test)]

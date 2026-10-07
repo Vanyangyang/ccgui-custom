@@ -7,16 +7,21 @@ const mocks = vi.hoisted(() => ({
   cliUpdatePlan: vi.fn(),
   cliUpdate: vi.fn(),
   listenCliUpdateProgress: vi.fn(),
+  invoke: vi.fn(),
+  listen: vi.fn(),
 }));
 vi.mock("@/lib/ipc", () => ({ ipc: mocks }));
 vi.mock("@/lib/events", () => ({
   listenCliUpdateProgress: mocks.listenCliUpdateProgress,
 }));
+vi.mock("@/lib/transport", () => ({ invoke: mocks.invoke, listen: mocks.listen }));
+vi.mock("@/lib/i18n", () => ({ default: { t: (key: string) => key } }));
 
 import type { CliUpdatePlan, CliVersionStatus } from "@/lib/ipc";
 import type { CliUpdateProgress } from "@/lib/events";
 import type { EngineId } from "./providers";
 import { useCliUpdateFlow, type CliUpdateFlow } from "./useCliUpdateFlow";
+import type { CliUpdateSnapshot } from "./useCliVersionStatus";
 
 // React 18's act() requires this flag to be set by the test environment.
 declare global {
@@ -69,9 +74,16 @@ describe("useCliUpdateFlow", () => {
   };
   /** The progress listener registered while a run is active. */
   let progressListener: ((events: CliUpdateProgress[]) => void) | null;
+  const transportListeners = new Map<string, () => void>();
 
   beforeEach(() => {
     for (const mock of Object.values(mocks)) mock.mockReset();
+    mocks.invoke.mockResolvedValue(null);
+    transportListeners.clear();
+    mocks.listen.mockImplementation((name: string, cb: () => void) => {
+      transportListeners.set(name, cb);
+      return Promise.resolve(() => transportListeners.delete(name));
+    });
     mocks.listenCliUpdateProgress.mockImplementation(
       (cb: (events: CliUpdateProgress[]) => void) => {
         progressListener = cb;
@@ -113,7 +125,7 @@ describe("useCliUpdateFlow", () => {
     expect(latest.state.plan?.command).toEqual(["npm", "install", "-g", "pkg@latest"]);
     // No run yet: no runId, no listener, no invoke.
     expect(mocks.cliUpdate).not.toHaveBeenCalled();
-    expect(mocks.listenCliUpdateProgress).not.toHaveBeenCalled();
+    expect(mocks.listenCliUpdateProgress).toHaveBeenCalledTimes(1);
   });
 
   it("confirm streams only the current run's lines, then finishes done", async () => {
@@ -199,5 +211,83 @@ describe("useCliUpdateFlow", () => {
       latest.close();
     });
     expect(latest.state.status).toBe("idle");
+  });
+
+  it("begin adopts another client's running installer without planning or starting a second one", async () => {
+    mocks.invoke.mockResolvedValue({ engine: "dsh", runId: "host-run", status: "running", sequence: 4,
+      logs: [{ stream: "stdout", text: "host output", sequence: 3 }], error: null, version: null });
+    await render("dsh");
+    await act(async () => { await latest.begin(); });
+    expect(latest.state.status).toBe("running");
+    expect(latest.state.runId).toBe("host-run");
+    expect(latest.state.logs).toEqual([{ stream: "stdout", text: "host output" }]);
+    await act(async () => { await latest.confirm(); });
+    expect(mocks.cliUpdatePlan).not.toHaveBeenCalled();
+    expect(mocks.cliUpdate).not.toHaveBeenCalled();
+  });
+
+  it("recovers the same completed attempt after transport loss without issuing another install", async () => {
+    let snapshot: CliUpdateSnapshot | null = null;
+    mocks.invoke.mockImplementation(async () => snapshot);
+    mocks.cliUpdatePlan.mockResolvedValue(plan("opencode"));
+    mocks.cliUpdate.mockImplementation((_engine: string, runId: string) => {
+      snapshot = { engine: "opencode", runId, status: "running", sequence: 1, logs: [], error: null, version: null };
+      return Promise.reject(new Error("web bridge disconnected"));
+    });
+    await render("opencode");
+    await act(async () => { await latest.begin(); });
+    await act(async () => { await latest.confirm(); });
+    expect(latest.state.status).toBe("running");
+    const runId = latest.state.runId!;
+    snapshot = { engine: "opencode", runId, status: "done", sequence: 3,
+      logs: [{ stream: "stdout", text: "finished offline", sequence: 2 }], error: null, version: "2.0" };
+    await act(async () => { transportListeners.get("transport://connected")?.(); });
+    expect(latest.state.status).toBe("done");
+    expect(latest.state.runId).toBe(runId);
+    expect(latest.state.logs).toEqual([{ stream: "stdout", text: "finished offline" }]);
+    expect(mocks.cliUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps sequenced logs bounded and ignores replayed lines", async () => {
+    mocks.invoke.mockResolvedValue({ engine: "grok", runId: "run-log", status: "running", sequence: 1, logs: [], error: null, version: null });
+    await render("grok");
+    await act(async () => { await latest.begin(); });
+    await act(async () => {
+      progressListener?.(Array.from({ length: 220 }, (_, index) => ({ runId: "run-log", engine: "grok", phase: "stdout" as const, line: `line-${index}`, exitOk: null, sequence: index + 2 })));
+    });
+    expect(latest.state.logs).toHaveLength(200);
+    expect(latest.state.logs[0].text).toBe("line-20");
+    await act(async () => { progressListener?.([{ runId: "run-log", engine: "grok", phase: "stdout", line: "duplicate", exitOk: null, sequence: 221 }]); });
+    expect(latest.state.logs.at(-1)?.text).toBe("line-219");
+  });
+
+  it("does not lose settled while a finished-event snapshot is still in flight", async () => {
+    const running: CliUpdateSnapshot = { engine: "agy", runId: "shared-run", status: "running", sequence: 1, logs: [], error: null, version: null };
+    mocks.invoke.mockResolvedValue(running);
+    await render("agy");
+    await act(async () => { await latest.begin(); });
+    const slow = Promise.withResolvers<CliUpdateSnapshot>();
+    mocks.invoke.mockReturnValueOnce(slow.promise).mockResolvedValue({ ...running, status: "done", sequence: 3, version: "3.0" });
+    await act(async () => {
+      progressListener?.([{ engine: "agy", runId: "shared-run", phase: "finished", line: null, exitOk: true, sequence: 2 }]);
+      progressListener?.([{ engine: "agy", runId: "shared-run", phase: "settled", line: null, exitOk: true, sequence: 3 }]);
+    });
+    expect(latest.state.status).toBe("running");
+    await act(async () => { slow.resolve({ ...running, sequence: 2 }); });
+    expect(latest.state.status).toBe("done");
+    expect(mocks.cliUpdate).not.toHaveBeenCalled();
+  });
+
+  it("makes a vanished attempt after host restart explicitly unknown and closable", async () => {
+    mocks.invoke.mockResolvedValue({ engine: "codex", runId: "lost-run", status: "running", sequence: 10, logs: [], error: null, version: null });
+    await render("codex");
+    await act(async () => { await latest.begin(); });
+    mocks.invoke.mockResolvedValue(null);
+    await act(async () => { transportListeners.get("transport://connected")?.(); });
+    expect(latest.state.status).toBe("error");
+    expect(latest.state.error).toBe("settings.cliUpdateOutcomeUnknown");
+    await act(async () => { latest.close(); });
+    expect(latest.state.status).toBe("idle");
+    expect(mocks.cliUpdate).not.toHaveBeenCalled();
   });
 });

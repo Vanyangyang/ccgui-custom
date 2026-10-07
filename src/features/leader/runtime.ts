@@ -1,4 +1,4 @@
-import { listen, isWeb } from "@/lib/transport";
+import { listen } from "@/lib/transport";
 import { removeLeaderSessions } from "./session-cleanup";
 import { useLeaderStore } from "./store";
 import type { LeaderBranch } from "./types";
@@ -8,9 +8,8 @@ function removeReclaimed(branches: LeaderBranch[]) {
 }
 
 export function startLeaderRuntime() {
-  if (isWeb) return () => {};
   let disposed = false;
-  let offEvent: (() => void) | undefined;
+  const offEvents: Array<() => void> = [];
   let known = useLeaderStore.getState().snapshot.branches;
   const offStore = useLeaderStore.subscribe((s) => {
     const next = s.snapshot.branches;
@@ -24,8 +23,14 @@ export function startLeaderRuntime() {
     known = next;
     removeReclaimed([...reclaimed.values()]);
   });
-  void listen("leader://changed", () => { if (!disposed) void useLeaderStore.getState().refresh(); })
-    .then((off) => { if (disposed) off(); else { offEvent = off; void useLeaderStore.getState().refresh(); } })
-    .catch((error) => { if (!disposed) useLeaderStore.setState({ error: String(error) }); });
-  return () => { disposed = true; offEvent?.(); offStore(); };
+  const refresh = () => { if (!disposed) void useLeaderStore.getState().refresh(); };
+  for (const event of ["leader://changed", "transport://connected"]) {
+    void listen(event, refresh)
+      .then((off) => {
+        if (disposed) off();
+        else { offEvents.push(off); if (event === "leader://changed") refresh(); }
+      })
+      .catch((error) => { if (!disposed) useLeaderStore.setState({ error: String(error) }); });
+  }
+  return () => { disposed = true; offEvents.forEach((off) => off()); offStore(); };
 }

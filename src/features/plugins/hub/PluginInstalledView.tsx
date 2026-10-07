@@ -7,6 +7,7 @@ import { CenteredSpinner } from "@/components/base/empty-state";
 import { PluginInstalledRow } from "./PluginInstalledRow";
 import { usePluginsStore } from "../manager/usePlugins";
 import { useMarketplaceStore } from "../marketplace/store";
+import { isWeb } from "@/lib/platform";
 
 /** 已安装 tab: the manager half of the hub — search + per-plugin controls. */
 export function PluginInstalledView({ onOpenDetail }: { onOpenDetail: (id: string) => void }) {
@@ -80,7 +81,7 @@ export function PluginInstalledView({ onOpenDetail }: { onOpenDetail: (id: strin
               ) : (
                 <FolderInput className="size-4" aria-hidden />
               )}
-              {t("plugins.hub.installLocal")}
+              {t(isWeb ? "plugins.hub.installHost" : "plugins.hub.installLocal")}
             </button>
           </div>
         ) : (

@@ -145,6 +145,8 @@ export function listenScanProgress(cb: (p: ScanProgress) => void): Promise<Unlis
   return listen<ScanProgress>("scan://progress", (e) => cb(e.payload));
 }
 export interface PluginInstallProgress {
+  /** Matches the installing surface's request; absent on legacy calls. */
+  requestId?: string;
   done: number;
   total: number;
   /** True on the last event of an install run. */
@@ -172,7 +174,8 @@ export interface CliUpdateProgress {
   /** Scopes events to one confirmed run; other runs are ignored. */
   runId: string;
   engine: string;
-  phase: "started" | "stdout" | "stderr" | "finished";
+  phase: "started" | "stdout" | "stderr" | "finished" | "settled";
+  sequence?: number;
   /** Output line for stdout/stderr phases (clipped to 1000 chars). */
   line: string | null;
   /** Exit status on the finished phase. */

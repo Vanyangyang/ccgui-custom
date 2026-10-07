@@ -8,7 +8,7 @@ import { sessionKey } from "./store/persistence";
 import type { ChatStore } from "./store/types";
 import type { SessionMeta, Workspace } from "@/lib/ipc";
 
-const transport = vi.hoisted(() => ({ invoke: vi.fn(async () => null), listen: vi.fn(), isWeb: false }));
+const transport = vi.hoisted(() => ({ invoke: vi.fn(async () => null), listen: vi.fn(async () => () => {}), isWeb: false }));
 vi.mock("@/lib/transport", () => transport);
 vi.mock("./store", () => ({ useChatStore: { getState: vi.fn() }, sessionKey: (engine: string, id: string) => `${engine}/${id}` }));
 const sender = { runId: "run-sender", engine: "claude", sessionId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", workspacePath: "G:/sender" };

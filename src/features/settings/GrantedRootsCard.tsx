@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import Trash2 from "lucide-react/dist/esm/icons/trash-2";
 import {
@@ -8,13 +8,12 @@ import {
 } from "@/components/application/settings/settings-rows";
 import { ConfirmDialog } from "@/components/dialogs";
 import { ipc } from "@/lib/ipc";
-import { isWeb } from "@/lib/transport";
+import { listen } from "@/lib/transport";
 import { ROW_ACTION } from "./WorkspaceGroupRow";
 
 /**
- * On-demand directory grants (lib/grant.ts flow); desktop-only commands, so
- * the card stays hidden for web-access clients. Loads the granted roots
-  * itself and reports load/revoke failures through `onError`. */
+ * Host directory grants, shared by desktop and remote clients. Load and
+ * revoke failures use the workspace page's existing error surface. */
 export function GrantedRootsCard({
   onError,
   onClearError,
@@ -25,25 +24,45 @@ export function GrantedRootsCard({
   const { t } = useTranslation();
   const [grantedRoots, setGrantedRoots] = useState<string[] | null>(null);
   const [revoking, setRevoking] = useState<string | null>(null);
+  const mounted = useRef(false);
+  const revision = useRef(0);
+  const loadFailed = useRef(false);
+
+  const refresh = useCallback(async () => {
+    const ticket = ++revision.current;
+    try {
+      const roots = await ipc.listGrantedRoots();
+      if (!mounted.current || ticket !== revision.current) return;
+      setGrantedRoots(roots);
+      if (loadFailed.current) { loadFailed.current = false; onClearError(); }
+    } catch (error) {
+      if (!mounted.current || ticket !== revision.current) return;
+      loadFailed.current = true;
+      onError(error);
+    }
+  }, [onError, onClearError]);
 
   useEffect(() => {
-    if (isWeb) return;
-    let cancelled = false;
-    ipc
-      .listGrantedRoots()
-      .then((roots) => {
-        if (!cancelled) setGrantedRoots(roots);
-      })
-      // A load failure here must not block group editing; same surface.
-      .catch(onError);
+    mounted.current = true;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    for (const event of ["granted-roots://changed", "transport://connected"]) {
+      void listen(event, () => { if (!disposed) void refresh(); })
+        .then((off) => { if (disposed) off(); else unlisteners.push(off); })
+        .catch((error) => { if (!disposed) onError(error); });
+    }
+    void refresh();
     return () => {
-      cancelled = true;
+      disposed = true;
+      mounted.current = false;
+      ++revision.current;
+      unlisteners.forEach((off) => off());
     };
-  }, [onError]);
+  }, [refresh, onError]);
 
   return (
     <>
-      {!isWeb && grantedRoots && grantedRoots.length > 0 && (
+      {grantedRoots && grantedRoots.length > 0 && (
         <div className="flex w-full flex-col gap-2">
           <SettingsSectionLabel anchor="grantedRoots">
             {t("settings.grantedRoots")}
@@ -80,10 +99,8 @@ export function GrantedRootsCard({
             onClearError();
             void ipc
               .revokeGrantedRoot(dir)
-              .then(() =>
-                setGrantedRoots((roots) => roots?.filter((r) => r !== dir) ?? roots),
-              )
-              .catch(onError);
+              .then(() => { if (mounted.current) void refresh(); })
+              .catch((error) => { if (mounted.current) onError(error); });
           }}
         />
       )}

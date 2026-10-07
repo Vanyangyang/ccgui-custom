@@ -921,6 +921,11 @@ fn write_models_config(agent: &std::path::Path, engine: &str, text: &str) -> Res
 
 // ── Tauri commands ──────────────────────────────────────────────────────────
 
+fn mutation_lock() -> &'static parking_lot::Mutex<()> {
+    static LOCK: std::sync::OnceLock<parking_lot::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(Default::default)
+}
+
 /// List the pi-family provider catalog with credential states (keys masked).
 #[tauri::command]
 pub fn pi_family_auth_list(engine: String) -> Result<AuthListResult, String> {
@@ -935,27 +940,38 @@ pub fn pi_family_auth_list(engine: String) -> Result<AuthListResult, String> {
 /// Set (create/replace) an API key credential.
 #[tauri::command]
 pub fn pi_family_auth_set_api_key(
+    state: tauri::State<'_, crate::AppState>,
     engine: String,
     provider_id: String,
     key: String,
 ) -> Result<(), String> {
     let agent = agent_dir(&engine)?;
-    match engine.as_str() {
+    let _serialize = mutation_lock().lock();
+    let result = match engine.as_str() {
         "pi" => pi_set_api_key(&agent, &provider_id, &key),
         "omp" => omp_set_api_key(&agent, &provider_id, &key),
         _ => unreachable!(),
-    }
+    };
+    notify_config_changed(&state, &engine);
+    result
 }
 
 /// Delete an api_key credential (OAuth entries are refused).
 #[tauri::command]
-pub fn pi_family_auth_delete_credential(engine: String, provider_id: String) -> Result<(), String> {
+pub fn pi_family_auth_delete_credential(
+    state: tauri::State<'_, crate::AppState>,
+    engine: String,
+    provider_id: String,
+) -> Result<(), String> {
     let agent = agent_dir(&engine)?;
-    match engine.as_str() {
+    let _serialize = mutation_lock().lock();
+    let result = match engine.as_str() {
         "pi" => pi_delete_credential(&agent, &provider_id),
         "omp" => omp_delete_credential(&agent, &provider_id),
         _ => unreachable!(),
-    }
+    };
+    notify_config_changed(&state, &engine);
+    result
 }
 
 /// Read models.json / models.yml: raw text + provider summaries + parse error.
@@ -967,8 +983,24 @@ pub fn pi_family_models_config_read(engine: String) -> Result<ModelsConfigReadRe
 /// Write models.json / models.yml after loose validation. Raw text is stored
 /// verbatim (comments and field order survive).
 #[tauri::command]
-pub fn pi_family_models_config_write(engine: String, text: String) -> Result<(), String> {
-    write_models_config(&agent_dir(&engine)?, &engine, &text)
+pub fn pi_family_models_config_write(
+    state: tauri::State<'_, crate::AppState>,
+    engine: String,
+    text: String,
+) -> Result<(), String> {
+    let _serialize = mutation_lock().lock();
+    let result = write_models_config(&agent_dir(&engine)?, &engine, &text);
+    notify_config_changed(&state, &engine);
+    result
+}
+
+fn notify_config_changed(state: &crate::AppState, engine: &str) {
+    use crate::event_sink::Emit;
+    // Auth secrets and raw models config must never appear in shared events.
+    state.emitters.emit_json(
+        "engine-config://changed",
+        &serde_json::json!({ "engine": engine }).to_string(),
+    );
 }
 
 #[cfg(test)]

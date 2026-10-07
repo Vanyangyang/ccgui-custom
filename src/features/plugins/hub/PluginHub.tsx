@@ -43,6 +43,7 @@ export function PluginHub({
   const setView = usePluginHubStore((s) => s.setView);
   const installed = usePluginsStore((s) => s.installed);
   const installing = usePluginsStore((s) => s.installing);
+  const managementError = usePluginsStore((s) => s.error);
   const installFromDirectory = usePluginsStore((s) => s.installFromDirectory);
   const entries = useMarketplaceStore((s) => s.entries);
   const [detailId, setDetailId] = useState<string | null>(null);
@@ -109,8 +110,8 @@ export function PluginHub({
           </button>
           <button
             type="button"
-            disabled={!!installing || isWeb}
-            title={isWeb ? t("plugins.market.desktopOnly") : undefined}
+            disabled={!!installing}
+            title={isWeb ? t("plugins.installHostPathTitle") : undefined}
             onClick={() => void installFromDirectory()}
             className={cx(HEADER_BUTTON, HEADER_BUTTON_BUSY)}
           >
@@ -125,7 +126,7 @@ export function PluginHub({
                     pct: Math.round((installing.done / installing.total) * 100),
                   })
                 : t("plugins.installing")
-              : t("plugins.hub.installLocal")}
+              : t(isWeb ? "plugins.hub.installHost" : "plugins.hub.installLocal")}
           </button>
           <button
             type="button"
@@ -143,6 +144,11 @@ export function PluginHub({
             已安装 rows live with the same chrome so switching tabs doesn't
             shift the frame). */}
         <div className="mx-auto flex w-full max-w-[1080px] flex-col gap-2 px-6 py-6">
+          {view === "market" && managementError && (
+            <div role="alert" className="rounded-xl bg-background-secondary-default px-4 py-2 text-body-medium text-text-error-primary">
+              {managementError}
+            </div>
+          )}
           {view === "market" ? (
             <PluginMarketView onOpenDetail={setDetailId} />
           ) : (

@@ -22,8 +22,9 @@ vi.mock("./api", () => ({
 
 // ipc.ts subscribes to settings://changed at module scope; the stub keeps
 // that subscription inert (the real transport needs Tauri internals).
+const runtime = vi.hoisted(() => ({ web: false }));
 vi.mock("@/lib/transport", () => ({
-  isWeb: false,
+  get isWeb() { return runtime.web; },
   listen: async () => () => {},
 }));
 
@@ -115,6 +116,7 @@ let container: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  runtime.web = false;
   api.inventory.mockReset();
   api.setEnabled.mockReset();
   api.probe.mockReset();
@@ -150,6 +152,21 @@ async function renderPanel() {
 }
 
 describe("McpCommandPanel", () => {
+  it("offers remote inventory, toggles and explicit probes without probing on open", async () => {
+    runtime.web = true;
+    api.probe.mockResolvedValue({ status: "connected", message: null, tools: ["search"], serverName: "fake", protocolVersion: "2025-06-18", elapsedMs: 7 });
+    api.setEnabled.mockResolvedValue(entry({ engine: "codex", id: "codex_user:gamma", name: "gamma", writable: true }));
+    openPanel("codex");
+    await renderPanel();
+    expect(api.inventory).toHaveBeenCalledWith("/ws");
+    expect(document.body.textContent).toContain("gamma");
+    expect(api.probe).not.toHaveBeenCalled();
+    const check = [...document.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.trim() === "检测全部")!;
+    await act(async () => check.click());
+    expect(api.probe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: "gamma" }), "/ws");
+    await act(async () => document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    expect(api.setEnabled).toHaveBeenCalledWith(expect.objectContaining({ id: "codex_user:gamma" }), false, "/ws");
+  });
   it("renders nothing while the `/mcp` panel is closed", async () => {
     await renderPanel();
     expect(document.body.textContent).not.toContain("MCP 服务");

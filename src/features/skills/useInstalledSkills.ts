@@ -14,6 +14,7 @@ import type {
   SkillTargetInfo,
 } from "./types";
 import { sortSkills } from "./utils";
+import { useSkillSync } from "./use-skill-sync";
 
 export interface InstalledSkillsStore {
   loading: boolean;
@@ -71,6 +72,7 @@ export function useInstalledSkills(active: boolean): InstalledSkillsStore {
   }, []);
 
   // Lazy page: only the visible Installed pane loads; other panes never scan.
+  useSkillSync(active, refresh, setError);
   useEffect(() => {
     if (active) void refresh();
   }, [active, refresh]);

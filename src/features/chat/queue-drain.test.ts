@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EngineEventPayload } from "@/lib/events";
 import { ipc } from "@/lib/ipc";
+import i18n from "@/lib/i18n";
 import { sessionKey, useChatStore } from "./store";
 import { EMPTY_SESSION, runRouting } from "./store/stream";
 
@@ -179,7 +180,8 @@ describe("queued messages after a turn settles", () => {
     expect(queueOf().map((item) => item.text)).toEqual(["继续"]);
   });
 
-  it.each(["omp", "codex"])("keeps the process-stop path when sending a queued %s row now", async (engine) => {
+  it("keeps the process-stop path when sending a queued OMP row now", async () => {
+    const engine = "omp";
     const tab = { engine, sessionId: "s-1", workspacePath: WS };
     const key = sessionKey(engine, tab.sessionId, WS);
     const session = useChatStore.getState().bySession[KEY];
@@ -201,6 +203,26 @@ describe("queued messages after a turn settles", () => {
     expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
     expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ engine, prompt: "继续" }));
     expect(queueOf(key)).toEqual([]);
+  });
+
+  it("keeps a Codex queue intact when steering is unavailable instead of stopping its process", async () => {
+    const tab = { engine: "codex", sessionId: "s-1", workspacePath: WS };
+    const key = sessionKey(tab.engine, tab.sessionId, WS);
+    // The fixture has no Codex native run identity: it cannot safely steer.
+    const session = useChatStore.getState().bySession[KEY];
+    runRouting.clear();
+    runRouting.set(runId, key);
+    useChatStore.setState({ active: tab, activeEngine: tab.engine, openTabs: [tab],
+      streamingByKey: { [key]: true }, bySession: { [key]: session } });
+    await useChatStore.getState().sendQueuedNow("q-1");
+    expect(ipc.interruptTurn).not.toHaveBeenCalled();
+    expect(ipc.interruptSession).not.toHaveBeenCalled();
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+    expect(queueOf(key)).toBe(session.queue);
+    expect(runRouting.get(runId)).toBe(key);
+    expect(useChatStore.getState().bySession[key]).toMatchObject({
+      streaming: true, error: i18n.t("chat.steerUnavailable"), messages: session.messages,
+    });
   });
 
   it("sends without stopping when no turn is running", async () => {

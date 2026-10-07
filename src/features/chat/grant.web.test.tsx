@@ -7,6 +7,7 @@ import { GrantCard } from "./components/GrantCard";
 import { useChatStore } from "./store";
 import { sessionKey } from "./store/persistence";
 import { EMPTY_SESSION } from "./store/stream";
+import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
@@ -60,19 +61,40 @@ describe("GrantCard on the web bridge", () => {
     container.remove();
   });
 
-  /** The bridge deliberately has no grant_root route (web/dispatch.rs):
-   * remote clients must not widen the filesystem boundary. The card must say
-   * so instead of rendering a button that can only fail. */
-  it("explains the boundary instead of offering 允许", () => {
+  it("previews the host directory and offers both permission actions", () => {
     act(() => root.render(<GrantCard message={PENDING} />));
     expect(container.textContent).toContain("/data/x");
-    expect(container.textContent).toContain(i18n.t("chat.grantWebUnavailable"));
     expect(container.textContent).toContain(i18n.t("chat.grantDecline"));
-    expect(container.textContent).not.toContain(i18n.t("chat.grantAllow"));
-    // The “will grant <dir>” preview belongs to the desktop flow.
-    expect(container.textContent).not.toContain(
+    expect(container.textContent).toContain(i18n.t("chat.grantAllow"));
+    expect(container.textContent).toContain(
       i18n.t("chat.grantScopeNote", { dir: "/data" }),
     );
+  });
+
+  it("requests the host preview for a remote denial event", async () => {
+    useChatStore.setState({ bySession: { [KEY]: { ...EMPTY_SESSION } } });
+    const deps: EngineEventDeps = { set: useChatStore.setState, get: useChatStore.getState, drainQueue: () => {}, markUnseenIfBackground: () => {}, upsertSessionMeta: () => {} };
+    handleEngineEvents([{ engine: "claude", sessionId: "s-1", runId: "remote-grant", seq: 1, kind: "permission_denied", data: { tool: "Read", path: "/data/x", message: "permission required" } }], deps);
+    await vi.waitFor(() => expect(useChatStore.getState().bySession[KEY].messages[0].grant?.dir).toBe("/data"));
+    expect(ipc.grantScope).toHaveBeenCalledWith("/data/x");
+  });
+
+  it("accepts through the backend only after clicking allow", async () => {
+    act(() => root.render(<GrantCard message={PENDING} />));
+    expect(ipc.grantRoot).not.toHaveBeenCalled();
+    const allow = [...container.querySelectorAll("button")].find((button) => button.textContent?.includes(i18n.t("chat.grantAllow")))!;
+    await act(async () => allow.click());
+    expect(ipc.grantRoot).toHaveBeenCalledExactlyOnceWith("/data/x");
+    expect(useChatStore.getState().bySession[KEY].messages[0].grant?.status).toBe("granted");
+  });
+
+  it("keeps the request pending and exposes host authorization failures", async () => {
+    vi.mocked(ipc.grantRoot).mockRejectedValueOnce(new Error("web access was revoked"));
+    act(() => root.render(<GrantCard message={PENDING} />));
+    const allow = [...container.querySelectorAll("button")].find((button) => button.textContent?.includes(i18n.t("chat.grantAllow")))!;
+    await act(async () => allow.click());
+    expect(useChatStore.getState().bySession[KEY].messages[0].grant?.status).toBe("pending");
+    expect(useChatStore.getState().bySession[KEY].error).toContain("web access was revoked");
   });
 
   it("declining settles the card without touching the backend", async () => {

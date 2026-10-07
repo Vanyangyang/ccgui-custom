@@ -38,7 +38,8 @@ vi.mock("./api", () => ({
   skillsHubApi: api,
 }));
 
-vi.mock("@/lib/transport", () => ({ isWeb: false }));
+const runtime = vi.hoisted(() => ({ web: false }));
+vi.mock("@/lib/transport", () => ({ get isWeb() { return runtime.web; }, listen: vi.fn(async () => () => {}) }));
 
 vi.mock("@/features/files/MarkdownPreview", () => ({
   MarkdownPreview: ({ draft }: { draft: string }) => <pre data-testid="markdown">{draft}</pre>,
@@ -145,6 +146,7 @@ let container: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  runtime.web = false;
   for (const fn of Object.values(api)) fn.mockReset();
   api.installed.mockResolvedValue(installedPayload([managedSkill(), localSkill()]));
   api.updates.mockResolvedValue({ updates: {}, checkedAt: Date.now(), cached: false });
@@ -177,7 +179,7 @@ afterEach(() => {
 
 async function renderPane() {
   await act(async () => {
-    root.render(<InstalledPane onBrowse={() => undefined} />);
+    root.render(runtime.web ? <SkillsSection /> : <InstalledPane onBrowse={() => undefined} />);
   });
 }
 
@@ -218,7 +220,8 @@ describe("InstalledPane", () => {
     expect(document.body.textContent).toContain("managed skill");
   });
 
-  it("opens the detail dialog and syncs a second engine", async () => {
+  it.each([false, true])("opens the detail dialog and syncs a second engine (web=%s)", async (web) => {
+    runtime.web = web;
     api.setTargets.mockResolvedValue({
       ok: true,
       targetResults: [
@@ -426,7 +429,8 @@ describe("InstalledPane", () => {
     expect(document.body.textContent).not.toContain("尚未调用");
   });
 
-  it("uninstalls through a confirmation and offers the trash restore", async () => {
+  it.each([false, true])("uninstalls through a confirmation and offers the trash restore (web=%s)", async (web) => {
+    runtime.web = web;
     api.uninstall.mockResolvedValue({
       ok: true,
       trashed: true,
@@ -445,6 +449,7 @@ describe("InstalledPane", () => {
       buttonByText("从所有 Agent 移除").click();
     });
     expect(document.body.textContent).toContain("卸载 alpha？");
+    expect(api.uninstall).not.toHaveBeenCalled();
     await act(async () => {
       buttonByText("确认").click();
     });
@@ -508,7 +513,8 @@ describe("InstalledPane", () => {
 });
 
 describe("SkillsSection usage and discovery safety", () => {
-  it("does not load discovery or usage data until their tabs open", async () => {
+  it.each([false, true])("does not load discovery or usage data until their tabs open (web=%s)", async (web) => {
+    runtime.web = web;
     api.discover.mockResolvedValue({ skills: [], cached: false, generatedAt: 0 });
     api.popular.mockResolvedValue({ skills: [], cached: false, generatedAt: 0 });
     api.repos.mockResolvedValue({ repos: [] });

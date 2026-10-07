@@ -14,7 +14,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::Emitter;
+use tauri::Manager;
+use crate::event_sink::Emit;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::Notify;
@@ -40,7 +41,7 @@ pub struct WorktreeInfo {
     pub prunable: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeCreateArgs {
     /// Parent repo (main checkout) the worktree is added to.
@@ -64,6 +65,8 @@ pub struct WorktreeCreateArgs {
 #[serde(rename_all = "camelCase")]
 pub struct CreateProgress {
     pub creation_id: String,
+    /// Monotonic host revision lets reconnect snapshots coexist with live events.
+    pub revision: u64,
     /// validate | fetch | add | register | done | failed | canceled
     pub stage: &'static str,
     /// Stage detail (e.g. "pull/1842/head"); UI composes the readable text.
@@ -73,6 +76,14 @@ pub struct CreateProgress {
     pub error_kind: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeCreationSnapshot {
+    pub args: WorktreeCreateArgs,
+    pub progress: CreateProgress,
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -138,24 +149,46 @@ impl CreationCancel {
 
 #[derive(Clone, Default)]
 pub struct CreationRegistry {
-    inner: Arc<Mutex<HashMap<String, Arc<CreationCancel>>>>,
+    inner: Arc<Mutex<CreationState>>,
+}
+
+#[derive(Default)]
+struct CreationState {
+    entries: HashMap<String, CreationEntry>,
+    revision: u64,
+}
+
+struct CreationEntry {
+    cancel: Option<Arc<CreationCancel>>,
+    snapshot: WorktreeCreationSnapshot,
 }
 
 impl CreationRegistry {
-    pub fn register(&self, creation_id: &str) -> Arc<CreationCancel> {
+    pub fn register(&self, creation_id: &str, args: &WorktreeCreateArgs) -> Result<Arc<CreationCancel>, String> {
+        let mut state = self.inner.lock();
+        if state.entries.contains_key(creation_id) {
+            return Err("creation_id has already been used; read its snapshot".into());
+        }
         let cancel = Arc::new(CreationCancel {
             cancelled: AtomicBool::new(false),
             notify: Notify::new(),
         });
-        self.inner
-            .lock()
-            .insert(creation_id.to_string(), Arc::clone(&cancel));
-        cancel
+        state.revision += 1;
+        let snapshot = WorktreeCreationSnapshot {
+            args: args.clone(),
+            progress: CreateProgress {
+                creation_id: creation_id.into(), revision: state.revision,
+                stage: "validate", message: None, error_kind: None, error: None,
+            },
+            active: true,
+        };
+        state.entries.insert(creation_id.into(), CreationEntry { cancel: Some(cancel.clone()), snapshot });
+        Ok(cancel)
     }
 
     /// true when a live creation was signalled; false = nothing to cancel.
     pub fn cancel(&self, creation_id: &str) -> bool {
-        let Some(cancel) = self.inner.lock().get(creation_id).cloned() else {
+        let Some(cancel) = self.inner.lock().entries.get(creation_id).and_then(|e| e.cancel.clone()) else {
             return false;
         };
         cancel.cancelled.store(true, Ordering::SeqCst);
@@ -164,7 +197,34 @@ impl CreationRegistry {
     }
 
     pub fn finish(&self, creation_id: &str) {
-        self.inner.lock().remove(creation_id);
+        let mut state = self.inner.lock();
+        if let Some(entry) = state.entries.get_mut(creation_id) {
+            entry.cancel = None;
+            entry.snapshot.active = false;
+        }
+        // Keep all active creations and the latest 128 terminal results. Reads
+        // never consume results: another attached UI may still need them.
+        let mut finished: Vec<_> = state.entries.iter().filter(|(_, e)| !e.snapshot.active)
+            .map(|(id, e)| (id.clone(), e.snapshot.progress.revision)).collect();
+        finished.sort_by_key(|(_, revision)| *revision);
+        let evict = finished.len().saturating_sub(128);
+        for (id, _) in finished.into_iter().take(evict) { state.entries.remove(&id); }
+    }
+
+    fn record_progress(&self, mut progress: CreateProgress) -> CreateProgress {
+        let mut state = self.inner.lock();
+        state.revision += 1;
+        progress.revision = state.revision;
+        if let Some(entry) = state.entries.get_mut(&progress.creation_id) {
+            entry.snapshot.progress = progress.clone();
+        }
+        progress
+    }
+
+    pub fn snapshot(&self) -> Vec<WorktreeCreationSnapshot> {
+        let mut snapshots: Vec<_> = self.inner.lock().entries.values().map(|entry| entry.snapshot.clone()).collect();
+        snapshots.sort_by_key(|entry| entry.progress.revision);
+        snapshots
     }
 }
 
@@ -361,16 +421,22 @@ fn emit_progress(
     error: Option<String>,
 ) {
     let Some(app) = app else { return };
-    let _ = app.emit(
-        CREATE_PROGRESS_EVENT,
-        CreateProgress {
+    let state = app.state::<crate::AppState>();
+    publish_progress(&state.worktree_creations, state.emitters.as_ref(), CreateProgress {
             creation_id: creation_id.to_string(),
+            revision: 0,
             stage,
             message,
             error_kind,
             error,
-        },
-    );
+        });
+}
+
+fn publish_progress(registry: &CreationRegistry, emitter: &dyn Emit, progress: CreateProgress) {
+    let progress = registry.record_progress(progress);
+    if let Ok(payload) = serde_json::to_string(&progress) {
+        emitter.emit_json(CREATE_PROGRESS_EVENT, &payload);
+    }
 }
 
 async fn list_worktrees_cli(repo: &Path) -> Result<Vec<WorktreeInfo>, String> {
@@ -687,10 +753,9 @@ pub async fn git_worktree_create(
     if id.is_empty() {
         return Err("empty creation_id".to_string());
     }
-    let cancel = state.worktree_creations.register(&id);
+    let cancel = state.worktree_creations.register(&id, &args)?;
     let result = run_create(Some(&app), Some(&state), &id, &args, &cancel).await;
-    state.worktree_creations.finish(&id);
-    match result {
+    let outcome = match result {
         Ok(()) => Ok(()),
         Err(f) if f.kind == "canceled" => {
             emit_progress(Some(&app), &id, "canceled", None, None, None);
@@ -700,7 +765,15 @@ pub async fn git_worktree_create(
             emit_progress(Some(&app), &id, "failed", None, Some(f.kind), Some(f.message.clone()));
             Err(f.message)
         }
-    }
+    };
+    state.worktree_creations.finish(&id);
+    outcome
+}
+
+/// Read-only recovery for initial loads, reconnects, and another paired UI.
+#[tauri::command]
+pub fn git_worktree_creation_snapshot(state: tauri::State<'_, crate::AppState>) -> Vec<WorktreeCreationSnapshot> {
+    state.worktree_creations.snapshot()
 }
 
 /// Signals a running creation to stop at the next stage boundary; a git
@@ -715,6 +788,20 @@ pub fn git_worktree_create_cancel(
 
 #[tauri::command]
 pub async fn git_worktree_remove(
+    state: tauri::State<'_, crate::AppState>,
+    repo_path: String,
+    worktree_path: String,
+    branch: Option<String>,
+    delete_branch: bool,
+) -> Result<WorktreeRemoveResult, String> {
+    let result = remove_worktree_inner(repo_path, worktree_path, branch, delete_branch).await;
+    // Removing a directory/branch can partially succeed before a later error.
+    // Notify all attached clients to reconcile actual git state in either case.
+    state.emitters.emit_json("worktree://changed", "null");
+    result
+}
+
+async fn remove_worktree_inner(
     repo_path: String,
     worktree_path: String,
     branch: Option<String>,
@@ -951,6 +1038,71 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct ProgressEvents(std::sync::Mutex<Vec<serde_json::Value>>);
+
+    impl Emit for ProgressEvents {
+        fn emit_json(&self, name: &str, payload: &str) {
+            assert_eq!(name, CREATE_PROGRESS_EVENT);
+            self.0.lock().unwrap().push(serde_json::from_str(payload).unwrap());
+        }
+    }
+
+    #[test]
+    fn creation_snapshots_and_progress_share_revisions_without_consuming_results() {
+        let registry = CreationRegistry::default();
+        let args = create_args(Path::new("/repo"), "feature", Path::new("/worktree"));
+        let cancel = registry.register("create-1", &args).unwrap();
+        let initial = registry.snapshot();
+        assert_eq!(initial.len(), 1);
+        assert!(initial[0].active);
+        assert_eq!(initial[0].args.branch, "feature");
+        assert!(registry.register("create-1", &args).is_err());
+        assert!(registry.cancel("create-1"));
+        assert!(cancel.is_cancelled());
+
+        let desktop = Arc::new(ProgressEvents::default());
+        let web = Arc::new(ProgressEvents::default());
+        let emitter = crate::event_sink::BroadcastEmit::new(desktop.clone());
+        emitter.add(web.clone());
+        publish_progress(&registry, emitter.as_ref(), CreateProgress {
+            creation_id: "create-1".into(), revision: 0, stage: "canceled",
+            message: None, error_kind: None, error: None,
+        });
+        registry.finish("create-1");
+        let complete = registry.snapshot();
+        assert!(!complete[0].active);
+        assert_eq!(complete[0].progress.stage, "canceled");
+        assert!(complete[0].progress.revision > initial[0].progress.revision);
+        assert!(!registry.cancel("create-1"));
+        assert_eq!(registry.snapshot()[0].progress.revision, complete[0].progress.revision);
+        let desktop_events = desktop.0.lock().unwrap();
+        assert_eq!(*desktop_events, *web.0.lock().unwrap());
+        assert_eq!(desktop_events[0]["revision"], complete[0].progress.revision);
+        assert_eq!(desktop_events[0]["creationId"], "create-1");
+    }
+
+    #[test]
+    fn registry_bounds_terminal_history_and_preserves_active_creations() {
+        let registry = CreationRegistry::default();
+        let args = create_args(Path::new("/repo"), "feature", Path::new("/worktree"));
+        registry.register("active", &args).unwrap();
+        for index in 0..140 {
+            let id = format!("finished-{index}");
+            registry.register(&id, &args).unwrap();
+            registry.record_progress(CreateProgress {
+                creation_id: id.clone(), revision: 0, stage: "done",
+                message: None, error_kind: None, error: None,
+            });
+            registry.finish(&id);
+        }
+        let snapshot = registry.snapshot();
+        assert_eq!(snapshot.len(), 129);
+        assert!(snapshot.iter().any(|item| item.progress.creation_id == "active" && item.active));
+        assert!(!snapshot.iter().any(|item| item.progress.creation_id == "finished-0"));
+        assert_eq!(snapshot.last().unwrap().progress.creation_id, "finished-139");
+    }
+
     fn cancel_handle() -> Arc<CreationCancel> {
         Arc::new(CreationCancel {
             cancelled: AtomicBool::new(false),
@@ -1061,7 +1213,7 @@ mod tests {
         .unwrap();
         assert!(merged);
 
-        let result = git_worktree_remove(
+        let result = remove_worktree_inner(
             repo_dir.to_string_lossy().into_owned(),
             target.to_string_lossy().into_owned(),
             Some("feat-x".to_string()),
@@ -1245,7 +1397,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(entry.path());
         }
 
-        let result = git_worktree_remove(
+        let result = remove_worktree_inner(
             repo_dir.to_string_lossy().into_owned(),
             target.to_string_lossy().into_owned(),
             Some("orphan-branch".to_string()),

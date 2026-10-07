@@ -39,7 +39,9 @@ export function WorktreeProgressRow({ pending }: { pending: PendingCreation }) {
 
   if (failed) {
     const errorText =
-      pending.stage === "canceled"
+      pending.uncertain
+        ? t("worktree.stateUnavailable")
+        : pending.stage === "canceled"
         ? t("common.cancel")
         : pending.errorKind
           ? t(ERROR_KEY_BY_KIND[pending.errorKind] ?? "worktree.errorUnknown")

@@ -74,8 +74,8 @@ export const en: Messages = {
     },
   },
   leader: {
-    draftUnavailable: "This Leader draft requires a registered local workspace and Claude or Codex in the desktop app. Check the workspace and retry.",
-    desktopOnly: "Leader management is available in the desktop app only.", parentOnly: "Only the direct parent may manage this branch.",
+    draftUnavailable: "This Leader draft requires a registered local workspace on the host and Claude or Codex. Check the workspace and retry.",
+    parentOnly: "Only the direct parent may manage this branch.",
     badge: "Leader", enable: "Enable Leader", disable: "Disable Leader", manage: "Manage branches", goParent: "Go to parent conversation",
     disableBlocked: "Leader cannot be disabled while children exist. Manage the whole task group from its root conversation.",
     toggleChildren: "Toggle {{count}} child branches", managementHint: "This parent manages its direct children. Expired or idle branches need a check; completed branches and results remain until you archive or delete the whole task group. Approval waits are shown separately.",
@@ -291,8 +291,6 @@ export const en: Messages = {
     grantTitleAction: "Permission required",
     grantUnavailable:
       "This operation (e.g. a shell command) is not a directory-access request, so it cannot be allowed here. Switch the permission mode to “Bypass” and resend, or ask the agent to work within the workspace.",
-    grantWebUnavailable:
-      "A remote connection cannot widen filesystem access, so this directory can only be granted on the desktop. Handle the request there, or switch the permission mode to “Bypass” and resend.",
     grantDismiss: "Got it",
     questionTitle: "Your input is needed",
     questionSubmit: "Submit",
@@ -596,6 +594,13 @@ export const en: Messages = {
     metaEffort: "Effort {{effort}}",
   },
   settings: {
+    cliUpdateOutcomeUnknown: "This install’s outcome is unknown after reconnect. Check the installed version before retrying.",
+    cliUpdateFailed: "CLI install/update did not complete successfully.",
+    webDeviceActionFailed: "The device operation did not complete. The device may no longer exist; refresh and retry.",
+    webAuthRotateFailed: "No new pairing code was returned. Retry the rotation.",
+    remoteSavePathPrompt: "Enter an absolute save path on the host (for example C:/exports/{{filename}} or /home/user/{{filename}}). The file will be saved on the host, not downloaded to this browser.",
+    remoteSavePathInvalid: "Enter a valid absolute file path on the host.",
+    remoteSavePathConfirm: "Save the file to this host path: {{path}}\n\nIf the file already exists, its contents will be overwritten. Continue?",
     title: "Settings",
     backToApp: "Back to App",
     searchPlaceholder: "Search settings…",
@@ -1005,7 +1010,7 @@ export const en: Messages = {
     cliUpdateTo: "Update to {{version}}",
     cliUpdateTitle: "One-Click CLI Install",
     cliUpdateDialogDesc:
-      "Confirm the execution plan to start the install and watch the live log.",
+      "Confirm the plan to install or update on the host and watch the live log. Updates may affect running sessions; check that those tasks can continue or have finished first.",
     cliUpdatePlanning: "Building the execution plan…",
     cliUpdateEngine: "Engine: {{engine}}",
     cliUpdateActionInstall: "Install",
@@ -1312,6 +1317,7 @@ export const en: Messages = {
     newFile: "New",
   },
   worktree: {
+    stateUnavailable: "Creation status could not be confirmed. Check the actual worktree list before retrying.",
     // Sidebar
     groupLabel: "Worktrees · {{count}}",
     newWorktree: "New Worktree…",
@@ -1459,6 +1465,7 @@ export const en: Messages = {
     days: "{{count}}d",
   },
   plugins: {
+    installHostPathTitle: "Enter the absolute plugin directory path on the desktop host",
     conversationMode: {
       recoveryRequired: "This conversation has an unfinished plugin task. Re-enable its plugin to recover or stop the task before returning to normal chat or closing this tab.",
       busy: "Finish the current turn and queued messages before switching conversation mode",
@@ -1476,6 +1483,9 @@ export const en: Messages = {
     stateFailed: "Failed to load",
     stateIncompatible: "Incompatible",
     hub: {
+      installHost: "Install from host directory",
+      creatorSkillUnavailable: "The plugin development skill could not be installed for any engine. Check the host resources and engine directories.",
+      creatorSkillInstallFailed: "Could not install the plugin development skill: {{error}}",
       title: "Plugins",
       marketTab: "Marketplace",
       installedTab: "Installed",
@@ -2158,7 +2168,6 @@ export const en: Messages = {
       overwriteBody: "Updating overwrites those changes with the upstream version; back them up first to keep them.",
       overwriteConfirm: "Overwrite and update",
     },
-    desktopOnly: "Desktop only; remote web access cannot manage local files.",
   },
   mcp: {
     searchPlaceholder: "Search server names",
@@ -2189,7 +2198,6 @@ export const en: Messages = {
     },
     transportUnknown: "Transport not declared",
     notInstalled: "This CLI is not installed: configuration is still visible and applies once a new session runs.",
-    desktopOnly: "Remote web access cannot read or write local MCP config; manage it in the desktop app.",
     count: "{{config}} configured · {{runtime}} runtime",
     tabCount: "{{count}} configured",
     filter: {

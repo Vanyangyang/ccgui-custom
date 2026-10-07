@@ -9,7 +9,7 @@ vi.mock("@/lib/ipc", () => ({
   ipc: {
     pluginFetchIndex: (force: boolean) => pluginFetchIndex(force),
     pluginCheckUpdates: () => pluginCheckUpdates(),
-    pluginInstallFromMarketplace: (id: string) => pluginInstallFromMarketplace(id),
+    pluginInstallFromMarketplace: (id: string, requestId?: string) => pluginInstallFromMarketplace(id, requestId),
   },
 }));
 
@@ -31,6 +31,7 @@ vi.mock("../runtime/loader", () => ({
 
 const refreshInstalled = vi.fn(async () => {});
 vi.mock("../manager/usePlugins", () => ({
+  ensurePluginSync: vi.fn(async () => {}),
   usePluginsStore: { getState: () => ({ refresh: refreshInstalled }) },
 }));
 
@@ -126,13 +127,13 @@ describe("checkUpdates", () => {
 });
 
 describe("install", () => {
-  it("hot-reloads an enabled plugin and refreshes installed state and updates", async () => {
+  it("refreshes host state and updates while shared events own runtime replacement", async () => {
     pluginInstallFromMarketplace.mockResolvedValue(installedInfo());
 
     await useMarketplaceStore.getState().install("react-doctor");
 
-    expect(pluginInstallFromMarketplace).toHaveBeenCalledWith("react-doctor");
-    expect(reloadPlugin).toHaveBeenCalledOnce();
+    expect(pluginInstallFromMarketplace).toHaveBeenCalledWith("react-doctor", expect.any(String));
+    expect(reloadPlugin).not.toHaveBeenCalled();
     expect(refreshInstalled).toHaveBeenCalledOnce();
     expect(pluginCheckUpdates).toHaveBeenCalled();
     expect(useMarketplaceStore.getState().installing).toBeNull();
@@ -147,7 +148,7 @@ describe("install", () => {
     expect(reloadPlugin).not.toHaveBeenCalled();
   });
 
-  it("re-activates the already-running instance instead of no-op loading (update hot swap)", async () => {
+  it("does not also reload in the initiating UI after the host sends an update event", async () => {
     // Regression: loadPlugin early-returns for an already-active id, so an
     // update stayed on the old bytes until a manual disable/enable or app
     // restart. The update path must reload the running instance.
@@ -155,7 +156,7 @@ describe("install", () => {
 
     await useMarketplaceStore.getState().install("react-doctor");
 
-    expect(reloadPlugin).toHaveBeenCalledWith({ info: installedInfo({ version: "0.3.0" }) });
+    expect(reloadPlugin).not.toHaveBeenCalled();
     expect(loadPlugin).not.toHaveBeenCalled();
   });
 
@@ -165,7 +166,11 @@ describe("install", () => {
 
     const pending = useMarketplaceStore.getState().install("react-doctor");
     await vi.waitFor(() => expect(progressCb).not.toBeNull());
-    progressCb!({ done: 5, total: 10, finished: false });
+    const requestId = pluginInstallFromMarketplace.mock.calls[0][1];
+    progressCb!({ done: 90, total: 100, finished: false, requestId: "other-device" });
+    progressCb!({ done: 90, total: 100, finished: false });
+    expect(useMarketplaceStore.getState().installing).toEqual({ id: "react-doctor", done: 0, total: 0 });
+    progressCb!({ done: 5, total: 10, finished: false, requestId });
     expect(useMarketplaceStore.getState().installing).toEqual({ id: "react-doctor", done: 5, total: 10 });
 
     gate.resolve(installedInfo());

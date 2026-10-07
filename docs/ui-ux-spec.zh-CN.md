@@ -248,7 +248,14 @@ const feedback = useRunningFeedback(store.loading);
 - 整块区域加载：`CenteredSpinner`；有内容但空：`EmptyState`（都来自 `src/components/base/empty-state.tsx`）。列表局部加载用行内文字或 `Loader2`，不要动辄整屏转圈。
 - 行内错误：`role="alert"` 容器 + `text-text-error-primary` 文案 + 明确的下一步（重试 / 关闭）。
 - 警告与失败要区分：可恢复的失败给重试入口，不可恢复的（未安装、平台不支持）给说明或跳转，不给假按钮。
-- **远程桥刻意拒绝的命令不给假按钮**：被 `src-tauri/src/web/dispatch.rs` 明确排除的远程命令（如目录授权 `grant_root`，注释写明远端不得扩大文件系统授权范围），对应入口在 `isWeb` 下不渲染按钮、不显示“将授权…”预览，改为原因说明并只保留拒绝（`GrantCard.tsx`、`chat.grantWebUnavailable`）；桌面端保持完整动作。
+- **远程协作复用主机能力与授权**：通过现有 LAN token 或已批准设备连接的 Web 端可启用 Leader、查看任务树、管理直属分支及整组归档/恢复/删除，也可处理计划审批、管理 MCP/Skills、调用插件已获授权的工具。执行与配置始终位于主机；新增桥接操作逐次核对连接存活、设备批准代次，写操作核对浏览器来源。失效、权限不足、配置冲突与执行失败保留原有行内错误，不显示假成功。插件跨会话协调仍由桌面端单一消费者执行。
+- **远程主机路径授权**：Web 添加工作区使用主机绝对路径输入；工具访问未授权目录时，`GrantCard.tsx` 与桌面相同，展示实际授权目录范围并提供允许/拒绝。允许后调用主机授权接口并重试，保留失败反馈；远端输入与操作均针对主机文件系统。仍未桥接或依赖浏览器无法提供的原生能力，入口需明确说明，不能提供无效按钮。
+- **Leader 连接恢复**：初次加载、`leader://changed` 及 Web 握手/重连后重新读取主机快照，收敛离线期间的分支变化；卸载清理事件与状态订阅。原有本地工作区、Claude/Codex 引擎、直属父会话与整组删除约束一致适用于桌面和 Web。
+- **双端工具与审批同步**：计划审批提交中、应用、冲突或失败回退后发共享失效通知，已打开会话重新读取主机记录；重连同时刷新工作区、会话列表和已打开审批。MCP 开关与 Skills 管理从原生命令广播变更，两端可见面板重新读取，部分变更后失败也需刷新且保留失败反馈。Web MCP 探测由用户显式发起；同步事件不自动重跑 Skills 联网搜索和仓库扫描。
+- **远程 Worktree 控制**：查询、PR 解析、创建、取消及删除均在主机执行，沿用原确认和 Git 校验。进度向桌面与 Web 广播；主机保留全部运行项及最近 128 个终态的只读快照，初次打开与重连时读取。快照读取不消费结果、不重复创建，接管端不自动开聊天；旧快照不能覆盖新阶段。主机重启或记录淘汰后显示“状态无法确认”，核对实际 Worktree 列表，不把缺少记录当成成功或失败。
+- **远程引擎管理**：Web 可查询版本、查看 CLI 安装/升级计划与实时日志、管理 Pi/OMP 账户和模型配置、查看 Claude 额度、控制主机 DSH 服务。CLI 每引擎只允许一次安装/升级，已有确认弹窗说明对运行会话的影响。每引擎最新运行快照及最多 200 行日志供重连读取，按 runId/sequence 归属和去重；子进程退出不等同整个安装完成，主机确认终态后才显示成功。重启后无法确认的尝试显示未知并允许关闭，不自动重发安装。配置变化通知只含引擎身份，刷新列表不覆盖未保存编辑稿。
+- **远程插件生命周期**：Web 可从主机目录或市场安装、更新、启停、重载和卸载插件，沿用权限说明和卸载确认。主机保存状态并发变更事件，各前端读取后更新 UI/runtime；桌面跨会话协调仍只有一个执行者。卸载/停用使尚未完成的插件加载失效，旧异步加载不得重新激活插件；Web 自身的渲染失败只隔离当前浏览器，不把桌面插件全局禁用。
+- **远程授权与导出闭环**：设置页展示并可撤销主机已授权目录，目录变化与重连重新读取。Web 导出部署包使用显式主机绝对保存路径，输入提示说明文件保存在主机；提交前确认可能覆盖，取消不写入，失败显示错误，运行中阻止重复导出。已有性能报告浏览器下载保持原行为。设备重命名、授权撤销、配对码轮换和复制失败显示行内错误及重试入口；轮换配对码不撤销已批准设备。
 - 进度类反馈（安装、更新、同步）用 `Loader2` / 文字百分比表达过程，与 [§4.1](#41-刷新--重新加载转圈--对号) 的刷新反馈互不替代。
 - **Worktree 创建进度行三态**：创建对话框即交即走，进度在侧栏「WORKTREES」分组顶部的进度行表达（`WorktreeProgressRow.tsx`，事件 `worktree://create-progress` 驱动）——进行中：`Loader2` + 阶段文案（校验 / fetch / 创建 / 注册，逐段替换）+ ✕ 取消（取消杀进程组、半成品 worktree 清理、已建分支保留）；成功：行消失、worktree 子行出现（勾选了「创建后打开新会话」则先清场再在该目录开新会话）；失败/已取消：行保留为 `role="alert"`（失败原因按后端 `errorKind` 本地化分类：网络/fetch 失败给重试，分支或目录冲突给改名指引，非 git 仓库/PR 不存在给说明，稀疏检出规则排除全部文件（`sparse_checkout_empty`）给修复指引），行内「重试 / 关闭」。三态行高一致，状态切换不推动其他行。
 - **崩溃绝不留白屏**：应用崩溃时必须显示可读原因，而不是纯白窗口。三层兜底：`index.html` 的启动占位 + 8s watchdog（bundle 加载失败或 React 挂载前崩溃时显示失败面板与重载，原因读 `localStorage` 的 `ccgui:last-crash`）；`src/lib/crash.ts` 的 `error` / `unhandledrejection` 全局捕获；`src/components/crash/AppCrashBoundary.tsx` 顶层 React 错误边界。渲染崩溃页（`CrashScreen`）必须给出**具体错误原因**、可展开的技术详情、`重新加载` / `复制错误信息` / `退出应用`（Web 不渲染退出）；非渲染的全局错误允许「继续使用」后关闭。环境性失败不弹崩溃页：浏览器自身噪音（`ResizeObserver loop`、`Script error`）与后台网络请求失败（断网 / 对端不可达，如更新检查的 reqwest `error sending request for url …`、fetch 的 `Load failed` / `Failed to fetch`）只记入诊断环，不上屏、不写入 `localStorage`（这类失败由各功能自身的错误状态表达，如更新行 / 浮层的失败与重试）。崩溃报告仅本地留存（内存环形 + `localStorage` 最近一条），不自动上传。
@@ -289,6 +296,7 @@ const feedback = useRunningFeedback(store.loading);
 | Leader 模型目录重试 | `src/features/settings/LeaderSection.tsx` | `useActionFeedback({ spin: true })` | 各引擎独立重新读取目录；失败保留已有选择并显示行内错误，成功后错误与重试入口消失，不写入模型范围 |
 | Leader 设置读取重试 | `src/features/settings/LeaderSection.tsx` | `useActionFeedback({ spin: true })` | 仅重读应用设置，读取期间不允许保存；失败不显示成功，离开页面后忽略晚到结果 |
 | 更换密钥 | `src/features/settings/WebAuthCard.tsx` | **不加反馈** | 语义是"轮换"不是"刷新" |
+| 远程设备 / 配对信息错误重读 | `src/features/settings/WebDevicesCard.tsx`、`WebAuthCard.tsx` | **不加反馈** | 纯文本错误恢复入口；只重读主机数据，不重放失败的批准、撤销或轮换操作，错误保留至确认读取成功 |
 | Spellcast 范围 / 检索 / 历史 / 视图刷新 | `src/features/spellcast/SpellcastSection.tsx`、`WorkbenchSection.tsx` | `useActionFeedback({ spin: true })` | 已启用且已批准的设备可读全部项目；刷新只重读，进行中防重。失败无对号，离开视图丢弃晚到结果；跨项目不复用旧快照 |
 | Spellcast 连接刷新 / 重新连接 | `src/features/spellcast/WorkbenchSection.tsx` | `useActionFeedback({ spin: true })` | 重读已保存设置与安全连接探测，离线和错误不出成功对号；服务离线仍可关闭，保存优先于旧状态请求，卸载后丢弃晚到结果；不启动服务或模型 |
 | 接力引擎列表 | `ccgui-plugin/ccgui-plugin-plan-execute-relay/main.js` | 异步动作期间禁用，失败行内告警 | 独立 ESM 插件的文本动作；不导入宿主私有反馈 hook。刷新仅重读可用引擎、渠道名和模型，不触发模型请求 |

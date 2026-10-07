@@ -2,7 +2,7 @@ import { ipc, type PluginInfo } from "@/lib/ipc";
 import i18n from "@/lib/i18n";
 import { buildAgentCatalog } from "../conversation/agent-catalog";
 import { getAppVersion } from "@/lib/platform";
-import { invoke } from "@/lib/transport";
+import { invoke, isWeb } from "@/lib/transport";
 import {
   createPluginContext,
   injectBundleCss,
@@ -57,7 +57,9 @@ export const ipcBackend: LoaderBackend = {
   agentCatalog: (workspacePath) => buildAgentCatalog(ipc, workspacePath, (key) => i18n.t(key)),
   list: () => ipc.pluginList(),
   readFile: (id, name) => ipc.pluginReadFile(id, name),
-  quarantine: (id, error) => ipc.pluginQuarantine(id, error),
+  // A browser-specific render/CSP failure must not quarantine the desktop's
+  // plugin globally. The loader still keeps its local quarantined state.
+  quarantine: (id, error) => isWeb ? Promise.resolve() : ipc.pluginQuarantine(id, error),
   setEnabled: (id, enabled) => ipc.pluginSetEnabled(id, enabled),
   appVersion: async () => (await getAppVersion()) ?? "0.0.0",
   get: (id, key) => ipc.pluginStorageGet(id, key),
@@ -93,7 +95,9 @@ interface ActivePlugin {
 const active = new Map<string, ActivePlugin>();
 /** Ids with a loadPlugin call between its first await and completion —
  *  the re-entrancy guard `active` can't provide before `active.set` runs. */
-const loading = new Set<string>();
+const loading = new Map<string, number>();
+const loadGenerations = new Map<string, number>();
+let nextLoadGeneration = 0;
 const crashCounts: Record<string, number> = {};
 const states = new Map<string, PluginRuntimeEntry>();
 const stateListeners = new Set<() => void>();
@@ -217,9 +221,13 @@ export async function loadPlugin(
     setState(id, "quarantined", info.lastError ?? undefined);
     return;
   }
-  loading.add(id);
+  const generation = ++nextLoadGeneration;
+  loadGenerations.set(id, generation);
+  loading.set(id, generation);
+  const isCurrent = () => loadGenerations.get(id) === generation && loading.get(id) === generation;
   try {
     const appVersion = await backend.appVersion();
+    if (!isCurrent()) return;
     // This gate sits outside the activation try below: a throw here would
     // escape as an unhandled rejection and leave an enabled plugin silently
     // never activated, with no state or error to show.
@@ -239,14 +247,16 @@ export async function loadPlugin(
     // throwing — otherwise its CSS/settings/bus listeners leak while the
     // plugin shows quarantined.
     let handle: PluginHandle | undefined;
+    let builtinCleanup: void | Disposer = undefined;
     try {
       let manifest: PluginManifest;
-      let builtinCleanup: void | Disposer = undefined;
       if (plugin.builtinActivate) {
         if (!plugin.manifest) throw new Error(`builtin plugin ${id} must carry its manifest`);
         manifest = plugin.manifest;
       } else {
-        manifest = JSON.parse(await backend.readFile(id, "manifest.json")) as PluginManifest;
+        const rawManifest = await backend.readFile(id, "manifest.json");
+        if (!isCurrent()) return;
+        manifest = JSON.parse(rawManifest) as PluginManifest;
       }
       const problems = validateManifest(manifest);
       if (problems.length > 0) throw new Error(`invalid manifest: ${problems.join("; ")}`);
@@ -270,6 +280,7 @@ export async function loadPlugin(
         } catch {
           // styles.css is optional.
         }
+        if (!isCurrent()) { disposeHandle(newHandle); return; }
         if (stylesCss) injectBundleCss(newHandle, stylesCss);
         runAsPlugin(() => applyDeclarativePlugin(newHandle));
       } else if (plugin.builtinActivate) {
@@ -285,13 +296,24 @@ export async function loadPlugin(
         } catch {
           // styles.css is optional.
         }
+        if (!isCurrent()) { disposeHandle(newHandle); return; }
         if (stylesCss) injectBundleCss(newHandle, stylesCss);
         const code = await backend.readFile(id, "main.js");
+        if (!isCurrent()) { disposeHandle(newHandle); return; }
         const mod = await importBlob(code);
+        if (!isCurrent()) { disposeHandle(newHandle); return; }
         if (typeof mod.default !== "function") {
           throw new Error("main.js must `export default function activate(ctx)`");
         }
         builtinCleanup = runAsPlugin(() => (mod.default as (c: unknown) => void | Disposer)(newHandle.ctx));
+      }
+      if (!isCurrent()) {
+        if (typeof builtinCleanup === "function") {
+          try { runAsPlugin(builtinCleanup); }
+          catch (error) { console.error(`[plugins] ${id} stale activation cleanup threw`, error); }
+        }
+        disposeHandle(newHandle);
+        return;
       }
       active.set(id, {
         handle: newHandle,
@@ -300,10 +322,11 @@ export async function loadPlugin(
       setState(id, "active");
     } catch (error) {
       if (handle) disposeHandle(handle);
+      if (!isCurrent()) return;
       fail(id, backend, error, true);
     }
   } finally {
-    loading.delete(id);
+    if (loading.get(id) === generation) loading.delete(id);
   }
 }
 
@@ -311,8 +334,15 @@ export async function loadPlugin(
  *  throwing disposer is logged and unwinding continues — partial teardown
  *  must never strand the rest of the stack. */
 export function unloadPlugin(id: string): void {
+  // Also invalidate loads paused in an await: an old bundle must not register
+  // itself after disable/uninstall/reload, or clear a replacement load's guard.
+  loadGenerations.set(id, ++nextLoadGeneration);
+  const wasLoading = loading.delete(id);
   const entry = active.get(id);
-  if (!entry) return;
+  if (!entry) {
+    if (wasLoading) setState(id, "installed");
+    return;
+  }
   active.delete(id);
   if (entry.cleanup) {
     try {
@@ -331,6 +361,58 @@ export async function reloadPlugin(
 ): Promise<void> {
   unloadPlugin(plugin.info.id);
   await loadPlugin(plugin, backend);
+}
+
+const observedPlugins = new Map<string, string>();
+
+/** Reconcile a committed host snapshot; this never enables/disables plugins or
+ *  writes configuration. The manager serializes passes with event reloads. */
+export async function synchronizePlugins(
+  installed: PluginInfo[],
+  builtins: LoadablePlugin[] = [],
+  reloadIds: ReadonlySet<string> = new Set(),
+  reloadAll = false,
+  backend: LoaderBackend = ipcBackend,
+): Promise<void> {
+  const builtinIds = new Set(builtins.map((plugin) => plugin.info.id));
+  const records = new Map(installed.map((info) => [info.id, info]));
+  const plugins: LoadablePlugin[] = [
+    ...builtins.map((builtin) => ({
+      ...builtin,
+      info: {
+        // Backend builtin records have state only, not a loadable manifest.
+        ...builtin.info,
+        enabled: records.get(builtin.info.id)?.enabled ?? builtin.info.enabled,
+        quarantined: records.get(builtin.info.id)?.quarantined ?? false,
+        lastError: records.get(builtin.info.id)?.lastError ?? null,
+      },
+    })),
+    ...installed.filter((info) => !builtinIds.has(info.id) && info.source !== "builtin")
+      .map((info) => ({ info })),
+  ];
+  const present = new Set(plugins.map((plugin) => plugin.info.id));
+  for (const id of new Set([...states.keys(), ...observedPlugins.keys(), ...loading.keys()])) {
+    if (present.has(id)) continue;
+    unloadPlugin(id);
+    prunePluginRuntimeState(id);
+    observedPlugins.delete(id);
+  }
+  await Promise.all(plugins.map(async (plugin) => {
+    const { info } = plugin;
+    const signature = JSON.stringify([info.enabled, info.quarantined, info.lastError, info.version, info.installedAt]);
+    const previous = observedPlugins.get(info.id);
+    observedPlugins.set(info.id, signature);
+    if (!info.enabled || info.quarantined) {
+      unloadPlugin(info.id);
+      setState(info.id, info.quarantined ? "quarantined" : "installed", info.lastError ?? undefined);
+      return;
+    }
+    if (reloadAll || reloadIds.has(info.id) || (previous !== undefined && previous !== signature)) {
+      await reloadPlugin(plugin, backend);
+    } else if (!states.has(info.id) || getPluginState(info.id) === "installed") {
+      await loadPlugin(plugin, backend);
+    }
+  }));
 }
 
 /** Render-crash report from PluginBoundary: the count is cumulative across
@@ -360,6 +442,7 @@ export function notePluginRenderOk(id: string) {
  *  a crash-looping plugin still quarantines across them. */
 export function prunePluginRuntimeState(id: string): void {
   delete crashCounts[id];
+  loadGenerations.delete(id);
   if (states.delete(id)) {
     statesSnapshot = [...states.values()];
     for (const l of stateListeners) l();

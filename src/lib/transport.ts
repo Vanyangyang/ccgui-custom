@@ -87,6 +87,9 @@ class WebBridge {
     if (msg.type === "hello") {
       this.versionValue = typeof msg.version === "string" ? msg.version : null;
       for (const w of this.versionWaiters.splice(0)) w(this.versionValue);
+      // Subscribers reload snapshots after every handshake, including reconnects
+      // where state-change events may have been missed while offline.
+      for (const cb of this.listeners.get("transport://connected") ?? []) cb(null);
       return;
     }
     if (msg.type === "response") {
@@ -135,7 +138,22 @@ class WebBridge {
     const { promise, resolve, reject } = Promise.withResolvers<T>();
     this.pending.set(id, {
       resolve: resolve as (v: unknown) => void,
-      reject,
+      reject: (error) => {
+        // These native commands return typed errors. The WS dispatch serializes
+        // them inside its string error field; retain codes used for conflict,
+        // rate-limit and permission feedback instead of degrading to "internal".
+        if (["mcp_inventory", "mcp_set_enabled", "mcp_probe", "skills_hub_query", "skills_hub_mutate"].includes(cmd)) {
+          try {
+            const typed: unknown = JSON.parse(error.message);
+            if (typed && typeof typed === "object" && "code" in typed && "message" in typed &&
+                typeof typed.code === "string" && typeof typed.message === "string") {
+              reject(typed);
+              return;
+            }
+          } catch { /* Ordinary transport failures remain Error objects. */ }
+        }
+        reject(error);
+      },
     });
     this.ws.send(JSON.stringify({ type: "invoke", id, cmd, args: args ?? {} }));
     return promise;

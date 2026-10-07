@@ -21,6 +21,55 @@ struct EnvGuard {
 
 static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+#[derive(Default)]
+struct ChangedEvents(std::sync::Mutex<Vec<(String, String)>>);
+
+impl crate::event_sink::Emit for ChangedEvents {
+    fn emit_json(&self, name: &str, payload: &str) {
+        self.0.lock().unwrap().push((name.into(), payload.into()));
+    }
+}
+
+#[tokio::test]
+async fn mutations_broadcast_invalidation_after_success_and_partial_failure() {
+    let _sandbox = Sandbox::new("change-events");
+    let desktop = std::sync::Arc::new(ChangedEvents::default());
+    let remote = std::sync::Arc::new(ChangedEvents::default());
+    let emitter = crate::event_sink::BroadcastEmit::new(desktop.clone());
+    emitter.add(remote.clone());
+    mutate_and_announce(emitter.as_ref(), "add_repo", json!({
+        "repo":{"owner":"test-owner","name":"test-skills","branch":"main"}
+    })).await.unwrap();
+    assert!(read_registry().repos.iter().any(|repo| repo["owner"] == "test-owner"));
+
+    // restore moves the copy and saves the registry before validating targets.
+    // Its failure must still tell both attached UIs to reread the changed state.
+    let mut registry = read_registry();
+    registry.skills.push(json!({
+        "id":"test-owner/test-skills:demo", "directory":"demo", "name":"demo",
+        "trashedAt":now_ms(), "trashedDirectory":"demo-trash",
+        "previousTargets":["unknown-target"], "targets":[]
+    }));
+    save_registry(&registry).unwrap();
+    let trashed = trash_dir().join("demo-trash");
+    fs::create_dir_all(&trashed).unwrap();
+    fs::write(trashed.join("SKILL.md"), "test content").unwrap();
+    let result = mutate_and_announce(emitter.as_ref(), "restore", json!({
+        "id":"test-owner/test-skills:demo"
+    })).await;
+    assert!(result.is_err());
+    assert!(!trashed.exists());
+    assert!(managed_skill_path("demo").unwrap().join("SKILL.md").is_file());
+    assert!(read_registry().skills[0].get("trashedAt").is_none());
+    let expected = vec![("skills://changed".into(), "null".into()); 2];
+    assert_eq!(*desktop.0.lock().unwrap(), expected);
+    assert_eq!(*remote.0.lock().unwrap(), expected);
+
+    assert!(mutate_and_announce(emitter.as_ref(), "unknown", json!({})).await.is_err());
+    assert_eq!(desktop.0.lock().unwrap().len(), 2);
+    assert_eq!(remote.0.lock().unwrap().len(), 2);
+}
+
 impl EnvGuard {
     fn new(vars: &[(&'static str, &Path)]) -> Self {
         let lock = crate::paths::HOME_ENV_LOCK.lock();

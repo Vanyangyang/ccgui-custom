@@ -20,7 +20,6 @@ import { canStartDraftLeader } from "@/features/leader/draft";
 import { useLeaderStore, manageLeader } from "@/features/leader/store";
 import { isDirectChild, sameIdentity } from "@/features/leader/types";
 import { parentOfBranch } from "@/features/leader/tree";
-import { isWeb } from "@/lib/transport";
 import { isManagedLeaderSession } from "@/features/leader/event-state";
 
 export interface ThreadMenuState {
@@ -188,7 +187,7 @@ export function ThreadContextMenu({
     const parent = parentOfBranch(branch);
     void useChatStore.getState().selectSession(parent.engine, parent.sessionId, parent.workspacePath);
   } });
-  if (identity && !isWeb && !meta?.remote && !isDraft && ["claude", "codex"].includes(identity.engine)) {
+  if (identity && !meta?.remote && !isDraft && ["claude", "codex"].includes(identity.engine)) {
     if (!branch) leaderEntries.push({ id: "leader-mode", icon: null, label: t(isLeader ? "leader.disable" : "leader.enable"), disabled: busy || (isLeader && children.length > 0),
       title: isLeader && children.length ? t("leader.disableBlocked") : undefined,
       onSelect: () => { void useLeaderStore.getState().setMode(identity, !isLeader).catch(() => useLeaderStore.setState({ managing: identity })); } });

@@ -844,12 +844,33 @@ pub async fn dsh_host_start(
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<DshHostStatus, String> {
     let settings = crate::settings::read_settings().unwrap_or_default();
-    ensure_host(&state.dsh_host, &settings).await?;
-    Ok(status_snapshot(&state.dsh_host, &settings).await)
+    let result = async {
+        ensure_host(&state.dsh_host, &settings).await?;
+        Ok(status_snapshot(&state.dsh_host, &settings).await)
+    }
+    .await;
+    notify_config_changed(&state);
+    result
 }
 
 #[tauri::command]
 pub async fn dsh_host_stop(state: tauri::State<'_, crate::AppState>) -> Result<OkResult, String> {
+    // The first kill may commit even when stopping the remaining listener
+    // fails, so attached clients must re-probe on both result paths.
+    let result = dsh_host_stop_inner(&state).await;
+    notify_config_changed(&state);
+    result
+}
+
+fn notify_config_changed(state: &crate::AppState) {
+    use crate::event_sink::Emit;
+    state
+        .emitters
+        .emit_json("engine-config://changed", "{\"engine\":\"dsh\"}");
+}
+
+async fn dsh_host_stop_inner(state: &crate::AppState) -> Result<OkResult, String> {
+    let _serialize = state.dsh_host.ensure.lock().await;
     let settings = crate::settings::read_settings().unwrap_or_default();
     let cfg = HostConfig::from(&settings);
     // Kill only our own spawned child first.

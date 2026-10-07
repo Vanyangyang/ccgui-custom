@@ -34,6 +34,110 @@ struct DeviceIdArgs {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeviceRenameArgs { id: String, name: String }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CliUpdateArgs { engine: String, run_id: String }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PiCredentialArgs { engine: String, provider_id: String, key: String }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PiProviderArgs { engine: String, provider_id: String }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PiModelsArgs { engine: String, text: String }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct QuotaArgs {
+    provider_id: Option<String>, force: Option<bool>, cache_only: Option<bool>, workspace_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RepoPathArgs { repo_path: String }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorktreeCreateArgs { creation_id: String, args: crate::git_worktree::WorktreeCreateArgs }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreationIdArgs { creation_id: String }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorktreeRemoveArgs { repo_path: String, worktree_path: String, branch: Option<String>, delete_branch: bool }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BranchMergedArgs { repo_path: String, branch: String, base: String }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ResolvePrArgs { repo_path: String, input: String, suggested_branch: String, worktree_path: String }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PluginUninstallArgs { id: String, delete_data: bool }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PluginEnabledArgs { id: String, enabled: bool }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PluginInstallPathArgs { path: String, request_id: Option<String> }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PluginInstallMarketArgs { id: String, request_id: Option<String> }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LeaderModeArgs {
+    engine: String,
+    session_id: String,
+    workspace_path: String,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LeaderBranchArgs {
+    parent_engine: String,
+    parent_session_id: String,
+    workspace_path: String,
+    branch_id: String,
+    action: String,
+    ttl_seconds: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LeaderGroupArgs {
+    engine: String,
+    session_id: String,
+    workspace_path: String,
+    action: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RespondPlanReviewArgs {
+    plan_id: String,
+    expected_revision: i64,
+    decision: crate::engine::plan_review::PlanDecision,
+    feedback: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct DiagnosticsEnabledArgs {
     enabled: bool,
 }
@@ -58,6 +162,92 @@ fn parse_args<T: serde::de::DeserializeOwned>(raw: &Value) -> Result<T, String> 
 fn ser<T: serde::Serialize>(r: Result<T, String>) -> Result<Value, String> {
     r.and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
 }
+
+// The socket error field is a string. Preserve the native code/message pair
+// for transports to decode, rather than reducing conflict/permission to internal.
+fn ser_native_error<T: serde::Serialize, E: serde::Serialize>(r: Result<T, E>) -> Result<Value, String> {
+    ser(r.map_err(|error| serde_json::to_string(&error).unwrap_or_else(|_| "invalid native error".into())))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct McpInventoryArgs { workspace: Option<String> }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpSetEnabledArgs { request: crate::mcp::McpSetEnabledRequest }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpProbeArgs { request: crate::mcp::probe::McpProbeRequest }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillsQueryArgs { mode: String, params: Value }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillsMutationArgs { action: String, payload: Value }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GrantPathArgs { path: String }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PluginStorageSetArgs { id: String, key: String, value: Value }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PluginAgentStartArgs {
+    plugin_id: String,
+    engine: String,
+    prompt: String,
+    workspace_path: String,
+    model: Option<String>,
+    provider_id: Option<String>,
+    session_id: Option<String>,
+    read_only: Option<bool>,
+    request_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PluginAgentInterruptArgs { plugin_id: String, run_id: String }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PluginHttpArgs {
+    plugin_id: String,
+    method: String,
+    url: String,
+    headers: Option<std::collections::HashMap<String, String>>,
+    body: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PluginExecRunArgs {
+    plugin_id: String,
+    bin: String,
+    args: Vec<String>,
+    env: Option<std::collections::HashMap<String, String>>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PluginExecSpawnArgs {
+    plugin_id: String,
+    bin: String,
+    args: Vec<String>,
+    env: Option<std::collections::HashMap<String, String>>,
+    lifecycle: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PluginCapabilityArgs { plugin_id: String }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -533,6 +723,7 @@ pub(super) async fn dispatch(
         }
         return Err(error);
     }
+    authorize_collaboration_context(&app.state::<crate::AppState>().db, cmd, context)?;
     match cmd {
         "spellcast_workbench_status" => {
             serde_json::to_value(app.state::<crate::spellcast::workbench::WorkbenchAccess>()
@@ -584,6 +775,7 @@ pub(super) async fn dispatch(
             let a: UpsertProviderArgs = parse_args(&raw)?;
             ser(crate::config::upsert_provider(
                 app.state(),
+                app.state(),
                 a.engine,
                 a.id,
                 a.json,
@@ -591,11 +783,12 @@ pub(super) async fn dispatch(
         }
         "delete_provider" => {
             let a: EngineIdArgs = parse_args(&raw)?;
-            ser(crate::config::delete_provider(app.state(), a.engine, a.id))
+            ser(crate::config::delete_provider(app.state(), app.state(), a.engine, a.id))
         }
         "set_current_provider" => {
             let a: EngineIdArgs = parse_args(&raw)?;
             ser(crate::config::set_current_provider(
+                app.state(),
                 app.state(),
                 a.engine,
                 a.id,
@@ -623,6 +816,7 @@ pub(super) async fn dispatch(
             let a: ReorderProvidersArgs = parse_args(&raw)?;
             ser(crate::config::reorder_providers(
                 app.state(),
+                app.state(),
                 a.engine,
                 a.ids,
             ))
@@ -630,6 +824,7 @@ pub(super) async fn dispatch(
         "set_engine_enabled" => {
             let a: SetEngineEnabledArgs = parse_args(&raw)?;
             ser(crate::config::set_engine_enabled(
+                app.state(),
                 app.state(),
                 a.engine,
                 a.enabled,
@@ -665,7 +860,74 @@ pub(super) async fn dispatch(
             ser(crate::settings::update_settings_authorized(app.clone(), a.settings,
                 || authorize_spellcast_context(&db, "spellcast_workbench_set_enabled", context).is_ok()))
         }
+        // Engine management always executes on the host, including probes and installers.
+        "cli_version_status" => {
+            let a: EngineArgs = parse_args(&raw)?;
+            ser(crate::cli_lifecycle::cli_version_status(a.engine).await)
+        }
+        "cli_update_plan" => {
+            let a: EngineArgs = parse_args(&raw)?;
+            ser(crate::cli_lifecycle::cli_update_plan(a.engine).await)
+        }
+        "cli_update_snapshot" => {
+            let a: EngineArgs = parse_args(&raw)?;
+            ser(crate::cli_lifecycle::cli_update_snapshot(a.engine))
+        }
+        "cli_update" => {
+            let a: CliUpdateArgs = parse_args(&raw)?;
+            ser(crate::cli_lifecycle::cli_update(a.engine, a.run_id, app.state()).await)
+        }
+        "dsh_host_status" => ser(crate::dsh_host::dsh_host_status(app.state()).await),
+        "dsh_host_start" => ser(crate::dsh_host::dsh_host_start(app.state()).await),
+        "dsh_host_stop" => ser(crate::dsh_host::dsh_host_stop(app.state()).await),
+        "pi_family_auth_list" => {
+            let a: EngineArgs = parse_args(&raw)?;
+            ser(crate::engine::pi_family_auth::pi_family_auth_list(a.engine))
+        }
+        "pi_family_auth_set_api_key" => {
+            let a: PiCredentialArgs = parse_args(&raw)?;
+            ser(crate::engine::pi_family_auth::pi_family_auth_set_api_key(app.state(), a.engine, a.provider_id, a.key))
+        }
+        "pi_family_auth_delete_credential" => {
+            let a: PiProviderArgs = parse_args(&raw)?;
+            ser(crate::engine::pi_family_auth::pi_family_auth_delete_credential(app.state(), a.engine, a.provider_id))
+        }
+        "pi_family_models_config_read" => {
+            let a: EngineArgs = parse_args(&raw)?;
+            ser(crate::engine::pi_family_auth::pi_family_models_config_read(a.engine))
+        }
+        "pi_family_models_config_write" => {
+            let a: PiModelsArgs = parse_args(&raw)?;
+            ser(crate::engine::pi_family_auth::pi_family_models_config_write(app.state(), a.engine, a.text))
+        }
+        "claude_quota_read" => {
+            let a: QuotaArgs = parse_args(&raw)?;
+            ser(crate::claude_quota::claude_quota_read(app.state(), a.provider_id, a.force, a.cache_only, a.workspace_path).await)
+        }
         // engine
+        "leader_snapshot" => ser(crate::leader::snapshot()),
+        "leader_set_mode" => {
+            let a: LeaderModeArgs = parse_args(&raw)?;
+            ser(crate::leader::set_mode(&app.state::<crate::AppState>().db,
+                a.engine, a.session_id, a.workspace_path, a.enabled))
+        }
+        "leader_branch_action" => {
+            let a: LeaderBranchArgs = parse_args(&raw)?;
+            ser(crate::leader::branch_action(&app.state::<crate::AppState>().db,
+                a.parent_engine, a.parent_session_id, a.workspace_path, a.branch_id, a.action, a.ttl_seconds).await)
+        }
+        "leader_group_action" => {
+            let a: LeaderGroupArgs = parse_args(&raw)?;
+            ser(crate::leader::group_action(&app.state::<crate::AppState>().db,
+                a.engine, a.session_id, a.workspace_path, a.action).await)
+        }
+        "send_leader_message" => {
+            let a: SendMessageArgs = parse_args(&raw)?;
+            ser(crate::engine::send_leader_message_authorized(&app.state::<crate::AppState>(),
+                a.engine, a.workspace_path, a.session_id, a.prompt, a.image_paths,
+                a.model, a.effort, a.permission, a.provider_id, a.run_id, a.computer_use,
+                a.claude_ultracode).await)
+        }
         "send_message" => {
             let a: SendMessageArgs = parse_args(&raw)?;
             ser(crate::engine::send_message(
@@ -688,6 +950,14 @@ pub(super) async fn dispatch(
         "interrupt_session" => {
             let a: SessionIdArgs = parse_args(&raw)?;
             ser(crate::engine::interrupt_session(app.state(), a.session_id).await)
+        }
+        "list_plan_reviews" => {
+            let a: EngineSessionArgs = parse_args(&raw)?;
+            ser(crate::engine::list_plan_reviews(app.state(), a.engine, a.session_id).await)
+        }
+        "respond_plan_review" => {
+            let a: RespondPlanReviewArgs = parse_args(&raw)?;
+            ser(crate::engine::respond_plan_review(app.state(), a.plan_id, a.expected_revision, a.decision, a.feedback).await)
         }
         // Native follow-up / Esc against a live claude CLI: the remote UI runs
         // the same chat store, so it calls them too (else `unknown command`).
@@ -971,6 +1241,28 @@ pub(super) async fn dispatch(
             let a: PathArgs = parse_args(&raw)?;
             ser(crate::slash_commands::list_slash_commands(app.state(), a.path).await)
         }
+
+        // Tool management runs on the paired desktop with its native validation.
+        "mcp_inventory" => {
+            let a: McpInventoryArgs = parse_args(&raw)?;
+            ser_native_error(crate::mcp::mcp_inventory(app.state(), a.workspace).await)
+        }
+        "mcp_set_enabled" => {
+            let a: McpSetEnabledArgs = parse_args(&raw)?;
+            ser_native_error(crate::mcp::mcp_set_enabled(app.state(), a.request).await)
+        }
+        "mcp_probe" => {
+            let a: McpProbeArgs = parse_args(&raw)?;
+            ser_native_error(crate::mcp::probe::mcp_probe(app.state(), a.request).await)
+        }
+        "skills_hub_query" => {
+            let a: SkillsQueryArgs = parse_args(&raw)?;
+            ser_native_error(crate::skills_hub::skills_hub_query(a.mode, a.params).await)
+        }
+        "skills_hub_mutate" => {
+            let a: SkillsMutationArgs = parse_args(&raw)?;
+            ser_native_error(crate::skills_hub::skills_hub_mutate(app.state(), a.action, a.payload).await)
+        }
         // agents & prompts (composer `#`/`!` pickers)
         "agent_list" => ser(crate::agents::agent_list().await),
         "agent_add" => {
@@ -1049,8 +1341,46 @@ pub(super) async fn dispatch(
             let a: PromptMoveArgs = parse_args(&raw)?;
             ser(crate::prompts::prompts_move(app.state(), a.path, a.prompt_path, a.scope).await)
         }
-        // NB: grant_scope/grant_root/revoke_granted_root are intentionally
-        // absent — remote clients must not widen the filesystem boundary.
+        // Approved remote users may manage host roots; file operations retain
+        // ensure_allowed and every grant mutation rechecks remote authorization.
+        "grant_scope" => {
+            let a: GrantPathArgs = parse_args(&raw)?;
+            ser(crate::files::grant_scope(a.path))
+        }
+        "grant_root" => {
+            let a: GrantPathArgs = parse_args(&raw)?;
+            ser(crate::files::grant_root(app.state(), a.path))
+        }
+        "list_granted_roots" => ser(crate::files::list_granted_roots(app.state())),
+        "revoke_granted_root" => {
+            let a: GrantPathArgs = parse_args(&raw)?;
+            ser(crate::files::revoke_granted_root(app.state(), a.path))
+        }
+        "git_worktree_list" => {
+            let a: RepoPathArgs = parse_args(&raw)?;
+            ser(crate::git_worktree::git_worktree_list(a.repo_path).await)
+        }
+        "git_worktree_create" => {
+            let a: WorktreeCreateArgs = parse_args(&raw)?;
+            ser(crate::git_worktree::git_worktree_create(app.clone(), app.state(), a.creation_id, a.args).await)
+        }
+        "git_worktree_create_cancel" => {
+            let a: CreationIdArgs = parse_args(&raw)?;
+            Ok(serde_json::json!(crate::git_worktree::git_worktree_create_cancel(app.state(), a.creation_id)))
+        }
+        "git_worktree_creation_snapshot" => Ok(serde_json::json!(crate::git_worktree::git_worktree_creation_snapshot(app.state()))),
+        "git_worktree_remove" => {
+            let a: WorktreeRemoveArgs = parse_args(&raw)?;
+            ser(crate::git_worktree::git_worktree_remove(app.state(), a.repo_path, a.worktree_path, a.branch, a.delete_branch).await)
+        }
+        "git_branch_merged" => {
+            let a: BranchMergedArgs = parse_args(&raw)?;
+            ser(crate::git_worktree::git_branch_merged(a.repo_path, a.branch, a.base).await)
+        }
+        "git_resolve_pr" => {
+            let a: ResolvePrArgs = parse_args(&raw)?;
+            ser(crate::git_worktree::git_resolve_pr(a.repo_path, a.input, a.suggested_branch, a.worktree_path).await)
+        }
         // git
         "git_status" => {
             let a: PathArgs = parse_args(&raw)?;
@@ -1180,6 +1510,12 @@ pub(super) async fn dispatch(
         // is already device-scoped, and the desktop page would otherwise be
         // the only way to approve a browser the user is holding.
         "web_devices" => ser(web_devices(app.clone())),
+        "web_device_rename" => {
+            let a: DeviceRenameArgs = parse_args(&raw)?;
+            ser(super::web_device_rename(app.clone(), a.id, a.name))
+        }
+        "rotate_web_pair_key" => ser(super::rotate_web_pair_key(app.clone())),
+        "remote_control_active" => Ok(serde_json::json!(super::remote_control_active())),
         "web_device_approve" => {
             let a: DeviceIdArgs = parse_args(&raw)?;
             ser(web_device_approve(app.clone(), a.id))
@@ -1188,10 +1524,30 @@ pub(super) async fn dispatch(
             let a: DeviceIdArgs = parse_args(&raw)?;
             ser(web_device_revoke(app.clone(), a.id))
         }
-        // plugins (plan §9 risk table ruling): read-only commands ride the
-        // bridge so web clients render plugin UI; install/uninstall/enable/
-        // storage writes stay desktop-only and fall through to unknown.
+        // Plugin lifecycle and granted tool execution share the native host.
+        // Desktop chat coordination and global crash quarantine remain native.
         "plugin_list" => ser(crate::plugins::plugin_list(app.state())),
+        "plugin_install_from_path" => {
+            let a: PluginInstallPathArgs = parse_args(&raw)?;
+            ser(crate::plugins::plugin_install_from_path(app.state(), a.path, a.request_id).await)
+        }
+        "plugin_install_from_marketplace" => {
+            let a: PluginInstallMarketArgs = parse_args(&raw)?;
+            ser(crate::plugins::market::plugin_install_from_marketplace(app.state(), a.id, a.request_id).await)
+        }
+        "plugin_set_enabled" => {
+            let a: PluginEnabledArgs = parse_args(&raw)?;
+            ser(crate::plugins::plugin_set_enabled(app.state(), a.id, a.enabled))
+        }
+        "plugin_uninstall" => {
+            let a: PluginUninstallArgs = parse_args(&raw)?;
+            ser(crate::plugins::plugin_uninstall(app.state(), app.state(), a.id, a.delete_data))
+        }
+        "plugin_reload" => {
+            let a: PluginIdArgs = parse_args(&raw)?;
+            ser(crate::plugins::plugin_reload(app.state(), a.id))
+        }
+        "creator_skill_install" => Ok(serde_json::json!(crate::creator_skill::creator_skill_install(app.clone()))),
         "plugin_read_artwork" => {
             let a: PluginReadArtworkArgs = parse_args(&raw)?;
             ser(crate::plugins::plugin_read_artwork(a.id, a.path))
@@ -1204,8 +1560,44 @@ pub(super) async fn dispatch(
             let a: PluginStorageGetArgs = parse_args(&raw)?;
             ser(crate::plugins::plugin_storage_get(app.state(), a.id, a.key))
         }
+        "plugin_storage_set" => {
+            let a: PluginStorageSetArgs = parse_args(&raw)?;
+            ser(crate::plugins::plugin_storage_set(app.state(), a.id, a.key, a.value))
+        }
+        "plugin_storage_delete" => {
+            let a: PluginStorageGetArgs = parse_args(&raw)?;
+            ser(crate::plugins::plugin_storage_delete(app.state(), a.id, a.key))
+        }
+        // All egress goes through enabled/manifest grant checks in plugin_caps;
+        // interrupt and cleanup also retain native plugin ownership checks.
+        "plugin_agent_start" => {
+            let a: PluginAgentStartArgs = parse_args(&raw)?;
+            ser(crate::plugin_caps::plugin_agent_start(app.clone(), a.plugin_id,
+                a.engine, a.prompt, a.workspace_path, a.model, a.provider_id,
+                a.session_id, a.read_only, a.request_id).await)
+        }
+        "plugin_agent_interrupt" => {
+            let a: PluginAgentInterruptArgs = parse_args(&raw)?;
+            ser(crate::plugin_caps::plugin_agent_interrupt(app.clone(), a.plugin_id, a.run_id).await)
+        }
+        "plugin_http_request" => {
+            let a: PluginHttpArgs = parse_args(&raw)?;
+            ser(crate::plugin_caps::plugin_http_request(a.plugin_id, a.method, a.url, a.headers, a.body).await)
+        }
+        "plugin_exec_run" => {
+            let a: PluginExecRunArgs = parse_args(&raw)?;
+            ser(crate::plugin_caps::plugin_exec_run(a.plugin_id, a.bin, a.args, a.env, a.timeout_ms).await)
+        }
+        "plugin_exec_spawn" => {
+            let a: PluginExecSpawnArgs = parse_args(&raw)?;
+            ser(crate::plugin_caps::plugin_exec_spawn(a.plugin_id, a.bin, a.args, a.env, a.lifecycle).await)
+        }
+        "plugin_exec_kill" => {
+            let a: PluginCapabilityArgs = parse_args(&raw)?;
+            ser(crate::plugin_caps::plugin_exec_kill(a.plugin_id).await)
+        }
         // Marketplace browsing is read-only too, so the web client renders
-        // the market page; plugin_install_from_marketplace stays desktop-only.
+        // the market page; installation uses the host lifecycle routes above.
         "plugin_fetch_index" => ser(crate::plugins::market::plugin_fetch_index(false).await),
         "plugin_fetch_market_readme" => {
             let a: PluginIdArgs = parse_args(&raw)?;
@@ -1214,6 +1606,47 @@ pub(super) async fn dispatch(
         "plugin_check_updates" => ser(crate::plugins::market::plugin_check_updates().await),
         _ => Err(format!("unknown command: {cmd}")),
     }
+}
+
+// The socket handshake already validates the LAN token or approved relay device.
+// Recheck device revocation for every collaboration operation, and require same-origin
+// browser writes. An authenticated LAN-token connection has no device row.
+fn collaboration_write_required(command: &str) -> Option<bool> {
+    match command {
+        "leader_snapshot" | "list_plan_reviews" | "mcp_inventory" | "skills_hub_query"
+        | "grant_scope" | "list_granted_roots" | "plugin_list" | "plugin_read_artwork"
+        | "plugin_read_file" | "plugin_storage_get"
+        | "cli_version_status" | "cli_update_plan" | "cli_update_snapshot"
+        | "dsh_host_status" | "pi_family_auth_list" | "pi_family_models_config_read"
+        | "claude_quota_read" | "git_worktree_list" | "git_worktree_creation_snapshot"
+        | "git_branch_merged" | "git_resolve_pr" | "remote_control_active" => Some(false),
+        "leader_set_mode" | "leader_branch_action" | "leader_group_action" | "send_leader_message"
+        | "respond_plan_review" | "add_workspace" | "plugin_add_workspace" | "mcp_set_enabled"
+        | "mcp_probe" | "skills_hub_mutate" | "grant_root" | "revoke_granted_root"
+        | "plugin_agent_start" | "plugin_agent_interrupt" | "plugin_http_request"
+        | "plugin_exec_run" | "plugin_exec_spawn" | "plugin_exec_kill"
+        | "plugin_storage_set" | "plugin_storage_delete"
+        | "cli_update" | "dsh_host_start" | "dsh_host_stop"
+        | "pi_family_auth_set_api_key" | "pi_family_auth_delete_credential" | "pi_family_models_config_write"
+        | "git_worktree_create" | "git_worktree_create_cancel" | "git_worktree_remove"
+        | "plugin_install_from_path" | "plugin_install_from_marketplace" | "plugin_set_enabled"
+        | "plugin_uninstall" | "plugin_reload" | "creator_skill_install"
+        | "web_device_rename" | "rotate_web_pair_key"
+        | "upsert_provider" | "delete_provider" | "set_current_provider" | "reorder_providers" | "set_engine_enabled" => Some(true),
+        _ => None,
+    }
+}
+
+fn authorize_collaboration_context(db: &crate::db::Db, command: &str, context: &super::RequestContext) -> Result<(), String> {
+    // Revocation and socket lifetime apply even to pre-existing commands.
+    // Additional origin requirements cover the collaboration write surface.
+    let write = collaboration_write_required(command).unwrap_or(false);
+    let authorized = if context.device.is_empty() {
+        context.live.load(std::sync::atomic::Ordering::SeqCst) && (!write || context.origin_allowed)
+    } else {
+        context.authorized(db, write)
+    };
+    if authorized { Ok(()) } else { Err("Remote access is no longer authorized; reconnect this device".into()) }
 }
 
 fn authorize_spellcast_request(app: &tauri::AppHandle, command: &str, context: &super::RequestContext) -> Result<(), String> {
@@ -1240,6 +1673,268 @@ fn authorize_spellcast_context(db: &crate::db::Db, command: &str, context: &supe
 mod follow_up_args_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn legacy_commands_also_recheck_device_revocation_and_closed_connections() {
+        let db = crate::db::Db::open_at(std::path::Path::new(":memory:")).unwrap();
+        db.web_device_touch("legacy", "test", 1).unwrap();
+        db.web_device_approve("legacy", 2).unwrap();
+        let context = super::super::RequestContext::from_handshake(&db, "legacy".into(), true);
+        db.web_device_revoke("legacy").unwrap();
+        for command in ["send_message", "terminal_write", "web_device_approve", "remove_workspace"] {
+            assert!(authorize_collaboration_context(&db, command, &context).is_err());
+        }
+        let lan = super::super::RequestContext::from_handshake(&db, String::new(), true);
+        lan.live.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(authorize_collaboration_context(&db, "send_message", &lan).is_err());
+    }
+
+    #[test]
+    fn collaboration_controls_recheck_approval_origin_and_socket_lifetime() {
+        let db = crate::db::Db::open_at(std::path::Path::new(":memory:")).unwrap();
+        let commands = [
+            ("leader_snapshot", false), ("leader_set_mode", true), ("leader_branch_action", true),
+            ("leader_group_action", true), ("send_leader_message", true), ("list_plan_reviews", false),
+            ("respond_plan_review", true), ("mcp_inventory", false), ("mcp_set_enabled", true),
+            ("mcp_probe", true), ("skills_hub_query", false), ("skills_hub_mutate", true),
+            ("grant_scope", false), ("grant_root", true), ("list_granted_roots", false),
+            ("revoke_granted_root", true), ("add_workspace", true), ("plugin_add_workspace", true),
+            ("plugin_agent_start", true), ("plugin_agent_interrupt", true), ("plugin_http_request", true),
+            ("plugin_exec_run", true), ("plugin_exec_spawn", true), ("plugin_exec_kill", true),
+            ("plugin_storage_set", true), ("plugin_storage_delete", true), ("plugin_storage_get", false),
+            ("plugin_list", false), ("plugin_read_file", false), ("plugin_read_artwork", false),
+            ("cli_version_status", false), ("cli_update_plan", false), ("cli_update_snapshot", false), ("cli_update", true),
+            ("dsh_host_status", false), ("dsh_host_start", true), ("dsh_host_stop", true),
+            ("pi_family_auth_list", false), ("pi_family_models_config_read", false),
+            ("pi_family_auth_set_api_key", true), ("pi_family_auth_delete_credential", true), ("pi_family_models_config_write", true),
+            ("claude_quota_read", false), ("git_worktree_list", false), ("git_worktree_creation_snapshot", false),
+            ("git_branch_merged", false), ("git_resolve_pr", false), ("git_worktree_create", true),
+            ("git_worktree_create_cancel", true), ("git_worktree_remove", true),
+            ("plugin_install_from_path", true), ("plugin_install_from_marketplace", true),
+            ("plugin_set_enabled", true), ("plugin_uninstall", true), ("plugin_reload", true),
+            ("creator_skill_install", true), ("web_device_rename", true), ("rotate_web_pair_key", true), ("remote_control_active", false),
+            ("upsert_provider", true), ("delete_provider", true), ("set_current_provider", true),
+            ("reorder_providers", true), ("set_engine_enabled", true),
+        ];
+        for (command, write) in commands {
+            assert_eq!(collaboration_write_required(command), Some(write), "{command}");
+            let read_only = !write;
+            db.web_device_touch("leader-device", "test browser", 1).unwrap();
+            let pending = super::super::RequestContext::from_handshake(&db, "leader-device".into(), true);
+            assert!(authorize_collaboration_context(&db, command, &pending).is_err());
+            db.web_device_approve("leader-device", 2).unwrap();
+            let context = super::super::RequestContext::from_handshake(&db, "leader-device".into(), true);
+            assert!(authorize_collaboration_context(&db, command, &context).is_ok());
+            let foreign_origin = super::super::RequestContext::from_handshake(&db, "leader-device".into(), false);
+            assert_eq!(authorize_collaboration_context(&db, command, &foreign_origin).is_ok(), read_only);
+            db.web_device_revoke("leader-device").unwrap();
+            assert!(authorize_collaboration_context(&db, command, &context).is_err());
+            db.web_device_touch("leader-device", "test browser", 3).unwrap();
+            db.web_device_approve("leader-device", 4).unwrap();
+            assert!(authorize_collaboration_context(&db, command, &context).is_err(), "old socket must not inherit a new approval");
+            let closed = super::super::RequestContext::from_handshake(&db, "leader-device".into(), true);
+            closed.live.store(false, std::sync::atomic::Ordering::SeqCst);
+            assert!(authorize_collaboration_context(&db, command, &closed).is_err());
+            db.web_device_revoke("leader-device").unwrap();
+
+            // Legacy LAN-token access is already authenticated by the handshake.
+            let lan = super::super::RequestContext::from_handshake(&db, String::new(), true);
+            assert!(authorize_collaboration_context(&db, command, &lan).is_ok());
+            lan.live.store(false, std::sync::atomic::Ordering::SeqCst);
+            assert!(authorize_collaboration_context(&db, command, &lan).is_err());
+            let no_origin = super::super::RequestContext::from_handshake(&db, String::new(), false);
+            assert_eq!(authorize_collaboration_context(&db, command, &no_origin).is_ok(), read_only);
+        }
+        for excluded in ["unknown_command", "plugin_quarantine", "host_chat_ready", "spellcast_native_pin", "restart_app"] {
+            assert_eq!(collaboration_write_required(excluded), None);
+        }
+    }
+
+    #[test]
+    fn remote_management_args_preserve_explicit_host_targets_and_decisions() {
+        let legacy: PluginInstallPathArgs = parse_args(&json!({"path":"/plugins/demo"})).unwrap();
+        assert!(legacy.request_id.is_none());
+        let install: PluginInstallMarketArgs = parse_args(&json!({"id":"demo","requestId":"attempt-2"})).unwrap();
+        assert_eq!(install.request_id.as_deref(), Some("attempt-2"));
+        let remove: WorktreeRemoveArgs = parse_args(&json!({"repoPath":"/repo","worktreePath":"/work","branch":null,"deleteBranch":false})).unwrap();
+        assert_eq!(remove.repo_path, "/repo");
+        assert_eq!(remove.worktree_path, "/work");
+        assert!(remove.branch.is_none());
+        assert!(!remove.delete_branch);
+        assert!(parse_args::<WorktreeRemoveArgs>(&json!({"repoPath":"/repo","worktreePath":"/work"})).is_err());
+        let pr: ResolvePrArgs = parse_args(&json!({"repoPath":"/repo","input":"https://github.com/a/b/pull/12","suggestedBranch":"pr-12","worktreePath":"/work"})).unwrap();
+        assert_eq!(pr.suggested_branch, "pr-12");
+        let plugin: PluginUninstallArgs = parse_args(&json!({"id":"demo","deleteData":false})).unwrap();
+        assert!(!plugin.delete_data);
+        assert!(parse_args::<PluginUninstallArgs>(&json!({"id":"demo"})).is_err());
+        let enabled: PluginEnabledArgs = parse_args(&json!({"id":"demo","enabled":false})).unwrap();
+        assert!(!enabled.enabled);
+        let update: CliUpdateArgs = parse_args(&json!({"engine":"codex","runId":"run-1"})).unwrap();
+        assert_eq!(update.run_id, "run-1");
+        assert!(parse_args::<CliUpdateArgs>(&json!({"engine":"codex","runId":"run-1","command":"arbitrary shell"})).is_err());
+    }
+
+    #[test]
+    fn remote_credentials_and_quota_use_native_wire_contracts() {
+        let credential: PiCredentialArgs = parse_args(&json!({"engine":"pi","providerId":"provider","key":"test-key"})).unwrap();
+        assert_eq!(credential.provider_id, "provider");
+        assert_eq!(credential.key, "test-key");
+        assert!(parse_args::<PiCredentialArgs>(&json!({"engine":"pi","providerId":"provider","key":"test-key","path":"/arbitrary"})).is_err());
+        let models: PiModelsArgs = parse_args(&json!({"engine":"omp","text":"# keep comments\nproviders: {}"})).unwrap();
+        assert!(models.text.contains('\n'));
+        let defaults: QuotaArgs = parse_args(&json!({})).unwrap();
+        assert!(defaults.cache_only.is_none());
+        let quota: QuotaArgs = parse_args(&json!({"cacheOnly":true,"force":false,"providerId":"p","workspacePath":"/ws"})).unwrap();
+        assert_eq!(quota.cache_only, Some(true));
+        assert_eq!(quota.force, Some(false));
+        assert_eq!(quota.workspace_path.as_deref(), Some("/ws"));
+    }
+
+    #[test]
+    fn leader_web_args_preserve_identity_actions_and_ttl() {
+        let identity = json!({"engine":"claude","sessionId":"parent","workspacePath":"/ws"});
+        let mut mode = identity.clone();
+        mode["enabled"] = json!(true);
+        let parsed: LeaderModeArgs = parse_args(&mode).unwrap();
+        assert_eq!((parsed.engine.as_str(), parsed.session_id.as_str(), parsed.workspace_path.as_str(), parsed.enabled), ("claude", "parent", "/ws", true));
+        mode["device"] = json!("spoofed");
+        assert!(parse_args::<LeaderModeArgs>(&mode).is_err());
+        for action in ["archive", "restore", "delete"] {
+            let mut group = identity.clone();
+            group["action"] = json!(action);
+            assert_eq!(parse_args::<LeaderGroupArgs>(&group).unwrap().action, action);
+        }
+        let mut branch = json!({"parentEngine":"codex","parentSessionId":"parent","workspacePath":"/ws","branchId":"child","action":"renew"});
+        assert!(parse_args::<LeaderBranchArgs>(&branch).unwrap().ttl_seconds.is_none());
+        branch["ttlSeconds"] = json!(3600);
+        assert_eq!(parse_args::<LeaderBranchArgs>(&branch).unwrap().ttl_seconds, Some(3600));
+        branch["ttlSeconds"] = json!(-1);
+        assert!(parse_args::<LeaderBranchArgs>(&branch).is_err());
+    }
+
+    #[test]
+    fn plan_review_web_args_keep_revision_and_decision_contract() {
+        for decision in ["approve", "request_changes", "defer"] {
+            let raw = json!({"planId":"plan-1","expectedRevision":3,"decision":decision,"feedback":"收紧范围"});
+            let args: RespondPlanReviewArgs = parse_args(&raw).unwrap();
+            assert_eq!(args.plan_id, "plan-1");
+            assert_eq!(args.expected_revision, 3);
+            assert_eq!(args.feedback.as_deref(), Some("收紧范围"));
+            let expected = match decision {
+                "approve" => crate::engine::plan_review::PlanDecision::Approve,
+                "request_changes" => crate::engine::plan_review::PlanDecision::RequestChanges,
+                "defer" => crate::engine::plan_review::PlanDecision::Defer,
+                _ => unreachable!(),
+            };
+            assert_eq!(args.decision, expected);
+        }
+        assert!(parse_args::<RespondPlanReviewArgs>(&json!({"planId":"p","decision":"approve"})).is_err());
+        assert!(parse_args::<RespondPlanReviewArgs>(&json!({"planId":"p","expectedRevision":1,"decision":"force"})).is_err());
+    }
+
+    #[test]
+    fn mcp_args_keep_native_requests_and_conflict_errors() {
+        let inventory: McpInventoryArgs = parse_args(&json!({"workspace":"/ws"})).unwrap();
+        assert_eq!(inventory.workspace.as_deref(), Some("/ws"));
+        assert!(parse_args::<McpInventoryArgs>(&json!({})).unwrap().workspace.is_none());
+        let toggle: McpSetEnabledArgs = parse_args(&json!({"request":{
+            "entryId":"claude_project:tools", "enabled":false, "version":"rev-3", "workspace":"/ws"
+        }})).unwrap();
+        assert_eq!(toggle.request.entry_id, "claude_project:tools");
+        assert!(!toggle.request.enabled);
+        assert_eq!(toggle.request.version, "rev-3");
+        assert_eq!(toggle.request.workspace.as_deref(), Some("/ws"));
+        let probe: McpProbeArgs = parse_args(&json!({"request":{"entryId":"codex_user:tools"}})).unwrap();
+        assert_eq!(probe.request.entry_id, "codex_user:tools");
+        assert!(probe.request.workspace.is_none());
+        assert!(parse_args::<McpSetEnabledArgs>(&json!({"entryId":"x","enabled":true})).is_err());
+        assert!(parse_args::<McpSetEnabledArgs>(&json!({"request":{"entryId":"x","enabled":true}})).is_err());
+        assert!(parse_args::<McpProbeArgs>(&json!({"request":{}})).is_err());
+        let error = ser_native_error::<Value, _>(Err(crate::mcp::McpError::conflict("changed"))).unwrap_err();
+        assert_eq!(serde_json::from_str::<Value>(&error).unwrap(), json!({"code":"conflict","message":"changed"}));
+    }
+
+    #[test]
+    fn skills_args_preserve_query_and_mutation_payloads() {
+        let query: SkillsQueryArgs = parse_args(&json!({"mode":"search","params":{"q":"调试","offset":20}})).unwrap();
+        assert_eq!(query.mode, "search");
+        assert_eq!(query.params, json!({"q":"调试","offset":20}));
+        let mutation: SkillsMutationArgs = parse_args(&json!({"action":"set_targets","payload":{"id":"skill","targets":["claude","codex"]}})).unwrap();
+        assert_eq!(mutation.action, "set_targets");
+        assert_eq!(mutation.payload, json!({"id":"skill","targets":["claude","codex"]}));
+        assert!(parse_args::<SkillsQueryArgs>(&json!({"mode":"installed"})).is_err());
+        assert!(parse_args::<SkillsMutationArgs>(&json!({"action":"uninstall","id":"skill"})).is_err());
+    }
+
+    #[test]
+    fn grant_args_accept_only_host_path_and_workspace_keeps_registration_fields() {
+        let grant: GrantPathArgs = parse_args(&json!({"path":"C:/主机/work"})).unwrap();
+        assert_eq!(grant.path, "C:/主机/work");
+        assert!(parse_args::<GrantPathArgs>(&json!({"path":"/ws","device":"spoofed"})).is_err());
+        assert!(parse_args::<GrantPathArgs>(&json!({})).is_err());
+        let workspace: PathArgs = parse_args(&json!({"path":"/ws","kind":"worktree","parentId":"parent"})).unwrap();
+        assert_eq!(workspace.kind.as_deref(), Some("worktree"));
+        assert_eq!(workspace.parent_id.as_deref(), Some("parent"));
+    }
+
+    #[test]
+    fn plugin_agent_args_keep_identity_options_and_owned_run_id() {
+        let mut raw = json!({"pluginId":"tools","engine":"claude","prompt":"hello","workspacePath":"/ws"});
+        let defaults: PluginAgentStartArgs = parse_args(&raw).unwrap();
+        assert!(defaults.model.is_none() && defaults.provider_id.is_none() && defaults.session_id.is_none());
+        assert!(defaults.read_only.is_none() && defaults.request_id.is_none());
+        raw["model"] = json!("model-1");
+        raw["providerId"] = json!("provider-1");
+        raw["sessionId"] = json!("native-1");
+        raw["readOnly"] = json!(false);
+        raw["requestId"] = json!("0123456789abcdef0123456789abcdef");
+        let args: PluginAgentStartArgs = parse_args(&raw).unwrap();
+        assert_eq!((args.plugin_id.as_str(), args.engine.as_str(), args.prompt.as_str(), args.workspace_path.as_str()), ("tools","claude","hello","/ws"));
+        assert_eq!(args.model.as_deref(), Some("model-1"));
+        assert_eq!(args.provider_id.as_deref(), Some("provider-1"));
+        assert_eq!(args.session_id.as_deref(), Some("native-1"));
+        assert_eq!(args.read_only, Some(false));
+        assert_eq!(args.request_id.as_deref(), Some("0123456789abcdef0123456789abcdef"));
+        let stop: PluginAgentInterruptArgs = parse_args(&json!({"pluginId":"tools","runId":"pa-tools-0123456789abcdef0123456789abcdef"})).unwrap();
+        assert_eq!(stop.plugin_id, "tools");
+        assert_eq!(stop.run_id, "pa-tools-0123456789abcdef0123456789abcdef");
+        assert!(parse_args::<PluginAgentInterruptArgs>(&json!({"pluginId":"tools","sessionId":"native"})).is_err());
+        raw["permissions"] = json!(["agent"]);
+        assert!(parse_args::<PluginAgentStartArgs>(&raw).is_err());
+    }
+
+    #[test]
+    fn plugin_egress_args_keep_network_and_process_contracts() {
+        let http: PluginHttpArgs = parse_args(&json!({"pluginId":"tools","method":"POST","url":"https://example.com/tool","headers":{"Content-Type":"text/plain"},"body":"你好"})).unwrap();
+        assert_eq!((http.plugin_id.as_str(), http.method.as_str(), http.url.as_str()), ("tools","POST","https://example.com/tool"));
+        assert_eq!(http.headers.unwrap().get("Content-Type").map(String::as_str), Some("text/plain"));
+        assert_eq!(http.body.as_deref(), Some("你好"));
+        let run: PluginExecRunArgs = parse_args(&json!({"pluginId":"tools","bin":"node","args":["tool.js"],"env":{"MODE":"test"},"timeoutMs":250})).unwrap();
+        assert_eq!((run.plugin_id.as_str(),run.bin.as_str()), ("tools","node"));
+        assert_eq!(run.args, vec!["tool.js"]);
+        assert_eq!(run.env.unwrap().get("MODE").map(String::as_str), Some("test"));
+        assert_eq!(run.timeout_ms, Some(250));
+        let spawn: PluginExecSpawnArgs = parse_args(&json!({"pluginId":"tools","bin":"node","args":[],"lifecycle":"plugin"})).unwrap();
+        assert_eq!((spawn.plugin_id.as_str(),spawn.bin.as_str()), ("tools","node"));
+        assert!(spawn.args.is_empty() && spawn.env.is_none());
+        assert_eq!(spawn.lifecycle.as_deref(), Some("plugin"));
+        let kill: PluginCapabilityArgs = parse_args(&json!({"pluginId":"tools"})).unwrap();
+        assert_eq!(kill.plugin_id, "tools");
+        assert!(parse_args::<PluginExecRunArgs>(&json!({"pluginId":"tools","bin":"node","args":[],"timeoutMs":-1})).is_err());
+        assert!(parse_args::<PluginExecSpawnArgs>(&json!({"pluginId":"tools","bin":"node"})).is_err());
+        assert!(parse_args::<PluginCapabilityArgs>(&json!({"pluginId":"tools","pid":42})).is_err());
+    }
+
+    #[test]
+    fn plugin_storage_args_preserve_json_values_and_native_id_key() {
+        let set: PluginStorageSetArgs = parse_args(&json!({"id":"tools","key":"state","value":{"selected":[1,null,"中文"]}})).unwrap();
+        assert_eq!((set.id.as_str(),set.key.as_str()), ("tools","state"));
+        assert_eq!(set.value, json!({"selected":[1,null,"中文"]}));
+        let delete: PluginStorageGetArgs = parse_args(&json!({"id":"tools","key":"state"})).unwrap();
+        assert_eq!((delete.id.as_str(),delete.key.as_str()), ("tools","state"));
+        assert!(parse_args::<PluginStorageSetArgs>(&json!({"pluginId":"tools","key":"state","value":true})).is_err());
+        assert!(parse_args::<PluginStorageGetArgs>(&json!({"id":"tools"})).is_err());
+    }
 
     #[test]
     fn spellcast_native_identity_confirmation_cannot_be_dispatched_by_web() {

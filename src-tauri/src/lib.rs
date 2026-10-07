@@ -460,6 +460,7 @@ pub fn run() {
             plugins::plugin_install_from_path,
             plugins::plugin_uninstall,
             plugins::plugin_set_enabled,
+            plugins::plugin_reload,
             plugins::plugin_quarantine,
             plugins::plugin_read_artwork,
             plugins::plugin_read_file,
@@ -494,8 +495,7 @@ pub fn run() {
             computer_use::computer_use_permission_status,
             computer_use::computer_use_open_permission_settings,
             computer_use::computer_use_set_active,
-            // MCP inventory (设置 → 能力扩展 → MCP); desktop-only — the
-            // web bridge intentionally does not dispatch these.
+            // MCP inventory (设置 → 能力扩展 → MCP), shared with approved Web clients.
             mcp::mcp_inventory,
             mcp::mcp_set_enabled,
             mcp::probe::mcp_probe,
@@ -563,7 +563,7 @@ pub fn run() {
             prompts::prompts_update,
             prompts::prompts_delete,
             prompts::prompts_move,
-            // On-demand directory grants (desktop-only — see grant_root).
+            // On-demand host directory grants, shared with approved Web clients.
             files::grant_scope,
             files::grant_root,
             files::list_granted_roots,
@@ -586,6 +586,7 @@ pub fn run() {
             git_worktree::git_worktree_list,
             git_worktree::git_worktree_create,
             git_worktree::git_worktree_create_cancel,
+            git_worktree::git_worktree_creation_snapshot,
             git_worktree::git_worktree_remove,
             git_worktree::git_branch_merged,
             git_worktree::git_resolve_pr,
@@ -625,8 +626,7 @@ pub fn run() {
             web::web_device_approve,
             web::web_device_rename,
             web::web_device_revoke,
-            // Key rotation stays desktop-only: a phone rotating it would lock
-            // every other device out.
+            // Rotating the pairing code does not revoke existing device approvals.
             web::rotate_web_pair_key,
             web::remote_control_active,
             relay::web_relay_start,
@@ -640,6 +640,7 @@ pub fn run() {
             dsh_host::dsh_host_stop,
             cli_lifecycle::cli_version_status,
             cli_lifecycle::cli_update_plan,
+            cli_lifecycle::cli_update_snapshot,
             cli_lifecycle::cli_update,
         ])
         .build(tauri::generate_context!())

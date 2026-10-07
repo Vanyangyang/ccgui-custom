@@ -3,7 +3,6 @@ import { useTranslation } from "react-i18next";
 import { ModalShell, ConfirmDialog } from "@/components/dialogs";
 import { Button } from "@/components/base/buttons/button";
 import { useChatStore, sessionKey } from "@/features/chat/store";
-import { isWeb } from "@/lib/transport";
 import { errorText } from "@/lib/errors";
 import { useLeaderStore } from "./store";
 import { isDirectChild, leaderGroupRoot, leaderGroupBranches, sameIdentity, type LeaderBranch, type LeaderIdentity } from "./types";
@@ -75,23 +74,23 @@ function LeaderManagement({ parent }: { parent: LeaderIdentity }) {
             ? <p role="alert" className="text-body-2-medium text-text-error">{t("leader.groupDeletionIncomplete")}</p>
             : <p className="text-body-2-medium text-text-secondary">{t("leader.groupArchiveHint", { count: descendants.length })}</p>}
           {hasActivity && <p className="mt-1 text-caption-1-medium text-text-tertiary">{t("leader.groupArchiveIdle")}</p>}
-          {!isWeb && <div className="mt-3 flex flex-wrap gap-2">
+          <div className="mt-3 flex flex-wrap gap-2">
             <Button variant="secondary" size="small" disabled={busy || hasActivity || archivedGroup?.deletionStarted === true} onClick={() => groupAction("archive")}>{t("leader.archiveGroup")}</Button>
             <Button variant="danger" size="small" disabled={busy || hasActivity} onClick={() => setConfirmDelete(true)}>{t(archivedGroup?.deletionStarted ? "leader.retryDeleteGroup" : "leader.deleteGroup")}</Button>
-          </div>}
+          </div>
         </div> : <div className="text-body-2-medium text-text-secondary">
           <p>{t("leader.rootOnly")}</p>
           <Button variant="secondary" size="small" disabled={busy} onClick={() => useLeaderStore.setState({ managing: groupRoot, error: null })}>{t("leader.manageRoot")}</Button>
         </div>}
         {displayedError && <p role="alert" className="text-body-2-medium text-text-error">{displayedError}</p>}
-        {!isWeb && <div>
+        <div>
           <label className="flex flex-wrap items-center gap-2 text-body-2-medium text-text-secondary">
             {t("leader.ttlMinutes")}
             <input type="number" min={1} max={1440} step={1} value={ttlMinutes} placeholder={t("leader.ttlDefault")} aria-invalid={ttlSeconds === null} onChange={(e) => setTtlMinutes(e.target.value)} className="w-24 rounded border border-border-button-default p-1" />
           </label>
           <p className="mt-1 text-caption-1-medium text-text-tertiary">{t("leader.ttlDefaultHint")}</p>
           {ttlSeconds === null && <p className="mt-1 text-caption-1-medium text-text-error">{t("leader.ttlRangeError")}</p>}
-        </div>}
+        </div>
         {!children.length && <p className="text-body-2-medium text-text-tertiary">{t("leader.noChildren")}</p>}
         {children.map((branch) => {
           const deadline = leaderDeadlineInfo(branch);
@@ -117,10 +116,8 @@ function LeaderManagement({ parent }: { parent: LeaderIdentity }) {
           {branch.result && <details className="mt-2 text-body-2-medium text-text-secondary"><summary>{t("leader.result")}{branch.resultTruncated ? ` · ${t("leader.truncated")}` : ""}</summary><pre className="mt-2 whitespace-pre-wrap break-words font-sans">{branch.result}</pre></details>}
           <div className="mt-3 flex flex-wrap gap-2">
             <Button variant="secondary" size="small" disabled={!branch.sessionId || busy} onClick={() => open(branch)}>{t("leader.openChild")}</Button>
-            {!isWeb && <>
-              <Button variant="secondary" size="small" disabled={busy || branch.state === "reclaiming" || ttlSeconds === null} onClick={() => act(branch, "renew")}>{t("leader.renew")}</Button>
-              <Button variant="secondary" size="small" disabled={busy || ["completed", "failed", "stopped", "reclaiming"].includes(branch.state)} onClick={() => act(branch, "stop")}>{t("leader.stop")}</Button>
-            </>}
+            <Button variant="secondary" size="small" disabled={busy || branch.state === "reclaiming" || ttlSeconds === null} onClick={() => act(branch, "renew")}>{t("leader.renew")}</Button>
+            <Button variant="secondary" size="small" disabled={busy || ["completed", "failed", "stopped", "reclaiming"].includes(branch.state)} onClick={() => act(branch, "stop")}>{t("leader.stop")}</Button>
           </div>
         </div>; })}
         <div className="flex justify-end gap-2">

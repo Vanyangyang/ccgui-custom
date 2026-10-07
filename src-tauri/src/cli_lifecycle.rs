@@ -7,6 +7,7 @@
 //! — never on a timer: `npm view` is a network call and every probe spawns
 //! processes, so polling would keep the machine awake for nothing.
 
+use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,6 +31,7 @@ const ERROR_TAIL_CAP: usize = 2048;
 /// Chars per streamed output line; minified progress-bar lines would
 /// otherwise flood the IPC channel in one event.
 const PROGRESS_LINE_CAP: usize = 1000;
+const UPDATE_LOG_CAP: usize = 200;
 /// Per-stream capture cap for run_capture/run_streaming. Callers need the
 /// first line (version probes) or a failure tail — both fit in a few KB,
 /// and normal npm output stays well under this. Without a cap a chatty or
@@ -70,6 +72,116 @@ pub struct CliVersionStatus {
 pub struct UpdateResult {
     pub ok: bool,
     pub version: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CliUpdateLogLine {
+    pub stream: &'static str,
+    pub text: String,
+    pub sequence: u64,
+}
+
+/// One bounded, host-owned attempt per engine. A lost transport never starts a
+/// replacement installer; clients recover this record instead.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CliUpdateSnapshot {
+    pub engine: String,
+    pub run_id: String,
+    pub status: &'static str,
+    pub sequence: u64,
+    pub logs: Vec<CliUpdateLogLine>,
+    pub error: Option<String>,
+    pub version: Option<String>,
+}
+
+fn update_attempts() -> &'static parking_lot::Mutex<HashMap<String, CliUpdateSnapshot>> {
+    static ATTEMPTS: std::sync::OnceLock<parking_lot::Mutex<HashMap<String, CliUpdateSnapshot>>> =
+        std::sync::OnceLock::new();
+    ATTEMPTS.get_or_init(Default::default)
+}
+
+fn claim_update(
+    attempts: &mut HashMap<String, CliUpdateSnapshot>,
+    engine: &str,
+    run_id: &str,
+) -> Result<Option<UpdateResult>, String> {
+    if run_id.trim().is_empty() || run_id.len() > 256 {
+        return Err("A CLI update requires a non-empty runId of at most 256 bytes".into());
+    }
+    if let Some(previous) = attempts.get(engine) {
+        if previous.status == "running" {
+            return Err(format!(
+                "{engine} already has a running install/update; recover its progress instead"
+            ));
+        }
+        if previous.run_id == run_id {
+            return if previous.status == "done" {
+                Ok(Some(UpdateResult {
+                    ok: true,
+                    version: previous.version.clone(),
+                }))
+            } else {
+                Err(previous
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "CLI update failed".into()))
+            };
+        }
+    }
+    let sequence = attempts
+        .get(engine)
+        .map(|previous| previous.sequence)
+        .unwrap_or(0);
+    attempts.insert(
+        engine.into(),
+        CliUpdateSnapshot {
+            engine: engine.into(),
+            run_id: run_id.into(),
+            status: "running",
+            sequence,
+            logs: Vec::new(),
+            error: None,
+            version: None,
+        },
+    );
+    Ok(None)
+}
+
+#[tauri::command]
+pub fn cli_update_snapshot(engine: String) -> Result<Option<CliUpdateSnapshot>, String> {
+    let engine = checked_engine(&engine)?;
+    Ok(update_attempts().lock().get(&engine).cloned())
+}
+
+struct UpdateLease {
+    reporter: ProgressReporter,
+    completed: bool,
+}
+impl UpdateLease {
+    fn settle(&mut self, result: &Result<UpdateResult, String>) {
+        if let Some(snapshot) = update_attempts()
+            .lock()
+            .get_mut(self.reporter.engine.as_ref())
+        {
+            if snapshot.run_id == self.reporter.run_id.as_ref() {
+                snapshot.status = if result.is_ok() { "done" } else { "error" };
+                snapshot.version = result.as_ref().ok().and_then(|value| value.version.clone());
+                snapshot.error = result.as_ref().err().cloned();
+            }
+        }
+        self.completed = true;
+        self.reporter.emit("settled", None, Some(result.is_ok()));
+        self.reporter.flush();
+    }
+}
+impl Drop for UpdateLease {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.settle(&Err("CLI update interrupted before completion; check the installed version before retrying".into()));
+        }
+    }
 }
 /// What the one-click install dialog shows before the user confirms:
 /// the exact command plus a copy-paste fallback for manual runs.
@@ -254,23 +366,40 @@ pub async fn cli_update(
     state: State<'_, AppState>,
 ) -> Result<UpdateResult, String> {
     let engine = checked_engine(&engine)?;
-    let settings = crate::settings::read_settings().unwrap_or_default();
-    let bin = crate::engine::engine_bin(&settings, &engine);
-    let reporter = ProgressReporter::new(state.emitters.clone(), run_id, engine.clone());
-    match update_kind(&engine, &bin) {
-        Some("npm") => {
-            let package = npm_package(&engine).expect("npm kind implies package");
-            run_npm_install(package, &reporter).await?;
-        }
-        Some("native") => run_native_install(&engine, &reporter).await?,
-        _ => return Err(format!("{engine} 不支持一键安装/更新。")),
+    if let Some(result) = claim_update(&mut update_attempts().lock(), &engine, &run_id)? {
+        return Ok(result);
     }
-    // Fresh local version after the install.
-    let probe = probe_local_version(&bin).await;
-    Ok(UpdateResult {
-        ok: true,
-        version: probe.version,
-    })
+    let mut lease = UpdateLease {
+        reporter: ProgressReporter::new(state.emitters.clone(), run_id, engine.clone()),
+        completed: false,
+    };
+    lease.reporter.emit("started", None, None);
+    let result = async {
+        let settings = crate::settings::read_settings().unwrap_or_default();
+        let bin = crate::engine::engine_bin(&settings, &engine);
+        match update_kind(&engine, &bin) {
+            Some("npm") => {
+                let package = npm_package(&engine).expect("npm kind implies package");
+                run_npm_install(package, &lease.reporter).await?;
+            }
+            Some("native") => run_native_install(&engine, &lease.reporter).await?,
+            _ => return Err(format!("{engine} 不支持一键安装/更新。")),
+        }
+        // A subprocess's finished event is not the final lifecycle outcome.
+        let probe = probe_local_version(&bin).await;
+        Ok(UpdateResult {
+            ok: true,
+            version: probe.version,
+        })
+    }
+    .await;
+    lease.settle(&result);
+    use crate::event_sink::Emit;
+    state.emitters.emit_json(
+        "engine-config://changed",
+        &serde_json::json!({ "engine": engine }).to_string(),
+    );
+    result
 }
 
 /// npm global install argv, shared by the plan preview and the run so the
@@ -410,6 +539,36 @@ struct ProgressReporter {
     engine: Arc<str>,
 }
 
+fn record_progress(
+    attempts: &mut HashMap<String, CliUpdateSnapshot>,
+    engine: &str,
+    run_id: &str,
+    phase: &'static str,
+    line: Option<&str>,
+) -> Option<u64> {
+    attempts
+        .get_mut(engine)
+        .filter(|snapshot| snapshot.run_id == run_id)
+        .map(|snapshot| {
+            snapshot.sequence += 1;
+            if matches!(phase, "stdout" | "stderr") {
+                snapshot.logs.push(CliUpdateLogLine {
+                    stream: phase,
+                    text: line
+                        .unwrap_or_default()
+                        .chars()
+                        .take(PROGRESS_LINE_CAP)
+                        .collect(),
+                    sequence: snapshot.sequence,
+                });
+                if snapshot.logs.len() > UPDATE_LOG_CAP {
+                    snapshot.logs.remove(0);
+                }
+            }
+            snapshot.sequence
+        })
+}
+
 impl ProgressReporter {
     fn new(emitters: Arc<BroadcastEmit>, run_id: String, engine: String) -> Self {
         Self {
@@ -421,12 +580,23 @@ impl ProgressReporter {
 
     /// phase: "started" | "stdout" | "stderr" | "finished"
     fn emit(&self, phase: &'static str, line: Option<String>, exit_ok: Option<bool>) {
+        let sequence = {
+            let mut attempts = update_attempts().lock();
+            record_progress(
+                &mut attempts,
+                self.engine.as_ref(),
+                self.run_id.as_ref(),
+                phase,
+                line.as_deref(),
+            )
+        };
         self.sink.push(serde_json::json!({
             "runId": self.run_id,
             "engine": self.engine,
             "phase": phase,
             "line": line,
             "exitOk": exit_ok,
+            "sequence": sequence,
         }));
     }
 
@@ -451,7 +621,8 @@ async fn run_capture(command: &mut Command, limit: Duration) -> Result<ProcOutpu
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
     #[cfg(windows)]
@@ -522,7 +693,8 @@ async fn run_streaming(
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
     #[cfg(windows)]
@@ -644,6 +816,72 @@ fn leading_number(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_claim_is_engine_scoped_and_same_attempt_never_restarts() {
+        let mut attempts = HashMap::new();
+        assert!(claim_update(&mut attempts, "pi", "run-one")
+            .unwrap()
+            .is_none());
+        assert!(claim_update(&mut attempts, "pi", "run-two").is_err());
+        assert!(claim_update(&mut attempts, "pi", "run-one").is_err());
+        assert!(claim_update(&mut attempts, "omp", "independent-run")
+            .unwrap()
+            .is_none());
+        let snapshot = attempts.get_mut("pi").unwrap();
+        snapshot.status = "done";
+        snapshot.version = Some("2.0".into());
+        assert_eq!(
+            claim_update(&mut attempts, "pi", "run-one")
+                .unwrap()
+                .unwrap()
+                .version
+                .as_deref(),
+            Some("2.0")
+        );
+        let snapshot = attempts.get_mut("pi").unwrap();
+        snapshot.status = "error";
+        snapshot.error = Some("installer failed".into());
+        assert_eq!(
+            claim_update(&mut attempts, "pi", "run-one")
+                .err()
+                .as_deref(),
+            Some("installer failed")
+        );
+        assert!(claim_update(&mut attempts, "pi", "new-attempt")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn update_snapshot_bounds_output_and_rejects_late_previous_run_lines() {
+        let mut attempts = HashMap::new();
+        claim_update(&mut attempts, "pi", "old-run").unwrap();
+        for index in 0..220 {
+            record_progress(
+                &mut attempts,
+                "pi",
+                "old-run",
+                "stdout",
+                Some(&index.to_string()),
+            );
+        }
+        let snapshot = attempts.get("pi").unwrap();
+        assert_eq!(snapshot.logs.len(), 200);
+        assert_eq!(snapshot.logs.first().unwrap().text, "20");
+        assert_eq!(snapshot.sequence, 220);
+        attempts.get_mut("pi").unwrap().status = "done";
+        claim_update(&mut attempts, "pi", "new-run").unwrap();
+        assert!(record_progress(&mut attempts, "pi", "old-run", "stderr", Some("late")).is_none());
+        let long_line = "中".repeat(1100);
+        assert_eq!(
+            record_progress(&mut attempts, "pi", "new-run", "stdout", Some(&long_line)),
+            Some(221)
+        );
+        let snapshot = attempts.get("pi").unwrap();
+        assert_eq!(snapshot.logs.len(), 1);
+        assert_eq!(snapshot.logs[0].text.chars().count(), 1000);
+    }
 
     #[test]
     fn parse_version_extracts_first_digit_run() {

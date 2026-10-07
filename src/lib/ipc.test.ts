@@ -1,10 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /** The transport is the only backend edge this module has. */
-const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
+const { invoke, listeners } = vi.hoisted(() => ({ invoke: vi.fn(), listeners: new Map<string, () => void>() }));
 vi.mock("./transport", () => ({
   invoke: (...args: unknown[]) => invoke(...args),
-  listen: vi.fn(async () => () => {}),
+  listen: vi.fn(async (name: string, callback: () => void) => {
+    listeners.set(name, callback);
+    return () => listeners.delete(name);
+  }),
   isWeb: false,
   webToken: null,
   serverVersion: async () => null,
@@ -18,11 +21,20 @@ const settings = (over: Record<string, unknown>) =>
 let ipc: (typeof import("./ipc"))["ipc"];
 beforeEach(async () => {
   invoke.mockReset();
+  listeners.clear();
   vi.resetModules();
   ({ ipc } = await import("./ipc"));
 });
 
 describe("app settings cache", () => {
+  it.each(["settings://changed", "transport://connected"])("invalidates cached host settings on %s", async (event) => {
+    invoke.mockResolvedValueOnce(settings({ theme: "dark" }));
+    await ipc.getAppSettings();
+    listeners.get(event)!();
+    invoke.mockResolvedValueOnce(settings({ theme: "light" }));
+    await expect(ipc.getAppSettings()).resolves.toMatchObject({ theme: "light" });
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
   it("serves repeat reads from a single backend call", async () => {
     invoke.mockResolvedValue(settings({ theme: "dark" }));
     await ipc.getAppSettings();

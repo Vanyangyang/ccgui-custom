@@ -9,13 +9,20 @@ const pluginFetchMarketReadme = vi.fn(
   async (_id: string): Promise<string> => "# React Doctor\n\n一键运行代码体检。",
 );
 const pluginList = vi.fn(async (): Promise<PluginInfo[]> => []);
-const pluginInstallFromMarketplace = vi.fn(async (id: string) =>
+const pluginInstallFromMarketplace = vi.fn(async (id: string, _requestId?: string) =>
   installedPlugin({ id, enabled: true }),
 );
 const pluginUninstall = vi.fn(async (_id: string, _deleteData: boolean) => {});
 const pluginSetEnabled = vi.fn(async (id: string, enabled: boolean) =>
   installedPlugin({ id, enabled }),
 );
+const webMode = vi.hoisted(() => ({ value: false }));
+const pluginReload = vi.fn(async (_cmd: string, _args: unknown) => installedPlugin({ id: "broken" }));
+vi.mock("@/lib/transport", () => ({
+  get isWeb() { return webMode.value; },
+  invoke: (cmd: string, args: unknown) => pluginReload(cmd, args),
+  listen: vi.fn(async () => () => {}),
+}));
 const pluginReadArtwork = vi.fn(
   async (_id: string, _path: string): Promise<string> => "data:image/png;base64,AAAA",
 );
@@ -25,7 +32,7 @@ vi.mock("@/lib/ipc", () => ({
     pluginFetchMarketReadme: (id: string) => pluginFetchMarketReadme(id),
     pluginCheckUpdates: () => pluginCheckUpdates(),
     pluginList: () => pluginList(),
-    pluginInstallFromMarketplace: (id: string) => pluginInstallFromMarketplace(id),
+    pluginInstallFromMarketplace: (id: string, requestId?: string) => pluginInstallFromMarketplace(id, requestId),
     pluginUninstall: (id: string, deleteData: boolean) => pluginUninstall(id, deleteData),
     pluginSetEnabled: (id: string, enabled: boolean) => pluginSetEnabled(id, enabled),
     pluginReadArtwork: (id: string, path: string) => pluginReadArtwork(id, path),
@@ -36,7 +43,7 @@ vi.mock("@/lib/events", () => ({
 }));
 const openExternal = vi.fn((_url: string) => {});
 vi.mock("@/lib/platform", () => ({
-  isWeb: false,
+  get isWeb() { return webMode.value; },
   openExternal: (url: string) => openExternal(url),
   pickDirectory: vi.fn(async () => null),
 }));
@@ -48,6 +55,7 @@ vi.mock("../runtime/loader", () => ({
   ipcBackend: {},
   loadPlugin: vi.fn(async () => {}),
   reloadPlugin: vi.fn(async () => {}),
+  synchronizePlugins: vi.fn(async () => {}),
   pluginsBootstrapped: () => true,
   prunePluginRuntimeState: vi.fn(),
   subscribePluginStates: () => () => {},
@@ -147,6 +155,7 @@ describe("PluginHub", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    webMode.value = false;
     pluginFetchIndex.mockImplementation(async () => [MARKET_ENTRY]);
     pluginCheckUpdates.mockImplementation(async () => []);
     pluginList.mockImplementation(async () => []);
@@ -203,7 +212,7 @@ describe("PluginHub", () => {
         new MouseEvent("click", { bubbles: true }),
       );
     });
-    expect(pluginInstallFromMarketplace).toHaveBeenCalledWith("react-doctor");
+    expect(pluginInstallFromMarketplace).toHaveBeenCalledWith("react-doctor", expect.any(String));
   });
 
   it("uses the developer's real GitHub avatar in the market row", async () => {
@@ -543,9 +552,10 @@ describe("PluginHub", () => {
 
     // Quarantine → retry re-enables through the backend's trust-it-again upsert.
     await act(async () => {
-      buttonByLabel(i18n.t("plugins.reload")).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      buttonContaining("Broken").parentElement!.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("plugins.reload")}"]`)!
+        .dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
-    expect(pluginSetEnabled).toHaveBeenCalledWith("broken", true);
+    expect(pluginReload).toHaveBeenCalledWith("plugin_reload", { id: "broken" });
 
     // Uninstall goes through the real modal.
     await act(async () => {
@@ -575,6 +585,38 @@ describe("PluginHub", () => {
     expect(document.body.textContent).toContain(i18n.t("plugins.market.aiTitle"));
     expect(document.body.textContent).toContain(i18n.t("plugins.market.localTitle"));
     expect(document.body.textContent).toContain(i18n.t("plugins.market.submitTitle"));
+  });
+
+  it("allows remote marketplace installs and installed-plugin management", async () => {
+    webMode.value = true;
+    await render();
+    const installButton = buttonByText(i18n.t("plugins.hub.install"));
+    expect(installButton.disabled).toBe(false);
+    await act(async () => installButton.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    expect(pluginInstallFromMarketplace).toHaveBeenCalledWith("react-doctor", expect.any(String));
+    expect(buttonByText(i18n.t("plugins.hub.installHost")).disabled).toBe(false);
+
+    pluginList.mockImplementation(async () => [installedPlugin({ id: "remote-plugin" })]);
+    await act(async () => usePluginHubStore.setState({ view: "installed" }));
+    await act(async () => {});
+    expect(buttonByLabel(i18n.t("plugins.reload")).disabled).toBe(false);
+    expect(buttonByLabel(i18n.t("plugins.uninstall")).disabled).toBe(false);
+    const toggle = document.body.querySelector<HTMLInputElement>('input[role="switch"]')!;
+    expect(toggle.disabled).toBe(false);
+    await act(async () => toggle.click());
+    expect(pluginSetEnabled).toHaveBeenCalledWith("remote-plugin", false);
+  });
+
+  it("keeps a failed detail-page uninstall visible to the remote user", async () => {
+    webMode.value = true;
+    pluginList.mockImplementation(async () => [installedPlugin({ id: MARKET_ENTRY.id, name: MARKET_ENTRY.name })]);
+    pluginUninstall.mockRejectedValueOnce(new Error("permission revoked"));
+    await render();
+    await act(async () => buttonContaining(MARKET_ENTRY.name).click());
+    await act(async () => {});
+    await act(async () => buttonByText(i18n.t("plugins.uninstall")).click());
+    await act(async () => buttonByText(i18n.t("common.confirm")).click());
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toContain("permission revoked");
   });
 
   it("hands 「创建插件」 to the chat layer and blocks it without a workspace", async () => {
