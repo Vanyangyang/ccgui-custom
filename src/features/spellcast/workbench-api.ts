@@ -48,6 +48,7 @@ export type WorkbenchMutation = { requestId: string } & (
   | { op: "sigil_claim"; sigilId: string; label?: string }
   | { op: "sigil_start_step"; sigilId: string; stepId: string }
   | { op: "sigil_report_step"; sigilId: string; stepId: string; summary?: string; evidence?: string[] }
+  | { op: "sigil_execute"; sigilId: string; expectedRevision: number }
   | { op: "bubble_create"; fields: { tease: string; title?: string; body?: string; kind?: string; shape?: string; size?: string; node_id?: string } }
 );
 export type MutationInput = WorkbenchMutation extends infer T ? T extends { requestId: string } ? Omit<T, "requestId"> : never : never;

@@ -588,7 +588,7 @@ impl WorkbenchAccess {
 
     fn mutation_payload(&self, request: &WorkbenchMutation) -> Result<(Url, Vec<u8>), Failure> {
         let (url, payload) = match request {
-            WorkbenchMutation::PutRecord { .. } | WorkbenchMutation::SigilCreate { .. } | WorkbenchMutation::SigilPutPlan { .. } | WorkbenchMutation::SigilClaim { .. } | WorkbenchMutation::SigilStartStep { .. } | WorkbenchMutation::SigilReportStep { .. } => return Err(Failure::known("invalid_request")),
+            WorkbenchMutation::PutRecord { .. } | WorkbenchMutation::SigilCreate { .. } | WorkbenchMutation::SigilPutPlan { .. } | WorkbenchMutation::SigilClaim { .. } | WorkbenchMutation::SigilStartStep { .. } | WorkbenchMutation::SigilReportStep { .. } | WorkbenchMutation::SigilExecute { .. } => return Err(Failure::known("invalid_request")),
             WorkbenchMutation::CanvasBatch {
                 request_id,
                 reads,
@@ -864,6 +864,7 @@ fn delegated_change(request: &WorkbenchMutation) -> Option<(&'static str, Value)
         WorkbenchMutation::SigilClaim { sigil_id, label, .. } => Some(("sigil_claims", json!({"op":"sigil_claim","id":sigil_id,"label":label}))),
         WorkbenchMutation::SigilStartStep { sigil_id, step_id, .. } => Some(("sigil_run", json!({"op":"sigil_start_step","id":sigil_id,"step_id":step_id}))),
         WorkbenchMutation::SigilReportStep { sigil_id, step_id, summary, evidence, .. } => Some(("sigil_run", json!({"op":"sigil_report_step","id":sigil_id,"step_id":step_id,"summary":summary,"evidence":evidence}))),
+        WorkbenchMutation::SigilExecute { sigil_id, expected_revision, .. } => Some(("sigil_run", json!({"op":"sigil_execute","id":sigil_id,"expected_revision":expected_revision}))),
         _ => None,
     }
 }
@@ -880,13 +881,20 @@ fn delegated_result(request: &WorkbenchMutation, result: Value) -> Result<ApiRep
     }
     if let WorkbenchMutation::SigilClaim { sigil_id, .. }
     | WorkbenchMutation::SigilStartStep { sigil_id, .. }
-    | WorkbenchMutation::SigilReportStep { sigil_id, .. } = request
+    | WorkbenchMutation::SigilReportStep { sigil_id, .. }
+    | WorkbenchMutation::SigilExecute { sigil_id, .. } = request
     {
         if result["sigil_id"].as_str() != Some(sigil_id.as_str()) {
             return Err(Failure::uncertain("invalid_response"));
         }
         if matches!(request, WorkbenchMutation::SigilClaim { .. })
             && !matches!(result["status"].as_str(), Some("accepted" | "waiting_handover"))
+        {
+            return Err(Failure::uncertain("invalid_response"));
+        }
+        if matches!(request, WorkbenchMutation::SigilExecute { .. })
+            && result.get("sigil").is_none()
+            && !matches!(result["status"].as_str(), Some("started"))
         {
             return Err(Failure::uncertain("invalid_response"));
         }
@@ -1269,7 +1277,8 @@ fn mutation_result(request: &WorkbenchMutation, bytes: &[u8]) -> Result<ApiReply
             }
             WorkbenchMutation::SigilClaim { .. }
             | WorkbenchMutation::SigilStartStep { .. }
-            | WorkbenchMutation::SigilReportStep { .. } => {
+            | WorkbenchMutation::SigilReportStep { .. }
+            | WorkbenchMutation::SigilExecute { .. } => {
                 Err(Failure::known("invalid_request"))
             }
         }

@@ -160,6 +160,15 @@ pub enum WorkbenchMutation {
         #[serde(default)]
         evidence: Vec<String>,
     },
+    /// Freeze and autonomously start a ClientWrite-authored draft (sigil_run).
+    SigilExecute {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        #[serde(rename = "sigilId")]
+        sigil_id: String,
+        #[serde(rename = "expectedRevision")]
+        expected_revision: u64,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -584,7 +593,8 @@ impl WorkbenchMutation {
             | Self::BubbleCreate { request_id, .. }
             | Self::SigilClaim { request_id, .. }
             | Self::SigilStartStep { request_id, .. }
-            | Self::SigilReportStep { request_id, .. } => request_id,
+            | Self::SigilReportStep { request_id, .. }
+            | Self::SigilExecute { request_id, .. } => request_id,
         }
     }
     pub fn is_delegated(&self) -> bool {
@@ -596,6 +606,7 @@ impl WorkbenchMutation {
                 | Self::SigilClaim { .. }
                 | Self::SigilStartStep { .. }
                 | Self::SigilReportStep { .. }
+                | Self::SigilExecute { .. }
         )
     }
     pub fn valid(&self) -> bool {
@@ -756,6 +767,7 @@ impl WorkbenchMutation {
                     && evidence.len() <= 16
                     && evidence.iter().all(|item| item.chars().count() <= 1_000 && !item.contains('\0'))
             }
+            Self::SigilExecute { sigil_id, .. } => valid_sigil_id(sigil_id),
         }
     }
 }

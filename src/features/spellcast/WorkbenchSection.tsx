@@ -281,6 +281,7 @@ function SigilDetails({ id, mutation, writeAvailable, claimAvailable, runAvailab
   const read = useWorkbenchRead<SigilView>({ op: "sigil", id });
   const state = read.data?.sigil.state ?? "";
   const running = state === "running" || state === "paused";
+  const startable = state === "draft" || state === "frozen";
   const nextStep = read.data?.sigil.plan.steps.find(step => {
     const light = read.data?.lights[step.id] ?? "pending";
     return light === "ready" || light === "pending" || light === "failed" || light === "needs_you";
@@ -289,6 +290,8 @@ function SigilDetails({ id, mutation, writeAvailable, claimAvailable, runAvailab
   return <div className="space-y-2"><ReadFeedback {...read} />{read.data && <>
     <ul>{read.data.sigil.plan.steps.map(step => <li key={step.id}>{step.title} · {t(`spellcast.workbench.stepState.${read.data?.lights[step.id] ?? "pending"}`)}</li>)}</ul>
     <div className="flex flex-wrap gap-2">
+      {runAvailable && startable && <Button size="small" variant="secondary" disabled={mutation.blocked}
+        onClick={() => void mutation.send({ op: "sigil_execute", sigilId: id, expectedRevision: read.data!.sigil.revision })}>{t("spellcast.workbench.startSigil")}</Button>}
       {claimAvailable && running && <Button size="small" variant="secondary" disabled={mutation.blocked}
         onClick={() => void mutation.send({ op: "sigil_claim", sigilId: id, label: "CCGUI" })}>{t("spellcast.workbench.claimSigil")}</Button>}
       {runAvailable && running && nextStep && !activeStep && <Button size="small" variant="secondary" disabled={mutation.blocked}
