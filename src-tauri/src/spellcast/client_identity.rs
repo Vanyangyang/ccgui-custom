@@ -164,6 +164,11 @@ fn process_path(process: Handle) -> Result<String, Failure> {
     }
     String::from_utf16(&buffer[..size as usize]).map_err(|_| unknown())
 }
+pub(crate) fn identity_from_exe(path: &Path) -> Result<Identity, Failure> {
+    let (_held, identity) = image(path)?;
+    Ok(identity)
+}
+
 fn image(path: &Path) -> Result<(File, Identity), Failure> {
     let path = path.to_str().ok_or_else(unknown)?;
     if !Path::new(path).is_absolute() || path.starts_with("\\\\") || path.contains('\0') {

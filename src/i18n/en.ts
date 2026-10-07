@@ -40,7 +40,7 @@ export const en: Messages = {
       credentialGap: "Record and Sigil saves need Spellcast's local window write credential. A safe handoff has not been confirmed, so saving is unavailable.",
       editRecord: "Edit record fields (JSON)", createRecord: "New record fields (JSON)", invalidJson: "Invalid JSON. Your draft is preserved.", saveOnly: "Save only, do not execute",
       draftOnly: "Only Sigil drafts can be saved here until claim/run scopes are granted. Materials reference Canvas object IDs and content revisions.",
-      remoteLifecycle: "Paired remote devices can claim and advance running Sigils through this desktop ClientWrite pipe once Spellcast grants claim/run scopes. Pin confirmation stays on the desktop. Freeze/start of a new run still uses the Spellcast window.",
+      remoteLifecycle: "Paired remote devices can claim and advance running Sigils through this desktop ClientWrite pipe once Spellcast grants claim/run scopes. Pin once on desktop, or set CCGUI_MACHINE_PIN_SPELLCAST to an absolute spellcast.exe path for durable headless pin. Freeze/start of a new run still uses the Spellcast window.",
       lifecycleHint: "Claim and advance use the local Spellcast ClientWrite grant. Draft edits still need the draft scope.",
       draftCredentialGap: "Draft plan edits need the Sigil draft scope. Claim/advance remain available when those scopes are granted.",
       claimSigil: "Claim this Sigil",

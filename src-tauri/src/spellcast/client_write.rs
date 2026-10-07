@@ -457,7 +457,47 @@ fn pin_path() -> std::path::PathBuf {
     crate::paths::app_home().join("spellcast-native-pin-v1.json")
 }
 fn load_pin() -> Option<Identity> {
-    serde_json::from_slice(&std::fs::read(pin_path()).ok()?).ok()
+    if let Some(existing) = serde_json::from_slice(&std::fs::read(pin_path()).ok()?).ok() {
+        return Some(existing);
+    }
+    machine_bootstrap_pin()
+}
+
+/// Durable pin without a native dialog. Set `CCGUI_MACHINE_PIN_SPELLCAST` to the
+/// absolute path of `spellcast.exe` once on a server host; the pin file is written
+/// under the app home and reused across sessions until unpin / identity change.
+fn machine_bootstrap_pin() -> Option<Identity> {
+    #[cfg(all(windows, not(test)))]
+    {
+        let raw = std::env::var("CCGUI_MACHINE_PIN_SPELLCAST").ok()?;
+        let path = std::path::PathBuf::from(raw.trim());
+        if !path.is_absolute() {
+            return None;
+        }
+        if !path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("spellcast.exe"))
+        {
+            return None;
+        }
+        let identity = super::client_identity::identity_from_exe(&path).ok()?;
+        // Persist immediately so subsequent launches do not depend on the env var.
+        let bytes = serde_json::to_vec_pretty(&identity).ok()?;
+        let target = pin_path();
+        let parent = target.parent()?;
+        std::fs::create_dir_all(parent).ok()?;
+        let tmp = parent.join(format!(
+            "spellcast-native-pin-v1.{}.tmp",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &bytes).ok()?;
+        std::fs::rename(&tmp, &target).ok()?;
+        Some(identity)
+    }
+    #[cfg(not(all(windows, not(test))))]
+    {
+        None
+    }
 }
 struct NativeTransport;
 impl Transport for NativeTransport {

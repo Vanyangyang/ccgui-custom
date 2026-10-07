@@ -39,7 +39,7 @@ export const zh = {
       credentialGap: "记录和法阵保存需要 Spellcast 本机窗口的写入凭据；当前没有已确认的安全交接，编辑保存暂不可用。",
       editRecord: "编辑记录字段（JSON）", createRecord: "新建记录字段（JSON）", invalidJson: "JSON 格式无效；草稿已保留。", saveOnly: "仅保存，不执行",
       draftOnly: "在授予认领/推进范围前，这里只能保存法阵草稿。材料通过画板对象 ID 与内容版本关联。",
-      remoteLifecycle: "已配对的远程设备可在本机确认安装身份且 Spellcast 授予认领/推进范围后，经桌面 ClientWrite 管道认领并推进运行中的法阵。安装确认仍只能在桌面完成。新开运行的冻结/启动仍在 Spellcast 窗口。",
+      remoteLifecycle: "已配对的远程设备可在本机确认安装身份且 Spellcast 授予认领/推进范围后，经桌面 ClientWrite 管道认领并推进运行中的法阵。可桌面确认一次，或设 CCGUI_MACHINE_PIN_SPELLCAST 为 spellcast.exe 绝对路径做无头持久固定。新开运行的冻结/启动仍在 Spellcast 窗口。",
       lifecycleHint: "认领与推进走本机 Spellcast ClientWrite 授权；草稿编辑仍需要草稿范围。",
       draftCredentialGap: "草稿计划编辑需要法阵草稿范围；若已授予认领/推进，相关操作仍可用。",
       claimSigil: "认领此法阵",
