@@ -102,6 +102,8 @@ async function check() {
   } finally { log.end(); }
 }
 async function build() {
+  // Production only via tauri build (embeds frontendDist). Bare cargo build --release
+  // leaves the WebView on build.devUrl (http://localhost:1420) and breaks without Vite.
   const artifacts = paths();
   const report = { head: verifiedHead(ROOT) };
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));

@@ -162,3 +162,33 @@ Node.js、pnpm 11.19.0、Rust/MSVC、WebView2 及现有 Strawberry Perl。
 该非默认 feature 只用于 debug 测试，发行构建会拒绝启用；测试在独立临时目录内
 注册假 CLI，隔离用户配置、认证环境和程序搜索，禁止回落到真实安装的引擎。
 IPC、事件输出、取消、设置持久化与模型/tier 断言仍走实际宿主链路，不调用真实模型。
+
+## 生产可执行文件（Windows）
+
+**不要**只用 `cargo build --release`（或 `cargo build -p ccgui-next --release`）出正式包。
+那样会跳过 Tauri CLI 的打包步骤：WebView 仍按 `build.devUrl`（`http://localhost:1420`）加载，
+本机没有 Vite 时窗口就是 `ERR_CONNECTION_REFUSED`，看起来像“白屏/连不上”。
+
+正式构建必须走其一：
+
+1. `pnpm maint:build`（仓库维护路径：`tauri build --bundles nsis` + 校验报告）
+2. 仅要 exe、不要安装包时：`npx tauri build --no-bundle --ci`
+
+二者都会跑 `build.beforeBuildCommand`（`npm run build`），并把 `build.frontendDist`（`../dist`）
+嵌进 release 二进制。启动后**不需要**本机 `localhost:1420`。
+
+快速自检：
+
+1. 确认没有进程监听 `1420`（`netstat -ano | findstr :1420` 应为空）。
+2. 启动 `src-tauri/target/release/ccgui-next.exe`，窗口标题为 `CC GUI` 且可响应。
+3. 当前 `dist/assets/index-*.js` 的文件名应能在 exe 里以明文找到（资源已嵌入）。
+4. 注意：exe 里仍可能出现字符串 `localhost:1420`（完整 `tauri.conf.json` 被嵌入），**不能**单靠字符串有无判断；以“无 Vite 能否打开”为准。
+
+机器 AI 无头 pin（与是否嵌入前端无关，仍可用）：
+
+- 启动前设置 `CCGUI_MACHINE_PIN_SPELLCAST=<绝对路径>\\spellcast.exe`
+- 成功后写入 `~/.ccgui-next/spellcast-native-pin-v1.json`，之后可不依赖该环境变量（路径/哈希/SID 未变时）
+
+`~/.spellcast` ACL：默认库在 `%USERPROFILE%\\.spellcast\\spellcast.sqlite3`。
+若无 `SeSecurityPrivilege`、无法用 `icacls` 收回异常 ACE，不要硬改系统 ACL；改用
+`SPELLCAST_STATE_FILE=<绝对路径>.sqlite3` 指向当前用户可写目录即可。
