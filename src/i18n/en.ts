@@ -58,7 +58,7 @@ export const en: Messages = {
     },
     workbenchErrors: {
       pin_required: "Confirm the Spellcast installation in CCGUI desktop first. Reads remain available.",
-      grant_required: "Approve CCGUI record or global-draft scopes in Spellcast native Settings → Connection → Application delegation.",grant_required: "Approve CCGUI record, draft, claim or run scopes in Spellcast native Settings → Connection → Application delegation.",
+      grant_required: "Approve CCGUI record, draft, claim or run scopes in Spellcast native Settings → Connection → Application delegation.",
       identity_unknown: "The local application identity could not be verified. Writes remain closed.",
       identity_changed: "The installation identity changed. Confirm it again through native UI; writes remain closed.",
       revoked: "Spellcast application write access was revoked. Pending operations are retained for receipt checks after fresh approval.",

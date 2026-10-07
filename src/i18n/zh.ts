@@ -57,7 +57,7 @@ export const zh = {
     },
     workbenchErrors: {
       pin_required: "请先在 CCGUI 桌面确认 Spellcast 安装身份；读取仍可使用。",
-      grant_required: "请在 Spellcast 原生设置 → 连接 → 应用授权中确认 CCGUI 的记录或全局草稿权限。",grant_required: "请在 Spellcast 原生设置 → 连接 → 应用授权中确认 CCGUI 的记录、草稿、认领或推进权限。",
+      grant_required: "请在 Spellcast 原生设置 → 连接 → 应用授权中确认 CCGUI 的记录、草稿、认领或推进权限。",
       identity_unknown: "无法验证本机应用身份，未开放写入。",
       identity_changed: "应用安装身份已变化；请重新原生确认，写入保持关闭。",
       revoked: "Spellcast 应用写权限已撤销；待核对操作保留，只能在重新授权后查回执。",
