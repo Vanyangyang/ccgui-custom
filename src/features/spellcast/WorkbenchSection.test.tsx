@@ -77,6 +77,15 @@ describe("Spellcast connection manager", () => {
     expect(container.textContent).toContain(i18n.t("spellcast.workbenchErrors.grant_required"));
   });
 
+  it("shows remote claim/advance capability copy when scopes are granted over web", async () => {
+    transport.web = true;
+    status = { ...status, recordWriteAvailable: false, sigilWriteAvailable: false, sigilClaimAvailable: true, sigilRunAvailable: true, pinned: true, writeState: "granted" };
+    await mount();
+    expect(button("spellcast.workbench.pinInstallation")).toBeUndefined();
+    expect(container.textContent).toContain(i18n.t("spellcast.workbench.remoteLifecycle"));
+    expect(container.textContent).not.toContain(i18n.t("spellcast.workbench.noExecution"));
+  });
+
   it("native confirmation cancellation reloads availability without granting or saving", async () => {
     status.pinned = true; status.writeState = "grant_required";
     invoke.mockImplementation(async command => command === "spellcast_workbench_status" ? success({ ...status }) : false);

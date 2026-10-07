@@ -122,7 +122,9 @@ impl WorkbenchAccess {
         ApiReply::success(json!({"enabled": enabled, "connected":false,
             "environmentDisabled":environment_disabled,
             "recordWriteAvailable": false,
-            "sigilWriteAvailable": false}))
+            "sigilWriteAvailable": false,
+            "sigilClaimAvailable": false,
+            "sigilRunAvailable": false}))
     }
 
     fn guard<F: Fn() -> bool>(&self, authorization: &F) -> Result<(), Failure> {
@@ -1264,6 +1266,11 @@ fn mutation_result(request: &WorkbenchMutation, bytes: &[u8]) -> Result<ApiReply
                 Ok(ApiReply::success(
                     json!({"bubble":result.bubble,"outcome":result.outcome,"last_seq":result.last_seq}),
                 ))
+            }
+            WorkbenchMutation::SigilClaim { .. }
+            | WorkbenchMutation::SigilStartStep { .. }
+            | WorkbenchMutation::SigilReportStep { .. } => {
+                Err(Failure::known("invalid_request"))
             }
         }
     })();

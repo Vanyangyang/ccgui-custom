@@ -258,27 +258,44 @@ export function JsonEditor<T>({ label, initial, disabled, onSave }: { label: str
 
 const EMPTY_PLAN: SigilPlan = { title: "", goal: "", repository: "", base_ref: "", location: "in_place", worktree_path: "", materials: [], open_questions: [],
   steps: [{ id: "step-1", title: "", instructions: "", inputs: [], scope: [], checks: [{ kind: "manual", label: "", description: "" }], depends_on: [], stop_when: [] }] };
-function SigilPane({ mutation, writeAvailable }: { mutation: MutationController; writeAvailable: boolean }) {
+function SigilPane({ mutation, writeAvailable, claimAvailable, runAvailable }: { mutation: MutationController; writeAvailable: boolean; claimAvailable: boolean; runAvailable: boolean }) {
   const { t } = useTranslation();
   const read = useWorkbenchRead<{ sigils: SigilSummary[] }>({ op: "sigils" });
   const [selected, setSelected] = useState("");
+  const lifecycle = claimAvailable || runAvailable;
   return <div className="space-y-3">
     <ReadFeedback {...read} />
-    <p>{t("spellcast.workbench.draftOnly")}</p>
-    {!writeAvailable && <p>{t("spellcast.workbench.credentialGap")}</p>}
+    <p>{t(lifecycle ? "spellcast.workbench.lifecycleHint" : "spellcast.workbench.draftOnly")}</p>
+    {!writeAvailable && !lifecycle && <p>{t("spellcast.workbench.credentialGap")}</p>}
+    {!writeAvailable && lifecycle && <p>{t("spellcast.workbench.draftCredentialGap")}</p>}
     <ul className="space-y-1">{read.data?.sigils.map(sigil => <li key={sigil.id}>
       <Button size="small" variant="ghost" onClick={() => setSelected(sigil.id)}>{sigil.title} · {t(`spellcast.workbench.sigilState.${sigil.state}`)} · {t("spellcast.revision", { revision: sigil.revision })}</Button>
     </li>)}</ul>
-    {selected && <SigilDetails key={selected} id={selected} mutation={mutation} writeAvailable={writeAvailable} />}
+    {selected && <SigilDetails key={selected} id={selected} mutation={mutation} writeAvailable={writeAvailable} claimAvailable={claimAvailable} runAvailable={runAvailable} />}
     <JsonEditor label={t("spellcast.workbench.createSigil")} initial={EMPTY_PLAN} disabled={!writeAvailable || mutation.blocked}
       onSave={plan => mutation.send({ op: "sigil_create", plan })} />
   </div>;
 }
-function SigilDetails({ id, mutation, writeAvailable }: { id: string; mutation: MutationController; writeAvailable: boolean }) {
+function SigilDetails({ id, mutation, writeAvailable, claimAvailable, runAvailable }: { id: string; mutation: MutationController; writeAvailable: boolean; claimAvailable: boolean; runAvailable: boolean }) {
   const { t } = useTranslation();
   const read = useWorkbenchRead<SigilView>({ op: "sigil", id });
+  const state = read.data?.sigil.state ?? "";
+  const running = state === "running" || state === "paused";
+  const nextStep = read.data?.sigil.plan.steps.find(step => {
+    const light = read.data?.lights[step.id] ?? "pending";
+    return light === "ready" || light === "pending" || light === "failed" || light === "needs_you";
+  });
+  const activeStep = read.data?.sigil.plan.steps.find(step => (read.data?.lights[step.id] ?? "") === "running");
   return <div className="space-y-2"><ReadFeedback {...read} />{read.data && <>
     <ul>{read.data.sigil.plan.steps.map(step => <li key={step.id}>{step.title} · {t(`spellcast.workbench.stepState.${read.data?.lights[step.id] ?? "pending"}`)}</li>)}</ul>
+    <div className="flex flex-wrap gap-2">
+      {claimAvailable && running && <Button size="small" variant="secondary" disabled={mutation.blocked}
+        onClick={() => void mutation.send({ op: "sigil_claim", sigilId: id, label: "CCGUI" })}>{t("spellcast.workbench.claimSigil")}</Button>}
+      {runAvailable && running && nextStep && !activeStep && <Button size="small" variant="secondary" disabled={mutation.blocked}
+        onClick={() => void mutation.send({ op: "sigil_start_step", sigilId: id, stepId: nextStep.id })}>{t("spellcast.workbench.advanceStep")}</Button>}
+      {runAvailable && running && activeStep && <Button size="small" variant="secondary" disabled={mutation.blocked}
+        onClick={() => void mutation.send({ op: "sigil_report_step", sigilId: id, stepId: activeStep.id, summary: "Reported from CC GUI workbench", evidence: [] })}>{t("spellcast.workbench.reportStep")}</Button>}
+    </div>
     <JsonEditor label={t("spellcast.workbench.editSigil")} initial={read.data.sigil.plan}
       disabled={!writeAvailable || mutation.blocked || read.data.sigil.state !== "draft"}
       onSave={plan => mutation.send({ op: "sigil_put_plan", sigilId: id, expectedRevision: read.data!.sigil.revision, plan })} />

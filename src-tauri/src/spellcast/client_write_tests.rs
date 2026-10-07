@@ -51,7 +51,7 @@ impl Mock {
     }
     fn status(&self) -> Value {
         json!({"server_epoch":*self.epoch.lock().unwrap(),"process_stamp":if self.bad_stamp.load(Ordering::SeqCst) { "wrong".into() } else { self.local.stamp() }, "identity":self.local.identity,
-            "grant":{"id":"grant-1","identity":self.local.identity,"scopes":{"records":true,"sigil_drafts":true},"state":if self.grant.load(Ordering::SeqCst) {"approved"} else {"revoked"},"revision":self.generation.load(Ordering::SeqCst),"generation":self.generation.load(Ordering::SeqCst),"approved_at_ms":1,"updated_at_ms":2},"granted":self.grant.load(Ordering::SeqCst)})
+            "grant":{"id":"grant-1","identity":self.local.identity,"scopes":{"records":true,"sigil_drafts":true,"sigil_claims":true,"sigil_run":true},"state":if self.grant.load(Ordering::SeqCst) {"approved"} else {"revoked"},"revision":self.generation.load(Ordering::SeqCst),"generation":self.generation.load(Ordering::SeqCst),"approved_at_ms":1,"updated_at_ms":2},"granted":self.grant.load(Ordering::SeqCst)})
     }
 }
 impl Transport for Mock {
