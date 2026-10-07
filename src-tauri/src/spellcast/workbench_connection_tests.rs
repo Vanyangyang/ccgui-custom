@@ -34,7 +34,7 @@ async fn default_connects_without_env_allowlist_or_write_credential_using_only_s
     let reply = access.status_authorized(|| true).await;
     assert_eq!(
         reply.data.unwrap(),
-        json!({"enabled":true,"connected":true,"environmentDisabled":false,"recordWriteAvailable":false,"sigilWriteAvailable":false,"pinned":false,"writeState":"pin_required"})
+        json!({"enabled":true,"connected":true,"environmentDisabled":false,"recordWriteAvailable":false,"sigilWriteAvailable":false,"sigilClaimAvailable":false,"sigilRunAvailable":false,"pinned":false,"writeState":"pin_required"})
     );
     assert_eq!(fixture.calls().len(), 1);
     assert_eq!(fixture.calls()[0].method, "GET");
@@ -278,7 +278,12 @@ async fn in_flight_read_and_status_do_not_release_contents_after_close_or_revoca
     for status in [false, true] {
         for revoke in [false, true] {
             let gate = Arc::new(tokio::sync::Notify::new());
-            let mut reply = Reply::json(json!([]));
+            let mut reply = Reply::json(json!([{
+                "id": PROJECT,
+                "name": "Private project contents must not be released",
+                "revision": 1,
+                "archived": false
+            }]));
             reply.gate = Some(gate.clone());
             let fixture = Fixture::start(reply).await;
             let access = Arc::new(persistent(&fixture, None));
@@ -306,20 +311,21 @@ async fn in_flight_read_and_status_do_not_release_contents_after_close_or_revoca
             }
             gate.notify_one();
             let reply = task.await.unwrap();
-            if status && !revoke {
-                assert_eq!(reply.data.unwrap()["enabled"], false);
-            } else {
-                assert_eq!(
-                    code(&reply),
-                    if revoke {
-                        "device_unauthorized"
-                    } else {
-                        "disabled"
-                    }
-                );
-                assert!(reply.data.is_none());
-            }
+            // A status request that began while connected is subject to the
+            // same final authorization guard as reads, including connection
+            // closure while the service response was in flight.
+            assert_eq!(
+                serde_json::to_value(&reply).unwrap(),
+                json!({"ok":false,"error":{
+                    "code": if revoke { "device_unauthorized" } else { "disabled" },
+                    "retryable":false,
+                    "outcomeUnknown":false
+                }})
+            );
+            assert!(reply.data.is_none());
             assert_eq!(fixture.calls().len(), 1);
+            assert_eq!(fixture.calls()[0].method, "GET");
+            assert_eq!(fixture.calls()[0].path, "/api/projects");
         }
     }
 }

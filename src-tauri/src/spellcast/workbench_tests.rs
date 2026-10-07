@@ -205,7 +205,7 @@ async fn spellcast_workbench_disabled_has_no_network_or_ledger_side_effects() {
     let access = fixture.access(false, true);
     assert_eq!(
         access.info().data.unwrap(),
-        json!({"enabled":false,"connected":false,"environmentDisabled":false,"recordWriteAvailable":false,"sigilWriteAvailable":false})
+        json!({"enabled":false,"connected":false,"environmentDisabled":false,"recordWriteAvailable":false,"sigilWriteAvailable":false,"sigilClaimAvailable":false,"sigilRunAvailable":false})
     );
     for request in [
         json!({"op":"projects"}),
