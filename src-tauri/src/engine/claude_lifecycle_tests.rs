@@ -654,6 +654,7 @@ async fn exercise(mode: &str) -> Vec<Value> {
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
             native_tasks: Default::default(),
+            codex_control: None,
         },
     );
     let capture = Arc::new(Capture::default());

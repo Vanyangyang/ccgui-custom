@@ -17,6 +17,8 @@ mod connection_tests;
 mod canvas_budget;
 #[path = "workbench_canvas_schema_tests.rs"]
 mod canvas_schema;
+#[path = "workbench_delegation_tests.rs"]
+mod delegation;
 
 const PROJECT: &str = "9383728d-de19-450b-a53c-000000000001";
 const OTHER: &str = "9383728d-de19-450b-a53c-000000000002";
@@ -304,7 +306,7 @@ fn spellcast_workbench_contract_rejects_arbitrary_fields_and_execution_ops() {
 }
 
 #[tokio::test]
-async fn spellcast_workbench_credential_required_precedes_network_and_reservation() {
+async fn spellcast_workbench_native_pin_required_precedes_network_and_reservation() {
     let fixture = Fixture::start(Reply::json(json!({}))).await;
     let access = fixture.access(true, false);
     assert_eq!(access.info().data.unwrap()["recordWriteAvailable"], false);
@@ -315,7 +317,7 @@ async fn spellcast_workbench_credential_required_precedes_network_and_reservatio
     ] {
         assert_eq!(
             code(&access.mutate(mutation(input)).await),
-            "credential_required"
+            "pin_required"
         );
     }
     assert!(fixture.calls().is_empty());
@@ -480,7 +482,7 @@ async fn spellcast_workbench_sigil_and_events_have_safe_shapes() {
 }
 
 #[tokio::test]
-async fn spellcast_workbench_fixed_mutation_paths_cas_and_credentials() {
+async fn spellcast_workbench_three_native_save_shapes_preserve_cas_and_have_no_http_or_keys() {
     for (input, result, path) in [
         (
             record_put(),
@@ -498,23 +500,25 @@ async fn spellcast_workbench_fixed_mutation_paths_cas_and_credentials() {
             "/api/sigils/draft-1/plan",
         ),
     ] {
-        let fixture = Fixture::start(Reply::json(result)).await;
-        let reply = fixture
-            .access(true, true)
-            .mutate(mutation(input.clone()))
-            .await;
+        let mut result = result;
+        if let Some(id) = result["sigil_id"].as_str() { result["card_id"] = json!(format!("sigil-{id}")); }
+        let fixture = Fixture::start(Reply::json(json!({}))).await;
+        let mock = crate::spellcast::client_write::tests::Mock::new(result);
+        let mut access = fixture.access(true, false);
+        access.client_write = crate::spellcast::client_write::ClientWrite::fixture(Some(mock.server.clone()), mock.clone());
+        let reply = access.mutate(mutation(input.clone())).await;
         assert!(reply.ok, "{reply:?}");
         assert!(!reply.data.unwrap().to_string().contains("private"));
-        let call = &fixture.calls()[0];
-        assert_eq!(call.method, "POST");
-        assert_eq!(call.path, path);
-        assert_eq!(call.key.as_deref(), Some("synthetic-key"));
-        assert_eq!(call.origin.as_deref(), Some("tauri://localhost"));
-        assert_eq!(call.body["request_id"], input["requestId"]);
+        assert!(fixture.calls().is_empty(), "legacy {path} must not be used");
+        let calls = mock.calls.lock().unwrap();
+        let call = calls.iter().find(|call| call["op"] == "save").unwrap();
+        assert_eq!(call["request_id"], delegated_request_id("native", input["requestId"].as_str().unwrap()));
+        assert!(call.get("window_key").is_none());
+        assert!(call.get("origin").is_none());
         if input.get("expectedRevision").is_some() {
-            assert_eq!(call.body["expected_revision"], input["expectedRevision"]);
+            assert_eq!(call["change"]["expected_revision"], input["expectedRevision"]);
         }
-        assert!(call.body.get("source_id").is_none());
+        assert!(call["change"].get("source_id").is_none());
     }
 }
 
@@ -583,7 +587,7 @@ async fn spellcast_workbench_bubble_ledger_is_persistent_and_body_checked() {
     let db = Connection::open(fixture.scratch.join("requests.sqlite3")).unwrap();
     let stored: String = db
         .query_row(
-            "SELECT result_json FROM spellcast_web_requests",
+            "SELECT result_json FROM spellcast_web_requests_v2",
             [],
             |row| row.get(0),
         )
@@ -694,7 +698,7 @@ async fn spellcast_workbench_cancellation_and_failed_final_commit_remain_reserve
     let fixture = Fixture::start(Reply::json(bubble_result())).await;
     let access = fixture.access(true, false);
     let conn = access.open_ledger(true).unwrap().unwrap();
-    conn.execute_batch("CREATE TRIGGER synthetic_commit_failure BEFORE UPDATE ON spellcast_web_requests BEGIN SELECT RAISE(ABORT, 'synthetic'); END;").unwrap();
+    conn.execute_batch("CREATE TRIGGER synthetic_commit_failure BEFORE UPDATE ON spellcast_web_requests_v2 BEGIN SELECT RAISE(ABORT, 'synthetic'); END;").unwrap();
     drop(conn);
     let first = access.mutate(mutation(bubble("commit-failure"))).await;
     assert_eq!(code(&first), "ledger_unavailable");
@@ -865,7 +869,7 @@ async fn spellcast_workbench_revocation_while_queued_prevents_reservation_and_po
     let conn = access.open_ledger(false).unwrap().unwrap();
     let count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM spellcast_web_requests WHERE request_id='queued'",
+            "SELECT COUNT(*) FROM spellcast_web_requests_v2 WHERE request_id='queued'",
             [],
             |row| row.get(0),
         )
@@ -904,7 +908,7 @@ async fn spellcast_workbench_rechecks_approval_after_reservation_before_post() {
         let access = fixture.access(true, false);
         if fail_commit {
             let conn = access.open_ledger(true).unwrap().unwrap();
-            conn.execute_batch("CREATE TRIGGER synthetic_commit_failure BEFORE UPDATE ON spellcast_web_requests BEGIN SELECT RAISE(ABORT, 'synthetic'); END;").unwrap();
+            conn.execute_batch("CREATE TRIGGER synthetic_commit_failure BEFORE UPDATE ON spellcast_web_requests_v2 BEGIN SELECT RAISE(ABORT, 'synthetic'); END;").unwrap();
         }
         let checks = AtomicUsize::new(0);
         let reply = access
@@ -932,7 +936,7 @@ async fn spellcast_workbench_rechecks_approval_after_reservation_before_post() {
         let conn = access.open_ledger(false).unwrap().unwrap();
         let state: String = conn
             .query_row(
-                "SELECT state FROM spellcast_web_requests WHERE request_id='revoked-at-send'",
+                "SELECT state FROM spellcast_web_requests_v2 WHERE request_id='revoked-at-send'",
                 [],
                 |row| row.get(0),
             )
@@ -944,26 +948,6 @@ async fn spellcast_workbench_rechecks_approval_after_reservation_before_post() {
 #[tokio::test]
 async fn spellcast_workbench_source_verified_400_conflicts_are_classified_safely() {
     for (request, message, expected) in [
-        (
-            record_put(),
-            "记录 revision 已变化；当前是 2，请求的是 1。",
-            "conflict",
-        ),
-        (
-            record_put(),
-            "这个 request_id 已用于不同的请求或执行者。",
-            "request_id_conflict",
-        ),
-        (
-            json!({"op":"sigil_put_plan","requestId":"sigil-cas","sigilId":"draft-1","expectedRevision":1,"plan":{}}),
-            "法阵已经变化（当前版本 2，请求基于 1）；请重新读取后再改。",
-            "conflict",
-        ),
-        (
-            json!({"op":"sigil_create","requestId":"sigil-id","plan":{}}),
-            "request_id 已用于另一项法阵操作；请为新的操作换一个 request_id。",
-            "request_id_conflict",
-        ),
         (
             canvas_batch("canvas-id"),
             "这个 request_id 已用于另一个不同的请求；请换一个 request_id。",
@@ -997,19 +981,19 @@ async fn spellcast_workbench_unrecognized_400_is_unknown_and_bounded() {
         response.chunked = true;
         let fixture = Fixture::start(response).await;
         let access = fixture.access(true, true);
-        let reply = access.mutate(mutation(record_put())).await;
+        let reply = access.mutate(mutation(canvas_batch("unrecognized"))).await;
         assert_eq!(code(&reply), "upstream");
         assert!(reply.error.as_ref().unwrap().outcome_unknown);
         assert!(!serde_json::to_string(&reply).unwrap().contains("private"));
         assert_eq!(
-            code(&access.mutate(mutation(record_put())).await),
+            code(&access.mutate(mutation(canvas_batch("unrecognized"))).await),
             "outcome_unknown"
         );
         assert_eq!(fixture.calls().len(), 1);
         let conn = access.open_ledger(false).unwrap().unwrap();
         let saved: String = conn
             .query_row(
-                "SELECT result_json FROM spellcast_web_requests",
+                "SELECT result_json FROM spellcast_web_requests_v2",
                 [],
                 |row| row.get(0),
             )

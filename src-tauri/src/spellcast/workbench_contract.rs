@@ -129,6 +129,37 @@ pub enum WorkbenchMutation {
         request_id: String,
         fields: BubbleFields,
     },
+    /// Claim executor on a running Sigil through ClientWrite (paired remote OK).
+    SigilClaim {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        #[serde(rename = "sigilId")]
+        sigil_id: String,
+        #[serde(default)]
+        label: String,
+    },
+    /// Begin a step before edits; advances a claimed run.
+    SigilStartStep {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        #[serde(rename = "sigilId")]
+        sigil_id: String,
+        #[serde(rename = "stepId")]
+        step_id: String,
+    },
+    /// Report a step finished; Spellcast runs checks afterwards.
+    SigilReportStep {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        #[serde(rename = "sigilId")]
+        sigil_id: String,
+        #[serde(rename = "stepId")]
+        step_id: String,
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        evidence: Vec<String>,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -550,13 +581,21 @@ impl WorkbenchMutation {
             | Self::CanvasBatch { request_id, .. }
             | Self::SigilCreate { request_id, .. }
             | Self::SigilPutPlan { request_id, .. }
-            | Self::BubbleCreate { request_id, .. } => request_id,
+            | Self::BubbleCreate { request_id, .. }
+            | Self::SigilClaim { request_id, .. }
+            | Self::SigilStartStep { request_id, .. }
+            | Self::SigilReportStep { request_id, .. } => request_id,
         }
     }
-    pub fn needs_credential(&self) -> bool {
+    pub fn is_delegated(&self) -> bool {
         matches!(
             self,
-            Self::PutRecord { .. } | Self::SigilCreate { .. } | Self::SigilPutPlan { .. }
+            Self::PutRecord { .. }
+                | Self::SigilCreate { .. }
+                | Self::SigilPutPlan { .. }
+                | Self::SigilClaim { .. }
+                | Self::SigilStartStep { .. }
+                | Self::SigilReportStep { .. }
         )
     }
     pub fn valid(&self) -> bool {
@@ -694,6 +733,28 @@ impl WorkbenchMutation {
                         .size
                         .as_deref()
                         .map_or(true, |s| matches!(s, "whisper" | "note" | "flare"))
+            }
+            Self::SigilClaim {
+                sigil_id,
+                label,
+                ..
+            } => valid_sigil_id(sigil_id) && label.chars().count() <= 160 && !label.contains('\0'),
+            Self::SigilStartStep {
+                sigil_id, step_id, ..
+            } => valid_sigil_id(sigil_id) && valid_local_id(step_id),
+            Self::SigilReportStep {
+                sigil_id,
+                step_id,
+                summary,
+                evidence,
+                ..
+            } => {
+                valid_sigil_id(sigil_id)
+                    && valid_local_id(step_id)
+                    && summary.chars().count() <= 4_000
+                    && !summary.contains('\0')
+                    && evidence.len() <= 16
+                    && evidence.iter().all(|item| item.chars().count() <= 1_000 && !item.contains('\0'))
             }
         }
     }

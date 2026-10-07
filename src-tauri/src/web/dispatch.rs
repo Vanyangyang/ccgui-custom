@@ -521,11 +521,11 @@ pub(super) async fn dispatch(
     app: &tauri::AppHandle,
     cmd: &str,
     raw: Value,
-    device: &str,
+    context: &super::RequestContext,
 ) -> Result<Value, String> {
     // Spellcast extends accessible local data. Require the existing approved device even on
     // the legacy LAN token route, and recheck each call (not only the 5-second socket tick).
-    if let Err(error) = authorize_spellcast_device(&app.state::<crate::AppState>().db, cmd, device) {
+    if let Err(error) = authorize_spellcast_request(app, cmd, context) {
         if cmd.starts_with("spellcast_workbench_") {
             return Ok(serde_json::json!({"ok":false,"error":{
                 "code":"device_unauthorized","retryable":false,"outcomeUnknown":false
@@ -535,9 +535,8 @@ pub(super) async fn dispatch(
     }
     match cmd {
         "spellcast_workbench_status" => {
-            let db = app.state::<crate::AppState>().db.clone();
             serde_json::to_value(app.state::<crate::spellcast::workbench::WorkbenchAccess>()
-                .status_authorized(|| authorize_spellcast_device(&db, cmd, device).is_ok()).await)
+                .status_authorized(|| authorize_spellcast_request(app, cmd, context).is_ok()).await)
                 .map_err(|_| "[spellcast:invalid_response]".into())
         }
         "spellcast_workbench_set_enabled" => {
@@ -545,9 +544,8 @@ pub(super) async fn dispatch(
             #[serde(deny_unknown_fields)]
             struct ConnectionArgs { enabled: bool }
             let args: ConnectionArgs = parse_args(&raw)?;
-            let db = app.state::<crate::AppState>().db.clone();
             let reply = app.state::<crate::spellcast::workbench::WorkbenchAccess>()
-                .set_enabled_authorized(args.enabled, || authorize_spellcast_device(&db, cmd, device).is_ok()).await;
+                .set_enabled_authorized(args.enabled, || authorize_spellcast_request(app, cmd, context).is_ok()).await;
             crate::settings::announce_settings(app);
             serde_json::to_value(reply).map_err(|_| "[spellcast:invalid_response]".into())
         }
@@ -556,9 +554,9 @@ pub(super) async fn dispatch(
                 Ok(args) => args,
                 Err(_) => return Ok(serde_json::json!({"ok":false,"error":{"code":"invalid_request","retryable":false,"outcomeUnknown":false}})),
             };
-            let db = app.state::<crate::AppState>().db.clone();
+            let guard_command = if matches!(&args.request, crate::spellcast::workbench::WorkbenchRead::MutationStatus { .. }) { "spellcast_workbench_receipt" } else { cmd };
             serde_json::to_value(app.state::<crate::spellcast::workbench::WorkbenchAccess>()
-                .read_authorized(args.request, || authorize_spellcast_device(&db, cmd, device).is_ok()).await)
+                .read_device_authorized(args.request, &context.device, || authorize_spellcast_request(app, guard_command, context).is_ok()).await)
                 .map_err(|_| "[spellcast:invalid_response]".into())
         }
         "spellcast_workbench_mutate" => {
@@ -566,23 +564,19 @@ pub(super) async fn dispatch(
                 Ok(args) => args,
                 Err(_) => return Ok(serde_json::json!({"ok":false,"error":{"code":"invalid_request","retryable":false,"outcomeUnknown":false}})),
             };
-            let db = app.state::<crate::AppState>().db.clone();
-            let device = device.to_owned();
             serde_json::to_value(app.state::<crate::spellcast::workbench::WorkbenchAccess>()
-                .mutate_authorized(args.request, move || authorize_spellcast_device(&db, "spellcast_workbench_mutate", &device).is_ok())
+                .mutate_device_authorized(args.request, &context.device, || authorize_spellcast_request(app, "spellcast_workbench_mutate", context).is_ok())
                 .await).map_err(|_| "[spellcast:invalid_response]".into())
         }
         // Legacy wire shape, same approved all-project scope and close/revoke gates.
         "spellcast_status" => {
-            let db = app.state::<crate::AppState>().db.clone();
             ser(app.state::<crate::spellcast::workbench::WorkbenchAccess>()
-                .legacy_status_authorized(|| authorize_spellcast_device(&db, cmd, device).is_ok()).await)
+                .legacy_status_authorized(|| authorize_spellcast_request(app, cmd, context).is_ok()).await)
         }
         "spellcast_query" => {
             let args: SpellcastQueryArgs = parse_args(&raw)?;
-            let db = app.state::<crate::AppState>().db.clone();
             ser(app.state::<crate::spellcast::workbench::WorkbenchAccess>()
-                .legacy_query_authorized(args.request, || authorize_spellcast_device(&db, cmd, device).is_ok()).await)
+                .legacy_query_authorized(args.request, || authorize_spellcast_request(app, cmd, context).is_ok()).await)
         }
         // config
         "get_cli_config" => ser(crate::config::get_cli_config()),
@@ -669,7 +663,7 @@ pub(super) async fn dispatch(
             let a: UpdateSettingsArgs = parse_args(&raw)?;
             let db = app.state::<crate::AppState>().db.clone();
             ser(crate::settings::update_settings_authorized(app.clone(), a.settings,
-                || authorize_spellcast_device(&db, "spellcast_workbench_set_enabled", device).is_ok()))
+                || authorize_spellcast_context(&db, "spellcast_workbench_set_enabled", context).is_ok()))
         }
         // engine
         "send_message" => {
@@ -1222,10 +1216,22 @@ pub(super) async fn dispatch(
     }
 }
 
-fn authorize_spellcast_device(db: &crate::db::Db, command: &str, device: &str) -> Result<(), String> {
-    if command.starts_with("spellcast_") && (device.is_empty() || !db.web_device_get(device)
-        .ok().flatten().is_some_and(|row| row.approved_at.is_some())) {
-        return Err("[spellcast:device_unauthorized]".into());
+fn authorize_spellcast_request(app: &tauri::AppHandle, command: &str, context: &super::RequestContext) -> Result<(), String> {
+    authorize_spellcast_context(&app.state::<crate::AppState>().db, command, context)?;
+    if matches!(command, "spellcast_query" | "spellcast_workbench_read" | "spellcast_workbench_mutate" | "spellcast_workbench_receipt")
+        && !app.state::<crate::spellcast::workbench::WorkbenchAccess>().connection_generation_matches(&context.connection_generation) {
+        return Err("[spellcast:disabled]".into());
+    }
+    Ok(())
+}
+
+fn authorize_spellcast_context(db: &crate::db::Db, command: &str, context: &super::RequestContext) -> Result<(), String> {
+    if matches!(command, "spellcast_native_pin" | "spellcast_native_unpin") {
+        return Err("[spellcast:native_confirmation_required]".into());
+    }
+    if command.starts_with("spellcast_") {
+        let write = matches!(command, "spellcast_workbench_mutate" | "spellcast_workbench_set_enabled" | "spellcast_workbench_receipt" | "spellcast_native_pin");
+        if !context.authorized(db, write) { return Err("[spellcast:device_unauthorized]".into()); }
     }
     Ok(())
 }
@@ -1236,21 +1242,35 @@ mod follow_up_args_tests {
     use serde_json::json;
 
     #[test]
+    fn spellcast_native_identity_confirmation_cannot_be_dispatched_by_web() {
+        let db = crate::db::Db::open_at(std::path::Path::new(":memory:")).unwrap();
+        db.web_device_touch("approved", "synthetic", 1).unwrap();
+        db.web_device_approve("approved", 2).unwrap();
+        let context = super::super::RequestContext::from_handshake(&db, "approved".into(), true);
+        for command in ["spellcast_native_pin", "spellcast_native_unpin"] {
+            assert_eq!(authorize_spellcast_context(&db, command, &context).unwrap_err(), "[spellcast:native_confirmation_required]");
+        }
+    }
+
+    #[test]
     fn spellcast_commands_reuse_the_exact_device_grant_and_recheck_revocation() {
         let db = crate::db::Db::open_at(std::path::Path::new(":memory:")).unwrap();
         db.web_device_touch("paired-device", "synthetic fixture", 1).unwrap();
         for command in ["spellcast_status", "spellcast_query", "spellcast_workbench_status", "spellcast_workbench_set_enabled", "spellcast_workbench_read", "spellcast_workbench_mutate"] {
             for device in ["", "missing-device", "paired-device"] {
-                assert_eq!(authorize_spellcast_device(&db, command, device).unwrap_err(), "[spellcast:device_unauthorized]");
+                let context = super::super::RequestContext::from_handshake(&db, device.into(), true);
+                assert_eq!(authorize_spellcast_context(&db, command, &context).unwrap_err(), "[spellcast:device_unauthorized]");
             }
             db.web_device_approve("paired-device", 2).unwrap();
-            assert!(authorize_spellcast_device(&db, command, "paired-device").is_ok());
+            let context = super::super::RequestContext::from_handshake(&db, "paired-device".into(), true);
+            assert!(authorize_spellcast_context(&db, command, &context).is_ok());
             db.web_device_revoke("paired-device").unwrap();
-            assert!(authorize_spellcast_device(&db, command, "paired-device").is_err());
+            assert!(authorize_spellcast_context(&db, command, &context).is_err());
             db.web_device_touch("paired-device", "synthetic fixture", 3).unwrap();
         }
         // Existing non-Spellcast commands retain their upstream LAN/relay behavior.
-        assert!(authorize_spellcast_device(&db, "list_workspaces", "").is_ok());
+        let context = super::super::RequestContext::from_handshake(&db, String::new(), false);
+        assert!(authorize_spellcast_context(&db, "list_workspaces", &context).is_ok());
     }
 
     #[test]

@@ -67,6 +67,7 @@ import {
   hasOpenCard,
   isInterruptEcho,
   liveFollowUpBlocker,
+  codexSteerBlocker,
   shouldInterruptTurn,
   usesNativeInterrupt,
 } from "./live-follow-up";
@@ -160,6 +161,10 @@ export function createMessagingActions(
   const pendingNativeLaunches = new Map<string, { runId: string; ready: boolean; retryInterrupt: boolean }>();
   const interruptsInFlight = new Map<string, { at: number }>();
   const preparingLive = new Set<{ key: string; stopped: boolean }>();
+  // A terminal event may precede the steer ACK. Defer the next launch until
+  // every delivery is accounted for so an unconfirmed message is not resent.
+  const codexSteersInFlight = new Map<string, number>();
+  let nextCodexSteerOrder = 0;
 
   /**
    * Send a prompt to a specific tab. Unlike the public `send` action this is
@@ -173,6 +178,27 @@ export function createMessagingActions(
     options?: SendOptions,
     live?: LiveDelivery,
   ) {
+    if (live && tab.engine === "codex") {
+      const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+      const delivery: LiveDelivery = { ...live, item: {
+        ...(live.item ?? { id: newId(), text: prompt, images, queuedAt: Date.now(), computerUse: options?.computerUse }),
+        steerOrder: ++nextCodexSteerOrder,
+      } };
+      codexSteersInFlight.set(key, (codexSteersInFlight.get(key) ?? 0) + 1);
+      try {
+        return await sendPreparedPrompt(tab, prompt, images, options, delivery);
+      } finally {
+        const remaining = (codexSteersInFlight.get(key) ?? 1) - 1;
+        if (remaining) codexSteersInFlight.set(key, remaining);
+        else codexSteersInFlight.delete(key);
+        drainWhenRunEnded(key);
+      }
+    }
+    if (tab.engine === "codex" && codexSteersInFlight.has(sessionKey(tab.engine, tab.sessionId, tab.workspacePath))) {
+      if (options?.requestedRunId) throw new HostChatBusyError();
+      enqueueExplicit(tab, prompt, images, options);
+      return;
+    }
     if (tab.sessionId !== null || live || (!prompt.trim() && !images.length)) {
       return sendPreparedPrompt(tab, prompt, images, options, live);
     }
@@ -254,7 +280,8 @@ export function createMessagingActions(
         // run's final done already cleared its per-run parking flags.
         if (preparation?.stopped) {
           patchSession(set, preparation.key, { followUpAt: null });
-          requeueFirst(preparation.key, live!.item ?? {
+          const putBack = tab.engine === "codex" ? requeueCodexInput : requeueFirst;
+          putBack(preparation.key, live!.item ?? {
             id: newId(), text: typedPrompt, images, queuedAt: Date.now(), computerUse: options?.computerUse,
           });
           return;
@@ -351,6 +378,7 @@ export function createMessagingActions(
     // The CLI behind this session is alive and idle: the message goes into
     // that process, no launch.
     if (live) {
+      if (engine === "codex") return deliverCodexSteer(tab, key, prompt, typedPrompt, images, options, live, agentResolveError);
       return deliverFollowUp(tab, key, prompt, typedPrompt, images, options, live, agentResolveError);
     }
     // Optimistic user message.
@@ -380,6 +408,7 @@ export function createMessagingActions(
               liveLaunch: { model, effort, provider, permission, claudeUltracode },
             }
           : {}),
+        ...(engine === "codex" ? { codexRunId: requestedRunId, liveLaunch: { model, effort, provider, permission } } : {}),
         streaming: true,
         error: null,
         interrupted: false,
@@ -558,6 +587,9 @@ export function createMessagingActions(
       if (result.runId !== requestedRunId && get().bySession[liveKey]?.nativeTaskRunId === requestedRunId) {
         patchSession(set, liveKey, { nativeTaskRunId: result.runId });
       }
+      if (result.runId !== requestedRunId && get().bySession[liveKey]?.codexRunId === requestedRunId) {
+        patchSession(set, liveKey, { codexRunId: result.runId });
+      }
       if (get().bySession[liveKey]?.interrupted && !usesNativeInterrupt(liveKey)) {
         patchSession(set, liveKey, { settledRunIds: rememberSettledRun(get().bySession[liveKey], result.runId) });
         runRouting.delete(result.runId);
@@ -575,7 +607,7 @@ export function createMessagingActions(
       }
     } catch (error) {
       const failedKey = runRouting.get(requestedRunId) ?? Object.keys(get().bySession).find(
-        (candidate) => get().bySession[candidate]?.nativeTaskRunId === requestedRunId,
+        (candidate) => get().bySession[candidate]?.nativeTaskRunId === requestedRunId || get().bySession[candidate]?.codexRunId === requestedRunId,
       ) ?? key;
       runRouting.delete(requestedRunId);
       untrackRun(requestedRunId);
@@ -585,6 +617,11 @@ export function createMessagingActions(
         failed.settledRunIds?.includes(requestedRunId))) {
         // A native event already settled/replaced this launch. Its late IPC
         // error must not clear the new run or drain a second process into it.
+        if (options?.requestedRunId) throw error;
+        return;
+      }
+      if (engine === "codex" && (!failed || failed.codexRunId !== requestedRunId ||
+        failed.settledRunIds?.includes(requestedRunId))) {
         if (options?.requestedRunId) throw error;
         return;
       }
@@ -627,7 +664,8 @@ export function createMessagingActions(
   function drainQueue(key: string) {
     const s = get();
     const session = s.bySession[key];
-    if (!session || session.streaming || session.draftLaunching || session.queue.length === 0) return;
+    if (!session || session.streaming || session.draftLaunching || session.queue.length === 0 ||
+      session.queue[0].manualOnly || codexSteersInFlight.has(key)) return;
     const tab = s.openTabs.find(
       (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
     );
@@ -736,6 +774,18 @@ export function createMessagingActions(
     });
   }
 
+  function requeueCodexInput(key: string, item: QueuedMessage, patch: Partial<SessionState> = {}) {
+    set((s) => {
+      const session = s.bySession[key];
+      if (!session) return {};
+      const queue = session.queue.filter((q) => q.id !== item.id);
+      // An ACK's arrival order must never reverse concurrent user inputs.
+      const index = queue.findIndex((q) => q.steerOrder == null || q.steerOrder > (item.steerOrder ?? 0));
+      queue.splice(index < 0 ? queue.length : index, 0, item);
+      return { bySession: { ...s.bySession, [key]: { ...session, ...patch, queue } } };
+    });
+  }
+
   /** A row taken out for a live delivery that did not happen has been put back
    *  at the head of the queue. If the run ended meanwhile, its final done has
    *  already drained the queue (empty, or onto a later run), so nothing else
@@ -766,6 +816,63 @@ export function createMessagingActions(
     if (get().bySession[key]?.queueParked) {
       patchSession(set, key, { queueParked: false });
       releaseQueuedLive(key);
+    }
+  }
+
+  /** Steering keeps the current turn's timer, usage, output and transport.
+   * A rejected/uncertain RPC remains visible for manual retry; an unavailable
+   * turn queues until the original run actually settles. */
+  async function deliverCodexSteer(
+    tab: ActiveSession,
+    key: string,
+    prompt: string,
+    typedPrompt: string,
+    images: string[],
+    options: SendOptions | undefined,
+    live: LiveDelivery,
+    agentResolveError: string | null,
+  ) {
+    const item: QueuedMessage = live.item ?? {
+      id: newId(), text: typedPrompt, images, queuedAt: Date.now(), computerUse: options?.computerUse,
+    };
+    const current = get().bySession[key];
+    const runId = current?.codexRunId;
+    if (!current || !runId || codexSteerBlocker(get(), tab, current, options)) {
+      // The turn/settings may have changed while the selected agent resolved.
+      if (get().bySession[key]) requeueCodexInput(key, item);
+      return;
+    }
+    // Fold all received text before input, but steering is not an item end:
+    // subsequent deltas of the same native document must keep Markdown whole.
+    const pending = drainPending(key);
+    patchSession(set, key, {
+      messages: pending
+        ? applyStreamParts(current.messages, pending.parts, pending.model, pending.effort)
+        : current.messages,
+    });
+    appendCommittedRows(set, key, [{
+      role: "user", text: prompt, ts: new Date().toISOString(), steer: true,
+      images: images.length ? [...images] : undefined,
+    }], { error: agentResolveError });
+    const userSeq = get().bySession[key]?.messages.at(-1)?.seq;
+    const rollback = () => set((s) => {
+      const session = s.bySession[key];
+      return session ? { bySession: { ...s.bySession, [key]: {
+        ...session, messages: session.messages.filter((m) => !(m.seq === userSeq && m.role === "user")),
+      } } } : {};
+    });
+    try {
+      const accepted = await ipc.sendFollowUp({
+        sessionId: runId, engine: tab.engine, workspacePath: tab.workspacePath,
+        prompt, imagePaths: images.length ? images : null,
+      });
+      if (!accepted) {
+        rollback();
+        requeueCodexInput(key, item);
+      }
+    } catch (error) {
+      rollback();
+      requeueCodexInput(key, { ...item, manualOnly: true }, { error: errorText(error) });
     }
   }
 
@@ -1060,20 +1167,27 @@ export function createMessagingActions(
   /** Stop that ends the run: kill the process tree (and with it any background
    *  task) and park the queue. */
   async function killByKey(key: string) {
+    const deadRunIds = [...runRouting].filter(([, routed]) => routed === key).map(([runId]) => runId);
     // Settle locally FIRST: the killed run's done event can arrive while
     // the kill IPCs below are still in flight, and onDone drains the queue
     // whenever interrupted is still false — that would fire the next
     // queued message right after the user pressed stop.
     settleStopped(key);
+    if (key.startsWith("codex/") || key.startsWith("new:codex:")) {
+      // Retire exactly the runs Stop targeted before its first await. Late
+      // Done must not clear parking or let an in-flight steer restart work.
+      for (const runId of deadRunIds) {
+        patchSession(set, key, { settledRunIds: rememberSettledRun(get().bySession[key], runId) });
+        runRouting.delete(runId);
+        untrackRun(runId);
+        dropRunUsage(runId);
+      }
+    }
     // Registry is keyed by native session id once known; before that the
     // run id routes. Try both.
     const sessionId = key.includes("/") ? key.slice(key.indexOf("/") + 1) : "";
-    if (sessionId && !key.startsWith("new:"))
+    if (sessionId && !key.startsWith("new:") && !(key.startsWith("codex/") && deadRunIds.length))
       await ipc.interruptSession(sessionId).catch(() => false);
-    const deadRunIds: string[] = [];
-    for (const [runId, routed] of runRouting) {
-      if (routed === key) deadRunIds.push(runId);
-    }
     // Independent kills, one IPC call per routed run — fired together.
     await Promise.all(
       deadRunIds.map((runId) => ipc.interruptSession(runId).catch(() => false)),
@@ -1292,6 +1406,15 @@ export function createMessagingActions(
         await sendPrompt(tab, text, images, options);
         return;
       }
+      if (tab.engine === "codex") {
+        if (!codexSteerBlocker(get(), tab, session, options)) {
+          await sendPrompt(tab, text, images, options, { origin: "composer" });
+        } else {
+          enqueueExplicit(tab, text, images, options);
+          patchSession(set, key, { error: i18n.t("chat.steerUnavailable") });
+        }
+        return;
+      }
       if (!liveFollowUpBlocker(get(), tab, session, { computerUse: options?.computerUse === true })) {
         // Claim the idle boundary before anything yields, so a queued item
         // cannot overtake this explicit send.
@@ -1318,6 +1441,7 @@ export function createMessagingActions(
           },
         };
       });
+      drainWhenRunEnded(targetKey);
     },
     /** Reorder one queued message a single step. The card paints newest
      *  first, so "up" walks the row toward the end of the send order (sent
@@ -1370,6 +1494,20 @@ export function createMessagingActions(
       const item = session?.queue.find((entry) => entry.id === id);
       if (!item || !session) return;
       const running = session.streaming;
+      const tab = get().openTabs.find((t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === targetKey);
+      if (running && tab?.engine === "codex") {
+        // Sending a queued Codex instruction steers the existing turn; no
+        // interrupt/kill is ever a substitute for an unavailable steer.
+        if (codexSteerBlocker(get(), tab, session, { computerUse: item.computerUse })) {
+          patchSession(set, targetKey, { error: i18n.t("chat.steerUnavailable") });
+          return;
+        }
+        patchSession(set, targetKey, { queue: session.queue.filter((q) => q.id !== id) });
+        await sendPrompt(tab, item.text, item.images, { computerUse: item.computerUse }, {
+          origin: "queue", item: { ...item, manualOnly: false },
+        });
+        return;
+      }
       set((s) => {
         const prev = s.bySession[targetKey] ?? EMPTY_SESSION;
         return {
@@ -1377,7 +1515,7 @@ export function createMessagingActions(
             ...s.bySession,
             [targetKey]: {
               ...prev,
-              queue: [item, ...prev.queue.filter((entry) => entry.id !== id)],
+              queue: [item.manualOnly ? { ...item, manualOnly: false } : item, ...prev.queue.filter((entry) => entry.id !== id)],
               interrupted: false,
               queueParked: false,
             },

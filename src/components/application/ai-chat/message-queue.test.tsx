@@ -78,6 +78,17 @@ describe("MessageQueue", () => {
     expect(onMove).toHaveBeenLastCalledWith("q-1", "up");
   });
 
+  it("accepts live guidance labels and keeps the row identity", async () => {
+    const onSendNow = vi.fn();
+    await render({ onSendNow, sendNowLabel: "引导", sendNowTitle: "引导当前任务，不停止运行" });
+    const actions = [...container.querySelectorAll<HTMLButtonElement>("button[aria-label='引导']")];
+    expect(actions).toHaveLength(2);
+    expect(actions[0].title).toContain("不停止");
+    expect(container.querySelectorAll("button[aria-label='发送']")).toHaveLength(0);
+    await act(async () => actions[0].click());
+    expect(onSendNow).toHaveBeenCalledWith("q-2");
+  });
+
   it("leaves the reorder arrows out when a single message is queued", async () => {
     await render({ onMove: () => {}, queue: [QUEUE[0]] });
 

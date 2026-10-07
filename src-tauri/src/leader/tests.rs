@@ -29,6 +29,7 @@ fn reservation(run_id: &str) -> ChildEntry {
         questions: Arc::new(std::sync::Mutex::new(HashMap::new())),
         plans: Arc::new(std::sync::Mutex::new(HashMap::new())),
         native_tasks: Default::default(),
+        codex_control: None,
     }
 }
 

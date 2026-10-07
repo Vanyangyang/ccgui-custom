@@ -6,10 +6,10 @@
 mod contract;
 use contract::*;
 pub use contract::{ApiError, ApiReply, WorkbenchMutation, WorkbenchRead};
-use reqwest::{
-    header::{HeaderValue, ORIGIN as ORIGIN_HEADER},
-    Method, Url,
-};
+pub(crate) use contract::valid_request_id;
+use reqwest::{Method, Url};
+#[cfg(test)]
+use reqwest::header::HeaderValue;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
@@ -28,7 +28,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct WorkbenchAccess {
     connection: super::connection::ConnectionPolicy,
-    credential: Option<HeaderValue>,
+    pub(crate) client_write: super::client_write::ClientWrite,
     client: Result<reqwest::Client, ()>,
     origin: Url,
     // Production always resolves a fixed application-owned filename. Only unit
@@ -66,36 +66,41 @@ impl Failure {
 }
 
 impl WorkbenchAccess {
+    pub(crate) fn connection_generation(&self) -> Option<String> { self.connection.generation().ok() }
+    pub(crate) fn connection_generation_matches(&self, generation: &Option<String>) -> bool {
+        generation.is_some() && self.connection_generation() == *generation
+    }
+    pub(crate) fn connection_open(&self) -> bool { self.connection.choice().is_ok_and(|(enabled, _)| enabled) }
+    pub(crate) async fn write_release_authorized<F: Fn() -> bool + Send + Sync>(&self, scope: &str, authorization: F) -> Result<(), &'static str> {
+        self.guard(&authorization).map_err(|f| f.code)?;
+        let scopes = self.client_write.availability(&|| self.guard(&authorization).is_ok()).await.map_err(|f| f.code)?;
+        if !match scope { "records" => scopes.records, "sigil_drafts" => scopes.sigil_drafts, "sigil_claims" => scopes.sigil_claims, "sigil_run" => scopes.sigil_run, _ => false } { return Err("scope_denied"); }
+        self.guard(&authorization).map_err(|f| f.code)
+    }
     pub fn from_env() -> Self {
         let connection = super::connection::ConnectionPolicy::production();
         if connection.migrate_legacy().is_err() {
             eprintln!("[spellcast] could not persist the legacy connection choice");
         }
         let enabled = connection.choice().is_ok_and(|(enabled, _)| enabled);
-        // Disabled startup does not inspect the optional credential at all.
-        let credential = if enabled {
-            std::env::var("CCGUI_SPELLCAST_WINDOW_KEY")
-                .ok()
-                .filter(|key| !key.is_empty() && key.len() <= 4096)
-                .and_then(|key| HeaderValue::from_str(&key).ok())
-        } else {
-            None
-        };
-        let mut access = Self::new(enabled, credential, ORIGIN, None, TIMEOUT);
+        let mut access = Self::base(enabled, ORIGIN, None, TIMEOUT);
         access.connection = connection;
         access
     }
 
-    fn new(
+    #[cfg(test)]
+    fn new(enabled: bool, _obsolete_key: Option<HeaderValue>, origin: &str, ledger_path: Option<PathBuf>, timeout: Duration) -> Self {
+        Self::base(enabled, origin, ledger_path, timeout)
+    }
+    fn base(
         enabled: bool,
-        credential: Option<HeaderValue>,
         origin: &str,
         ledger_path: Option<PathBuf>,
         timeout: Duration,
     ) -> Self {
         Self {
             connection: super::connection::ConnectionPolicy::Fixed(enabled),
-            credential,
+            client_write: super::client_write::ClientWrite::production(),
             client: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -116,8 +121,8 @@ impl WorkbenchAccess {
         };
         ApiReply::success(json!({"enabled": enabled, "connected":false,
             "environmentDisabled":environment_disabled,
-            "recordWriteAvailable": enabled && self.credential.is_some(),
-            "sigilWriteAvailable": enabled && self.credential.is_some()}))
+            "recordWriteAvailable": false,
+            "sigilWriteAvailable": false}))
     }
 
     fn guard<F: Fn() -> bool>(&self, authorization: &F) -> Result<(), Failure> {
@@ -161,12 +166,19 @@ impl WorkbenchAccess {
         }
         // Discard the old snapshot if closed while the GET was in flight.
         info = self.info();
+        let authority = self.client_write.availability(&|| self.guard(&authorization).is_ok()).await;
+        if let Err(failure) = self.guard(&authorization) { return failure.reply(None); }
         if let Some(data) = info.data.as_mut() {
             if data["enabled"] == true {
                 data["connected"] = json!(probe.ok);
                 if let Some(error) = probe.error {
                     data["connectionError"] = json!(error.code);
                 }
+                match authority {
+                    Ok(scopes) => { data["recordWriteAvailable"] = json!(scopes.records); data["sigilWriteAvailable"] = json!(scopes.sigil_drafts); data["sigilClaimAvailable"] = json!(scopes.sigil_claims); data["sigilRunAvailable"] = json!(scopes.sigil_run); data["writeState"] = json!("granted"); },
+                    Err(failure) => { data["writeState"] = json!(failure.code); }
+                }
+                data["pinned"] = json!(self.client_write.is_pinned());
             }
         }
         info
@@ -267,11 +279,17 @@ impl WorkbenchAccess {
         request: WorkbenchRead,
         authorization: F,
     ) -> ApiReply {
+        self.read_device_authorized(request, "native", authorization).await
+    }
+
+    pub async fn read_device_authorized<F: Fn() -> bool + Send + Sync>(&self, request: WorkbenchRead, device: &str, authorization: F) -> ApiReply {
+        let generation = self.connection_generation();
+        let authorization = || authorization() && (!self.connection_open() || self.connection_generation_matches(&generation));
         let request_id = match &request {
             WorkbenchRead::MutationStatus { request_id } => Some(request_id.clone()),
             _ => None,
         };
-        let reply = self.read_checked(request, &authorization).await;
+        let reply = self.read_checked(request, device, &authorization).await;
         match self.guard(&authorization) {
             Ok(()) => reply,
             Err(mut failure) => {
@@ -284,6 +302,7 @@ impl WorkbenchAccess {
     async fn read_checked<F: Fn() -> bool + Send + Sync>(
         &self,
         request: WorkbenchRead,
+        device: &str,
         authorization: F,
     ) -> ApiReply {
         if let Err(failure) = self.guard(&authorization) {
@@ -293,14 +312,7 @@ impl WorkbenchAccess {
             if !valid_request_id(request_id) {
                 return Failure::known("invalid_request").reply(None);
             }
-            let receipt = match self.receipt(request_id) {
-                Ok(Some(reply)) => reply,
-                Ok(None) => Failure::uncertain("not_found").reply(Some(request_id)),
-                Err(mut failure) => {
-                    failure.unknown = true;
-                    failure.reply(Some(request_id))
-                }
-            };
+            let receipt = self.recover_receipt(request_id, device, &authorization).await;
             return match self.guard(&authorization) {
                 Ok(()) => receipt,
                 Err(mut failure) => {
@@ -353,8 +365,14 @@ impl WorkbenchAccess {
     where
         F: Fn() -> bool + Send + Sync,
     {
+        self.mutate_device_authorized(request, "native", authorization).await
+    }
+    pub async fn mutate_device_authorized<F>(&self, request: WorkbenchMutation, device: &str, authorization: F) -> ApiReply
+    where F: Fn() -> bool + Send + Sync {
+        let generation = self.connection_generation();
+        let authorization = || authorization() && (!self.connection_open() || self.connection_generation_matches(&generation));
         let request_id = request.request_id().to_owned();
-        let reply = self.mutate_checked(request, &authorization).await;
+        let reply = self.mutate_checked(request, device, &authorization).await;
         match self.guard(&authorization) {
             Ok(()) => reply,
             Err(mut failure) => {
@@ -373,6 +391,7 @@ impl WorkbenchAccess {
     async fn mutate_checked<F: Fn() -> bool + Send + Sync>(
         &self,
         request: WorkbenchMutation,
+        device: &str,
         authorization: F,
     ) -> ApiReply {
         let request_id = request.request_id();
@@ -382,20 +401,10 @@ impl WorkbenchAccess {
         if !request.valid() {
             return Failure::known("invalid_request").reply(Some(request_id));
         }
-        if request.needs_credential() && self.credential.is_none() {
-            return Failure::known("credential_required").reply(Some(request_id));
-        }
         let canonical = match serde_json::to_vec(&request) {
             Ok(value) if value.len() <= REQUEST_LIMIT => value,
             _ => return Failure::known("invalid_request").reply(Some(request_id)),
         };
-        let (url, payload) = match self.mutation_payload(&request) {
-            Ok(value) => value,
-            Err(failure) => return failure.reply(Some(request_id)),
-        };
-        if payload.len() > REQUEST_LIMIT {
-            return Failure::known("invalid_request").reply(Some(request_id));
-        }
         let hash = format!("{:x}", Sha256::digest(&canonical));
         // The lock covers reservation, one HTTP attempt, and final receipt. Dropping
         // this future leaves a durable pending entry, which is never resent.
@@ -405,16 +414,38 @@ impl WorkbenchAccess {
         if let Err(failure) = self.guard(&authorization) {
             return failure.reply(Some(request_id));
         }
-        match self.reserve(request_id, &hash) {
-            Ok(Some(reply)) => return reply,
+        if request.is_delegated() {
+            if !self.client_write.is_pinned() { return Failure::known("pin_required").reply(Some(request_id)); }
+            // Fresh status before looking at a local cached receipt. A revoked
+            // grant can never be bypassed by the durable ledger.
+            if let Err(failure) = self.client_write.availability(&|| self.guard(&authorization).is_ok()).await {
+                return Failure { code: failure.code, unknown: failure.unknown }.reply(Some(request_id));
+            }
+        }
+        match self.reserve_device(request_id, &hash, device, &canonical) {
+            Ok(Some(reply)) => return if request.is_delegated() && reply.ok { self.recover_receipt(request_id, device, &authorization).await } else { reply },
             Ok(None) => {}
             Err(failure) => return failure.reply(Some(request_id)),
         }
+        if request.is_delegated() {
+            let (scope, change) = delegated_change(&request).expect("delegated ClientWrite variants");
+            let wire_id = delegated_request_id(device, request_id);
+            let reply = match self.client_write.operation("save", &wire_id, scope, Some(change), &|| self.guard(&authorization).is_ok()).await {
+                Ok(body) => delegated_result(&request, body).unwrap_or_else(|f| f.reply(Some(request_id))),
+                Err(f) => Failure { code: f.code, unknown: f.unknown }.reply(Some(request_id)),
+            };
+            if self.finish_device(request_id, device, &reply).is_err() { return Failure::uncertain("ledger_unavailable").reply(Some(request_id)); }
+            return reply;
+        }
+        let (url, payload) = match self.mutation_payload(&request) {
+            Ok(value) => value,
+            Err(failure) => return failure.reply(Some(request_id)),
+        };
         // Approval may be revoked during durable reservation. Recheck directly
         // before handing the request to the HTTP client; no await separates them.
         if let Err(failure) = self.guard(&authorization) {
             let reply = failure.reply(Some(request_id));
-            return if self.finish(request_id, &reply).is_ok() {
+            return if self.finish_device(request_id, device, &reply).is_ok() {
                 reply
             } else {
                 Failure::uncertain("ledger_unavailable").reply(Some(request_id))
@@ -425,7 +456,7 @@ impl WorkbenchAccess {
                 Method::POST,
                 url,
                 Some(payload),
-                request.needs_credential(),
+                false,
                 Some(&request),
                 RESPONSE_LIMIT,
             )
@@ -437,7 +468,7 @@ impl WorkbenchAccess {
             },
             Err(failure) => failure.reply(Some(request_id)),
         };
-        if self.finish(request_id, &reply).is_err() {
+        if self.finish_device(request_id, device, &reply).is_err() {
             // Pending was committed before HTTP. A failed final commit therefore
             // remains reserved across reload and cannot cause a duplicate bubble.
             return Failure::uncertain("ledger_unavailable").reply(Some(request_id));
@@ -555,17 +586,7 @@ impl WorkbenchAccess {
 
     fn mutation_payload(&self, request: &WorkbenchMutation) -> Result<(Url, Vec<u8>), Failure> {
         let (url, payload) = match request {
-            WorkbenchMutation::PutRecord {
-                request_id,
-                project_id,
-                id,
-                expected_revision,
-                fields,
-            } => (
-                self.url(&["api", "projects", "command"]),
-                json!({"op":"put_record", "request_id":request_id,
-                    "project_id":project_id, "id":id, "expected_revision":expected_revision, "fields":fields}),
-            ),
+            WorkbenchMutation::PutRecord { .. } | WorkbenchMutation::SigilCreate { .. } | WorkbenchMutation::SigilPutPlan { .. } | WorkbenchMutation::SigilClaim { .. } | WorkbenchMutation::SigilStartStep { .. } | WorkbenchMutation::SigilReportStep { .. } => return Err(Failure::known("invalid_request")),
             WorkbenchMutation::CanvasBatch {
                 request_id,
                 reads,
@@ -580,19 +601,6 @@ impl WorkbenchAccess {
                     json!({"request_id":request_id,"reads":reads,"operations":operations}),
                 )
             }
-            WorkbenchMutation::SigilCreate { request_id, plan } => (
-                self.url(&["api", "sigils"]),
-                json!({"request_id":request_id,"plan":plan}),
-            ),
-            WorkbenchMutation::SigilPutPlan {
-                request_id,
-                sigil_id,
-                expected_revision,
-                plan,
-            } => (
-                self.url(&["api", "sigils", sigil_id, "plan"]),
-                json!({"request_id":request_id,"expected_revision":expected_revision,"plan":plan}),
-            ),
             WorkbenchMutation::BubbleCreate { fields, .. } => {
                 let mut payload =
                     serde_json::to_value(fields).map_err(|_| Failure::known("invalid_request"))?;
@@ -611,7 +619,7 @@ impl WorkbenchAccess {
         method: Method,
         url: Url,
         body: Option<Vec<u8>>,
-        credential: bool,
+        _obsolete_credential: bool,
         mutation_request: Option<&WorkbenchMutation>,
         response_limit: usize,
     ) -> Result<Vec<u8>, Failure> {
@@ -625,17 +633,6 @@ impl WorkbenchAccess {
             request = request
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body);
-        }
-        if credential {
-            request = request
-                .header(
-                    "x-spellcast-window",
-                    self.credential
-                        .as_ref()
-                        .ok_or_else(|| Failure::known("credential_required"))?
-                        .clone(),
-                )
-                .header(ORIGIN_HEADER, "tauri://localhost");
         }
         let network = |source: reqwest::Error| Failure {
             code: if source.is_timeout() {
@@ -725,37 +722,49 @@ impl WorkbenchAccess {
         let conn = Connection::open_with_flags(path, flags)
             .map_err(|_| Failure::known("ledger_unavailable"))?;
         if create {
-            conn.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS spellcast_web_requests (request_id TEXT PRIMARY KEY NOT NULL, body_hash TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','done','unknown')), result_json TEXT);")
+            conn.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS spellcast_web_requests (request_id TEXT PRIMARY KEY NOT NULL, body_hash TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','done','unknown')), result_json TEXT);
+                CREATE TABLE IF NOT EXISTS spellcast_web_requests_v2 (request_id TEXT NOT NULL, device_id TEXT NOT NULL, body_hash TEXT NOT NULL, request_json TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','done','unknown')), result_json TEXT, PRIMARY KEY(device_id,request_id));")
                 .map_err(|_| Failure::known("ledger_unavailable"))?;
         }
         Ok(Some(conn))
     }
 
     fn reserve(&self, request_id: &str, hash: &str) -> Result<Option<ApiReply>, Failure> {
+        let request = serde_json::to_vec(&json!({"op":"canvas_batch","requestId":request_id,"reads":[],"operations":[]})).unwrap();
+        self.reserve_device(request_id, hash, "native", &request)
+    }
+
+    fn reserve_device(&self, request_id: &str, hash: &str, device: &str, request_json: &[u8]) -> Result<Option<ApiReply>, Failure> {
         let mut conn = self
             .open_ledger(true)?
             .ok_or_else(|| Failure::known("ledger_unavailable"))?;
         let transaction = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| Failure::known("ledger_unavailable"))?;
-        let previous: Option<(String, String, Option<String>)> = transaction.query_row(
-            "SELECT body_hash,state,result_json FROM spellcast_web_requests WHERE request_id=?1", [request_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional().map_err(|_| Failure::known("ledger_unavailable"))?;
-        if let Some((previous_hash, state, result)) = previous {
+        // Legacy rows have no trustworthy device owner. Retain their reservation
+        // without exposing their result or adopting them into another device.
+        let legacy: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM spellcast_web_requests WHERE request_id=?1)", [request_id], |r| r.get(0)).map_err(|_| Failure::known("ledger_unavailable"))?;
+        if legacy { return Ok(Some(Failure::uncertain("outcome_unknown").reply(Some(request_id)))); }
+        let previous: Option<(String, String, String, Option<String>)> = transaction.query_row(
+            "SELECT device_id,body_hash,state,result_json FROM spellcast_web_requests_v2 WHERE request_id=?1 AND device_id=?2", params![request_id, device],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).optional().map_err(|_| Failure::known("ledger_unavailable"))?;
+        if let Some((owner, previous_hash, state, result)) = previous {
+            if owner != device { return Err(Failure::uncertain("not_found")); }
             if previous_hash != hash {
                 return Err(Failure::known("request_id_conflict"));
             }
             return Ok(Some(cached_receipt(request_id, &state, result.as_deref())?));
         }
         let count: i64 = transaction
-            .query_row("SELECT COUNT(*) FROM spellcast_web_requests", [], |row| {
+            .query_row("SELECT (SELECT COUNT(*) FROM spellcast_web_requests)+(SELECT COUNT(*) FROM spellcast_web_requests_v2)", [], |row| {
                 row.get(0)
             })
             .map_err(|_| Failure::known("ledger_unavailable"))?;
         if count >= LEDGER_LIMIT {
             return Err(Failure::known("ledger_full"));
         }
-        transaction.execute("INSERT INTO spellcast_web_requests(request_id,body_hash,state) VALUES(?1,?2,'pending')", params![request_id, hash])
+        let request_json = std::str::from_utf8(request_json).map_err(|_| Failure::known("invalid_request"))?;
+        transaction.execute("INSERT INTO spellcast_web_requests_v2(request_id,device_id,body_hash,request_json,state) VALUES(?1,?2,?3,?4,'pending')", params![request_id, device, hash, request_json])
             .map_err(|_| Failure::known("ledger_unavailable"))?;
         transaction
             .commit()
@@ -764,6 +773,9 @@ impl WorkbenchAccess {
     }
 
     fn finish(&self, request_id: &str, reply: &ApiReply) -> Result<(), Failure> {
+        self.finish_device(request_id, "native", reply)
+    }
+    fn finish_device(&self, request_id: &str, device: &str, reply: &ApiReply) -> Result<(), Failure> {
         let conn = self
             .open_ledger(true)?
             .ok_or_else(|| Failure::uncertain("ledger_unavailable"))?;
@@ -778,7 +790,7 @@ impl WorkbenchAccess {
         };
         let result =
             serde_json::to_string(reply).map_err(|_| Failure::uncertain("ledger_unavailable"))?;
-        let changed = conn.execute("UPDATE spellcast_web_requests SET state=?2,result_json=?3 WHERE request_id=?1 AND state='pending'", params![request_id, state, result])
+        let changed = conn.execute("UPDATE spellcast_web_requests_v2 SET state=?2,result_json=?3 WHERE request_id=?1 AND device_id=?4 AND state IN ('pending','unknown')", params![request_id, state, result, device])
             .map_err(|_| Failure::uncertain("ledger_unavailable"))?;
         if changed != 1 {
             return Err(Failure::uncertain("ledger_unavailable"));
@@ -787,13 +799,16 @@ impl WorkbenchAccess {
     }
 
     fn receipt(&self, request_id: &str) -> Result<Option<ApiReply>, Failure> {
+        self.receipt_device(request_id, "native")
+    }
+    fn receipt_device(&self, request_id: &str, device: &str) -> Result<Option<ApiReply>, Failure> {
         let Some(conn) = self.open_ledger(false)? else {
             return Ok(None);
         };
         let previous: Option<(String, Option<String>)> = conn
             .query_row(
-                "SELECT state,result_json FROM spellcast_web_requests WHERE request_id=?1",
-                [request_id],
+                "SELECT state,result_json FROM spellcast_web_requests_v2 WHERE request_id=?1 AND device_id=?2",
+                params![request_id, device],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
@@ -802,6 +817,81 @@ impl WorkbenchAccess {
             .map(|(state, result)| cached_receipt(request_id, &state, result.as_deref()))
             .transpose()
     }
+
+    async fn recover_receipt<F: Fn() -> bool + Send + Sync>(&self, request_id: &str, device: &str, authorization: &F) -> ApiReply {
+        let failure = |code| Failure::uncertain(code).reply(Some(request_id));
+        let request = (|| -> Result<Option<WorkbenchMutation>, Failure> {
+            let Some(conn) = self.open_ledger(false)? else { return Ok(None); };
+            let raw: Option<String> = conn.query_row("SELECT request_json FROM spellcast_web_requests_v2 WHERE request_id=?1 AND device_id=?2", params![request_id, device], |r| r.get(0)).optional().map_err(|_| Failure::known("ledger_unavailable"))?;
+            if raw.is_none() {
+                let legacy: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM spellcast_web_requests WHERE request_id=?1)", [request_id], |r|r.get(0)).map_err(|_| Failure::known("ledger_unavailable"))?;
+                if legacy { return Err(Failure::uncertain("outcome_unknown")); }
+            }
+            raw.map(|s| serde_json::from_str(&s).map_err(|_| Failure::known("ledger_unavailable"))).transpose()
+        })();
+        let request = match request { Ok(Some(request)) => request, Ok(None) => return failure("not_found"), Err(e) => return failure(e.code) };
+        if !request.is_delegated() { return match self.receipt_device(request_id, device) { Ok(Some(reply)) => reply, Ok(None) => failure("not_found"), Err(e) => failure(e.code) }; }
+        let (scope, _) = delegated_change(&request).expect("delegated variant");
+        let wire_id = delegated_request_id(device, request_id);
+        let result = self.client_write.operation("receipt", &wire_id, scope, None, &|| self.guard(&authorization).is_ok()).await;
+        let data = match result { Ok(data) => data, Err(e) => return failure(e.code) };
+        #[derive(serde::Deserialize)] #[serde(deny_unknown_fields)]
+        struct Receipt { request_id: String, state: String, result: Option<Value> }
+        let receipt: Receipt = match serde_json::from_value(data) { Ok(r) => r, Err(_) => return failure("invalid_response") };
+        if receipt.request_id != wire_id { return failure("invalid_response"); }
+        match (receipt.state.as_str(), receipt.result) {
+            ("committed", Some(result)) => {
+                let reply = match delegated_result(&request, result) { Ok(reply) => reply, Err(e) => return failure(e.code) };
+                // Done receipts remain immutable; unknown/pending become done only
+                // on an authenticated committed reply. not_found leaves them intact.
+                if self.receipt_device(request_id, device).ok().flatten().is_some_and(|r| r.ok) { return reply; }
+                if self.finish_device(request_id, device, &reply).is_err() { return failure("ledger_unavailable"); }
+                reply
+            },
+            ("not_found", None) => failure("outcome_unknown"),
+            _ => failure("invalid_response"),
+        }
+    }
+}
+
+fn delegated_change(request: &WorkbenchMutation) -> Option<(&'static str, Value)> {
+    match request {
+        WorkbenchMutation::PutRecord { project_id, id, expected_revision, fields, .. } => Some(("records", json!({"op":"put_record","project_id":project_id,"id":id,"expected_revision":expected_revision,"fields":fields}))),
+        WorkbenchMutation::SigilCreate { plan, .. } => Some(("sigil_drafts", json!({"op":"sigil_create","plan":plan}))),
+        WorkbenchMutation::SigilPutPlan { sigil_id, expected_revision, plan, .. } => Some(("sigil_drafts", json!({"op":"sigil_put_plan","id":sigil_id,"expected_revision":expected_revision,"plan":plan}))),
+        WorkbenchMutation::SigilClaim { sigil_id, label, .. } => Some(("sigil_claims", json!({"op":"sigil_claim","id":sigil_id,"label":label}))),
+        WorkbenchMutation::SigilStartStep { sigil_id, step_id, .. } => Some(("sigil_run", json!({"op":"sigil_start_step","id":sigil_id,"step_id":step_id}))),
+        WorkbenchMutation::SigilReportStep { sigil_id, step_id, summary, evidence, .. } => Some(("sigil_run", json!({"op":"sigil_report_step","id":sigil_id,"step_id":step_id,"summary":summary,"evidence":evidence}))),
+        _ => None,
+    }
+}
+// Public, stable namespace isolation inside the application-wide upstream grant.
+// Browser IDs are taken from the server connection, never from mutation JSON.
+fn delegated_request_id(device: &str, request_id: &str) -> String {
+    let owner = serde_json::to_vec(&(device, request_id)).expect("fixed strings");
+    format!("ccgui-{:x}", Sha256::digest(owner))
+}
+fn delegated_result(request: &WorkbenchMutation, result: Value) -> Result<ApiReply, Failure> {
+    if let WorkbenchMutation::SigilCreate { .. } | WorkbenchMutation::SigilPutPlan { .. } = request {
+        if result["card_id"].as_str() != result["sigil_id"].as_str().map(|id| format!("sigil-{id}")).as_deref()
+            || result["created"].as_bool() != Some(matches!(request, WorkbenchMutation::SigilCreate { .. })) { return Err(Failure::uncertain("invalid_response")); }
+    }
+    if let WorkbenchMutation::SigilClaim { sigil_id, .. }
+    | WorkbenchMutation::SigilStartStep { sigil_id, .. }
+    | WorkbenchMutation::SigilReportStep { sigil_id, .. } = request
+    {
+        if result["sigil_id"].as_str() != Some(sigil_id.as_str()) {
+            return Err(Failure::uncertain("invalid_response"));
+        }
+        if matches!(request, WorkbenchMutation::SigilClaim { .. })
+            && !matches!(result["status"].as_str(), Some("accepted" | "waiting_handover"))
+        {
+            return Err(Failure::uncertain("invalid_response"));
+        }
+        return Ok(ApiReply::success(result));
+    }
+    let bytes = serde_json::to_vec(&result).map_err(|_| Failure::uncertain("invalid_response"))?;
+    mutation_result(request, &bytes)
 }
 
 fn legacy_reply(reply: ApiReply) -> Result<Value, String> {
@@ -1206,6 +1296,16 @@ fn canvas_operation_kinds(operation: &CanvasOperation) -> &'static [TargetKind] 
     }
 }
 
+#[tauri::command]
+pub async fn spellcast_native_pin(window: tauri::WebviewWindow, app: tauri::AppHandle, state: tauri::State<'_, WorkbenchAccess>) -> Result<bool, String> {
+    #[cfg(windows)] { super::client_identity::pin_native_window(window, app, state).await }
+    #[cfg(not(windows))] { let _ = (window, app, state); Err("unsupported_platform".into()) }
+}
+#[tauri::command]
+pub async fn spellcast_native_unpin(window: tauri::WebviewWindow, app: tauri::AppHandle, state: tauri::State<'_, WorkbenchAccess>) -> Result<bool, String> {
+    #[cfg(windows)] { super::client_identity::unpin_native_window(window, app, state).await }
+    #[cfg(not(windows))] { let _ = (window, app, state); Err("unsupported_platform".into()) }
+}
 #[tauri::command]
 pub async fn spellcast_workbench_status(
     state: tauri::State<'_, WorkbenchAccess>,

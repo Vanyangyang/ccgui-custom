@@ -1726,6 +1726,289 @@ describe("native run waiting for background tasks", () => {
     });
   });
 
+  describe("Codex native steering", () => {
+    const tab = { engine: "codex", sessionId: "codex-s1", workspacePath: WS };
+    const key = sessionKey(tab.engine, tab.sessionId, WS);
+    const current = () => state().bySession[key];
+    const texts = () => current().queue.map((q) => q.text);
+    const native = (kind: EngineEventPayload["kind"], data: unknown) =>
+      ({ ...event(kind, data), engine: "codex", sessionId: tab.sessionId });
+    const patch = (value: Partial<SessionState>) => useChatStore.setState((s) => ({
+      bySession: { ...s.bySession, [key]: { ...s.bySession[key], ...value } },
+    }));
+    beforeEach(async () => {
+      drainPending(key);
+      useChatStore.setState({
+        models: { codex: "gpt-6.1" },
+        engines: [{ id: "codex", enabled: true, available: true, supportsImages: true,
+          supportsComputerUse: true, permissions: ["auto", "plan", "bypass"] } as never],
+        bySession: { [key]: { ...EMPTY_SESSION, messages: [] } },
+      });
+      await launch(tab);
+    });
+
+    it("steers the existing turn and preserves pending Chinese/emoji output, timer and usage", async () => {
+      emit(native("delta", "先检查🙂"));
+      patch({ turnUsage: { output_tokens: 8 } });
+      const before = current();
+      await state().sendWhileBusy("优先修复测试🚀", ["/img/a.png"], undefined, tab);
+      emit(native("delta", "然后修复。"));
+      flushPendingStreams(useChatStore.setState);
+      expect(ipc.sendFollowUp).toHaveBeenCalledWith({ sessionId: RUN, engine: "codex", workspacePath: WS,
+        prompt: "优先修复测试🚀", imagePaths: ["/img/a.png"] });
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
+      expect(ipc.interruptTurn).not.toHaveBeenCalled();
+      expect(current().turnStartedAt).toBe(before.turnStartedAt);
+      expect(current().turnUsage).toBe(before.turnUsage);
+      expect(current().throughput).toBe(before.throughput);
+      expect(current().messages.filter((m) => ["assistant", "user"].includes(m.role)).map((m) => m.text))
+        .toEqual(["build", "先检查🙂然后修复。", "优先修复测试🚀"]);
+      expect(current().streaming).toBe(true);
+      expect(runRouting.get(RUN)).toBe(key);
+    });
+
+    it("keeps explicit queue input FIFO for subsequent turns", async () => {
+      state().queueMessage("first", [], undefined, tab);
+      state().queueMessage("second", [], undefined, tab);
+      expect(ipc.sendFollowUp).not.toHaveBeenCalled();
+      emit(native("done", { usage: null }));
+      await flush();
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ prompt: "first", engine: "codex" }));
+      expect(texts()).toEqual(["second"]);
+    });
+
+    it.each([
+      ["```ts\nconst x = ", "1;\n```"],
+      ["| 名称 | 值 |\n| --- | --- |\n| 🙂 | ", "完整 |\n"],
+    ])("preserves a native Markdown document across steering: %s", async (prefix, suffix) => {
+      emit(native("delta", prefix));
+      await state().sendWhileBusy("keep the document intact", [], undefined, tab);
+      emit(native("delta", suffix), native("done", { usage: { input_tokens: 10, output_tokens: 4 } }));
+      const assistant = current().messages.filter((m) => m.role === "assistant");
+      expect(assistant).toHaveLength(1);
+      expect(assistant[0].text).toBe(prefix + suffix);
+      expect(assistant[0].live).toBe(false);
+      expect(assistant[0].usage).toMatchObject({ output_tokens: 4 });
+    });
+
+    it("uses a queued row to steer without interrupting or consuming the other rows", async () => {
+      state().queueMessage("later", [], undefined, tab);
+      state().queueMessage("focus now", [], undefined, tab);
+      await state().sendQueuedNow(current().queue[1].id, key);
+      expect(ipc.sendFollowUp).toHaveBeenCalledWith(expect.objectContaining({ prompt: "focus now" }));
+      expect(texts()).toEqual(["later"]);
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
+      expect(ipc.interruptTurn).not.toHaveBeenCalled();
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it("queues unavailable native input until the original run settles", async () => {
+      vi.mocked(ipc.sendFollowUp).mockResolvedValueOnce(false);
+      await state().sendWhileBusy("next", [], undefined, tab);
+      expect(texts()).toEqual(["next"]);
+      expect(current().messages.map((m) => m.text)).toEqual(["build"]);
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      emit(native("done", { usage: null }));
+      await flush();
+      expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ prompt: "next" }));
+    });
+
+    it.each([true, false])("defers a new turn until a late steer ACK (%s) is accounted for", async (accepted) => {
+      let reply!: (value: boolean) => void;
+      vi.mocked(ipc.sendFollowUp).mockImplementationOnce(() => new Promise((resolve) => { reply = resolve; }));
+      const sending = state().sendWhileBusy("steering", [], undefined, tab);
+      state().queueMessage("queued", [], undefined, tab);
+      emit(native("done", { usage: null }));
+      await flush();
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      // A new composer send also waits for the unresolved native input.
+      await state().send("after", [], undefined, tab);
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      reply(accepted);
+      await sending;
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ prompt: accepted ? "queued" : "steering" }));
+      expect(current().messages.filter((m) => m.role === "user" && m.text === "steering")).toHaveLength(1);
+      expect(texts()).toEqual(accepted ? ["after"] : ["queued", "after"]);
+    });
+
+    it("holds uncertain/rejected input for manual retry even after completion", async () => {
+      let reject!: (reason: Error) => void;
+      vi.mocked(ipc.sendFollowUp).mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }));
+      const sending = state().sendWhileBusy("retry me", [], undefined, tab);
+      state().queueMessage("later", [], undefined, tab);
+      emit(native("done", { usage: null }));
+      reject(new Error("Codex steer result unconfirmed"));
+      await sending;
+      expect(current().error).toContain("unconfirmed");
+      expect(texts()).toEqual(["retry me", "later"]);
+      expect(current().queue[0].manualOnly).toBe(true);
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      await state().sendQueuedNow(current().queue[0].id, key);
+      expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ prompt: "retry me" }));
+      expect(texts()).toEqual(["later"]);
+    });
+
+    it("reports exact host sends as busy while a steering ACK is pending, without local queue pollution", async () => {
+      let reply!: (value: boolean) => void;
+      vi.mocked(ipc.sendFollowUp).mockImplementationOnce(() => new Promise((resolve) => { reply = resolve; }));
+      const sending = state().sendWhileBusy("steering", [], undefined, tab);
+      emit(native("done", { usage: null }));
+      await expect(state().send("host request", [], { requestedRunId: "host-exact-run" }, tab)).rejects.toThrow("Host chat target is busy");
+      expect(texts()).toEqual([]);
+      reply(true);
+      await sending;
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it("does not steer a stale transport when another observed run takes over the same session", async () => {
+      emit({ ...native("delta", "observed new run"), runId: "observed-codex-run" });
+      expect(runRouting.get(RUN)).toBe(key);
+      await state().sendWhileBusy("next", [], undefined, tab);
+      expect(current().codexRunId).toBeUndefined();
+      expect(ipc.sendFollowUp).not.toHaveBeenCalled();
+      expect(texts()).toEqual(["next"]);
+    });
+
+    it("does not let an old launch rejection stop a newer Codex turn", async () => {
+      emit(native("done", { usage: null }));
+      let reject!: (error: Error) => void;
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }));
+      const launching = state().send("original", [], undefined, tab);
+      RUN = vi.mocked(ipc.sendMessage).mock.calls.at(-1)![0].runId!;
+      state().queueMessage("replacement", [], undefined, tab);
+      state().queueMessage("third", [], undefined, tab);
+      emit(native("done", { usage: null }));
+      await flush();
+      const replacement = current().codexRunId;
+      expect(replacement).not.toBe(RUN);
+      reject(new Error("old launch failed"));
+      await launching;
+      expect(current().streaming).toBe(true);
+      expect(current().codexRunId).toBe(replacement);
+      expect(texts()).toEqual(["third"]);
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
+    });
+
+    it("allows a rejected row to be removed and then releases the next queued message", async () => {
+      vi.mocked(ipc.sendFollowUp).mockRejectedValueOnce(new Error("rejected"));
+      await state().sendWhileBusy("bad", [], undefined, tab);
+      state().queueMessage("next", [], undefined, tab);
+      emit(native("done", { usage: null }));
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      state().removeQueued(current().queue[0].id, key);
+      await flush();
+      expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ prompt: "next" }));
+    });
+
+    it("does not restart a task stopped while its steer was in flight", async () => {
+      let reply!: (value: boolean) => void;
+      vi.mocked(ipc.sendFollowUp).mockImplementationOnce(() => new Promise((resolve) => { reply = resolve; }));
+      const sending = state().sendWhileBusy("keep", [], undefined, tab);
+      await state().interrupt(tab);
+      reply(false);
+      await sending;
+      expect(texts()).toEqual(["keep"]);
+      expect(current().interrupted).toBe(true);
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it("keeps Stop parked when Done precedes the stop IPC and a late unavailable steer", async () => {
+      let reply!: (value: boolean) => void;
+      let stopped!: (value: boolean) => void;
+      vi.mocked(ipc.sendFollowUp).mockImplementationOnce(() => new Promise((resolve) => { reply = resolve; }));
+      vi.mocked(ipc.interruptSession).mockImplementationOnce(() => new Promise((resolve) => { stopped = resolve; }));
+      const sending = state().sendWhileBusy("keep parked", [], undefined, tab);
+      const stopping = state().interrupt(tab);
+      emit(native("done", { usage: null }));
+      reply(false);
+      await sending;
+      expect(texts()).toEqual(["keep parked"]);
+      expect(current().interrupted).toBe(true);
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      stopped(true);
+      await stopping;
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])("preserves submission order when concurrent native inputs return (reverse ACKs: %s)", async (reverse) => {
+      const replies: ((value: boolean) => void)[] = [];
+      vi.mocked(ipc.sendFollowUp).mockImplementationOnce(() => new Promise((resolve) => { replies.push(resolve); }))
+        .mockImplementationOnce(() => new Promise((resolve) => { replies.push(resolve); }));
+      const a = state().sendWhileBusy("first steer", [], undefined, tab);
+      const b = state().sendWhileBusy("second steer", [], undefined, tab);
+      state().queueMessage("queued later", [], undefined, tab);
+      emit(native("done", { usage: null }));
+      replies[reverse ? 1 : 0](false);
+      await flush();
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      replies[reverse ? 0 : 1](false);
+      await Promise.all([a, b]);
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ prompt: "first steer" }));
+      expect(texts()).toEqual(["second steer", "queued later"]);
+    });
+
+    it("preserves submission order for concurrent rejected inputs and leaves both for manual retry", async () => {
+      const failures: ((error: Error) => void)[] = [];
+      vi.mocked(ipc.sendFollowUp).mockImplementationOnce(() => new Promise((_resolve, reject) => { failures.push(reject); }))
+        .mockImplementationOnce(() => new Promise((_resolve, reject) => { failures.push(reject); }));
+      const a = state().sendWhileBusy("first rejected", [], undefined, tab);
+      const b = state().sendWhileBusy("second rejected", [], undefined, tab);
+      failures[0](new Error("first rejected"));
+      await a;
+      failures[1](new Error("second rejected"));
+      await b;
+      emit(native("done", { usage: null }));
+      expect(texts()).toEqual(["first rejected", "second rejected"]);
+      expect(current().queue.every((q) => q.manualOnly)).toBe(true);
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["desktop handoff", { handoff: { stage: "running", model: null, effort: null } }],
+      ["compaction", { compaction: { automatic: true, startedAt: 1 } }],
+      ["computer use", { activeComputerUse: true }],
+      ["unknown launch", { liveLaunch: undefined }],
+      ["stale run", { codexRunId: "old-run" }],
+      ["pending question", { messages: [{ seq: 1, role: "question", text: "choose", ts: null, question: { status: "pending" } }] }],
+    ])("keeps %s input queued and never stops the current task", async (_name, value) => {
+      patch(value as Partial<SessionState>);
+      await state().sendWhileBusy("next", [], undefined, tab);
+      await state().sendQueuedNow(current().queue[0].id, key);
+      expect(texts()).toEqual(["next"]);
+      expect(ipc.sendFollowUp).not.toHaveBeenCalled();
+      expect(ipc.interruptTurn).not.toHaveBeenCalled();
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(current().error).toBeTruthy();
+    });
+
+    it("queues settings changes and computer-use sends instead of silently ignoring them", async () => {
+      await state().sendWhileBusy("use machine", [], { computerUse: true }, tab);
+      await state().sendWhileBusy("new model", [], undefined, { ...tab, model: "other" });
+      expect(texts()).toEqual(["use machine", "new model"]);
+      expect(current().queue[0].computerUse).toBe(true);
+      expect(ipc.sendFollowUp).not.toHaveBeenCalled();
+    });
+
+    it("cancels steering if Stop arrives during selected-agent preparation", async () => {
+      selectSelectedAgent(WS, tab.sessionId, { id: "built-in-1", name: "Reviewer", icon: "🧐", source: "builtIn" });
+      let resolve!: (value: never) => void;
+      vi.mocked(ipc.resolveEnabledBuiltInAgent).mockImplementationOnce(() => new Promise((done) => { resolve = done as never; }));
+      const sending = state().sendWhileBusy("prepared", [], undefined, tab);
+      await state().interrupt(tab);
+      resolve({ id: "built-in-1", name: "Reviewer", prompt: "Review.", promptHash: "h" } as never);
+      await sending;
+      expect(ipc.sendFollowUp).not.toHaveBeenCalled();
+      expect(texts()).toEqual(["prepared"]);
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      clearSelectedAgent(WS, tab.sessionId);
+    });
+  });
+
   describe("an interrupted response", () => {
     it("is sealed like any response: no error banner, no drain, and the run goes on", async () => {
       await launch();

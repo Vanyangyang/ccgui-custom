@@ -52,6 +52,9 @@ pub struct ChildEntry {
     /// Native task catalog and pending stop requests. Shared by run/session
     /// aliases; populated only for Claude runs by the event reader.
     pub(crate) native_tasks: Arc<super::native_task_control::NativeTaskControl>,
+    /// Native Codex turn handle and pending steering acknowledgements. Only
+    /// app-server runs populate this; aliases share the same control object.
+    pub(crate) codex_control: Option<Arc<super::codex_control::CodexControl>>,
 }
 
 /// Why a frame did not land on a run's interactive stdin. Callers that can
@@ -104,6 +107,7 @@ impl ChildEntry {
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
             native_tasks: Default::default(),
+            codex_control: None,
         }
     }
 
@@ -211,6 +215,7 @@ impl ProcessRegistry {
     pub(crate) fn close_stdin(&self, key: &str) {
         let Some(entry) = self.get(key) else { return; };
         entry.native_tasks.close();
+        if let Some(control) = &entry.codex_control { control.close(); }
         let Some(stdin) = entry.stdin else {
             return;
         };
@@ -235,6 +240,15 @@ impl ProcessRegistry {
             };
             for entry in map.values_mut().filter(|entry| entry.run_id == run_id) {
                 entry.stdin = Some(Arc::clone(&stdin));
+            }
+        }
+    }
+
+    pub(crate) fn set_codex_control(&self, key: &str, control: Arc<super::codex_control::CodexControl>) {
+        if let Ok(mut map) = self.0.lock() {
+            let Some(run_id) = map.get(key).map(|entry| entry.run_id.clone()) else { return; };
+            for entry in map.values_mut().filter(|entry| entry.run_id == run_id) {
+                entry.codex_control = Some(Arc::clone(&control));
             }
         }
     }
@@ -350,6 +364,7 @@ impl ProcessRegistry {
             if map.get(key).map(|entry| entry.pid) == Some(pid) {
                 if let Some(entry) = map.remove(key) {
                     entry.native_tasks.close();
+                    if let Some(control) = &entry.codex_control { control.close(); }
                 }
             }
         }
@@ -364,7 +379,10 @@ impl ProcessRegistry {
         if let Ok(mut map) = self.0.lock() {
             map.retain(|_, entry| {
                 let keep = entry.run_id != run_id || entry.pid != pid;
-                if !keep { entry.native_tasks.close(); }
+                if !keep {
+                    entry.native_tasks.close();
+                    if let Some(control) = &entry.codex_control { control.close(); }
+                }
                 keep
             });
         }
@@ -421,6 +439,7 @@ impl ProcessRegistry {
                     .filter(|(_, e)| seen_pids.insert(e.pid))
                     .map(|(_, e)| {
                         e.native_tasks.close();
+                        if let Some(control) = &e.codex_control { control.close(); }
                         (
                             e.pid,
                             e.run_id.clone(),
@@ -485,6 +504,7 @@ impl ProcessRegistry {
         entries.dedup_by_key(|e| e.pid);
         for entry in entries {
             entry.native_tasks.close();
+            if let Some(control) = &entry.codex_control { control.close(); }
             // Virtual runs own no process group; their task aborts below/via
             // the abort handle.
             if let Some(child) = entry.child.as_ref() {
@@ -515,6 +535,7 @@ impl Drop for ProcessRegistry {
         entries.dedup_by_key(|e| e.pid);
         for entry in entries {
             entry.native_tasks.close();
+            if let Some(control) = &entry.codex_control { control.close(); }
             // Virtual runs own no process group; their task aborts below/via
             // the abort handle.
             if let Some(child) = entry.child.as_ref() {
@@ -619,6 +640,7 @@ mod registry_tests {
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
             native_tasks: Default::default(),
+            codex_control: None,
         };
         let registry = Arc::new(ProcessRegistry::default());
         registry.insert("run-1".to_string(), entry);
@@ -656,6 +678,7 @@ mod registry_tests {
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
             native_tasks: Default::default(),
+            codex_control: None,
         }
     }
 
@@ -705,6 +728,7 @@ mod registry_tests {
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
             native_tasks: Default::default(),
+            codex_control: None,
         };
         let registry = Arc::new(ProcessRegistry::default());
         registry.insert("run-preassigned".to_string(), entry.clone());
@@ -766,6 +790,7 @@ mod registry_tests {
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
             native_tasks: Default::default(),
+            codex_control: None,
         };
         let registry = Arc::new(ProcessRegistry::default());
         registry.insert("run-tree".to_string(), entry);
@@ -806,6 +831,7 @@ mod registry_tests {
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
             native_tasks: Default::default(),
+            codex_control: None,
         }
     }
 

@@ -8,6 +8,9 @@ use std::{collections::HashSet, time::Duration};
 
 pub mod workbench;
 pub(crate) mod connection;
+pub(crate) mod client_write;
+#[cfg(windows)]
+pub(crate) mod client_identity;
 
 const READ_PROJECTS_ENV: &str = "CCGUI_SPELLCAST_READ_PROJECTS";
 const ORIGIN: &str = "http://127.0.0.1:47194";

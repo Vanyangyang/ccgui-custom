@@ -469,6 +469,7 @@ export const ChatConversation = memo(function ChatConversation({
 
   const {
     submit,
+    queue: queueDraft,
     handleDraftChange,
     handleAddAttachments,
     handleDroppedPaths,
@@ -565,6 +566,7 @@ export const ChatConversation = memo(function ChatConversation({
         draft={draft}
         onDraftChange={handleDraftChange}
         onSubmit={submit}
+        onQueue={active?.engine === "codex" && streaming ? queueDraft : undefined}
         sendShortcut={sendShortcut}
         onStop={handleStop}
         streaming={streaming}

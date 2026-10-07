@@ -144,6 +144,12 @@ struct AppServer {
     stdout: BufReader<ChildStdout>,
     line_buf: Vec<u8>,
     next_id: u64,
+    control: Arc<super::codex_control::CodexControl>,
+}
+
+struct PumpControlGuard(Arc<super::codex_control::CodexControl>);
+impl Drop for PumpControlGuard {
+    fn drop(&mut self) { self.0.close(); }
 }
 
 impl AppServer {
@@ -153,6 +159,7 @@ impl AppServer {
             stdout: BufReader::new(stdout),
             line_buf: Vec::new(),
             next_id: 1,
+            control: Default::default(),
         }
     }
 
@@ -199,10 +206,14 @@ impl AppServer {
         // bare trait object would make the whole turn future non-Send.
         on_message: &mut (dyn FnMut(&Value) -> Handled + Send),
     ) -> Result<Option<Value>, String> {
+        // EOF, protocol errors, timeout and cancellation all retire the
+        // active handle before teardown can wait on the child process.
+        let _control_guard = PumpControlGuard(Arc::clone(&self.control));
         let mut interrupted = false;
         let mut deadline = deadline;
         loop {
             if killed.load(Ordering::SeqCst) {
+                self.control.close();
                 match interrupt {
                     // Ask the CLI to stop the turn itself: its `interrupted`
                     // completion is what lets it persist the rollout before the
@@ -272,6 +283,9 @@ impl AppServer {
                 continue;
             };
             let id = value.get("id").filter(|id| !id.is_null());
+            if self.control.dispatch_reply(&value) {
+                continue;
+            }
             if value.get("method").is_none() {
                 // A reply. Anything we are not waiting for is dropped: a resume
                 // can deliver a leftover frame for an earlier request.
@@ -296,7 +310,10 @@ impl AppServer {
                 return Ok(Some(value.get("result").cloned().unwrap_or(Value::Null)));
             }
             match on_message(&value) {
-                Handled::Ended => return Ok(None),
+                Handled::Ended => {
+                    self.control.close();
+                    return Ok(None);
+                }
                 // Only a request (method + id) expects a response; a
                 // notification that routed to an answer has no peer waiting.
                 Handled::Answer(frame) if id.is_some() => self.write(&frame).await?,
@@ -304,6 +321,12 @@ impl AppServer {
                 _ => {}
             }
         }
+    }
+}
+
+impl Drop for AppServer {
+    fn drop(&mut self) {
+        self.control.close();
     }
 }
 
@@ -857,13 +880,32 @@ fn sandbox_for(permission: Option<&str>) -> &'static str {
 /// the file from disk; the path is absolutized against the workspace exactly as
 /// the exec transport's `-i` argument is.
 fn turn_input(req: &SendRequest) -> Vec<Value> {
-    let mut input = vec![json!({ "type": "text", "text": req.prompt })];
-    for raw in &req.images {
-        if let Some(path) = images::absolutize_image_path(raw, &req.workspace) {
+    user_input(&req.prompt, &req.images, &req.workspace)
+}
+
+fn user_input(prompt: &str, image_paths: &[String], workspace: &Path) -> Vec<Value> {
+    let mut input = vec![json!({ "type": "text", "text": prompt })];
+    for raw in image_paths {
+        if let Some(path) = images::absolutize_image_path(raw, workspace) {
             input.push(json!({ "type": "localImage", "path": path.to_string_lossy() }));
         }
     }
     input
+}
+
+pub(super) async fn send_steer(
+    registry: &super::ProcessRegistry, key: &str, workspace: &Path,
+    prompt: &str, image_paths: &[String],
+) -> Result<bool, String> {
+    let Some(entry) = registry.get(key) else { return Ok(false); };
+    let Some(control) = entry.codex_control.as_ref() else { return Ok(false); };
+    if prompt.trim().is_empty() && image_paths.is_empty() {
+        return Err("the follow-up message is empty".into());
+    }
+    if image_paths.iter().any(|raw| images::absolutize_image_path(raw, workspace).is_none()) {
+        return Err("Codex steering requires a local image file path for every attachment".into());
+    }
+    control.steer(&entry, user_input(prompt, image_paths, workspace)).await
 }
 
 /// Project token usage onto the shape the app's usage panel parses. `last` is
@@ -1322,6 +1364,7 @@ async fn drive(
     // so the registry gets the writer from the first frame on.
     core.registry
         .set_stdin(&core.run_id, Arc::clone(&spawned.server.stdin));
+    core.registry.set_codex_control(&core.run_id, Arc::clone(&spawned.server.control));
     let result =
         handshake_and_turn(&mut spawned.server, core, state, view, req, killed, decision).await;
     teardown(&mut spawned.child).await;
@@ -1896,6 +1939,9 @@ async fn handshake_and_start(
         .and_then(Value::as_str)
         .map(str::to_string);
     view.throughput.acknowledge(turn_id.as_deref());
+    if let Some(turn_id) = turn_id.as_deref() {
+        server.control.activate(&thread_id, turn_id);
+    }
     Ok(Some(TurnStarted { thread_id, turn_id }))
 }
 
@@ -2066,6 +2112,7 @@ pub(crate) async fn run_plan_decision(
         questions: Arc::new(Mutex::new(HashMap::new())),
         plans: Arc::new(Mutex::new(HashMap::new())),
         native_tasks: Default::default(),
+        codex_control: None,
     };
     {
         let mut map = state.processes.0.lock().map_err(|e| e.to_string())?;
@@ -2195,6 +2242,7 @@ async fn start_decision_turn(
     view.exit_unconfirmed = true;
     core.registry
         .set_stdin(&core.run_id, Arc::clone(&spawned.server.stdin));
+    core.registry.set_codex_control(&core.run_id, Arc::clone(&spawned.server.control));
     // The ack is immediate by protocol; bound it like a resume, not like a
     // turn — the caller (an IPC handler) is waiting on this phase.
     let started = handshake_and_start(
@@ -2302,6 +2350,64 @@ mod tests {
     use crate::event_sink::{Emit, EventSink};
     use std::collections::HashMap;
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn steer_pump_dispatches_ack_and_keeps_notifications() {
+        let (_core, registry, _emitter) = test_core();
+        let workspace = std::env::temp_dir();
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", r#"
+            [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+            [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+            $request = [Console]::ReadLine() | ConvertFrom-Json
+            @{jsonrpc='2.0';id=$request.id;result=@{turnId=$request.params.expectedTurnId}} | ConvertTo-Json -Compress -Depth 10
+            @{method='inputObserved';params=$request.params} | ConvertTo-Json -Compress -Depth 10
+            '{"method":"turn/completed","params":{}}'
+        "#]);
+        let mut spawned = spawn_app_server(&mut command, &workspace).unwrap();
+        registry.set_stdin("test-run", Arc::clone(&spawned.server.stdin));
+        registry.set_codex_control("test-run", Arc::clone(&spawned.server.control));
+        spawned.server.control.activate("backend-thread", "backend-turn");
+        let killed = AtomicBool::new(false);
+        let mut observed = None;
+        let image_paths = vec!["image.png".into()];
+        let mut on_message = |value: &Value| {
+            if value["method"] == "turn/completed" { Handled::Ended }
+            else {
+                observed = Some(value["params"].clone());
+                Handled::Ignore
+            }
+        };
+        let (sent, pumped) = tokio::join!(
+            send_steer(&registry, "test-run", &workspace, "调整🙂", &image_paths),
+            spawned.server.pump("fixture", Expect::Turn, Instant::now() + Duration::from_secs(10), &killed, None, &mut on_message),
+        );
+        assert_eq!(sent.unwrap(), true);
+        assert!(pumped.unwrap().is_none());
+        let observed = observed.unwrap();
+        assert_eq!(observed["threadId"], "backend-thread");
+        assert_eq!(observed["expectedTurnId"], "backend-turn");
+        assert_eq!(observed["input"], json!(user_input("调整🙂", &["image.png".into()], &workspace)));
+        assert!(!send_steer(&registry, "test-run", &workspace, "late", &[]).await.unwrap());
+        teardown(&mut spawned.child).await;
+    }
+
+    #[tokio::test]
+    async fn steer_unavailable_and_pipe_failure_never_report_success() {
+        let (_core, registry, _emitter) = test_core();
+        let workspace = Path::new(".");
+        assert!(!send_steer(&registry, "missing", workspace, "text", &[]).await.unwrap());
+        assert!(!send_steer(&registry, "test-run", workspace, "text", &[]).await.unwrap());
+        let control = Arc::new(super::super::codex_control::CodexControl::default());
+        registry.set_codex_control("test-run", Arc::clone(&control));
+        assert!(!send_steer(&registry, "test-run", workspace, "text", &[]).await.unwrap());
+        control.activate("thread", "turn");
+        assert!(send_steer(&registry, "test-run", workspace, "text", &["data:image/png;base64,AA==".into()]).await.unwrap_err().contains("local image"));
+        assert!(send_steer(&registry, "test-run", workspace, "text", &[]).await.is_err());
+        registry.close_stdin("test-run");
+        assert!(!send_steer(&registry, "test-run", workspace, "text", &[]).await.unwrap());
+    }
+
     #[test]
     fn leader_guidance_preserves_configured_instructions_and_can_be_removed() {
         let configured = "遵循项目规则 🧭\nDo not replace this text.";
@@ -2338,6 +2444,7 @@ mod tests {
                 questions: Arc::new(Mutex::new(HashMap::new())),
                 plans: Arc::new(Mutex::new(HashMap::new())),
                 native_tasks: Default::default(),
+                codex_control: None,
             },
         );
         let core = TurnCore {

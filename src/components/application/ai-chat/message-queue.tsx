@@ -33,10 +33,10 @@ function preview(text: string): string {
 export interface MessageQueueProps {
   queue: QueuedMessage[];
   onRemove: (id: string) => void;
-  /** Send one row now instead of waiting the turn out; a running turn is
-   *  stopped first, since an engine takes one prompt at a time. Row button
-   *  only renders when provided. */
+  /** Deliver one row now using the session's live-send behavior. */
   onSendNow?: (id: string) => void;
+  sendNowLabel?: string;
+  sendNowTitle?: string;
   /** Move one row a single step inside the card; arrows only render when
    *  provided and more than one message is queued. Directions are
    *  screen-relative ("up" = toward the top of the card = sent later). */
@@ -46,7 +46,7 @@ export interface MessageQueueProps {
   className?: string;
 }
 
-export function MessageQueue({ queue, onRemove, onMove, onSendNow, onClear, className }: MessageQueueProps) {
+export function MessageQueue({ queue, onRemove, onMove, onSendNow, sendNowLabel, sendNowTitle, onClear, className }: MessageQueueProps) {
   const { t } = useTranslation();
   if (queue.length === 0) return null;
 
@@ -133,7 +133,8 @@ export function MessageQueue({ queue, onRemove, onMove, onSendNow, onClear, clas
                 {onSendNow && (
                   <button
                     type="button"
-                    aria-label={t("chat.queueSendNow")}
+                    aria-label={sendNowLabel ?? t("chat.queueSendNow")}
+                    title={sendNowTitle ?? sendNowLabel ?? t("chat.queueSendNow")}
                     onClick={() => onSendNow(item.id)}
                     className="flex size-5 cursor-pointer items-center justify-center rounded-full text-foreground-icon-tertiary transition-colors hover:bg-background-secondary-hover hover:text-foreground-icon-primary"
                   >

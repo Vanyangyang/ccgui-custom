@@ -3,9 +3,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { ChatConversation } from "./ChatConversation";
 import { sessionKey, useChatStore } from "../store";
-import { runRouting } from "../store/stream";
+import { EMPTY_SESSION, runRouting } from "../store/stream";
 import { getSelectedAgent } from "@/features/agents/selected-agent";
 import { ipc, type ResolvedBuiltInAgent, type Workspace } from "@/lib/ipc";
+import { COMPUTER_USE_SETTINGS_HASH } from "../computer-use";
 import { invoke } from "@/lib/transport";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
 
@@ -23,10 +24,12 @@ vi.mock("./MessageTimeline", () => ({ MessageTimeline: () => null }));
 vi.mock("./ConversationFooter", () => ({ ConversationFooter: (props: {
   draft: string; streaming: boolean; images: string[]; onDraftChange: (v: string) => void; onSubmit: (v: string) => void;
   onStop: () => void; onDropPaths: (paths: string[]) => void; onRemoveImage: (path: string) => void;
+  onQueue?: (v: string) => void;
   composerInputRef: RefObject<ComposerInputHandle | null>;
 }) => <div>
   <textarea aria-label="draft" value={props.draft} onChange={(e) => props.onDraftChange(e.target.value)} />
   <button onClick={() => props.onSubmit(props.draft)}>submit</button>
+  {props.onQueue && <button onClick={() => props.onQueue!(props.draft)}>queue</button>}
   {props.streaming && <button onClick={props.onStop}>stop</button>}
   <button onClick={() => props.onDropPaths(["first.png"])}>attach-first</button>
   <button onClick={() => props.onDropPaths(["next.png"])}>attach-next</button>
@@ -177,5 +180,79 @@ describe("draft composer accepts before clearing", () => {
     expect(nativeSends()).toHaveLength(1); expect(nativeSends()[0][0]).toBe("send_leader_message");
     expect(nativeSends()[0][1]).toMatchObject({ prompt: "first computer task", computerUse: true });
     expect(draftInput().value).toBe("");
+  });
+});
+
+describe("Codex composer live guidance and explicit queue", () => {
+  async function seedBusyCodex(streaming = true, engine = "codex") {
+    const active = { engine, sessionId: "steer-session", workspacePath: workspace.path };
+    const activeKey = sessionKey(active.engine, active.sessionId, active.workspacePath);
+    await act(async () => {
+      useChatStore.setState({ active, activeEngine: engine, openTabs: [active], bySession: { [activeKey]: { ...EMPTY_SESSION, streaming } },
+        drafts: { [activeKey]: "next task" }, engines: [{ id: engine, available: true, enabled: true, supportsImages: true, supportsComputerUse: true, permissions: ["manual"] }] });
+      root.render(render(active));
+    });
+    return { active, activeKey };
+  }
+
+  it.each([["codex", true, true], ["codex", false, false], ["claude", true, false], ["pi", true, false]] as const)(
+    "exposes explicit queue only for running Codex (engine=%s, streaming=%s)", async (engine, streaming, expected) => {
+      await seedBusyCodex(streaming, engine);
+      expect(buttons().some((b) => b.textContent === "queue")).toBe(expected);
+    },
+  );
+
+  it("queues image-only input after existing messages and clears its attachments", async () => {
+    const { activeKey } = await seedBusyCodex();
+    await act(async () => useChatStore.setState((s) => ({ bySession: { ...s.bySession, [activeKey]: { ...s.bySession[activeKey], queue: [{ id: "earlier", text: "earlier task", images: [], queuedAt: 0 }] } } })));
+    await edit(""); await act(async () => button("attach-next").click());
+    await act(async () => button("queue").click());
+    expect(state().bySession[activeKey].queue).toMatchObject([
+      { text: "earlier task", images: [] }, { text: "", images: ["/sandbox/next.png"] },
+    ]);
+    expect(draftInput().value).toBe(""); expect(attached()).toEqual([]);
+    expect(nativeSends()).toHaveLength(0);
+  });
+
+  it("routes normal submit to live guidance with its source session and images", async () => {
+    const { active } = await seedBusyCodex();
+    const original = state().sendWhileBusy;
+    const liveSend = vi.fn(async () => {});
+    try {
+      await act(async () => useChatStore.setState({ sendWhileBusy: liveSend }));
+      await act(async () => button("attach-next").click());
+      await act(async () => button("submit").click());
+      expect(liveSend).toHaveBeenCalledWith("next task", ["/sandbox/next.png"], undefined, active);
+      expect(draftInput().value).toBe(""); expect(attached()).toEqual([]);
+    } finally {
+      await act(async () => useChatStore.setState({ sendWhileBusy: original }));
+    }
+  });
+
+  it("parses queued computer-use commands and preserves the capability flag", async () => {
+    const { activeKey } = await seedBusyCodex();
+    await edit("/ccgui-cua open calculator");
+    await act(async () => button("queue").click());
+    expect(state().bySession[activeKey].queue).toMatchObject([{ text: "open calculator", computerUse: true }]);
+    expect(draftInput().value).toBe(""); expect(nativeSends()).toHaveLength(0);
+  });
+
+  it("keeps an unsupported queued computer-use command in the draft", async () => {
+    const { activeKey } = await seedBusyCodex();
+    await act(async () => useChatStore.setState({ engines: [{ id: "codex", available: true, enabled: true, supportsImages: true, supportsComputerUse: false, permissions: ["manual"] }] }));
+    await edit("/ccgui-cua open calculator");
+    await act(async () => button("queue").click());
+    expect(state().bySession[activeKey].queue).toEqual([]);
+    expect(draftInput().value).toBe("/ccgui-cua open calculator");
+    expect(state().bySession[activeKey].error).toBeTruthy();
+  });
+
+  it("keeps bare computer-use setup local for the queue entry", async () => {
+    const { activeKey } = await seedBusyCodex();
+    await edit("/ccgui-cua");
+    await act(async () => button("queue").click());
+    expect(window.location.hash).toBe(COMPUTER_USE_SETTINGS_HASH);
+    expect(state().bySession[activeKey].queue).toEqual([]);
+    expect(draftInput().value).toBe("/ccgui-cua");
   });
 });

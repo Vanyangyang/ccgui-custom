@@ -143,6 +143,8 @@ export interface Message {
   };
   /** Image attachments: data URLs render directly, absolute paths load via readFile. */
   images?: string[];
+  /** Ephemeral current-turn input: does not end a native streamed document. */
+  steer?: boolean;
 }
 
 export interface SessionPage {

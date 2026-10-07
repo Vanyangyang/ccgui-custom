@@ -1545,6 +1545,7 @@ mod staging_tests {
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
             native_tasks: Default::default(),
+            codex_control: None,
         };
         registry.insert("run-abort".into(), entry.clone());
         registry.insert_alias("session-abort".into(), entry);
@@ -1602,6 +1603,7 @@ mod staging_tests {
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
             native_tasks: Default::default(),
+            codex_control: None,
         };
         registry.insert("run-v".into(), entry.clone());
         registry.insert_alias("session-v".into(), entry);
@@ -1618,6 +1620,7 @@ mod staging_tests {
                 questions: Arc::new(Mutex::new(HashMap::new())),
                 plans: Arc::new(Mutex::new(HashMap::new())),
                 native_tasks: Default::default(),
+                codex_control: None,
             },
         );
 
@@ -1904,6 +1907,7 @@ mod terminal_event_tests {
                     questions: Arc::new(Mutex::new(std::collections::HashMap::new())),
                     plans: Arc::new(Mutex::new(std::collections::HashMap::new())),
                     native_tasks: Default::default(),
+                    codex_control: None,
                 },
             );
             let context = RunContext {
@@ -2021,6 +2025,7 @@ mod plan_dispatch_tests {
                 questions: Arc::new(Mutex::new(HashMap::new())),
                 plans: Arc::new(Mutex::new(HashMap::new())),
                 native_tasks: Default::default(),
+                codex_control: None,
             },
         );
         (core, collector, db)

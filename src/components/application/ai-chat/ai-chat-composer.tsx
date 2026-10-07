@@ -68,7 +68,8 @@ import { PluginBoundary } from "@/features/plugins/boundary/PluginBoundary";
  * Board UI → "ai_chat" composer + status bar, adapted to live data. The pill
  * keeps the template visual (add menu, model menu, send control); the field
  * is a textarea so Shift+Enter inserts a newline; while a turn streams the
- * send button becomes a stop control. The status bar renders real branch /
+ * send button becomes a stop control, with optional live-send and queue actions.
+ * The status bar renders real branch /
  * workspace / token usage.
  */
 
@@ -89,12 +90,14 @@ export interface ComposerProps {
   onValueChange?: (value: string) => void;
   /** Fires on the send button and on the configured send gesture (sendShortcut). */
   onSubmit?: (value: string) => void;
+  /** Optional explicit next-turn action while streaming; submit guides the current turn. */
+  onQueue?: (value: string) => void;
   /** Send gesture: "enter" = Enter sends, Shift+Enter newline (default);
    *  "cmdEnter" = ⌘/Ctrl+Enter sends, plain Enter newline. */
   sendShortcut?: "enter" | "cmdEnter";
   /** Fires on the stop button while streaming. */
   onStop?: () => void;
-  /** A turn is in flight: send becomes stop. */
+  /** A turn is in flight: show stop and any supplied live-send actions. */
   streaming?: boolean;
   /** Greys out send. */
   disabled?: boolean;
@@ -117,6 +120,7 @@ export function Composer({
   value,
   onValueChange,
   onSubmit,
+  onQueue,
   sendShortcut = "enter",
   onStop,
   streaming = false,
@@ -331,6 +335,7 @@ export function Composer({
           disabled={disabled}
           onStop={onStop}
           onSend={() => onSubmit?.(value ?? "")}
+          onQueue={onQueue ? () => onQueue(value ?? "") : undefined}
         />
       )}
     </div>

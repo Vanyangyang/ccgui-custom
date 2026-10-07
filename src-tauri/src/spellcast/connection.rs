@@ -3,6 +3,21 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 const FIELD: &str = "spellcastConnectionEnabled";
+const GENERATION: &str = "spellcastConnectionGeneration";
+
+// Persisted alongside the preference so close/reopen cannot revive work that
+// was already queued. This is public correlation, never an authorization token.
+pub(crate) fn preserve_generation(path: &Path, next: &mut Value) -> Result<(), ()> {
+    let previous = document(path)?;
+    let before = previous.get(FIELD).and_then(Value::as_bool);
+    let after = next.get(FIELD).and_then(Value::as_bool);
+    next[GENERATION] = if before != after {
+        Value::String(uuid::Uuid::new_v4().to_string())
+    } else {
+        previous.get(GENERATION).cloned().unwrap_or(Value::Null)
+    };
+    Ok(())
+}
 
 pub(super) enum ConnectionPolicy {
     Persistent { path: PathBuf, legacy: Option<bool> },
@@ -36,6 +51,16 @@ pub(crate) fn saved(path: &Path) -> Result<Option<bool>, ()> {
 }
 
 impl ConnectionPolicy {
+    pub fn generation(&self) -> Result<String, ()> {
+        match self {
+            Self::Fixed(_) => Ok(String::new()),
+            Self::Persistent { path, .. } => match document(path)?.get(GENERATION) {
+                None | Some(Value::Null) => Ok(String::new()),
+                Some(Value::String(value)) => Ok(value.clone()),
+                _ => Err(()),
+            },
+        }
+    }
     pub fn migrate_legacy(&self) -> Result<(), ()> {
         if let Self::Persistent {
             path,
@@ -46,6 +71,7 @@ impl ConnectionPolicy {
             if saved(path)?.is_none() {
                 let mut value = document(path)?;
                 value[FIELD] = Value::Bool(*enabled);
+                preserve_generation(path, &mut value)?;
                 crate::settings::atomic_write(
                     path,
                     &serde_json::to_string_pretty(&value).map_err(|_| ())?,
@@ -98,6 +124,7 @@ impl ConnectionPolicy {
             return Err("device_unauthorized");
         }
         value[FIELD] = Value::Bool(enabled);
+        preserve_generation(path, &mut value).map_err(|_| "invalid_config")?;
         let text = serde_json::to_string_pretty(&value).map_err(|_| "invalid_config")?;
         // Only this field changes: no pairing-key generation, proxy application,
         // credential creation, or unrelated settings normalization.

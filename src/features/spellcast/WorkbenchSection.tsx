@@ -7,7 +7,7 @@ import { TextArea } from "@/components/base/input/textarea";
 import { Select, SelectItem } from "@/components/base/select/select";
 import { Switch } from "@/components/base/switch/switch";
 import { ActionFeedbackIcon, useActionFeedback } from "@/components/base/action-feedback";
-import { listen } from "@/lib/transport";
+import { invoke, isWeb, listen } from "@/lib/transport";
 import { ProjectWorkbench } from "./SpellcastSection";
 import { spellcastErrorKey, type SpellcastRecord } from "./api";
 import { workbenchApi, workbenchProjectReader, unwrap, type ApiReply, type WorkbenchRead, type WorkbenchStatus, type ProjectSummary, type RecordFields, type SigilSummary, type SigilView, type SigilPlan } from "./workbench-api";
@@ -18,7 +18,7 @@ export function workbenchErrorKey(code: string): string {
   if (code === "ledger_unavailable") return "spellcast.workbenchErrors.storage_unavailable";
   if (code === "ledger_full") return "spellcast.workbenchErrors.capacity";
   if (code === "request_id_conflict") return "spellcast.workbenchErrors.idempotency_conflict";
-  const known = ["credential_required", "device_unauthorized", "conflict", "idempotency_conflict", "outcome_unknown", "storage_unavailable", "capacity", "invalid_state", "unsupported", "proposed"];
+  const known = ["pin_required", "grant_required", "identity_unknown", "identity_changed", "revoked", "stale_session", "scope_denied", "not_draft", "credential_required", "device_unauthorized", "conflict", "idempotency_conflict", "outcome_unknown", "storage_unavailable", "capacity", "invalid_state", "unsupported", "proposed"];
   return known.includes(code) ? `spellcast.workbenchErrors.${code}` : spellcastErrorKey(`[spellcast:${code}]`);
 }
 
@@ -80,6 +80,7 @@ export function SpellcastSection() {
   const refreshAfterSave = useRef(false);
   const feedback = useActionFeedback({ spin: true });
   const reload = useCallback(async () => {
+    if (!alive.current) return;
     if (writing.current) { refreshAfterSave.current = true; return; }
     const turn = ++epoch.current;
     setLoading(true); setError("");
@@ -136,6 +137,24 @@ export function SpellcastSection() {
       }
     }
   }
+  async function confirmInstallation(command: "spellcast_native_pin" | "spellcast_native_unpin") {
+    if (isWeb || writing.current || !alive.current) return;
+    writing.current = true;
+    const turn = ++epoch.current;
+    setSaving(true); setError("");
+    try {
+      await invoke<boolean>(command);
+      refreshAfterSave.current = true;
+    } catch (cause) {
+      if (alive.current && turn === epoch.current) setError(spellcastErrorKey(cause));
+    } finally {
+      writing.current = false;
+      if (alive.current && turn === epoch.current) {
+        setSaving(false);
+        if (refreshAfterSave.current) { refreshAfterSave.current = false; void reload().catch(() => {}); }
+      }
+    }
+  }
   const connectionError = status?.enabled && !status.connected
     ? spellcastErrorKey(`[spellcast:${status.connectionError ?? "unavailable"}]`) : "";
   return <section className="space-y-4" aria-label={t("spellcast.title")}>
@@ -148,6 +167,9 @@ export function SpellcastSection() {
           : status.enabled ? status.connected ? "spellcast.workbench.connected" : "spellcast.workbench.disconnected" : "spellcast.workbench.connectionClosed")}</p>
       <p className="text-caption-1-regular text-text-tertiary">{t("spellcast.workbench.connectionLifecycle")}</p>
       {status?.environmentDisabled && <p className="text-body-2-regular text-text-secondary">{t("spellcast.workbench.environmentDisabled")}</p>}
+      {status?.enabled && status.writeState && status.writeState !== "granted" && <p role="status" className="text-body-2-regular text-text-secondary">{t(workbenchErrorKey(status.writeState))}</p>}
+      {!isWeb && <Button size="small" variant="secondary" disabled={loading || saving} onClick={() => void confirmInstallation("spellcast_native_pin")}>{t("spellcast.workbench.pinInstallation")}</Button>}
+      {!isWeb && status?.pinned && <Button size="small" variant="secondary" disabled={loading || saving} onClick={() => void confirmInstallation("spellcast_native_unpin")}>{t("spellcast.workbench.unpinInstallation")}</Button>}
       <Button size="small" variant="secondary" disabled={loading || saving || feedback.feedback === "running"}
         onClick={() => void feedback.start(reload).catch(() => {})}>
         <ActionFeedbackIcon icon={RefreshCw} feedback={feedback.feedback} spin />{t("spellcast.workbench.reconnect")}
@@ -165,9 +187,14 @@ function EnabledWorkbench({ status }: { status: WorkbenchStatus }) {
   const [tab, setTab] = useState("canvas");
   const [revision, setRevision] = useState(0);
   const mutation = useWorkbenchMutation(() => setRevision(value => value + 1));
+  const canClaim = Boolean(status.sigilClaimAvailable);
+  const canRun = Boolean(status.sigilRunAvailable);
+  const capabilityKey = canClaim || canRun
+    ? "spellcast.workbench.remoteLifecycle"
+    : "spellcast.workbench.noExecution";
   return <section className="space-y-4" aria-label={t("spellcast.title")}>
     <p className="text-body-2-regular text-text-secondary">{t("spellcast.workbench.scope")}</p>
-    <p className="text-caption-1-regular text-text-tertiary">{t("spellcast.workbench.noExecution")}</p>
+    <p className="text-caption-1-regular text-text-tertiary">{t(capabilityKey)}</p>
     {mutation.pending && <div className="space-y-2 rounded-lg border border-border-primary p-3">
       <p role="status">{t("spellcast.workbench.pending")}</p>
       <Button size="small" variant="secondary" disabled={mutation.busy || mutation.pending === "storage_unavailable"} onClick={() => void mutation.check()}>{t("spellcast.workbench.checkReceipt")}</Button>
@@ -178,7 +205,7 @@ function EnabledWorkbench({ status }: { status: WorkbenchStatus }) {
     </div>
     {tab === "canvas" && <CanvasWorkbench key={revision} mutation={mutation} />}
     {tab === "projects" && <ProjectPane key={revision} mutation={mutation} writeAvailable={status.recordWriteAvailable} />}
-    {tab === "sigils" && <SigilPane key={revision} mutation={mutation} writeAvailable={status.sigilWriteAvailable} />}
+    {tab === "sigils" && <SigilPane key={revision} mutation={mutation} writeAvailable={status.sigilWriteAvailable} claimAvailable={canClaim} runAvailable={canRun} />}
     {tab === "bubbles" && <BubblePane key={revision} mutation={mutation} />}
   </section>;
 }

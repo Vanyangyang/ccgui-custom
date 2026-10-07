@@ -145,6 +145,7 @@ function FooterComposer({
   draft,
   onDraftChange,
   onSubmit,
+  onQueue,
   sendShortcut,
   onStop,
   streaming,
@@ -161,6 +162,7 @@ function FooterComposer({
   draft: string;
   onDraftChange: (value: string) => void;
   onSubmit: (value: string) => void;
+  onQueue?: (value: string) => void;
   sendShortcut: string;
   onStop: () => void;
   streaming: boolean;
@@ -179,6 +181,7 @@ function FooterComposer({
       value={draft}
       onValueChange={onDraftChange}
       onSubmit={onSubmit}
+      onQueue={onQueue}
       sendShortcut={sendShortcut === "cmdEnter" ? "cmdEnter" : "enter"}
       onStop={onStop}
       streaming={streaming}
@@ -357,6 +360,7 @@ export function ConversationFooter({
   draft,
   onDraftChange,
   onSubmit,
+  onQueue,
   sendShortcut,
   onStop,
   streaming,
@@ -397,6 +401,7 @@ export function ConversationFooter({
   draft: string;
   onDraftChange: (value: string) => void;
   onSubmit: (value: string) => void;
+  onQueue?: (value: string) => void;
   sendShortcut: string;
   onStop: () => void;
   streaming: boolean;
@@ -461,7 +466,16 @@ export function ConversationFooter({
             </span>
           </div>
         )}
-        <MessageQueue queue={queue} onRemove={onRemoveQueued} onMove={onMoveQueued} onSendNow={onSendQueuedNow} onClear={onClearQueued} className="mx-auto w-full max-w-3xl" />
+        <MessageQueue
+          queue={queue}
+          onRemove={onRemoveQueued}
+          onMove={onMoveQueued}
+          onSendNow={onSendQueuedNow}
+          sendNowLabel={streaming && onQueue ? t("chat.steer") : undefined}
+          sendNowTitle={streaming && onQueue ? t("chat.steerTooltip") : undefined}
+          onClear={onClearQueued}
+          className="mx-auto w-full max-w-3xl"
+        />
         <ErrorBanner message={imageError} onDismiss={onDismissImageError} />
         <ErrorBanner message={branchError} onDismiss={onDismissBranchError} />
         <AttachmentChips
@@ -481,6 +495,7 @@ export function ConversationFooter({
             draft={draft}
             onDraftChange={onDraftChange}
             onSubmit={onSubmit}
+            onQueue={onQueue}
             sendShortcut={sendShortcut}
             onStop={onStop}
             streaming={streaming}

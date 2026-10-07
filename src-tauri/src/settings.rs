@@ -901,7 +901,10 @@ fn persist_settings_to(
             }
         }
     }
-    let content = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    let mut document = serde_json::to_value(&settings).map_err(|e| e.to_string())?;
+    crate::spellcast::connection::preserve_generation(path, &mut document)
+        .map_err(|_| "[spellcast:invalid_config]".to_string())?;
+    let content = serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?;
     // Reject before persisting: an invalid proxy URL must not be saved (the
     // frontend rolls its drafts back on this error).
     crate::proxy::validate_proxy_settings(&settings)?;
@@ -1089,6 +1092,23 @@ mod tests {
         persist_settings_to(&mut old_client, &path).unwrap();
         assert_eq!(old_client.spellcast_connection_enabled, Some(false));
         assert_eq!(crate::spellcast::connection::saved(&path).unwrap(), Some(false));
+    }
+
+    #[test]
+    fn spellcast_connection_generation_survives_old_clients_and_changes_on_reopen() {
+        let scratch=Scratch::new(); let path=scratch.path("settings.json");
+        let policy=crate::spellcast::connection::ConnectionPolicy::Persistent { path:path.clone(),legacy:None };
+        let mut settings=AppSettings { spellcast_connection_enabled:Some(true), ..Default::default() };
+        persist_settings_authorized_to(&mut settings,&path,||true).unwrap();
+        let original=policy.generation().unwrap(); assert!(!original.is_empty());
+        let mut old_client=AppSettings::default();
+        persist_settings_authorized_to(&mut old_client,&path,||false).unwrap();
+        assert_eq!(policy.generation().unwrap(),original);
+        settings.spellcast_connection_enabled=Some(false);
+        persist_settings_authorized_to(&mut settings,&path,||true).unwrap();
+        settings.spellcast_connection_enabled=Some(true);
+        persist_settings_authorized_to(&mut settings,&path,||true).unwrap();
+        assert_ne!(policy.generation().unwrap(),original);
     }
 
     #[test]

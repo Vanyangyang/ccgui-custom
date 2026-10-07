@@ -111,6 +111,7 @@ impl Harness {
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
             native_tasks: Default::default(),
+            codex_control: None,
         };
         registry.insert("run-1".into(), entry.clone());
         registry.insert_alias("session-1".into(), entry);
@@ -366,6 +367,7 @@ async fn follow_up_answers_false_whenever_nothing_live_can_take_it() {
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
             native_tasks: Default::default(),
+            codex_control: None,
         },
     );
     assert!(

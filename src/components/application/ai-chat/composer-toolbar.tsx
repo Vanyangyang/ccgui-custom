@@ -2,12 +2,14 @@ import { type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import ArrowUp from "lucide-react/dist/esm/icons/arrow-up";
 import CircleStop from "lucide-react/dist/esm/icons/circle-stop";
+import { Button } from "@/components/base/buttons/button";
 import { cx } from "@/utils/cx";
 
 /**
  * ComposerToolbar — the composer's bottom row: menu slots (add attachment,
  * CLI + model switcher, permission mode) on the left; the send button on the
- * right, which becomes a stop control while a turn streams.
+ * right, which becomes a stop control while a turn streams. A live-send
+ * capability adds explicit guidance and next-turn queue actions.
  */
 export function ComposerToolbar({
   addMenu,
@@ -17,6 +19,7 @@ export function ComposerToolbar({
   disabled = false,
   onStop,
   onSend,
+  onQueue,
 }: {
   /** Slot for the add-attachment menu (template AddMenu). */
   addMenu?: ReactNode;
@@ -32,10 +35,12 @@ export function ComposerToolbar({
   onStop?: () => void;
   /** Fires on the send button. */
   onSend: () => void;
+  /** Present while streaming to offer current-turn guidance and next-turn queueing. */
+  onQueue?: () => void;
 }) {
   const { t } = useTranslation();
   return (
-    <div className="flex items-center gap-2 select-none">
+    <div className={cx("flex items-center gap-2 select-none", streaming && onQueue && "flex-wrap")}>
       {addMenu}
 
       {cliMenu}
@@ -44,10 +49,21 @@ export function ComposerToolbar({
 
       <div aria-hidden className="min-w-0 flex-1" />
 
+      {streaming && onQueue && (
+        <div className="ml-auto flex shrink-0 items-center gap-2">
+          <Button size="small" variant="secondary" disabled={disabled} title={t("chat.queueTooltip")} onClick={onQueue}>
+            {t("chat.queue")}
+          </Button>
+          <Button size="small" disabled={disabled} title={t("chat.steerTooltip")} onClick={onSend}>
+            {t("chat.steer")}
+          </Button>
+        </div>
+      )}
       {streaming ? (
         <button
           type="button"
           aria-label={t("chat.stop")}
+          title={t("chat.stop")}
           onClick={() => onStop?.()}
           className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-button-primary p-2 transition-opacity duration-200 ease"
         >
@@ -57,6 +73,7 @@ export function ComposerToolbar({
         <button
           type="button"
           aria-label={t("chat.send")}
+          title={t("chat.send")}
           disabled={disabled}
           onClick={onSend}
           className={cx(

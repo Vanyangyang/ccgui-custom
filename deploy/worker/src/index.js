@@ -159,6 +159,10 @@ export class Relay {
 
   /** Live socket (the app's /ws): frames travel both ways, unframed. */
   tunnelSocket(request) {
+    // Actual browser upgrade headers, before accepting the socket. Never accept
+    // an Origin/device assertion from a later JSON message or proxy header.
+    const origin = request.headers.get("Origin");
+    if (origin !== new URL(request.url).origin) return new Response("forbidden origin", { status: 403 });
     const id = this.nextId++;
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();

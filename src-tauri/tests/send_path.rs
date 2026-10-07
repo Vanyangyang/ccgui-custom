@@ -184,7 +184,7 @@ fn write_fake_codex_responses(fixture: &TestHarness, extra: Vec<(&str, Vec<Value
     #[cfg(unix)]
     let (path, mut script) = (
         fixture.root().join("bin/codex"),
-        format!("#!/bin/sh\n{mark}while IFS= read -r line; do\nprintf '%s\\n' \"$line\" >> codex-requests.ndjson\nid=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\ncase \"$line\" in\n"),
+        format!("#!/bin/sh\n{mark}while IFS= read -r line; do\nprintf '%s\\n' \"$line\" >> codex-requests.ndjson\nid=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([^,}}]*\\).*/\\1/p')\ncase \"$line\" in\n"),
     );
     for (method, frames) in responses {
         #[cfg(windows)]
@@ -194,7 +194,7 @@ fn write_fake_codex_responses(fixture: &TestHarness, extra: Vec<(&str, Vec<Value
         for frame in frames {
             #[cfg(windows)]
             script.push_str(&format!(
-                "[Console]::Out.WriteLine('{frame}'.Replace('\"id\":{REPLY_ID}', '\"id\":' + $frame.id))\r\n"
+                "[Console]::Out.WriteLine('{frame}'.Replace('\"id\":{REPLY_ID}', '\"id\":' + ($frame.id | ConvertTo-Json -Compress)))\r\n"
             ));
             #[cfg(unix)]
             script.push_str(&format!(
@@ -566,6 +566,117 @@ fn live_codex(fixture: &TestHarness) {
         ("turn/start", vec![serde_json::json!({"id":REPLY_ID,"result":{"turn":{"id":"fake-codex-turn"}}}),
             serde_json::json!({"method":"item/agentMessage/delta","params":{"delta":"first root still running"}})]),
     ]);
+}
+
+#[tokio::test]
+async fn codex_steer_keeps_one_native_turn_and_waits_for_ack() {
+    let fixture = TestHarness::new().unwrap();
+    write_fake_codex_responses(&fixture, vec![
+        ("turn/start", vec![
+            serde_json::json!({"id":REPLY_ID,"result":{"turn":{"id":"fake-codex-turn"}}}),
+            serde_json::json!({"method":"item/agentMessage/delta","params":{"delta":"initial "}}),
+        ]),
+        ("turn/steer", vec![
+            serde_json::json!({"id":REPLY_ID,"result":{"turnId":"fake-codex-turn"}}),
+            serde_json::json!({"method":"item/agentMessage/delta","params":{"delta":"steered response"}}),
+            serde_json::json!({"method":"turn/completed","params":{"turn":{"id":"fake-codex-turn","status":"completed"}}}),
+        ]),
+    ]);
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, events) = build_app(&fixture);
+    let run = "codex-steer-live";
+    engine::send_message(
+        app.state::<AppState>(), "codex".into(), workspace.clone(), None, "initial task".into(),
+        None, None, None, None, None, Some(run.into()), None, None,
+    ).await.unwrap();
+    wait_until("initial Codex delta", || count(&events, run, &["delta"]) == 1).await;
+    assert_eq!(count(&events, run, &["done", "error"]), 0);
+    assert!(engine::send_follow_up(
+        app.state::<AppState>(), "fake-codex-thread".into(), "codex".into(), workspace.clone(),
+        "adjust task".into(), Some(vec!["attachment.png".into()]),
+    ).await.unwrap());
+    wait_for_settlement(&app, &events).await;
+    let requests = fake_requests(&fixture);
+    let steer = requests.iter().find(|frame| frame["method"] == "turn/steer").unwrap();
+    assert!(steer["id"].as_str().unwrap().starts_with("ccgui-steer:"));
+    assert_eq!(steer["params"]["threadId"], "fake-codex-thread");
+    assert_eq!(steer["params"]["expectedTurnId"], "fake-codex-turn");
+    assert_eq!(steer["params"]["input"][0]["text"], "adjust task");
+    assert_eq!(steer["params"]["input"][1]["type"], "localImage");
+    assert_eq!(steer["params"]["input"][1]["path"], serde_json::json!(fixture.root().join("ws").join("attachment.png").to_string_lossy()));
+    assert_eq!(requests.iter().filter(|frame| frame["method"] == "turn/start").count(), 1);
+    assert_eq!(requests.iter().filter(|frame| frame["method"] == "turn/interrupt").count(), 0);
+    let collected = events.lock().unwrap();
+    let text: String = collected.iter().filter(|e| e["runId"] == run && e["kind"] == "delta")
+        .filter_map(|e| e["data"].as_str()).collect();
+    assert_eq!(text, "initial steered response");
+    assert_eq!(collected.iter().filter(|e| e["runId"] == run && e["kind"] == "done").count(), 1);
+    drop(collected);
+    assert!(!engine::send_follow_up(app.state::<AppState>(), run.into(), "codex".into(), workspace, "late task".into(), None).await.unwrap());
+}
+
+#[tokio::test]
+async fn codex_steer_protocol_error_mismatch_and_terminal_never_report_success() {
+    for reply in [
+        Some(serde_json::json!({"id":REPLY_ID,"error":{"code":-32602,"message":"turn rejected"}})),
+        Some(serde_json::json!({"id":REPLY_ID,"result":{"turnId":"wrong-turn"}})),
+        None,
+    ] {
+        let fixture = TestHarness::new().unwrap();
+        let mut frames: Vec<Value> = reply.into_iter().collect();
+        frames.push(serde_json::json!({"method":"turn/completed","params":{"turn":{"id":"fake-codex-turn","status":"completed"}}}));
+        write_fake_codex_responses(&fixture, vec![
+            ("turn/start", vec![
+                serde_json::json!({"id":REPLY_ID,"result":{"turn":{"id":"fake-codex-turn"}}}),
+                serde_json::json!({"method":"item/agentMessage/delta","params":{"delta":"initial"}}),
+            ]),
+            ("turn/steer", frames),
+        ]);
+        let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+        let (app, events) = build_app(&fixture);
+        let run = "codex-steer-rejected";
+        engine::send_message(app.state::<AppState>(), "codex".into(), workspace.clone(), None, "initial task".into(),
+            None, None, None, None, None, Some(run.into()), None, None).await.unwrap();
+        wait_until("initial Codex delta", || count(&events, run, &["delta"]) == 1).await;
+        assert!(engine::send_follow_up(app.state::<AppState>(), run.into(), "codex".into(), workspace,
+            "adjust task".into(), None).await.is_err());
+        wait_for_settlement(&app, &events).await;
+        let requests = fake_requests(&fixture);
+        assert_eq!(requests.iter().filter(|frame| frame["method"] == "turn/start").count(), 1);
+        assert_eq!(requests.iter().filter(|frame| frame["method"] == "turn/steer").count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn codex_steer_cancel_wakes_pending_acknowledgement() {
+    let fixture = TestHarness::new().unwrap();
+    write_fake_codex_responses(&fixture, vec![
+        ("turn/start", vec![
+            serde_json::json!({"id":REPLY_ID,"result":{"turn":{"id":"fake-codex-turn"}}}),
+            serde_json::json!({"method":"item/agentMessage/delta","params":{"delta":"initial"}}),
+        ]),
+        ("turn/steer", vec![]),
+        ("turn/interrupt", vec![serde_json::json!({"method":"turn/completed","params":{"turn":{"id":"fake-codex-turn","status":"interrupted"}}})]),
+    ]);
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, events) = build_app(&fixture);
+    let run = "codex-steer-cancel";
+    engine::send_message(app.state::<AppState>(), "codex".into(), workspace.clone(), None, "initial task".into(),
+        None, None, None, None, None, Some(run.into()), None, None).await.unwrap();
+    wait_until("initial Codex delta", || count(&events, run, &["delta"]) == 1).await;
+    let (steered, ()) = tokio::join!(
+        engine::send_follow_up(app.state::<AppState>(), run.into(), "codex".into(), workspace, "adjust task".into(), None),
+        async {
+            wait_until("pending steer request", || fake_requests(&fixture).iter().any(|frame| frame["method"] == "turn/steer")).await;
+            let processes = Arc::clone(&app.state::<AppState>().processes);
+            assert!(tokio::task::spawn_blocking(move || processes.kill(run)).await.unwrap());
+        },
+    );
+    assert!(steered.unwrap_err().contains("before the steering request was acknowledged"));
+    wait_for_settlement(&app, &events).await;
+    let requests = fake_requests(&fixture);
+    assert_eq!(requests.iter().filter(|frame| frame["method"] == "turn/start").count(), 1);
+    assert_eq!(requests.iter().filter(|frame| frame["method"] == "turn/interrupt").count(), 1);
 }
 
 async fn first_root_live_case(name: &str, root_engine: &str) {

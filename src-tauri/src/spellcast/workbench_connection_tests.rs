@@ -34,7 +34,7 @@ async fn default_connects_without_env_allowlist_or_write_credential_using_only_s
     let reply = access.status_authorized(|| true).await;
     assert_eq!(
         reply.data.unwrap(),
-        json!({"enabled":true,"connected":true,"environmentDisabled":false,"recordWriteAvailable":false,"sigilWriteAvailable":false})
+        json!({"enabled":true,"connected":true,"environmentDisabled":false,"recordWriteAvailable":false,"sigilWriteAvailable":false,"pinned":false,"writeState":"pin_required"})
     );
     assert_eq!(fixture.calls().len(), 1);
     assert_eq!(fixture.calls()[0].method, "GET");
@@ -64,9 +64,11 @@ async fn explicit_close_and_reopen_persist_without_changing_unrelated_settings()
             .unwrap()["connected"],
         true
     );
-    let document: Value =
+    let mut document: Value =
         serde_json::from_slice(&std::fs::read(fixture.scratch.join("settings.json")).unwrap())
             .unwrap();
+    assert!(uuid::Uuid::parse_str(document["spellcastConnectionGeneration"].as_str().unwrap()).is_ok());
+    document.as_object_mut().unwrap().remove("spellcastConnectionGeneration");
     assert_eq!(
         document,
         json!({"spellcastConnectionEnabled":true,"futurePreference":{"keep":true},"webAuthEnabled":true})
@@ -116,9 +118,11 @@ async fn migration_keeps_legacy_off_durable_even_after_env_is_removed() {
         persistent(&fixture, None).info().data.unwrap()["enabled"],
         false
     );
-    let value: Value =
+    let mut value: Value =
         serde_json::from_slice(&std::fs::read(fixture.scratch.join("settings.json")).unwrap())
             .unwrap();
+    assert!(uuid::Uuid::parse_str(value["spellcastConnectionGeneration"].as_str().unwrap()).is_ok());
+    value.as_object_mut().unwrap().remove("spellcastConnectionGeneration");
     assert_eq!(
         value,
         json!({"unrelated":7,"spellcastConnectionEnabled":false})

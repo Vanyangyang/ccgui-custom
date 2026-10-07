@@ -918,7 +918,8 @@ async fn run_agent(
         };
         set_error(&app, generation, String::new());
         set_connected(&app, generation, true);
-        serve(socket, port, &mut stop).await;
+        let public_origin = reqwest::Url::parse(&agent).ok().map(|mut url| { let _ = url.set_scheme(if url.scheme() == "wss" { "https" } else { "http" }); url.origin().ascii_serialization() });
+        serve_with_origin(socket, port, &mut stop, public_origin).await;
         set_connected(&app, generation, false);
         if *stop.borrow() {
             return;
@@ -953,6 +954,14 @@ async fn serve(
     >,
     port: u16,
     stop: &mut watch::Receiver<bool>,
+) {
+    serve_with_origin(socket, port, stop, None).await;
+}
+async fn serve_with_origin(
+    socket: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    port: u16,
+    stop: &mut watch::Receiver<bool>,
+    public_origin: Option<String>,
 ) {
     let (mut tx, mut rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<OutFrame>(256);
@@ -1028,7 +1037,7 @@ async fn serve(
                 headers,
             } => {
                 if ws {
-                    let live = spawn_socket(id, path, headers, port, out_tx.clone());
+                    let live = spawn_socket_with_origin(id, path, headers, port, out_tx.clone(), public_origin.clone());
                     sockets.lock().insert(id, live);
                 } else {
                     http.lock().insert(
@@ -1216,6 +1225,9 @@ fn spawn_socket(
     port: u16,
     out: mpsc::Sender<OutFrame>,
 ) -> LiveSocket {
+    spawn_socket_with_origin(id, path, headers, port, out, None)
+}
+fn spawn_socket_with_origin(id: u64, path: String, headers: HashMap<String, String>, port: u16, out: mpsc::Sender<OutFrame>, public_origin: Option<String>) -> LiveSocket {
     let (frames_tx, mut frames_rx) = mpsc::channel::<(Vec<u8>, bool)>(256);
     let handle = tokio::spawn(async move {
         let target = format!("ws://127.0.0.1:{port}{path}");
@@ -1238,11 +1250,10 @@ fn spawn_socket(
             // HOP_HEADERS carries VIA_HEADER, so the tag set just above cannot
             // be overwritten by a phone that sent its own — `insert` below
             // would otherwise replace it and the bridge would stop seeing the
-            // request as relayed. `origin` and the handshake's own
-            // `sec-websocket-*` belong to this hop only.
+            // request as relayed. Forward the actual Origin, but generate this
+            // hop's sec-websocket-* fields ourselves.
             if HOP_HEADERS.contains(&name.to_ascii_lowercase().as_str())
                 || name.to_ascii_lowercase().starts_with("sec-websocket")
-                || name.eq_ignore_ascii_case("origin")
             {
                 continue;
             }
@@ -1254,7 +1265,14 @@ fn spawn_socket(
             }
         }
 
-        let socket = match tokio_tungstenite::connect_async(request).await {
+        let stream = match tokio::net::TcpStream::connect(("127.0.0.1", port)).await { Ok(stream) => stream, Err(_) => return };
+        let peer = match stream.local_addr() { Ok(peer) => peer, Err(_) => return };
+        let origin = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("origin")).map(|(_, value)| value);
+        let _origin_lease = match (public_origin, origin) {
+            (Some(expected), Some(origin)) if origin == &expected => Some(crate::web::register_relay_origin(peer, expected)),
+            _ => None,
+        };
+        let socket = match tokio_tungstenite::client_async(request, stream).await {
             Ok((socket, _)) => socket,
             Err(e) => {
                 let _ = send(
@@ -1379,6 +1397,35 @@ fn broadcast_relay(app: &tauri::AppHandle) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn spellcast_origin_provenance_is_bound_to_the_actual_local_tcp_hop() {
+        use super::*;
+        for browser_origin in [Some("https://relay.example"), Some("null"), Some("https://evil.invalid"), None] {
+            let (seen_tx, seen_rx)=tokio::sync::oneshot::channel();
+            let seen=Arc::new(Mutex::new(Some(seen_tx)));
+            let router=axum::Router::new().route("/ws",axum::routing::get(move |ws:axum::extract::WebSocketUpgrade,
+                axum::extract::ConnectInfo(peer):axum::extract::ConnectInfo<std::net::SocketAddr>, headers:axum::http::HeaderMap| {
+                let seen=seen.clone(); async move {
+                    let allowed=crate::web::handshake_origin(&headers,peer,&[]);
+                    let origin=headers.get("origin").map(|h|h.to_str().unwrap().to_owned());
+                    if let Some(tx)=seen.lock().take() { let _=tx.send((origin,allowed)); }
+                    ws.on_upgrade(|_socket|async {})
+                }
+            }));
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port=listener.local_addr().unwrap().port();
+            let server=tokio::spawn(async move { axum::serve(listener,router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap(); });
+            let (out,_frames)=mpsc::channel(32);
+            let mut headers=HashMap::new();
+            headers.insert("x-forwarded-origin".into(),"https://relay.example".into());
+            if let Some(origin)=browser_origin { headers.insert("origin".into(),origin.into()); }
+            let live=spawn_socket_with_origin(51,"/ws".into(),headers,port,out,Some("https://relay.example".into()));
+            let (seen_origin,allowed)=tokio::time::timeout(std::time::Duration::from_secs(2),seen_rx).await.unwrap().unwrap();
+            assert_eq!(seen_origin.as_deref(),browser_origin);
+            assert_eq!(allowed,browser_origin==Some("https://relay.example"));
+            live.task.abort(); server.abort();
+        }
+    }
     use super::*;
 
     /// The pack must be a zip any unzipper accepts: correct per-entry CRC and

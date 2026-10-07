@@ -159,6 +159,31 @@ export function liveFollowUpBlocker(
   return null;
 }
 
+/** Codex steering appends input to the current turn. It cannot apply changed
+ * launch settings, start computer use, or steer a Desktop-owned/compact turn. */
+export function codexSteerBlocker(
+  state: Parameters<typeof resolveLaunchSettings>[0],
+  tab: ActiveSession,
+  session: SessionState | undefined,
+  options: { computerUse?: boolean } = {},
+): LiveBlocker | null {
+  if (tab.engine !== "codex") return "engine";
+  if (!session?.streaming) return "not-streaming";
+  if (!tab.sessionId || !session.codexRunId ||
+      runRouting.get(session.codexRunId) !== sessionKey(tab.engine, tab.sessionId, tab.workspacePath)) return "no-live-run";
+  if (session.interrupted || session.queueParked) return "killed";
+  if (session.handoff || session.compaction) return "activity";
+  if (options.computerUse || session.activeComputerUse) return "computer-use";
+  if (hasOpenCard(session)) return "open-card";
+  const launched = session.liveLaunch;
+  if (!launched) return "launch-unknown";
+  if (launched.grantedSinceLaunch) return "grant-after-launch";
+  const now = resolveLaunchSettings(state, tab, session);
+  if (!runsModel(launched, now.model) || !runsEffort(launched, now.effort) ||
+      now.provider !== launched.provider || now.permission !== launched.permission) return "settings-changed";
+  return null;
+}
+
 /** Coalesce a Stop right behind the one the CLI already acknowledged while
  *  idle; background work is not a second reply to interrupt. */
 export function isInterruptEcho(

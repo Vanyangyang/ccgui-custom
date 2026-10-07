@@ -108,7 +108,7 @@ impl Db {
         let conn = self.0.lock();
         let mut stmt = conn
             .prepare(
-                "SELECT id, user_agent, created_at, last_seen_at, approved_at, name
+                "SELECT id, user_agent, created_at, last_seen_at, approved_at, name, approval_generation
                  FROM web_devices ORDER BY COALESCE(approved_at, 0) DESC, last_seen_at DESC",
             )
             .map_err(|e| e.to_string())?;
@@ -121,6 +121,7 @@ impl Db {
                     last_seen_at: r.get(3)?,
                     approved_at: r.get(4)?,
                     name: r.get(5)?,
+                    approval_generation: r.get(6)?,
                 })
             })
             .map_err(|e| e.to_string())?
@@ -132,7 +133,7 @@ impl Db {
     pub fn web_device_get(&self, id: &str) -> Result<Option<crate::web::WebDevice>, String> {
         let conn = self.0.lock();
         conn.query_row(
-            "SELECT id, user_agent, created_at, last_seen_at, approved_at, name
+            "SELECT id, user_agent, created_at, last_seen_at, approved_at, name, approval_generation
              FROM web_devices WHERE id=?1",
             rusqlite::params![id],
             |r| {
@@ -143,6 +144,7 @@ impl Db {
                     last_seen_at: r.get(3)?,
                     approved_at: r.get(4)?,
                     name: r.get(5)?,
+                    approval_generation: r.get(6)?,
                 })
             },
         )
@@ -285,8 +287,8 @@ impl Db {
         let conn = self.0.lock();
         let changed = conn
             .execute(
-                "UPDATE web_devices SET approved_at=?2 WHERE id=?1",
-                rusqlite::params![id, now],
+                "UPDATE web_devices SET approved_at=?2,approval_generation=?3 WHERE id=?1",
+                rusqlite::params![id, now, uuid::Uuid::new_v4().to_string()],
             )
             .map_err(|e| e.to_string())?;
         Ok(changed > 0)
@@ -813,6 +815,14 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         .any(|name| name == "name");
     if !has_device_name {
         conn.execute("ALTER TABLE web_devices ADD COLUMN name TEXT", [])?;
+    }
+    let has_device_generation = conn.prepare("PRAGMA table_info(web_devices)")?
+        .query_map([], |row| row.get::<_, String>(1))?.flatten().any(|name| name == "approval_generation");
+    if !has_device_generation {
+        conn.execute("ALTER TABLE web_devices ADD COLUMN approval_generation TEXT NOT NULL DEFAULT ''", [])?;
+        // Keep existing approvals, adding a public nonce to invalidate stale sockets
+        // even when revoke/reapprove timestamps happen to fall in one millisecond.
+        conn.execute("UPDATE web_devices SET approval_generation=lower(hex(randomblob(16))) WHERE approved_at IS NOT NULL", [])?;
     }
 
     // Additive migration: user-defined workspace order (drag reorder).

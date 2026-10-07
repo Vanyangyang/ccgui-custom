@@ -339,7 +339,7 @@ async fn oversized_post_responses_remain_unknown_and_the_request_is_never_resent
             let conn = access.open_ledger(false).unwrap().unwrap();
             let saved: String = conn
                 .query_row(
-                    "SELECT result_json FROM spellcast_web_requests",
+                    "SELECT result_json FROM spellcast_web_requests_v2",
                     [],
                     |row| row.get(0),
                 )

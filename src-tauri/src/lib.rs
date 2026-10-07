@@ -396,6 +396,8 @@ pub fn run() {
             spellcast::workbench::spellcast_workbench_set_enabled,
             spellcast::workbench::spellcast_workbench_read,
             spellcast::workbench::spellcast_workbench_mutate,
+            spellcast::workbench::spellcast_native_pin,
+            spellcast::workbench::spellcast_native_unpin,
             // 窗口
             settings::restart_app,
             // Private desktop chat relay; only the main webview may answer.

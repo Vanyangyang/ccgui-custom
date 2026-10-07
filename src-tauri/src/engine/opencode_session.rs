@@ -840,6 +840,7 @@ mod tests {
                 questions: Arc::new(StdMutex::new(HashMap::new())),
                 plans: Arc::new(StdMutex::new(HashMap::new())),
                 native_tasks: Default::default(),
+                codex_control: None,
             },
         );
         let req = SendRequest {

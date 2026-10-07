@@ -22,6 +22,10 @@ export interface QueuedMessage {
    *  waits for the final done like an ordinary queued message instead of
    *  retrying at every idle boundary. */
   noLive?: boolean;
+  /** A rejected or unconfirmed native steer requires an explicit retry. */
+  manualOnly?: boolean;
+  /** Stable submission order for concurrent Codex inputs returned to queue. */
+  steerOrder?: number;
 }
 
 /** Where a turn handed to Codex Desktop stands (see the backend's
@@ -62,6 +66,8 @@ export interface SessionState {
    *  into that process while the session still resolves to the same values.
    *  Unknown for a run this client did not launch. */
   liveLaunch?: LiveLaunch;
+  /** Locally launched Codex transport owner; never inferred from telemetry. */
+  codexRunId?: string;
   /** When a message was last handed to the live CLI while it idled. Guards the
    *  queue: one idle boundary emits two `waiting` events and must release one
    *  item. Cleared by the CLI's own next event; expires on its own because a
@@ -328,6 +334,9 @@ export function applyStreamParts(
     // stop at the first settled row — everything before it is history.
     let target = -1;
     for (let i = out.length - 1; i >= 0; i--) {
+      // Native steering may arrive in the middle of one agentMessage item.
+      // Keep its Markdown/copy content continuous until an actual boundary.
+      if (out[i].role === "user" && out[i].steer) continue;
       if (out[i].live) {
         if (out[i].role === role) {
           target = i;

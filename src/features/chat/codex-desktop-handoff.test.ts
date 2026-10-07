@@ -144,7 +144,9 @@ describe("a turn handed to Codex Desktop", () => {
     handleEngineEvents([ev("session", 1, "tid-1"), ev("handoff", 2, handoff("running"))], deps());
     await useChatStore.getState().interrupt();
     expect(useChatStore.getState().bySession[NATIVE]?.handoff).toBeNull();
-    expect(ipc.interruptSession).toHaveBeenCalledWith("tid-1");
+    // Target the observed run; a session alias may already belong to a newer
+    // turn by the time Stop reaches the backend.
+    expect(ipc.interruptSession).toHaveBeenCalledExactlyOnceWith(runId);
     const banner = "[codex-desktop:stopped] Stopped following in CC GUI. The turn keeps running in Codex Desktop; stop it there if needed.";
     handleEngineEvents([ev("error", 3, banner)], deps());
     expect(useChatStore.getState().bySession[NATIVE]?.error).toBe(banner);

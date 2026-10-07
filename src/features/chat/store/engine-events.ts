@@ -1368,7 +1368,10 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
       // The user's message starts the turn: an assistant row before it is an
       // older reply, not this response's (a response with only thinking or tool
       // calls has no row of its own to carry the metadata).
-      if (messages[i].role === "user") break;
+      if (messages[i].role === "user") {
+        if (messages[i].steer) continue;
+        break;
+      }
       if (messages[i].role === "assistant") {
         // A background result can have usage without new assistant text.
         // Its metadata must not rewrite the already sealed parent response.
@@ -1489,6 +1492,11 @@ function adoptObservedRun(
   // write. The first actual sample creates it; only clear an existing old run.
   if (cur?.throughput && cur.throughput.runId !== event.runId) {
     patchSession(deps.set, key, { throughput: startThroughput(event.runId) });
+  }
+  if (event.engine === "codex" && cur?.codexRunId && cur.codexRunId !== event.runId) {
+    // An observed transport takeover cannot inherit the old run's ability to
+    // steer, even when an old route still exists under this session.
+    patchSession(deps.set, key, { codexRunId: undefined, liveLaunch: undefined });
   }
   if (event.engine === "claude" && cur?.nativeTaskRunId !== event.runId) {
     if (cur?.nativeTaskRunId) {

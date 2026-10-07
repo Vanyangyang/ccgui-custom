@@ -50,6 +50,7 @@ export function useComposerActions({
     clearPendingMention,
     send,
     sendWhileBusy,
+    queueMessage,
     interrupt,
     startNewChat,
     compactContext,
@@ -60,6 +61,7 @@ export function useComposerActions({
       clearPendingMention: s.clearPendingMention,
       send: s.send,
       sendWhileBusy: s.sendWhileBusy,
+      queueMessage: s.queueMessage,
       interrupt: s.interrupt,
       startNewChat: s.startNewChat,
       compactContext: s.compactContext,
@@ -67,8 +69,8 @@ export function useComposerActions({
     })),
   );
 
-  const submit = useCallback(
-    (value: string) => {
+  const submitWithMode = useCallback(
+    (value: string, mode: "send" | "queue") => {
       if (!active || (!value.trim() && images.length === 0)) return;
       const dispatch = (prompt: string, computerUse = false) => {
         if (active.sessionId === null && !streaming) {
@@ -83,7 +85,8 @@ export function useComposerActions({
           return;
         }
         setDraft(sessionKey, ""); clearImages();
-        if (streaming) void sendWhileBusy(prompt, images, computerUse ? { computerUse: true } : undefined, active);
+        if (streaming && mode === "queue") queueMessage(prompt, images, computerUse ? { computerUse: true } : undefined, active);
+        else if (streaming) void sendWhileBusy(prompt, images, computerUse ? { computerUse: true } : undefined, active);
         else void send(prompt, images, computerUse ? { computerUse: true } : undefined, active);
       };
       // App commands resolve BEFORE the draft is cleared: a computer-use
@@ -105,9 +108,8 @@ export function useComposerActions({
           return;
         }
         recordPrompt(value);
-        // The task rides the queue with its flag, so a drained turn still
-        // drives the machine instead of silently running text-only (a live CLI
-        // never takes it: sendWhileBusy keeps computer use out of that path).
+        // Preserve the explicit capability flag for both submission modes;
+        // the store keeps computer-use tasks out of a live follow-up path.
         dispatch(appCommand.arg, true);
         return;
       }
@@ -131,13 +133,14 @@ export function useComposerActions({
         useMcpPanel.getState().openPanel();
         return;
       }
-      // A turn is in flight: the store hands the message to a Claude CLI that
-      // is idle with background tasks running, or parks it in the session's
-      // queue and drains it FIFO when the turn ends.
+      // The store chooses the live path for normal submit. Explicit queueing
+      // always waits for the next turn and preserves FIFO order.
       dispatch(value);
     },
-    [active, images, streaming, sessionKey, setDraft, clearImages, captureImageSubmission, send, sendWhileBusy, startNewChat, compactContext, engines, setSessionError, t],
+    [active, images, streaming, sessionKey, setDraft, clearImages, captureImageSubmission, send, sendWhileBusy, queueMessage, startNewChat, compactContext, engines, setSessionError, t],
   );
+  const submit = useCallback((value: string) => submitWithMode(value, "send"), [submitWithMode]);
+  const queue = useCallback((value: string) => submitWithMode(value, "queue"), [submitWithMode]);
 
   // 文件树「+」的 pendingMention 是全局信号：分屏时只有当前聚焦那一栏（就是
   // 全局 active 所在的格子）能消费它，否则每个格子的输入框都会插一份。
@@ -208,6 +211,7 @@ export function useComposerActions({
 
   return {
     submit,
+    queue,
     handleDraftChange,
     handleAddAttachments,
     /** OS file drop onto the composer (absolute native paths). */

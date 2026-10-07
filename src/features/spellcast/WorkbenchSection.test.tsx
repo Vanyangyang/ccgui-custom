@@ -3,8 +3,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ApiReply, WorkbenchStatus } from "./workbench-api";
 
-const { invoke, listen, legacyMount } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn(), legacyMount: vi.fn() }));
-vi.mock("@/lib/transport", () => ({ invoke, listen }));
+const { invoke, listen, legacyMount, transport } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn(), legacyMount: vi.fn(), transport: { web: false } }));
+vi.mock("@/lib/transport", () => ({ invoke, listen, get isWeb() { return transport.web; } }));
 vi.mock("./SpellcastSection", () => ({
   SpellcastSection: () => { legacyMount(); return <div>legacy reader</div>; },
   ProjectWorkbench: () => <div>project reader</div>,
@@ -38,6 +38,7 @@ const click = async (node: HTMLElement) => { await act(async () => node.click())
 const notifySettings = async () => { await act(async () => { for (const callback of listeners) callback(); }); };
 
 beforeEach(() => {
+  transport.web = false;
   vi.useRealTimers();
   localStorage.clear();
   status = { enabled: true, connected: true, environmentDisabled: false, recordWriteAvailable: false, sigilWriteAvailable: false };
@@ -67,6 +68,34 @@ afterEach(async () => {
 });
 
 describe("Spellcast connection manager", () => {
+  it("keeps native pin and unpin controls outside the web UI", async () => {
+    transport.web = true; status.pinned = true; status.writeState = "grant_required";
+    await mount();
+    expect(button("spellcast.workbench.pinInstallation")).toBeUndefined();
+    expect(button("spellcast.workbench.unpinInstallation")).toBeUndefined();
+    expect(invoke.mock.calls).toEqual([["spellcast_workbench_status"]]);
+    expect(container.textContent).toContain(i18n.t("spellcast.workbenchErrors.grant_required"));
+  });
+
+  it("native confirmation cancellation reloads availability without granting or saving", async () => {
+    status.pinned = true; status.writeState = "grant_required";
+    invoke.mockImplementation(async command => command === "spellcast_workbench_status" ? success({ ...status }) : false);
+    await mount();
+    await click(button("spellcast.workbench.pinInstallation"));
+    await click(button("spellcast.workbench.unpinInstallation"));
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual(["spellcast_workbench_status", "spellcast_native_pin", "spellcast_workbench_status", "spellcast_native_unpin", "spellcast_workbench_status"]);
+    expect(status.recordWriteAvailable).toBe(false);
+    expect(status.sigilWriteAvailable).toBe(false);
+  });
+
+  it("discarded native confirmation cannot reload after unmount", async () => {
+    const confirmation = deferred<boolean>();
+    invoke.mockImplementation(command => command === "spellcast_workbench_status" ? Promise.resolve(success({ ...status })) : confirmation.promise);
+    await mount(); await click(button("spellcast.workbench.pinInstallation"));
+    await act(async () => root.unmount()); root = createRoot(container);
+    await act(async () => confirmation.resolve(true));
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual(["spellcast_workbench_status", "spellcast_native_pin"]);
+  });
   it("uses the backend default enabled preference and only reads status at mount", async () => {
     await mount();
     expect(toggle().checked).toBe(true);

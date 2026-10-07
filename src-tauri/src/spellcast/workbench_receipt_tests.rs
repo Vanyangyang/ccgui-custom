@@ -34,7 +34,7 @@ async fn oversized_canvas_receipt_stays_unknown_across_reopen_without_resending(
         let conn = Connection::open(fixture.scratch.join("requests.sqlite3")).unwrap();
         let stored: (String, String) = conn
             .query_row(
-                "SELECT state,result_json FROM spellcast_web_requests WHERE request_id=?1",
+                "SELECT state,result_json FROM spellcast_web_requests_v2 WHERE request_id=?1",
                 [request_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -93,7 +93,7 @@ async fn cancelled_canvas_response_keeps_durable_pending_after_mock_accepts_writ
     let conn = Connection::open(fixture.scratch.join("requests.sqlite3")).unwrap();
     let stored: (String, Option<String>) = conn
         .query_row(
-            "SELECT state,result_json FROM spellcast_web_requests WHERE request_id=?1",
+            "SELECT state,result_json FROM spellcast_web_requests_v2 WHERE request_id=?1",
             [request_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )

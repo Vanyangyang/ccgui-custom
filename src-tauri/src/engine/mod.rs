@@ -8,6 +8,7 @@ mod claude_live_input_tests;
 mod claude_channel;
 pub mod codex;
 mod codex_app;
+mod codex_control;
 mod codex_throughput;
 mod codex_desktop;
 mod codex_provider_env;
@@ -1024,6 +1025,7 @@ async fn send_message_inner_with_sink(
                 questions: Arc::new(Mutex::new(HashMap::new())),
                 plans: Arc::new(Mutex::new(HashMap::new())),
                 native_tasks: Default::default(),
+                codex_control: None,
             },
         );
     }
@@ -1375,6 +1377,7 @@ async fn send_reserved(
             questions: Arc::clone(&questions),
             plans: Arc::clone(&plans),
             native_tasks: Arc::clone(&native_tasks),
+            codex_control: None,
         },
     );
     if let Some(session_id) = launch.built.preassigned_session_id.as_deref() {
@@ -1390,6 +1393,7 @@ async fn send_reserved(
                 questions: Arc::clone(&questions),
                 plans: Arc::clone(&plans),
                 native_tasks: Arc::clone(&native_tasks),
+                codex_control: None,
             },
         );
     }
@@ -1466,6 +1470,7 @@ async fn send_host_stream(
         questions: Arc::new(Mutex::new(HashMap::new())),
         plans: Arc::new(Mutex::new(HashMap::new())),
         native_tasks: Default::default(),
+        codex_control: None,
     };
     state.processes.insert(run_id.clone(), entry.clone());
     if let Some(session_id) = launch.req.session_id.as_deref() {
@@ -1566,10 +1571,10 @@ fn interrupt_frame() -> String {
     .to_string()
 }
 
-/// Body of `send_follow_up`: deliver a user message to a LIVE native claude
-/// CLI that is idle but still running background tasks, exactly as the CLI
-/// processes a typed message there. `Ok(false)` = nothing live can take it
-/// (not claude, unknown/stopped run, stdin closed or the CLI hung up) and
+/// Body of `send_follow_up`: steer an active native Codex turn, or deliver a
+/// user message to a LIVE native Claude CLI with background tasks. Codex
+/// success requires the matching app-server acknowledgement. `Ok(false)` =
+/// nothing live can take it (unsupported engine or unknown/stopped run), and
 /// the caller falls back to an ordinary send; `Err` = a failure the user
 /// must see (image load, pipe write). One `write_frame` per message: a
 /// follow-up cannot interleave with a concurrent answer/interrupt frame.
@@ -1581,6 +1586,9 @@ pub(crate) async fn send_follow_up_inner(
     prompt: &str,
     images: &[String],
 ) -> Result<bool, String> {
+    if engine == "codex" {
+        return codex_app::send_steer(registry, key, workspace, prompt, images).await;
+    }
     if engine != "claude" {
         return Ok(false);
     }
@@ -1636,9 +1644,8 @@ async fn interrupt_turn_within(
     }
 }
 
-/// Send a message into a live native claude run that is idle but still has
-/// background tasks (the CLI processes it immediately; queuing it until the
-/// tasks end would wait forever on a dev server). Accepts either the run id
+/// Steer an active Codex turn or send a message into a live native Claude run
+/// with background tasks. Accepts either the run id
 /// or the conversation session id, like `interrupt_session`.
 #[tauri::command]
 pub async fn send_follow_up(
@@ -2842,6 +2849,7 @@ mod retry_lifecycle_tests {
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
             native_tasks: Default::default(),
+            codex_control: None,
         }
     }
 
@@ -3062,6 +3070,7 @@ mod retry_lifecycle_tests {
                     questions: Arc::new(Mutex::new(HashMap::new())),
                     plans: Arc::new(Mutex::new(HashMap::new())),
                     native_tasks: Default::default(),
+                    codex_control: None,
                 },
             );
         }
@@ -3121,6 +3130,7 @@ mod retry_lifecycle_tests {
             questions: Arc::new(Mutex::new(HashMap::new())),
             plans: Arc::new(Mutex::new(HashMap::new())),
             native_tasks: Default::default(),
+            codex_control: None,
         }
     }
 
@@ -3169,6 +3179,7 @@ mod retry_lifecycle_tests {
                 questions: Arc::new(Mutex::new(HashMap::new())),
                 plans: Arc::new(Mutex::new(HashMap::new())),
                 native_tasks: Default::default(),
+                codex_control: None,
             },
         );
         let core = TurnCore {
@@ -3704,6 +3715,7 @@ mod plan_respond_tests {
                 questions: Arc::new(Mutex::new(std::collections::HashMap::new())),
                 plans: Arc::new(Mutex::new(plans)),
                 native_tasks: Default::default(),
+                codex_control: None,
             },
         );
     }

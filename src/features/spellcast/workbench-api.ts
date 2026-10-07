@@ -3,7 +3,7 @@ import type { RecordFilters, SpellcastHistory, SpellcastObject, SpellcastRecord 
 
 export interface ApiError { code: string; retryable: boolean; outcomeUnknown: boolean; requestId?: string }
 export type ApiReply<T> = { ok: true; data: T } | { ok: false; error: ApiError };
-export interface WorkbenchStatus { enabled: boolean; connected: boolean; environmentDisabled: boolean; connectionError?: string; recordWriteAvailable: boolean; sigilWriteAvailable: boolean }
+export interface WorkbenchStatus { enabled: boolean; connected: boolean; environmentDisabled: boolean; connectionError?: string; recordWriteAvailable: boolean; sigilWriteAvailable: boolean; sigilClaimAvailable?: boolean; sigilRunAvailable?: boolean; writeState?: string; pinned?: boolean }
 export interface ProjectSummary { id: string; name: string; revision: number; archived: boolean }
 export type WorkbenchRead = { op: "projects" | "canvas" | "sigils" | "bubble_events" }
   | ({ op: "records"; projectId: string } & RecordFilters)
@@ -45,6 +45,9 @@ export type WorkbenchMutation = { requestId: string } & (
   | { op: "put_record"; projectId: string; id: string; expectedRevision: number; fields: RecordFields }
   | { op: "sigil_create"; plan: SigilPlan }
   | { op: "sigil_put_plan"; sigilId: string; expectedRevision: number; plan: SigilPlan }
+  | { op: "sigil_claim"; sigilId: string; label?: string }
+  | { op: "sigil_start_step"; sigilId: string; stepId: string }
+  | { op: "sigil_report_step"; sigilId: string; stepId: string; summary?: string; evidence?: string[] }
   | { op: "bubble_create"; fields: { tease: string; title?: string; body?: string; kind?: string; shape?: string; size?: string; node_id?: string } }
 );
 export type MutationInput = WorkbenchMutation extends infer T ? T extends { requestId: string } ? Omit<T, "requestId"> : never : never;
