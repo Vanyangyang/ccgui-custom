@@ -31,7 +31,7 @@ export interface CanvasSnapshot {
 export interface SigilStep { id: string; title: string; instructions: string; inputs: string[]; scope: string[]; checks: ({ kind: "manual"; label: string; description: string } | { kind: "command"; label: string; argv: string[]; timeout_s: number })[]; depends_on: string[]; stop_when: string[] }
 export interface SigilPlan { title: string; goal: string; repository: string; base_ref: string; location: "worktree" | "in_place"; worktree_path: string; materials: { object_id: string; content_revision: number }[]; open_questions: string[]; steps: SigilStep[] }
 export interface SigilSummary { id: string; title: string; state: string; revision: number; steps: number }
-export interface SigilView { sigil: { id: string; plan: SigilPlan; state: string; revision: number }; lights: Record<string, string> }
+export interface SigilView { sigil: { id: string; plan: SigilPlan; state: string; revision: number; executor_epoch?: number | null }; lights: Record<string, string> }
 export type RecordFields = Pick<SpellcastRecord, "title" | "goal" | "scope" | "status" | "result" | "boundaries" | "next_step" | "object_id" | "references">;
 export type CanvasOperation = { op: "create"; id: string; content: CanvasContent; placement?: CanvasPlacementFields }
   | { op: "patch_content"; id: string; expected_revision: number; fields: { title?: string; text?: string; src?: string; alt?: string; fill?: string } }
@@ -46,8 +46,8 @@ export type WorkbenchMutation = { requestId: string } & (
   | { op: "sigil_create"; plan: SigilPlan }
   | { op: "sigil_put_plan"; sigilId: string; expectedRevision: number; plan: SigilPlan }
   | { op: "sigil_claim"; sigilId: string; label?: string }
-  | { op: "sigil_start_step"; sigilId: string; stepId: string }
-  | { op: "sigil_report_step"; sigilId: string; stepId: string; summary?: string; evidence?: string[] }
+  | { op: "sigil_start_step"; sigilId: string; stepId: string; executorEpoch?: number }
+  | { op: "sigil_report_step"; sigilId: string; stepId: string; executorEpoch?: number; summary?: string; evidence?: string[] }
   | { op: "sigil_execute"; sigilId: string; expectedRevision: number }
   | { op: "bubble_create"; fields: { tease: string; title?: string; body?: string; kind?: string; shape?: string; size?: string; node_id?: string } }
 );

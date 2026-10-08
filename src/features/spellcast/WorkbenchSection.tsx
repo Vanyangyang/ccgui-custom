@@ -281,6 +281,7 @@ function SigilDetails({ id, mutation, writeAvailable, claimAvailable, runAvailab
   const read = useWorkbenchRead<SigilView>({ op: "sigil", id });
   const state = read.data?.sigil.state ?? "";
   const running = state === "running" || state === "paused";
+  const executorEpoch = read.data?.sigil.executor_epoch ?? undefined;
   const startable = state === "draft" || state === "frozen";
   const nextStep = read.data?.sigil.plan.steps.find(step => {
     const light = read.data?.lights[step.id] ?? "pending";
@@ -294,10 +295,10 @@ function SigilDetails({ id, mutation, writeAvailable, claimAvailable, runAvailab
         onClick={() => void mutation.send({ op: "sigil_execute", sigilId: id, expectedRevision: read.data!.sigil.revision })}>{t("spellcast.workbench.startSigil")}</Button>}
       {claimAvailable && running && <Button size="small" variant="secondary" disabled={mutation.blocked}
         onClick={() => void mutation.send({ op: "sigil_claim", sigilId: id, label: "CCGUI" })}>{t("spellcast.workbench.claimSigil")}</Button>}
-      {runAvailable && running && nextStep && !activeStep && <Button size="small" variant="secondary" disabled={mutation.blocked}
-        onClick={() => void mutation.send({ op: "sigil_start_step", sigilId: id, stepId: nextStep.id })}>{t("spellcast.workbench.advanceStep")}</Button>}
-      {runAvailable && running && activeStep && <Button size="small" variant="secondary" disabled={mutation.blocked}
-        onClick={() => void mutation.send({ op: "sigil_report_step", sigilId: id, stepId: activeStep.id, summary: "Reported from CC GUI workbench", evidence: [] })}>{t("spellcast.workbench.reportStep")}</Button>}
+      {runAvailable && state === "running" && nextStep && !activeStep && <Button size="small" variant="secondary" disabled={mutation.blocked}
+        onClick={() => void mutation.send({ op: "sigil_start_step", sigilId: id, stepId: nextStep.id, executorEpoch })}>{t("spellcast.workbench.advanceStep")}</Button>}
+      {runAvailable && state === "running" && activeStep && <Button size="small" variant="secondary" disabled={mutation.blocked}
+        onClick={() => void mutation.send({ op: "sigil_report_step", sigilId: id, stepId: activeStep.id, executorEpoch, summary: "Reported from CC GUI workbench", evidence: [] })}>{t("spellcast.workbench.reportStep")}</Button>}
     </div>
     <JsonEditor label={t("spellcast.workbench.editSigil")} initial={read.data.sigil.plan}
       disabled={!writeAvailable || mutation.blocked || read.data.sigil.state !== "draft"}

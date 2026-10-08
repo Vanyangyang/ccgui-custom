@@ -146,6 +146,8 @@ pub enum WorkbenchMutation {
         sigil_id: String,
         #[serde(rename = "stepId")]
         step_id: String,
+        #[serde(default, rename = "executorEpoch", skip_serializing_if = "Option::is_none")]
+        executor_epoch: Option<u64>,
     },
     /// Report a step finished; Spellcast runs checks afterwards.
     SigilReportStep {
@@ -155,6 +157,8 @@ pub enum WorkbenchMutation {
         sigil_id: String,
         #[serde(rename = "stepId")]
         step_id: String,
+        #[serde(default, rename = "executorEpoch", skip_serializing_if = "Option::is_none")]
+        executor_epoch: Option<u64>,
         #[serde(default)]
         summary: String,
         #[serde(default)]
@@ -947,6 +951,13 @@ pub struct SigilViewRaw {
     pub plan: SigilPlanRead,
     pub state: SigilState,
     pub revision: u64,
+    pub executor_epoch: Option<u64>,
+}
+// Only the public fencing counter crosses the workbench privacy projection.
+#[derive(Debug, Deserialize)]
+struct SigilRunFence {
+    #[serde(default)]
+    executor_epoch: Option<u64>,
 }
 // A plain struct projection skips unknown private subtrees with IgnoredAny.
 // Avoid serde flatten, which would buffer unknown run/actor content internally.
@@ -957,6 +968,8 @@ impl<'de> Deserialize<'de> for SigilViewRaw {
             id: String,
             state: SigilState,
             revision: u64,
+            #[serde(default)]
+            run: Option<SigilRunFence>,
             title: String,
             goal: String,
             repository: String,
@@ -972,6 +985,7 @@ impl<'de> Deserialize<'de> for SigilViewRaw {
             id: raw.id,
             state: raw.state,
             revision: raw.revision,
+            executor_epoch: raw.run.and_then(|run| run.executor_epoch),
             plan: SigilPlanRead {
                 title: raw.title,
                 goal: raw.goal,

@@ -862,8 +862,16 @@ fn delegated_change(request: &WorkbenchMutation) -> Option<(&'static str, Value)
         WorkbenchMutation::SigilCreate { plan, .. } => Some(("sigil_drafts", json!({"op":"sigil_create","plan":plan}))),
         WorkbenchMutation::SigilPutPlan { sigil_id, expected_revision, plan, .. } => Some(("sigil_drafts", json!({"op":"sigil_put_plan","id":sigil_id,"expected_revision":expected_revision,"plan":plan}))),
         WorkbenchMutation::SigilClaim { sigil_id, label, .. } => Some(("sigil_claims", json!({"op":"sigil_claim","id":sigil_id,"label":label}))),
-        WorkbenchMutation::SigilStartStep { sigil_id, step_id, .. } => Some(("sigil_run", json!({"op":"sigil_start_step","id":sigil_id,"step_id":step_id}))),
-        WorkbenchMutation::SigilReportStep { sigil_id, step_id, summary, evidence, .. } => Some(("sigil_run", json!({"op":"sigil_report_step","id":sigil_id,"step_id":step_id,"summary":summary,"evidence":evidence}))),
+        WorkbenchMutation::SigilStartStep { sigil_id, step_id, executor_epoch, .. } => {
+            let mut change=json!({"op":"sigil_start_step","id":sigil_id,"step_id":step_id});
+            if let Some(epoch)=executor_epoch { change["executor_epoch"]=json!(epoch); }
+            Some(("sigil_run",change))
+        },
+        WorkbenchMutation::SigilReportStep { sigil_id, step_id, summary, evidence, executor_epoch, .. } => {
+            let mut change=json!({"op":"sigil_report_step","id":sigil_id,"step_id":step_id,"summary":summary,"evidence":evidence});
+            if let Some(epoch)=executor_epoch { change["executor_epoch"]=json!(epoch); }
+            Some(("sigil_run",change))
+        },
         WorkbenchMutation::SigilExecute { sigil_id, expected_revision, .. } => Some(("sigil_run", json!({"op":"sigil_execute","id":sigil_id,"expected_revision":expected_revision}))),
         _ => None,
     }
@@ -1041,7 +1049,9 @@ fn normalized_sigil(sigil: SigilViewRaw) -> Result<Value, Failure> {
     {
         return Err(Failure::known("invalid_response"));
     }
-    Ok(json!({"id":sigil.id,"plan":sigil.plan,"state":sigil.state,"revision":sigil.revision}))
+    let mut value=json!({"id":sigil.id,"plan":sigil.plan,"state":sigil.state,"revision":sigil.revision});
+    if let Some(epoch)=sigil.executor_epoch { value["executor_epoch"]=json!(epoch); }
+    Ok(value)
 }
 
 fn project_read(

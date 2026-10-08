@@ -1,4 +1,26 @@
 use super::*;
+
+#[test]
+fn executor_handover_projects_only_epoch_and_preserves_request_fence() {
+    let mut raw = sigil_raw();
+    raw["run"] = json!({"executor_epoch":7,"executor":{"source_id":"private-identity"},"proof":"private-proof"});
+    let projected=normalized_sigil(serde_json::from_value(raw).unwrap()).unwrap();
+    assert_eq!(projected["executor_epoch"],7);
+    assert!(projected.get("run").is_none());
+    assert!(!projected.to_string().contains("private"));
+    for op in ["sigil_start_step","sigil_report_step"] {
+        let request:WorkbenchMutation=serde_json::from_value(json!({"op":op,"requestId":"fenced-request","sigilId":"transfer","stepId":"next","executorEpoch":7})).unwrap();
+        assert!(request.valid());
+        let (scope,change)=delegated_change(&request).unwrap();
+        assert_eq!(scope,"sigil_run"); assert_eq!(change["executor_epoch"],7);
+        assert!(change.get("source_id").is_none());
+        let persisted=serde_json::to_value(&request).unwrap();
+        assert_eq!(persisted["executorEpoch"],7,"pending payload keeps original epoch");
+        let legacy:WorkbenchMutation=serde_json::from_value(json!({"op":op,"requestId":"legacy-request","sigilId":"transfer","stepId":"next"})).unwrap();
+        assert!(delegated_change(&legacy).unwrap().1.get("executor_epoch").is_none(),"older servers reject unknown fields");
+        assert!(serde_json::to_value(&legacy).unwrap().get("executorEpoch").is_none(),"old durable request hashes stay unchanged");
+    }
+}
 use axum::{
     body::{to_bytes, Body},
     extract::State,

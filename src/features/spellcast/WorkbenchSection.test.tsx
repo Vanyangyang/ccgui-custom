@@ -68,6 +68,25 @@ afterEach(async () => {
 });
 
 describe("Spellcast connection manager", () => {
+  it.each(["running", "paused"])("carries the displayed executor epoch and respects %s state", async state => {
+    status.sigilClaimAvailable=true; status.sigilRunAvailable=true;
+    const original=invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (command,args) => {
+      if(command==="spellcast_workbench_read") {
+        if(args.request.op==="sigils") return {ok:true,data:{sigils:[{id:"transfer",title:"Synthetic transfer",state,revision:8,steps:1}]}};
+        if(args.request.op==="sigil") return {ok:true,data:{sigil:{id:"transfer",state,revision:8,executor_epoch:9,plan:{title:"Synthetic transfer",steps:[{id:"next",title:"Next"}]}},lights:{next:"ready"}}};
+      }
+      return original(command,args);
+    });
+    await mount(); await click(button("spellcast.workbench.sigils"));
+    await click(Array.from(container.querySelectorAll("button")).find(node=>node.textContent?.includes("Synthetic transfer"))!);
+    expect(button("spellcast.workbench.claimSigil")).toBeTruthy();
+    const advance=button("spellcast.workbench.advanceStep");
+    if(state==="paused") {expect(advance).toBeUndefined();return;}
+    await click(advance);
+    const sent=invoke.mock.calls.find(([command])=>command==="spellcast_workbench_mutate")!;
+    expect(sent[1].request).toMatchObject({op:"sigil_start_step",sigilId:"transfer",stepId:"next",executorEpoch:9});
+  });
   it("keeps native pin and unpin controls outside the web UI", async () => {
     transport.web = true; status.pinned = true; status.writeState = "grant_required";
     await mount();
