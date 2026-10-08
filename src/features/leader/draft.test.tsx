@@ -52,6 +52,14 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); node.remove(); vi.restoreAllMocks(); });
 
 describe("manual unsent Leader draft", () => {
+  it("enables a draft when its registered Windows workspace uses the other separator", async () => {
+    useChatStore.setState({ workspaces: [{ ...workspace, path: "G:\\draft" }] });
+    await act(async () => root.render(<>{menu()}<Sidebar /></>));
+    expect(mode()?.textContent).toBe("leader.enable");
+    await act(async () => mode()!.click());
+    expect(state().bySession[key].leaderOnStart).toBe(true);
+    expect(node.textContent).toContain("leader.badge");
+  });
   it.each([false, true])("toggles through the actual menu and shows the sidebar badge while preserving ordinary delete (web=%s)", async (web) => {
     runtime.web = web;
     await act(async () => root.render(<>{menu()}<Sidebar /></>));

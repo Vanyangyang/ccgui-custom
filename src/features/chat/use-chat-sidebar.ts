@@ -20,6 +20,7 @@ import { useLeaderStore, manageLeader } from "@/features/leader/store";
 import { groupLeaderThreads } from "@/features/leader/tree";
 import { isManagedLeaderSession } from "@/features/leader/event-state";
 import { sameIdentity } from "@/features/leader/types";
+import { sameLeaderWorkspace } from "@/features/leader/workspace-path";
 import { canStartDraftLeader } from "@/features/leader/draft";
 
 /** Sidebar data and actions: the workspace/thread repo list plus thread
@@ -135,7 +136,7 @@ export function useChatSidebar({
         worktrees: children?.map((c) => buildRepo(c, false)),
         threads: groupLeaderThreads([
           ...openTabs.flatMap((tab) => {
-            if (tab.sessionId !== null || tab.workspacePath !== w.path) return [];
+            if (tab.sessionId !== null || !sameLeaderWorkspace(tab.workspacePath, w.path)) return [];
             return [
               {
                 id: sessionKey(tab.engine, null, tab.workspacePath),
@@ -148,7 +149,7 @@ export function useChatSidebar({
             ];
           }),
           ...sorted.flatMap((s) => {
-            if (s.workspacePath !== w.path) return [];
+            if (!sameLeaderWorkspace(s.workspacePath, w.path)) return [];
             return [
               {
                 id: `${s.engine}/${s.sessionId}`,
@@ -261,7 +262,7 @@ export function useChatSidebar({
       if (session) {
         const currentLeaderSnapshot = useLeaderStore.getState().snapshot;
         if ((action === "delete" || action === "archive") && (currentLeaderSnapshot.leaders.some((leader) => sameIdentity(leader, session)) ||
-          currentLeaderSnapshot.branches.some((b) => b.workspacePath === session.workspacePath &&
+          currentLeaderSnapshot.branches.some((b) => sameLeaderWorkspace(b.workspacePath, session.workspacePath) &&
           ((b.engine === session.engine && b.sessionId === session.sessionId) || (b.parentEngine === session.engine && b.parentSessionId === session.sessionId))))) {
           manageLeader({ engine: session.engine, sessionId: session.sessionId, workspacePath: session.workspacePath });
           return;

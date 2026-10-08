@@ -6,6 +6,7 @@ import { isDirectChild, leaderGroupRoot, leaderGroupBranches, sameIdentity, type
 import { useChatStore, sessionKey } from "@/features/chat/store";
 import { ipc } from "@/lib/ipc";
 import { removeLeaderSessions } from "./session-cleanup";
+import { sameLeaderWorkspace } from "./workspace-path";
 
 interface LeaderStore {
   snapshot: LeaderSnapshot;
@@ -63,7 +64,7 @@ export const useLeaderStore = create<LeaderStore>((set, get) => ({
             for (const candidate of s.snapshot.branches) {
               if (removed.has(candidate.id)) continue;
               if (s.snapshot.branches.some((parent) => removed.has(parent.id) && parent.sessionId &&
-                parent.engine === candidate.parentEngine && parent.sessionId === candidate.parentSessionId && parent.workspacePath === candidate.workspacePath)) {
+                parent.engine === candidate.parentEngine && parent.sessionId === candidate.parentSessionId && sameLeaderWorkspace(parent.workspacePath, candidate.workspacePath))) {
                 removed.add(candidate.id); changed = true;
               }
             }

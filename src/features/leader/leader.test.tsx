@@ -56,6 +56,27 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); node.remove(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe("Leader sidebar tree", () => {
+  it("shows and manages an enabled Windows root whose native paths use backslashes", async () => {
+    const identity = { ...parent, workspacePath: "G:/project" };
+    const child = { ...branch("child"), workspacePath: "G:\\project" };
+    const native: LeaderSnapshot = { leaders: [{ ...identity, workspacePath: "G:\\project" }], branches: [child] };
+    useLeaderStore.setState({ snapshot: native, managing: identity });
+    vi.mocked(invoke).mockImplementation(async (command) => command === "leader_branch_action" ? child : native);
+    useChatStore.setState({ sessions: [{ ...identity, title: "Windows root", customTitle: null, filePath: "", fileSize: 0, fileMtimeMs: 0,
+      preview: "", createdAt: 1, updatedAt: 1, messageCount: 0, pinned: false }] });
+    await act(async () => root.render(<><ThreadContextMenu menu={{ x: 0, y: 0, threadId: "claude/root" }} onClose={() => {}} onThreadAction={vi.fn()} /><LeaderManagementHost /></>));
+    const menu = document.body.querySelector('[role="menu"]')!;
+    expect(menu.textContent).toContain("leader.disable");
+    expect(menu.textContent).not.toContain("chat.deleteSession");
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain(child.title);
+    await act(async () => { await useLeaderStore.getState().act(identity, child.id, "renew"); });
+    expect(invoke).toHaveBeenCalledWith("leader_branch_action", { parentEngine: "claude", parentSessionId: "root", workspacePath: "G:/project", branchId: child.id, action: "renew" });
+    for (const workspacePath of ["G:/other", "G:/project/child", "/project\\name"]) {
+      await act(async () => { await expect(useLeaderStore.getState().act({ ...identity, workspacePath }, child.id, "renew")).rejects.toThrow(); });
+    }
+    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "leader_branch_action")).toHaveLength(1);
+  });
   it("protects an enabled zero-child root from ordinary menu and hover archive/delete while keeping group management", async () => {
     const empty: LeaderSnapshot = { leaders: [parent], branches: [] };
     useLeaderStore.setState({ snapshot: empty }); vi.mocked(invoke).mockResolvedValue(empty);

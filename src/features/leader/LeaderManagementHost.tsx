@@ -36,7 +36,7 @@ function LeaderManagement({ parent }: { parent: LeaderIdentity }) {
   const isRoot = sameIdentity(groupRoot, parent);
   const descendants = leaderGroupBranches(snapshot, groupRoot);
   const archivedGroup = snapshot.archivedGroups?.find((group) => sameIdentity(group.root, groupRoot));
-  const groupTitle = sessions.find((s) => s.engine === groupRoot.engine && s.sessionId === groupRoot.sessionId && s.workspacePath === groupRoot.workspacePath);
+  const groupTitle = sessions.find((s) => sameIdentity(s, groupRoot));
   const title = groupTitle?.customTitle || groupTitle?.title || archivedGroup?.title || groupRoot.sessionId.slice(0, 8);
   const displayedError = localError ?? error;
   const hasActivity = descendants.some((b) => ["starting", "running", "waiting", "reclaiming"].includes(b.state))

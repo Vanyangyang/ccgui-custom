@@ -476,18 +476,72 @@ fn identity(engine: &str, session: &str, workspace: &str) -> LeaderIdentity {
     }
 }
 
+/// Only Windows drive-absolute paths have interchangeable separators. Keep
+/// case, dot components and directory boundaries intact; never resolve aliases.
+fn workspace_key(path: &str) -> String {
+    let bytes = path.as_bytes();
+    if cfg!(windows) && bytes.len() >= 3 && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\')
+    {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    }
+}
+
+fn same_workspace(a: &str, b: &str) -> bool {
+    workspace_key(a) == workspace_key(b)
+}
+
 fn key(parent: &LeaderIdentity) -> IdentityKey {
     (
         parent.engine.clone(),
         parent.session_id.clone(),
-        parent.workspace_path.clone(),
+        workspace_key(&parent.workspace_path),
     )
 }
 
 fn belongs(branch: &LeaderBranch, parent: &LeaderIdentity) -> bool {
     branch.parent_engine == parent.engine
         && branch.parent_session_id == parent.session_id
-        && branch.workspace_path == parent.workspace_path
+        && same_workspace(&branch.workspace_path, &parent.workspace_path)
+}
+
+fn delete_role(conn: &rusqlite::Connection, parent: &LeaderIdentity) -> Result<(), String> {
+    let mut stmt = conn.prepare("SELECT workspace_path FROM leader_roles WHERE engine=?1 AND session_id=?2")
+        .map_err(|e| e.to_string())?;
+    let paths = stmt.query_map(params![parent.engine, parent.session_id], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    drop(stmt);
+    for path in paths.into_iter().filter(|path| same_workspace(path, &parent.workspace_path)) {
+        conn.execute("DELETE FROM leader_roles WHERE engine=?1 AND session_id=?2 AND workspace_path=?3",
+            params![parent.engine, parent.session_id, path]).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn role_enabled(conn: &rusqlite::Connection, parent: &LeaderIdentity) -> Result<bool, String> {
+    let mut stmt = conn.prepare("SELECT workspace_path,enabled FROM leader_roles WHERE engine=?1 AND session_id=?2")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![parent.engine, parent.session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))
+        .map_err(|e| e.to_string())?;
+    let mut enabled = false;
+    for row in rows {
+        let (path, value) = row.map_err(|e| e.to_string())?;
+        if same_workspace(&path, &parent.workspace_path) {
+            if !value { return Ok(false); }
+            enabled = true;
+        }
+    }
+    Ok(enabled)
+}
+
+fn write_role(conn: &mut rusqlite::Connection, parent: &LeaderIdentity, enabled: bool) -> Result<(), String> {
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    delete_role(&tx, parent)?;
+    tx.execute("INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES(?1,?2,?3,?4)",
+        params![parent.engine, parent.session_id, parent.workspace_path, enabled]).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 /// A branch view's readiness for `leader_wait`, and what has to change for it
@@ -650,6 +704,8 @@ impl LeaderManager {
                     inner.disabled.insert(key(&leader));
                 }
             }
+            // Conflicting legacy spellings must not resurrect a disabled role.
+            inner.leaders.retain(|id, _| !inner.disabled.contains(id));
             let mut stmt = conn
                 .prepare("SELECT record_json,permission FROM leader_branches")
                 .map_err(|e| e.to_string())?;
@@ -885,7 +941,7 @@ impl LeaderManager {
             || !run.leader_eligible
             || run.engine != caller.engine
             || run.session_id.as_deref() != Some(&caller.session_id)
-            || run.workspace_path != caller.workspace_path
+            || !same_workspace(&run.workspace_path, &caller.workspace_path)
             || self.processes.get(&caller.run_id).is_none_or(|entry| {
                 entry.killed.load(std::sync::atomic::Ordering::SeqCst)
             })
@@ -903,7 +959,7 @@ impl LeaderManager {
                 || record.stopping
                 || record.branch.engine != caller.engine
                 || record.branch.session_id.as_deref() != Some(&caller.session_id)
-                || record.branch.workspace_path != caller.workspace_path
+                || !same_workspace(&record.branch.workspace_path, &caller.workspace_path)
             {
                 return Err("Caller does not match an available managed branch identity".into());
             }
@@ -1409,31 +1465,26 @@ pub fn shutdown() {
 
 fn validate_workspace(db: &Db, workspace: &str) -> Result<(), String> {
     let conn = db.0.lock();
-    let row: Option<(String, Option<String>)> = conn
-        .query_row(
-            "SELECT id,meta FROM workspaces WHERE path=?1",
-            [workspace],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let (id, meta) = row.ok_or("Workspace is not a registered local workspace")?;
-    if let Some(raw) = meta {
-        let meta: Value =
-            serde_json::from_str(&raw).map_err(|_| "Workspace metadata is invalid")?;
-        if meta.get("wsl").is_some() {
-            return Err("Leader does not support WSL or remote workspaces".into());
+    let mut stmt = conn.prepare("SELECT id,path,meta FROM workspaces").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))
+        .map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    drop(stmt);
+    let matches: Vec<_> = rows.into_iter().filter(|(_, path, _)| same_workspace(path, workspace)).collect();
+    if matches.is_empty() { return Err("Workspace is not a registered local workspace".into()); }
+    let archived = crate::settings::read_settings()?.archived_workspaces;
+    for (id, _, meta) in matches {
+        if archived.contains(&id) { return Err("Workspace is archived".into()); }
+        if let Some(raw) = meta {
+            let meta: Value =
+                serde_json::from_str(&raw).map_err(|_| "Workspace metadata is invalid")?;
+            if meta.get("wsl").is_some() {
+                return Err("Leader does not support WSL or remote workspaces".into());
+            }
         }
     }
     drop(conn);
     if !std::path::Path::new(workspace).is_dir() {
         return Err("Local workspace directory is unavailable".into());
-    }
-    if crate::settings::read_settings()?
-        .archived_workspaces
-        .contains(&id)
-    {
-        return Err("Workspace is archived".into());
     }
     Ok(())
 }
@@ -1481,7 +1532,7 @@ fn validate_parent(db: &Db, parent: &LeaderIdentity, managed: bool) -> Result<()
         .optional()
         .map_err(|e| e.to_string())?;
     match workspace {
-        Some(path) if path == parent.workspace_path => Ok(()),
+        Some(path) if same_workspace(&path, &parent.workspace_path) => Ok(()),
         None if managed => Ok(()), // Managed child or verified new root before history scan.
         _ => Err("Parent chat is not a saved chat in this exact workspace".into()),
     }
@@ -1836,7 +1887,7 @@ impl LeaderManager {
         if let Some(id) = &branch_id {
             let record = inner.branches.get(id).ok_or("Managed branch is missing")?;
             if record.branch.engine != engine
-                || record.branch.workspace_path != workspace_path
+                || !same_workspace(&record.branch.workspace_path, workspace_path)
                 || (record.branch.session_id.is_some()
                     && record.branch.session_id.as_deref() != session_id)
             {
@@ -1864,7 +1915,7 @@ impl LeaderManager {
             if existing.retired
                 || !existing.leader_eligible
                 || existing.engine != engine
-                || existing.workspace_path != workspace_path
+                || !same_workspace(&existing.workspace_path, workspace_path)
                 || existing.session_id.as_deref() != session_id
             {
                 return Err(
@@ -2293,7 +2344,7 @@ fn ensure_first_root_identity(conn: &rusqlite::Connection, run: &Run, engine: &s
         "SELECT workspace_path FROM sessions WHERE engine=?1 AND session_id=?2",
         params![engine, session], |row| row.get(0),
     ).optional().map_err(|e| e.to_string())?;
-    if indexed_workspace.is_some_and(|workspace| workspace != run.workspace_path) {
+    if indexed_workspace.is_some_and(|workspace| !same_workspace(&workspace, &run.workspace_path)) {
         return Err("Engine announced a newly indexed chat in another workspace; Leader root identity was not bound".into());
     }
     Ok(())
@@ -2304,11 +2355,10 @@ fn prune_verified_roots(inner: &mut Inner, conn: &rusqlite::Connection) -> Resul
     for (engine, session, workspace) in inner.verified_new_roots.keys() {
         let indexed_or_forgotten: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sessions WHERE engine=?1 AND session_id=?2)
-             OR EXISTS(SELECT 1 FROM session_archives WHERE engine=?1 AND session_id=?2)
-             OR NOT EXISTS(SELECT 1 FROM leader_roles WHERE engine=?1 AND session_id=?2 AND workspace_path=?3 AND enabled=1)",
-            params![engine, session, workspace], |row| row.get(0),
+             OR EXISTS(SELECT 1 FROM session_archives WHERE engine=?1 AND session_id=?2)",
+            params![engine, session], |row| row.get(0),
         ).map_err(|e| e.to_string())?;
-        if indexed_or_forgotten {
+        if indexed_or_forgotten || !role_enabled(conn, &identity(engine, session, workspace))? {
             remove.push((engine.clone(), session.clone(), workspace.clone()));
         }
     }
@@ -2712,23 +2762,12 @@ pub(crate) fn set_mode(db: &Db, engine: String, session_id: String, workspace_pa
     }) {
         return Err("This managed chat is being retired or has been reclaimed".into());
     }
-    let conn = db.0.lock();
+    let mut conn = db.0.lock();
+    write_role(&mut conn, &parent, enabled)?;
     if enabled {
-        conn.execute(
-            "INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES(?1,?2,?3,1)
-            ON CONFLICT(engine,session_id,workspace_path) DO UPDATE SET enabled=1",
-            params![engine, session_id, workspace_path],
-        )
-        .map_err(|e| e.to_string())?;
         inner.disabled.remove(&key(&parent));
         inner.leaders.insert(key(&parent), parent);
     } else {
-        conn.execute(
-            "INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES(?1,?2,?3,0)
-            ON CONFLICT(engine,session_id,workspace_path) DO UPDATE SET enabled=0",
-            params![engine, session_id, workspace_path],
-        )
-        .map_err(|e| e.to_string())?;
         inner.leaders.remove(&key(&parent));
         inner.disabled.insert(key(&parent));
     }
@@ -2808,11 +2847,11 @@ pub(crate) fn ensure_leader_delete_owned(
             "Native transcript deletion requires whole-group deletion in Leader management".into(),
         );
     }
-    let mismatch: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sessions s JOIN leader_archived_members m ON m.engine=s.engine AND m.session_id=s.session_id
-         WHERE s.engine=?1 AND s.session_id=?2 AND s.workspace_path!=m.workspace_path)",
-        params![engine,session_id], |r|r.get(0),
-    ).map_err(|e|e.to_string())?;
+    let ownership: Option<(String, String)> = conn.query_row(
+        "SELECT s.workspace_path,m.workspace_path FROM sessions s JOIN leader_archived_members m ON m.engine=s.engine AND m.session_id=s.session_id WHERE s.engine=?1 AND s.session_id=?2",
+        params![engine,session_id], |r| Ok((r.get(0)?,r.get(1)?)),
+    ).optional().map_err(|e|e.to_string())?;
+    let mismatch = ownership.is_some_and(|(saved, owned)| !same_workspace(&saved, &owned));
     if mismatch {
         return Err("Native chat deletion refused: saved workspace ownership changed".into());
     }
@@ -3191,11 +3230,7 @@ impl LeaderManager {
             }
         }
         if let Some(parent) = &removed_identity {
-            tx.execute(
-                "DELETE FROM leader_roles WHERE engine=?1 AND session_id=?2 AND workspace_path=?3",
-                params![parent.engine, parent.session_id, parent.workspace_path],
-            )
-            .map_err(|e| e.to_string())?;
+            delete_role(&tx, parent)?;
         }
         tx.commit().map_err(|e| e.to_string())?;
         inner.branches.insert(id.into(), record);
@@ -3364,7 +3399,7 @@ pub(crate) async fn branch_action(db: &Db, parent_engine: String, parent_session
     let managed = manager.inner.lock().branches.values().any(|r| {
         r.branch.engine == parent_engine
             && r.branch.session_id.as_deref() == Some(&parent_session_id)
-            && r.branch.workspace_path == workspace_path
+            && same_workspace(&r.branch.workspace_path, &workspace_path)
             && !fenced(&r.branch.state)
     });
     validate_parent(db, &parent, managed)?;

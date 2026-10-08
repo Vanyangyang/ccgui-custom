@@ -1,3 +1,5 @@
+import { sameLeaderWorkspace } from "./workspace-path";
+
 export interface LeaderIdentity {
   engine: string;
   sessionId: string;
@@ -44,11 +46,11 @@ export interface LeaderSnapshot {
 
 export function isDirectChild(branch: LeaderBranch, parent: LeaderIdentity) {
   return branch.parentEngine === parent.engine && branch.parentSessionId === parent.sessionId
-    && branch.workspacePath === parent.workspacePath;
+    && sameLeaderWorkspace(branch.workspacePath, parent.workspacePath);
 }
 
 export function sameIdentity(a: LeaderIdentity, b: LeaderIdentity) {
-  return a.engine === b.engine && a.sessionId === b.sessionId && a.workspacePath === b.workspacePath;
+  return a.engine === b.engine && a.sessionId === b.sessionId && sameLeaderWorkspace(a.workspacePath, b.workspacePath);
 }
 
 export function leaderGroupRoot(snapshot: LeaderSnapshot, identity: LeaderIdentity): LeaderIdentity {
@@ -58,7 +60,7 @@ export function leaderGroupRoot(snapshot: LeaderSnapshot, identity: LeaderIdenti
     const key = JSON.stringify(root);
     if (seen.has(key)) return root;
     seen.add(key);
-    const branch = snapshot.branches.find((b) => b.state !== "reclaimed" && b.sessionId === root.sessionId && b.engine === root.engine && b.workspacePath === root.workspacePath);
+    const branch = snapshot.branches.find((b) => b.state !== "reclaimed" && b.sessionId === root.sessionId && b.engine === root.engine && sameLeaderWorkspace(b.workspacePath, root.workspacePath));
     if (!branch) return root;
     root = { engine: branch.parentEngine, sessionId: branch.parentSessionId, workspacePath: branch.workspacePath };
   }

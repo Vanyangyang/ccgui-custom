@@ -108,6 +108,133 @@ fn basic() -> Fixture {
     fixture(Arc::new(|_, _, _| Ok(())))
 }
 
+#[test]
+fn workspace_separator_keys_preserve_authority_boundaries() {
+    assert_eq!(same_workspace(r"G:\project\repo", "G:/project/repo"), cfg!(windows));
+    assert!(!same_workspace(r"/tmp/a\b", "/tmp/a/b"));
+    assert!(!same_workspace("G:/repo", "g:/repo"));
+    assert!(!same_workspace("G:/repo", "G:/repo/child"));
+    assert!(!same_workspace("G:/repo", "G:/other/../repo"));
+    assert!(!same_workspace(r"G:repo\child", "G:repo/child"));
+    assert!(!same_workspace(r"\\server\share", "//server/share"));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_saved_parent_accepts_separator_variants_but_not_other_directories() {
+    let f = basic();
+    let (_dir, caller) = first_root(&f, "separator-parent");
+    let slash = caller.workspace_path.replace('\\', "/");
+    f.manager.db.0.lock().execute("UPDATE workspaces SET path=?1", [&slash]).unwrap();
+    f.manager.db.0.lock().execute("INSERT INTO sessions(engine,session_id,workspace_path) VALUES(?1,?2,?3)",
+        params![caller.engine, caller.session_id, caller.workspace_path]).unwrap();
+    for path in [&caller.workspace_path, &slash] {
+        validate_parent(&f.manager.db, &identity(&caller.engine, &caller.session_id, path), false).unwrap();
+    }
+    for suffix in ["/child", "-other"] {
+        let other = format!("{slash}{suffix}");
+        f.manager.db.0.lock().execute("UPDATE sessions SET workspace_path=?1", [&other]).unwrap();
+        assert!(validate_parent(&f.manager.db, &identity(&caller.engine, &caller.session_id, &slash), false).is_err());
+    }
+    assert!(validate_workspace(&f.manager.db, &format!("{slash}/child")).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_first_root_accepts_scanning_before_and_after_binding() {
+    for before in [true, false] {
+        let f = basic();
+        let (_dir, mut caller) = first_root(&f, "separator-first");
+        let native = caller.workspace_path.clone();
+        caller.workspace_path = native.replace('\\', "/");
+        f.manager.db.0.lock().execute("UPDATE workspaces SET path=?1", [&caller.workspace_path]).unwrap();
+        f.manager.inner.lock().runs.get_mut(&caller.run_id).unwrap().workspace_path = caller.workspace_path.clone();
+        let index = || f.manager.db.0.lock().execute("INSERT INTO sessions(engine,session_id,workspace_path) VALUES(?1,?2,?3)",
+            params![caller.engine, caller.session_id, native]).unwrap();
+        if before { index(); }
+        f.manager.bind_session(&caller.run_id, &caller.engine, &caller.session_id).unwrap();
+        f.manager.processes.rekey(&caller.run_id, caller.session_id.clone()).unwrap();
+        f.manager.commit_binding(&caller.run_id, &caller.engine, &caller.session_id).unwrap();
+        if !before { index(); }
+        f.manager.checkpoint().unwrap();
+        assert!(f.manager.inner.lock().verified_new_roots.is_empty());
+        caller.workspace_path = native;
+        let (parent, _) = f.manager.authorize(&f.manager.inner.lock(), &caller).unwrap();
+        validate_parent(&f.manager.db, &parent, false).unwrap();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_roles_deduplicate_variants_and_disabled_wins_on_reload() {
+    let f = basic();
+    let slash = identity("codex", "variant-role", "G:/project/repo");
+    let native = identity("codex", "variant-role", r"G:\project\repo");
+    {
+        let mut conn = f.manager.db.0.lock();
+        write_role(&mut conn, &slash, true).unwrap();
+        write_role(&mut conn, &native, false).unwrap();
+        assert!(!role_enabled(&conn, &slash).unwrap());
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM leader_roles WHERE session_id='variant-role'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        conn.execute("INSERT INTO leader_roles VALUES(?1,?2,?3,1)", params![slash.engine, slash.session_id, slash.workspace_path]).unwrap();
+        assert!(!role_enabled(&conn, &slash).unwrap());
+    }
+    let restarted = LeaderManager::with_services(f.manager.db.clone(), f.manager.processes.clone(),
+        f.emitter.clone(), Arc::new(now_ms), Arc::new(|_, _, _| Ok(()))).unwrap();
+    assert!(!restarted.inner.lock().leaders.contains_key(&key(&slash)));
+    assert!(restarted.inner.lock().disabled.contains(&key(&native)));
+    write_role(&mut f.manager.db.0.lock(), &slash, true).unwrap();
+    assert!(role_enabled(&f.manager.db.0.lock(), &native).unwrap());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_archive_restore_and_delete_use_persisted_spelling() {
+    let mut f = basic();
+    idle_group_root(&f);
+    f.manager.inner.lock().leaders.remove(&key(&f.parent));
+    f.parent.workspace_path = r"G:\project\repo".into();
+    f.manager.inner.lock().leaders.insert(key(&f.parent), f.parent.clone());
+    write_role(&mut f.manager.db.0.lock(), &f.parent, true).unwrap();
+    let slash = identity(&f.parent.engine, &f.parent.session_id, "G:/project/repo");
+    save_group_session(&f, &slash, "root", "fixture-root.jsonl");
+    f.manager.archive_group(&f.parent).unwrap();
+    f.manager.restore_group(&slash).unwrap();
+    assert_eq!(f.manager.db.0.lock().query_row("SELECT COUNT(*) FROM leader_archived_groups", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    f.manager.archive_group(&f.parent).unwrap();
+    f.manager.delete_group(&slash).await.unwrap();
+    for table in ["leader_archived_groups", "leader_archived_members"] {
+        assert_eq!(f.manager.db.0.lock().query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+    let restarted = LeaderManager::with_services(f.manager.db.clone(), f.manager.processes.clone(),
+        f.emitter.clone(), Arc::new(now_ms), Arc::new(|_, _, _| Ok(()))).unwrap();
+    assert!(restarted.inner.lock().archived_groups.is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_request_replay_and_branch_authority_survive_separator_changes() {
+    let f = basic();
+    let (_dir, mut caller) = first_root(&f, "separator-replay");
+    f.manager.bind_session(&caller.run_id, &caller.engine, &caller.session_id).unwrap();
+    f.manager.processes.rekey(&caller.run_id, caller.session_id.clone()).unwrap();
+    f.manager.commit_binding(&caller.run_id, &caller.engine, &caller.session_id).unwrap();
+    let parent = identity(&caller.engine, &caller.session_id, &caller.workspace_path);
+    let args = args("separator-request");
+    let Reservation::Start((id, _)) = f.manager.reserve_spawn(&caller, &parent, "manual", &args, encoded(&args).unwrap(), None, None).unwrap()
+        else { panic!("first request did not launch"); };
+    caller.workspace_path = caller.workspace_path.replace('\\', "/");
+    let alias = identity(&caller.engine, &caller.session_id, &caller.workspace_path);
+    let Reservation::Replay(response) = f.manager.reserve_spawn(&caller, &alias, "manual", &args, encoded(&args).unwrap(), None, None).unwrap()
+        else { panic!("separator variant launched twice"); };
+    assert_eq!(response["branch"]["id"], id);
+    assert!(f.manager.child(&f.manager.inner.lock(), &alias, &id).is_ok());
+    let restarted = LeaderManager::with_services(f.manager.db.clone(), f.manager.processes.clone(),
+        f.emitter.clone(), Arc::new(now_ms), Arc::new(|_, _, _| Ok(()))).unwrap();
+    assert_eq!(restarted.inner.lock().requests.len(), 1);
+    assert!(restarted.replay(&restarted.inner.lock(), &alias, &args.request_id, "leader_spawn", &encoded(&args).unwrap()).unwrap().is_some());
+}
+
 struct FirstRootWorkspace(std::path::PathBuf);
 impl Drop for FirstRootWorkspace {
     fn drop(&mut self) { let _ = std::fs::remove_dir(&self.0); }

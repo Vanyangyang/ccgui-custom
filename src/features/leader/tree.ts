@@ -1,13 +1,14 @@
 import type { AiChatThread } from "@/components/application/ai-chat/sidebar-types";
 import type { LeaderBranch, LeaderSnapshot } from "./types";
+import { sameLeaderWorkspace } from "./workspace-path";
 
 export function groupLeaderThreads(threads: AiChatThread[], snapshot: LeaderSnapshot, workspacePath: string): AiChatThread[] {
-  const archived = (snapshot.archivedGroups ?? []).filter((g) => g.root.workspacePath === workspacePath);
+  const archived = (snapshot.archivedGroups ?? []).filter((g) => sameLeaderWorkspace(g.root.workspacePath, workspacePath));
   const hiddenIds = new Set(archived.flatMap((g) => [g.root, ...g.members].map((m) => `${m.engine}/${m.sessionId}`)));
   const hiddenBranches = new Set(archived.flatMap((g) => g.branchIds));
-  const branches = snapshot.branches.filter((b) => b.workspacePath === workspacePath && b.state !== "reclaimed" && !hiddenBranches.has(b.id)
+  const branches = snapshot.branches.filter((b) => sameLeaderWorkspace(b.workspacePath, workspacePath) && b.state !== "reclaimed" && !hiddenBranches.has(b.id)
     && !hiddenIds.has(`${b.parentEngine}/${b.parentSessionId}`) && (!b.sessionId || !hiddenIds.has(`${b.engine}/${b.sessionId}`)));
-  if (!archived.length && !branches.length && !snapshot.leaders.some((p) => p.workspacePath === workspacePath)) return threads;
+  if (!archived.length && !branches.length && !snapshot.leaders.some((p) => sameLeaderWorkspace(p.workspacePath, workspacePath))) return threads;
   const rows = new Map(threads.filter((t) => t.id && !hiddenIds.has(t.id) && !hiddenBranches.has(t.id.replace(/^leader-branch:/, ""))).map((t) => [t.id!, { ...t }]));
   const childIds = new Set<string>();
   for (const branch of branches) {
@@ -19,7 +20,7 @@ export function groupLeaderThreads(threads: AiChatThread[], snapshot: LeaderSnap
     if (!rows.has(parentId)) rows.set(parentId, { id: parentId, label: branch.parentSessionId.slice(0, 8), engine: branch.parentEngine, time: "", leaderParentFallback: true });
   }
   for (const parent of snapshot.leaders) {
-    if (parent.workspacePath !== workspacePath) continue;
+    if (!sameLeaderWorkspace(parent.workspacePath, workspacePath)) continue;
     const row = rows.get(`${parent.engine}/${parent.sessionId}`);
     if (row) { row.isLeader = true; row.protectedFromDeletion = true; }
   }

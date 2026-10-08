@@ -63,7 +63,7 @@ fn write_members(conn: &Connection, group: &LeaderArchivedGroup) -> Result<(), S
             "SELECT root_engine,root_session_id,root_workspace_path FROM leader_archived_members WHERE engine=?1 AND session_id=?2",
             params![member.engine, member.session_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
         ).optional().map_err(|e| e.to_string())?;
-        if owner.is_some_and(|owner| owner != key(&group.root)) {
+        if owner.is_some_and(|owner| key(&identity(&owner.0, &owner.1, &owner.2)) != key(&group.root)) {
             return Err("Native identity belongs to another archived Leader group".into());
         }
         conn.execute(
@@ -95,12 +95,12 @@ pub(super) fn load_groups(conn: &Connection, inner: &mut Inner) -> Result<(), St
     for (engine, session, workspace, raw, deleting) in rows {
         let mut group: LeaderArchivedGroup = serde_json::from_str(&raw)
             .map_err(|e| format!("Invalid archived Leader group: {e}"))?;
-        if key(&group.root) != (engine, session, workspace)
+        if key(&group.root) != key(&identity(&engine, &session, &workspace))
             || !group.members.contains(&group.root)
             || group
                 .members
                 .iter()
-                .any(|member| member.workspace_path != group.root.workspace_path)
+                .any(|member| !same_workspace(&member.workspace_path, &group.root.workspace_path))
             || group
                 .branch_ids
                 .iter()
@@ -140,7 +140,7 @@ fn session_meta(
         }),
     ).optional().map_err(|e|e.to_string())?;
     if let Some(saved) = saved {
-        if saved.workspace_path != member.workspace_path {
+        if !same_workspace(&saved.workspace_path, &member.workspace_path) {
             return Err("Saved native chat belongs to another workspace".into());
         }
         return Ok(saved);
@@ -157,7 +157,7 @@ fn session_meta(
         let archived: SessionMeta = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         if archived.engine != member.engine
             || archived.session_id != member.session_id
-            || archived.workspace_path != member.workspace_path
+            || !same_workspace(&archived.workspace_path, &member.workspace_path)
             || archived.remote == Some(true)
         {
             return Err("Archived native chat ownership does not match this Leader group".into());
@@ -241,7 +241,7 @@ impl LeaderManager {
                 .get(id)
                 .ok_or("Leader group branch is missing")?
                 .branch;
-            if branch.workspace_path != root.workspace_path {
+            if !same_workspace(&branch.workspace_path, &root.workspace_path) {
                 return Err("Leader group crosses workspace ownership".into());
             }
             if let Some(session) = &branch.session_id {
@@ -268,7 +268,7 @@ impl LeaderManager {
             .leaders
             .keys()
             .chain(inner.disabled.iter())
-            .any(|(e, s, w)| seen.contains(&(e.clone(), s.clone())) && w != &root.workspace_path)
+            .any(|(e, s, w)| seen.contains(&(e.clone(), s.clone())) && !same_workspace(w, &root.workspace_path))
         {
             return Err("Leader ledger contains a conflicting native identity or workspace".into());
         }
@@ -415,6 +415,7 @@ impl LeaderManager {
             .get(&key(root))
             .ok_or("Leader group is not archived")?
             .clone();
+        let root = &group.root;
         if inner.deleting_groups.contains(&key(root)) {
             return Err("This Leader group was partially deleted. Retry whole-group deletion in Leader management".into());
         }
@@ -507,6 +508,7 @@ impl LeaderManager {
         root: &LeaderIdentity,
     ) -> Result<(), String> {
         let group = self.archive_group(root)?;
+        let root = &group.root;
         let guards = self.begin_group_delete(&group)?;
         // Reuse postorder reclamation and its durable per-branch checkpoints.
         let mut direct: Vec<_> = self
@@ -532,11 +534,7 @@ impl LeaderManager {
             let mut inner = self.inner.lock();
             let mut conn = self.db.0.lock();
             let tx = conn.transaction().map_err(|e| e.to_string())?;
-            tx.execute(
-                "DELETE FROM leader_roles WHERE engine=?1 AND session_id=?2 AND workspace_path=?3",
-                params![root.engine, root.session_id, root.workspace_path],
-            )
-            .map_err(|e| e.to_string())?;
+            delete_role(&tx, root)?;
             clear_group(&tx, root)?;
             tx.commit().map_err(|e| e.to_string())?;
             inner.leaders.remove(&key(root));
