@@ -146,6 +146,16 @@ fn write_fake_cli_with_origin_gate(
 // sequence.
 const REPLY_ID: u64 = 900_001;
 
+fn auto_review_thread_reply() -> Value {
+    serde_json::json!({"id":REPLY_ID,"result":{
+        "thread":{"id":"fake-codex-thread"},
+        "approvalPolicy":"on-request","approvalsReviewer":"auto_review",
+        "sandbox":{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,
+            "excludeTmpdirEnvVar":false,"excludeSlashTmp":false},
+        "activePermissionProfile":{"id":":workspace","extends":null},
+    }})
+}
+
 fn write_fake_codex_app_server(fixture: &TestHarness) {
     write_fake_codex_responses(fixture, Vec::new());
 }
@@ -166,7 +176,10 @@ fn write_fake_codex_responses(fixture: &TestHarness, extra: Vec<(&str, Vec<Value
     let mut responses = vec![
         ("initialize", vec![serde_json::json!({"id":REPLY_ID,"result":{}})]),
         ("config/read", vec![serde_json::json!({"id":REPLY_ID,"result":{"config":{}}})]),
-        ("thread/start", vec![serde_json::json!({"id":REPLY_ID,"result":{"thread":{"id":"fake-codex-thread"}}})]),
+        ("thread/start", vec![auto_review_thread_reply()]),
+        ("experimentalFeature/list", vec![serde_json::json!({"id":REPLY_ID,"result":{
+            "data":[{"name":"guardian_approval","enabled":true}],"nextCursor":null,
+        }})]),
         ("turn/start", vec![
             serde_json::json!({"id":REPLY_ID,"result":{"turn":{"id":"fake-codex-turn"}}}),
             serde_json::json!({"method":"item/agentMessage/delta","params":{"delta":"isolated codex"}}),
@@ -562,10 +575,29 @@ fn claude_args(fixture: &TestHarness) -> String {
 
 fn live_codex(fixture: &TestHarness) {
     write_fake_codex_responses(fixture, vec![
-        ("thread/resume", vec![serde_json::json!({"id":REPLY_ID,"result":{"thread":{"id":"fake-codex-thread"}}})]),
+        ("thread/resume", vec![auto_review_thread_reply()]),
         ("turn/start", vec![serde_json::json!({"id":REPLY_ID,"result":{"turn":{"id":"fake-codex-turn"}}}),
             serde_json::json!({"method":"item/agentMessage/delta","params":{"delta":"first root still running"}})]),
     ]);
+}
+
+#[tokio::test]
+async fn codex_auto_review_unavailable_stops_before_task_and_drains_run() {
+    let fixture = TestHarness::new().unwrap();
+    write_fake_codex_responses(&fixture, vec![("experimentalFeature/list", vec![
+        serde_json::json!({"id":REPLY_ID,"result":{"data":[{"name":"guardian_approval","enabled":false}],"nextCursor":null}}),
+    ])]);
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, events) = build_app(&fixture);
+    let run = "auto-review-disabled";
+    engine::send_message(app.state::<AppState>(), "codex".into(), workspace, None, "must not reach model".into(),
+        None, None, None, Some("auto".into()), None, Some(run.into()), None, None).await.unwrap();
+    wait_until("failed reviewer preflight", || count(&events, run, &["error"]) == 1).await;
+    wait_until("failed reviewer process drain", || app.state::<AppState>().processes.0.lock().unwrap().is_empty()).await;
+    assert_eq!(count(&events, run, &["done", "delta"]), 0);
+    assert!(fake_requests(&fixture).iter().all(|frame| frame["method"] != "turn/start"));
+    assert!(events.lock().unwrap().iter().any(|event| event["runId"] == run
+        && event["data"].as_str().is_some_and(|error| error.starts_with("CODEX_AUTO_REVIEW_UNAVAILABLE:"))));
 }
 
 #[tokio::test]
@@ -597,6 +629,13 @@ async fn codex_steer_keeps_one_native_turn_and_waits_for_ack() {
     ).await.unwrap());
     wait_for_settlement(&app, &events).await;
     let requests = fake_requests(&fixture);
+    let thread = requests.iter().find(|frame| frame["method"] == "thread/start").unwrap();
+    assert_eq!(thread["params"]["permissions"], ":workspace");
+    assert_eq!(thread["params"]["approvalPolicy"], "on-request");
+    assert_eq!(thread["params"]["approvalsReviewer"], "auto_review");
+    let verified = requests.iter().position(|frame| frame["method"] == "experimentalFeature/list").unwrap();
+    let started = requests.iter().position(|frame| frame["method"] == "turn/start").unwrap();
+    assert!(verified < started, "the reviewer must be verified before sending the task");
     let steer = requests.iter().find(|frame| frame["method"] == "turn/steer").unwrap();
     assert!(steer["id"].as_str().unwrap().starts_with("ccgui-steer:"));
     assert_eq!(steer["params"]["threadId"], "fake-codex-thread");
