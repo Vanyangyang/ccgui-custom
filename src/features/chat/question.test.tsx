@@ -234,6 +234,21 @@ describe("multi-select ask rounds over the extension bridge", () => {
     vi.clearAllMocks();
   });
 
+  it("does not resume or clear another run's multi-select loop when RPC ids repeat", async () => {
+    handleEngineEvents([{ ...selectFrame("0", MULTI_TITLE), runId: "loop-old-run" }], deps());
+    handleEngineEvents([{ ...selectFrame("0", MULTI_TITLE), runId: "loop-new-run" }], deps());
+    const rows = cardRows();
+    expect(rows).toHaveLength(2);
+    expect(rows[0].question?.runId).toBe("loop-old-run");
+    expect(rows[1].question?.runId).toBe("loop-new-run");
+    expect(askLoops.get(KEY)?.runId).toBe("loop-new-run");
+    handleEngineEvents([{ ...settledEvent("0"), runId: "loop-old-run" }], deps());
+    expect(askLoops.get(KEY)?.runId).toBe("loop-new-run");
+    expect(cardRows()[1].question?.status).toBe("pending");
+    await useChatStore.getState().respondToQuestion(KEY, rows[1].seq, { [MULTI_TEXT]: ["代码重构"] });
+    expect(ipc.answerQuestion).toHaveBeenLastCalledWith("loop-new-run", "0", { [MULTI_TEXT]: ASK_OTHER_OPTION });
+  });
+
   it("marks a frame the ask tool declared multi and hides the runtime rows", () => {
     handleEngineEvents([selectFrame("q1", MULTI_TITLE)], deps());
     const rows = cardRows();

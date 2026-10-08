@@ -16,6 +16,8 @@ import { useCopied } from "@/hooks/use-copied";
 import { MessageImages } from "./MessageImages";
 import { GrantCard } from "./GrantCard";
 import { QuestionRecord } from "./QuestionCard";
+import { AutoReviewCard } from "./AutoReviewCard";
+import { CodexApprovalCard } from "./CodexApprovalCard";
 import { PlanReviewCard } from "./PlanReviewCard";
 import { MESSAGE_ANCHOR_RAIL_BAND_CLASS, MessageAnchorRail } from "./MessageAnchorRail";
 import { createAnchorRowsBuilder } from "./timeline-anchors";
@@ -293,8 +295,9 @@ export const MessageRow = memo(function MessageRow({
   if (message.role === "question") {
     // The interaction lives in the dock above the composer; the timeline
     // keeps only the placeholder / settled history row.
-    return <QuestionRecord message={message} />;
+    return message.question?.codexApproval ? <CodexApprovalCard message={message} record /> : <QuestionRecord message={message} />;
   }
+  if (message.role === "auto_review") return <AutoReviewCard message={message} />;
   if (message.role === "plan_review") {
     // Plan preview & approval card: one row per planId+revision; the
     // decision actions live in the dock, settled rows stay as history.

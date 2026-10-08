@@ -113,6 +113,10 @@ pub(super) fn unsupported(req: &SendRequest) -> Option<&'static str> {
     // Empty guidance only clears a disabled Leader role from this app's own
     // launches; Desktop resumes the thread with its own instructions.
     let restricted = matches!(req.permission.as_deref(), Some("manual" | "plan"))
+        // Desktop keeps its own permissions, which this bridge cannot prove
+        // are Auto-review. An automatic handoff must not turn a sandboxed
+        // auto run into a full-access run behind the user's selection.
+        || super::codex_auto_review::enabled(req.permission.as_deref())
         || super::codex_read_only::requested(req)
         || req.host_instructions.as_deref().is_some_and(|role| !role.is_empty())
         || req.allowed_tools.is_some()
@@ -754,10 +758,11 @@ mod tests {
             allowed_tools: None,
         };
         assert_eq!(unsupported(&base), None);
-        assert_eq!(unsupported(&SendRequest { permission: Some("auto".into()), ..base.clone() }), None);
         assert_eq!(unsupported(&SendRequest { host_instructions: Some(String::new()), ..base.clone() }), None);
         assert_eq!(unsupported(&SendRequest { images: vec!["shot.png".into()], ..base.clone() }), Some(code::IMAGES));
         for req in [
+            SendRequest { permission: Some("auto".into()), ..base.clone() },
+            SendRequest { permission: None, ..base.clone() },
             SendRequest { permission: Some("manual".into()), ..base.clone() },
             SendRequest { permission: Some("plan".into()), ..base.clone() },
             SendRequest { permission: Some(super::super::codex_read_only::PERMISSION.into()), ..base.clone() },

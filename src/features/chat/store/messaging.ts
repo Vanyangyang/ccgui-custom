@@ -1,4 +1,5 @@
 import { ipc } from "@/lib/ipc";
+import { abortAutoReviews } from "./auto-review";
 import { canStartDraftLeader } from "@/features/leader/draft";
 import { errorText } from "@/lib/errors";
 import { newId } from "@/lib/id";
@@ -1115,7 +1116,7 @@ export function createMessagingActions(
           ...s.bySession,
           [key]: {
             ...cur,
-            messages,
+            messages: abortAutoReviews(messages),
             streaming: false,
             interrupted: true,
             // The run is retired: no interrupt or delivery remains pending;
@@ -1337,32 +1338,41 @@ export function createMessagingActions(
         !message ||
         message.role !== "question" ||
         !question ||
-        question.status !== "pending"
+        question.status !== "pending" || question.submitting
       ) {
         return;
+      }
+      if (question.codexApproval) {
+        const decision = answers?.decision;
+        if ((decision !== "allow_once" && decision !== "decline") ||
+          (decision === "allow_once" && !question.codexApproval.canApprove)) return;
+        patchQuestionByRequestId(set, key, question.runId, question.requestId, (cur) => ({ ...cur, submitting: true, error: undefined }));
       }
       // A multi-select round is answered through the CLI's free-form row, whose
       // editor then carries the picked labels: replying to the select frame with
       // a label only toggles the CLI's own set and re-asks the same question.
-      const loop = answers ? beginAskSubmit(key, seq, answerText(answers)) : undefined;
+      const loop = answers && !question.codexApproval ? beginAskSubmit(key, question.runId, seq, answerText(answers)) : undefined;
       try {
         await ipc.answerQuestion(
           question.runId,
           question.requestId,
           loop ? { [loop.base]: ASK_OTHER_OPTION } : answers,
         );
-        patchQuestionByRequestId(set, key, question.requestId, (cur) => ({
+        patchQuestionByRequestId(set, key, question.runId, question.requestId, (cur) => cur.status !== "pending" ? cur : ({
           ...cur,
           status: answers ? ("answered" as const) : ("dismissed" as const),
+          submitting: false,
+          error: undefined,
           ...(answers ? { answers } : {}),
         }));
         // Skipping abandons the round: the CLI settles it as cancelled.
-        if (!answers) askLoops.delete(key);
+        if (!answers && askLoops.get(key)?.runId === question.runId) askLoops.delete(key);
       } catch (error) {
         // The answer never reached the process (the run is gone): surface it;
         // a later question_settled event resolves the still-pending card.
-        if (loop) revertAskSubmit(key, seq);
-        patchSession(set, key, { error: errorText(error) });
+        if (loop) revertAskSubmit(key, question.runId, seq);
+        if (question.codexApproval) patchQuestionByRequestId(set, key, question.runId, question.requestId, (cur) => cur.status !== "pending" ? cur : ({ ...cur, submitting: false, error: errorText(error) }));
+        if (!get().bySession[key]?.settledRunIds?.includes(question.runId)) patchSession(set, key, { error: errorText(error) });
       }
     },
 

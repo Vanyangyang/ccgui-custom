@@ -189,6 +189,22 @@ export const zh = {
     permissionLearnMore: "了解更多",
     permissionLabel: "权限：{{label}}",
     permissionAuto: "自动",
+    permissionAutoReview: "自动审查",
+    permissionAutoReviewDesc: "由官方审查器评估额外权限请求",
+    autoReview: {
+      title: "自动权限审查", action: "动作", risk: "风险", authorization: "用户授权", rationale: "理由", unknown: "未报告",
+      unavailable: "无法启用 Codex 自动审查，请检查 CLI 版本与受管权限配置。",
+      status: { inProgress: "审查中", approved: "已批准", denied: "已拒绝", timedOut: "已超时", aborted: "已取消" },
+      actionType: { command: "命令", execve: "程序执行", writeStdin: "进程输入", applyPatch: "文件修改", networkAccess: "网络访问", mcpToolCall: "MCP 工具", requestPermissions: "额外权限" },
+      level: { low: "低", medium: "中", high: "高", critical: "严重", unknown: "未知" },
+    },
+    codexApproval: {
+      unsupported: "此客户端无法处理该 Codex 审批请求（例如 MCP 表单、URL 或验证码），已拒绝该请求。",
+      title: "权限审批", allowOnce: "本次允许", allowTurn: "本轮允许", decline: "拒绝", submitting: "正在提交决定…",
+      turnScope: "仅授予本次请求列出的权限，本轮结束后失效。",
+      status: { pending: "等待你决定", allowed: "已允许", declined: "已拒绝", cancelled: "已取消" },
+      kind: { command: "命令执行", file: "文件修改", permissions: "额外权限", mcp: "MCP 请求" },
+    },
     permissionAutoDesc: "Agent 自行决定",
     permissionManual: "手动",
     permissionManualDesc: "每次更改前都先询问",
@@ -382,7 +398,7 @@ export const zh = {
       disabled: "线程正被其他执行方占用。CC GUI 的 Desktop 交接已关闭，消息没有交接。请在占用线程的客户端中继续，或在那里关闭线程后重试。可在设置 → Codex 中允许 Desktop 交接。",
       images: "这个任务正在 Codex Desktop 中打开，带图片的消息不能交给它。请在 Codex Desktop 中发送。",
       settings:
-        "这个任务正在 Codex Desktop 中打开。计划模式、「手动」权限、Leader 角色、电脑操控和工具限制只在 CC GUI 自己运行时生效，这条消息没有交出。",
+        "这个任务正在 Codex Desktop 中打开。Desktop 使用自己的权限，无法沿用 CC GUI 的自动审查、计划模式、「手动」权限、Leader 角色、电脑操控或工具限制，因此这条消息没有交出。请在 Desktop 中关闭该线程，再在 CC GUI 中保持当前权限重试。",
       unavailable:
         "这个任务正被另一个 Codex 客户端使用，也没有找到能接手的 Codex Desktop。请在那个客户端里继续，或在那里关闭后重试。",
       elsewhere:
@@ -1013,7 +1029,7 @@ export const zh = {
       "官方配置、会话历史和技能都读这个目录；可执行文件优先用其中的 bin/codex。留空则使用 ~/.codex 并自动检测二进制。",
     cliCustomHomeUnset: "~/.codex（默认）",
     codexDesktopHandoffEnabled: "允许交接到 Codex Desktop",
-    codexDesktopHandoffDesc: "默认关闭。开启后，普通聊天遇到线程被占用时，可交给 Codex Desktop 执行。Desktop 使用自己的模型、推理强度和权限；带图片或需要 CC GUI 专属限制的消息仍不交接。交接阶段会显示实际后端。停止或 30 分钟超时仅停止 CC GUI 跟进，原任务可能继续。修改对后续交接生效。",
+    codexDesktopHandoffDesc: "默认关闭。开启后，符合条件的普通聊天遇到线程被占用时，可交给 Codex Desktop 执行。Desktop 使用自己的模型、推理强度和权限；自动审查（包括默认权限）、计划模式、「手动」权限、带图片或需要 CC GUI 专属限制的消息，即使开启此开关也不交接。交接阶段会显示实际后端。停止或 30 分钟超时仅停止 CC GUI 跟进，原任务可能继续。修改对后续交接生效。",
     cliCustomHomeChoose: "选择目录",
     cliCustomModels: "自定义模型",
     cliCustomModelsDesc: "在此CLI添加自定义模型",

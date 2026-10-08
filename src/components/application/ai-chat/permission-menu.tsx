@@ -65,6 +65,7 @@ export interface PermissionMenuProps {
    * omitted = all modes selectable. Unsupported modes render disabled rather
    * than silently sending a different mode to the CLI. */
   supported?: string[];
+  supportsAutoReview?: boolean;
   className?: string;
 }
 
@@ -75,6 +76,7 @@ export function PermissionMenu({
   learnMoreHref,
   onLearnMore,
   supported,
+  supportsAutoReview = false,
   className,
 }: PermissionMenuProps) {
   const { t } = useTranslation();
@@ -89,6 +91,7 @@ export function PermissionMenu({
   const current =
     COMPOSER_PERMISSIONS.find((option) => option.id === selected) ?? COMPOSER_PERMISSIONS[0];
   const CurrentIcon = current.icon;
+  const label = (option: typeof current) => t(`chat.${supportsAutoReview && option.id === "auto" ? "permissionAutoReview" : option.labelKey}`);
 
   const select = (next: ComposerPermission) => {
     setInternal(next);
@@ -103,7 +106,7 @@ export function PermissionMenu({
     >
       <AriaButton
         ref={triggerRef}
-        aria-label={t("chat.permissionLabel", { label: t(`chat.${current.labelKey}`) })}
+        aria-label={t("chat.permissionLabel", { label: label(current) })}
         className={({ isHovered, isPressed, isFocusVisible }) =>
           cx(
             "flex h-[30px] shrink-0 cursor-pointer items-center gap-1 rounded-full py-[5px] pr-2.5 pl-2 outline-none transition-colors duration-150 ease",
@@ -125,7 +128,7 @@ export function PermissionMenu({
         {/* Icon-only below md (aria-label on the trigger carries the mode);
             keeps the composer toolbar within narrow widths. */}
         <span className="text-body-medium whitespace-nowrap text-text-secondary max-md:hidden">
-          {t(`chat.${current.labelKey}`)}
+          {label(current)}
         </span>
       </AriaButton>
 
@@ -201,10 +204,10 @@ export function PermissionMenu({
                   />
                   <span className="flex min-w-0 flex-1 flex-col">
                     <span className="truncate text-body-medium text-text-secondary">
-                      {t(`chat.${option.labelKey}`)}
+                      {label(option)}
                     </span>
                     <span className="truncate text-body-2-medium text-text-tertiary">
-                      {t(`chat.${option.descriptionKey}`)}
+                      {t(`chat.${supportsAutoReview && option.id === "auto" ? "permissionAutoReviewDesc" : option.descriptionKey}`)}
                     </span>
                   </span>
                 </button>

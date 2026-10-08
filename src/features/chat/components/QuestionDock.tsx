@@ -1,6 +1,7 @@
 import { useChatStore } from "../store";
 import { useScopedSessionKey } from "../split/session-scope";
 import { QuestionCard } from "./QuestionCard";
+import { CodexApprovalCard } from "./CodexApprovalCard";
 
 /**
  * The active session's pending AskUserQuestion, or null. The dock takes over
@@ -31,7 +32,7 @@ export function QuestionDock() {
   return (
     <div className="mx-auto w-full max-w-3xl">
       <div className="rounded-xl border border-border-secondary bg-background-secondary-default px-3.5 py-3 shadow-lg">
-        <QuestionCard message={pending} />
+        {pending.question?.codexApproval ? <CodexApprovalCard message={pending} /> : <QuestionCard message={pending} />}
       </div>
     </div>
   );

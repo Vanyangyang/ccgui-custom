@@ -101,6 +101,14 @@ export interface QuestionSpec {
   options: { label: string; description?: string; preview?: string }[];
 }
 
+export interface CodexApproval {
+  kind: "command" | "file" | "permissions" | "mcp";
+  reason?: string | null;
+  details: unknown;
+  canApprove: boolean;
+  grantScope: "once" | "turn";
+}
+
 export interface Message {
   seq: number;
   role: string; // "user" | "assistant" | "tool" | "thinking"
@@ -140,6 +148,9 @@ export interface Message {
     questions: QuestionSpec[];
     status: "pending" | "answered" | "dismissed" | "cancelled";
     answers?: Record<string, string | string[]>;
+    codexApproval?: CodexApproval;
+    submitting?: boolean;
+    error?: string;
   };
   /** Image attachments: data URLs render directly, absolute paths load via readFile. */
   images?: string[];
@@ -272,6 +283,7 @@ export interface PrPreview {
 }
 
 export interface EngineInfo {
+  supportsAutoReview?: boolean;
   id: string;
   available: boolean;
   /** False when the user disabled this CLI in settings — hidden from the

@@ -273,6 +273,7 @@ function useConversationMenus({
         value={effectivePermission(engines, activeEngine, permission)}
         onChange={setPermission}
         supported={engineInfo?.permissions}
+        supportsAutoReview={engineInfo?.supportsAutoReview}
       />
     ),
     [engines, activeEngine, permission, setPermission, engineInfo],

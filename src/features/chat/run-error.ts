@@ -16,6 +16,14 @@ export function desktopTaskMayContinue(message: unknown): boolean {
  *  UI language and keep Desktop's detail. Any other error, or a code this
  *  build does not know, is shown exactly as the engine wrote it. */
 export function localizeRunError(message: string | null, t: TFunction): string | null {
+  if (message?.startsWith("CODEX_APPROVAL_UNSUPPORTED:")) {
+    const detail = message.slice("CODEX_APPROVAL_UNSUPPORTED:".length).trim();
+    return `${t("chat.codexApproval.unsupported")}${detail ? `\n${detail}` : ""}`;
+  }
+  if (message?.startsWith("CODEX_AUTO_REVIEW_UNAVAILABLE:")) {
+    const detail = message.slice("CODEX_AUTO_REVIEW_UNAVAILABLE:".length).trim();
+    return `${t("chat.autoReview.unavailable")}${detail ? `\n${detail}` : ""}`;
+  }
   const match = message ? CODEX_DESKTOP.exec(message) : null;
   if (!message || !match) return message;
   const key = `chat.codexDesktop.${match[1]}`;

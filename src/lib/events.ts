@@ -46,6 +46,7 @@ export interface EngineEventPayload {
     | "compaction"
     | "handoff"
     | "permission_denied"
+    | "auto_review"
     | "question"
     | "question_settled"
     | "done"

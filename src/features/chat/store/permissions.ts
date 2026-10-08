@@ -1,5 +1,4 @@
 import type { EngineInfo } from "@/lib/ipc";
-import { isWeb } from "@/lib/transport";
 import type { ComposerPermission } from "@/components/application/ai-chat/permission-menu";
 import { PERMISSION_PREF_KEY } from "./persistence";
 
@@ -15,7 +14,7 @@ export function readPermissionPref(): ComposerPermission {
   const raw = localStorage.getItem(PERMISSION_PREF_KEY);
   return PERMISSION_MODES.includes(raw as ComposerPermission)
     ? (raw as ComposerPermission)
-    : isWeb ? "bypass" : "auto";
+    : "auto";
 }
 
 /** The mode actually sent for an engine: the user's pick when the engine

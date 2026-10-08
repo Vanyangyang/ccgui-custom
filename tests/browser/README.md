@@ -1,5 +1,18 @@
 # Chat streaming regression
 
+Open `/tests/browser/auto-review.html` (`?lang=en` for English) for the real
+AutoReviewCard, CodexApprovalCard and PermissionMenu. All IPC, localStorage and
+sessionStorage are mocked in document-local memory before production imports;
+no model, native application, user configuration or saved history is used.
+Review all five states, expand the long Chinese/emoji command, and check wide
+and 320 px viewports. Auto-review starts as `permission=auto`. The turn-scoped
+permission card shows Allow for this turn / Deny. Fail next makes one mocked
+submission fail after 800 ms; it must remain pending with an error and allow a
+retry. Double clicking during that delay must add only one IPC call. Reset
+restores the pending card; the readout retains call/failure/completion counts.
+This fixture verifies browser rendering and the shared frontend submit path,
+not native enforcement or actual reviewer/model behavior.
+
 Open `/tests/browser/auto-title.html` for manual QA of the real GeneralSection
 auto-naming switch/model selector and RenameSessionDialog. All Tauri IPC and
 localStorage are mocked in document-local memory; no real settings, models,

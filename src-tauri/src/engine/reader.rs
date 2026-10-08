@@ -616,6 +616,10 @@ impl TurnCore {
                     serde_json::json!({ "active": active, "reason": reason }),
                 );
             }
+            EngineEvent::AutoReview(review) => {
+                state.gen_end();
+                state.push(&self.sink, &run_id, &self.engine_id, "auto_review", review);
+            }
             EngineEvent::Handoff { stage, model, effort } => {
                 // Not terminal: Codex Desktop runs the turn; the UI shows the
                 // stage until the turn settles.
@@ -678,6 +682,16 @@ impl TurnCore {
                     "permission_denied",
                     serde_json::json!({ "tool": tool, "path": path, "message": message }),
                 );
+            }
+            EngineEvent::ApprovalQuestion { request_id, tool_use_id, input, context } => {
+                state.gen_end();
+                if let Some(entry) = self.registry.get(&self.run_id) {
+                    if let Ok(mut questions) = entry.questions.lock() {
+                        questions.insert(request_id.clone(), context);
+                    }
+                }
+                state.push(&self.sink, &run_id, &self.engine_id, "question",
+                    serde_json::json!({"requestId":request_id,"toolUseId":tool_use_id,"input":input}));
             }
             EngineEvent::Question {
                 request_id,
@@ -810,17 +824,22 @@ impl TurnCore {
                 self.dispatch_event(state, event);
             }
             EngineEvent::QuestionSettled { request_id } => {
+                let mut answers = None;
                 if let Some(entry) = self.registry.get(&self.run_id) {
                     if let Ok(mut questions) = entry.questions.lock() {
-                        questions.remove(&request_id);
+                        answers = questions.remove(&request_id).and_then(|input| {
+                            input.pointer("/codexApproval/answered").cloned()
+                        });
                     }
                 }
+                let mut data = serde_json::json!({ "requestId": request_id });
+                if let Some(answers) = answers { data["answers"] = answers; }
                 state.push(
                     &self.sink,
                     &run_id,
                     &self.engine_id,
                     "question_settled",
-                    serde_json::json!({ "requestId": request_id }),
+                    data,
                 );
             }
             EngineEvent::ControlPermissionDeny {
@@ -956,6 +975,7 @@ fn opens_turn(event: &EngineEvent) -> bool {
             | EngineEvent::Retry { .. }
             | EngineEvent::PermissionDenied { .. }
             | EngineEvent::Question { .. }
+            | EngineEvent::ApprovalQuestion { .. }
             | EngineEvent::PlanDraft { .. }
             | EngineEvent::PlanReviewReady { .. }
     )

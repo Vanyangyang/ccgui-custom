@@ -234,7 +234,7 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             }
             continue;
         }
-        if row.text.trim().is_empty() && row.images.is_empty() {
+        if row.role != "auto_review" && row.text.trim().is_empty() && row.images.is_empty() {
             continue;
         }
         let parsed_ts = row.ts.as_deref().and_then(super::parse_ts_ms_str);
@@ -291,7 +291,7 @@ impl ScanAcc {
         if row.role == "__usage__" {
             return;
         }
-        if row.text.trim().is_empty() && row.images.is_empty() {
+        if row.role != "auto_review" && row.text.trim().is_empty() && row.images.is_empty() {
             return;
         }
         if self.count == 0 {
@@ -615,6 +615,9 @@ fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
             let Some(payload) = value.get("payload") else {
                 return Vec::new();
             };
+            if type_str(payload) == "guardian_assessment" {
+                return codex_guardian_assessment(payload, ts).into_iter().collect();
+            }
             if payload.get("type").and_then(Value::as_str) == Some("token_count") {
                 if let Some(usage) = usage_from_codex_token_info(payload.get("info")) {
                     return vec![LineRow {
@@ -627,6 +630,203 @@ fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
         }
         _ => Vec::new(),
     }
+}
+
+/// Only terminal, schema-valid assessments are historical rows. Start events
+/// deliberately stay out of history so a review is not displayed twice.
+fn codex_guardian_assessment(payload: &Value, ts: Option<String>) -> Option<LineRow> {
+    let status = match payload.get("status")?.as_str()? {
+        "approved" => "approved",
+        "denied" => "denied",
+        "timed_out" => "timedOut",
+        "aborted" => "aborted",
+        _ => return None,
+    };
+    let id = payload.get("id")?.as_str()?;
+    if id.is_empty() {
+        return None;
+    }
+    let turn_id = match payload.get("turn_id") {
+        None => "",
+        Some(value) => value.as_str()?,
+    };
+    let started = match payload.get("started_at_ms") {
+        None => 0,
+        Some(value) => value.as_i64()?,
+    };
+    let optional_string = |key: &str| -> Option<Value> {
+        match payload.get(key) {
+            None | Some(Value::Null) => Some(Value::Null),
+            Some(Value::String(value)) => Some(Value::String(value.clone())),
+            _ => None,
+        }
+    };
+    let risk = optional_string("risk_level")?;
+    if !risk.is_null() && !matches!(risk.as_str(), Some("low" | "medium" | "high" | "critical")) {
+        return None;
+    }
+    let authorization = optional_string("user_authorization")?;
+    if !authorization.is_null()
+        && !matches!(
+            authorization.as_str(),
+            Some("unknown" | "low" | "medium" | "high")
+        )
+    {
+        return None;
+    }
+    let mut args = serde_json::json!({
+        "reviewId": id,
+        "turnId": turn_id,
+        "targetItemId": optional_string("target_item_id")?,
+        "startedAtMs": started,
+        "review": { "status": status, "riskLevel": risk,
+            "userAuthorization": authorization, "rationale": optional_string("rationale")? },
+        "action": codex_guardian_action(payload.get("action")?)?,
+    });
+    if let Some(completed) = payload
+        .get("completed_at_ms")
+        .filter(|value| !value.is_null())
+    {
+        args["completedAtMs"] = Value::from(completed.as_i64()?);
+    }
+    Some(LineRow {
+        args: Some(args),
+        ..LineRow::new("auto_review", String::new(), ts)
+    })
+}
+
+/// Map the native protocol's snake_case action to the app-server v2 shape.
+fn codex_guardian_action(action: &Value) -> Option<Value> {
+    let kind = action.get("type")?.as_str()?;
+    let (mapped, strings, arrays, nullable): (&str, &[(&str, &str)], &[&str], &[(&str, &str)]) =
+        match kind {
+            "command" => (
+                "command",
+                &[("command", "command"), ("cwd", "cwd")],
+                &[],
+                &[],
+            ),
+            "execve" => (
+                "execve",
+                &[("program", "program"), ("cwd", "cwd")],
+                &["argv"],
+                &[],
+            ),
+            "write_stdin" => (
+                "writeStdin",
+                &[
+                    ("approval_id", "approvalId"),
+                    ("process_id", "processId"),
+                    ("stdin", "stdin"),
+                    ("cwd", "cwd"),
+                ],
+                &[],
+                &[],
+            ),
+            "apply_patch" => ("applyPatch", &[("cwd", "cwd")], &["files"], &[]),
+            "network_access" => (
+                "networkAccess",
+                &[("target", "target"), ("host", "host")],
+                &[],
+                &[],
+            ),
+            "mcp_tool_call" => (
+                "mcpToolCall",
+                &[("server", "server"), ("tool_name", "toolName")],
+                &[],
+                &[
+                    ("connector_id", "connectorId"),
+                    ("connector_name", "connectorName"),
+                    ("tool_title", "toolTitle"),
+                ],
+            ),
+            "request_permissions" => ("requestPermissions", &[], &[], &[("reason", "reason")]),
+            _ => return None,
+        };
+    let mut out = serde_json::json!({ "type": mapped });
+    for &(native, app) in strings {
+        out[app] = Value::String(action.get(native)?.as_str()?.to_string());
+    }
+    for &key in arrays {
+        let values = action.get(key)?.as_array()?;
+        if !values.iter().all(Value::is_string) {
+            return None;
+        }
+        out[key] = Value::Array(values.clone());
+    }
+    for &(native, app) in nullable {
+        let value = action.get(native).unwrap_or(&Value::Null);
+        if !value.is_null() && !value.is_string() {
+            return None;
+        }
+        out[app] = value.clone();
+    }
+    if matches!(kind, "command" | "execve") {
+        out["source"] = Value::from(match action.get("source")?.as_str()? {
+            "shell" => "shell",
+            "unified_exec" => "unifiedExec",
+            _ => return None,
+        });
+    }
+    if kind == "network_access" {
+        out["protocol"] = Value::from(match action.get("protocol")?.as_str()? {
+            "http" => "http",
+            "https" | "https_connect" | "http-connect" => "https",
+            "socks5_tcp" => "socks5Tcp",
+            "socks5_udp" => "socks5Udp",
+            _ => return None,
+        });
+        let port = action.get("port")?.as_u64()?;
+        if port > u16::MAX as u64 {
+            return None;
+        }
+        out["port"] = Value::from(port);
+    }
+    if kind == "request_permissions" {
+        let permissions = action.get("permissions")?.as_object()?;
+        let mut mapped = serde_json::json!({"network": null, "fileSystem": null});
+        for (native, app) in [("network", "network"), ("file_system", "fileSystem")] {
+            if let Some(value) = permissions.get(native).filter(|value| !value.is_null()) {
+                let mut value = value.as_object()?.clone();
+                if native == "network" {
+                    if value
+                        .get("enabled")
+                        .is_some_and(|v| !v.is_null() && !v.is_boolean())
+                    {
+                        return None;
+                    }
+                    value.entry("enabled").or_insert(Value::Null);
+                } else {
+                    for key in ["read", "write"] {
+                        if let Some(v) = value.get(key).filter(|v| !v.is_null()) {
+                            if !v.as_array()?.iter().all(Value::is_string) {
+                                return None;
+                            }
+                        }
+                        value.entry(key).or_insert(Value::Null);
+                    }
+                    if value
+                        .get("glob_scan_max_depth")
+                        .is_some_and(|v| v.as_u64().is_none())
+                    {
+                        return None;
+                    }
+                    if let Some(entries) = value.get("entries") {
+                        for entry in entries.as_array()? {
+                            entry.get("path")?.as_object()?;
+                            entry.get("access")?.as_str()?;
+                        }
+                    }
+                }
+                if let Some(depth) = value.remove("glob_scan_max_depth") {
+                    value.insert("globScanMaxDepth".into(), depth);
+                }
+                mapped[app] = Value::Object(value);
+            }
+        }
+        out["permissions"] = mapped;
+    }
+    Some(out)
 }
 
 /// The thread a rollout belongs to: `rollout-<timestamp>-<thread id>.jsonl`.
@@ -1563,6 +1763,10 @@ fn scan_opencode_summary(path: &Path) -> ScanSummary {
     }
     acc.finish()
 }
+
+#[cfg(test)]
+#[path = "extract_guardian_tests.rs"]
+mod guardian_tests;
 
 #[cfg(test)]
 mod tests {

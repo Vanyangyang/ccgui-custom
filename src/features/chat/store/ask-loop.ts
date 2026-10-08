@@ -160,18 +160,18 @@ export function openAskLoop(
 }
 
 /** Arm the loop for a submit: the terminator travels instead of the answer. */
-export function beginAskSubmit(key: string, seq: number, text: string): AskLoop | undefined {
+export function beginAskSubmit(key: string, runId: string, seq: number, text: string): AskLoop | undefined {
   const loop = askLoops.get(key);
-  if (!loop || loop.seq !== seq) return undefined;
+  if (!loop || loop.runId !== runId || loop.seq !== seq) return undefined;
   loop.text = text;
   loop.phase = "sent";
   return loop;
 }
 
 /** The terminator write failed: the card stays answerable. */
-export function revertAskSubmit(key: string, seq: number): void {
+export function revertAskSubmit(key: string, runId: string, seq: number): void {
   const loop = askLoops.get(key);
-  if (loop?.seq === seq) loop.phase = "open";
+  if (loop?.runId === runId && loop.seq === seq) loop.phase = "open";
 }
 
 /**
@@ -179,9 +179,9 @@ export function revertAskSubmit(key: string, seq: number): void {
  * takes one, and taking it retires the round: an editor frame that belongs to
  * anything else (another plugin, a later ask) renders as its own card.
  */
-export function takeAskEditor(key: string): AskLoop | undefined {
+export function takeAskEditor(key: string, runId: string): AskLoop | undefined {
   const loop = askLoops.get(key);
-  if (!loop || loop.phase !== "sent") return undefined;
+  if (!loop || loop.runId !== runId || loop.phase !== "sent") return undefined;
   askLoops.delete(key);
   return loop;
 }

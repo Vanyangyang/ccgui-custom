@@ -300,6 +300,9 @@ impl Engine for CodexEngine {
         // (plus a sleep item) instead of a client request.
         cmd.arg("--enable");
         cmd.arg("default_mode_request_user_input");
+        if super::codex_auto_review::enabled(req.permission.as_deref()) {
+            super::codex_auto_review::configure(&mut cmd);
+        }
         // Overrides follow the subcommand together with the ones added below
         // and by apply_channel; see apply_computer_use.
         apply_computer_use(&mut cmd, req)?;
@@ -341,6 +344,9 @@ impl Engine for CodexEngine {
     fn supports_effort(&self) -> bool {
         true
     }
+    fn supports_auto_review(&self) -> bool {
+        true
+    }
     fn supported_permissions(&self) -> &'static [&'static str] {
         &["auto", "manual", "bypass", "plan"]
     }
@@ -376,6 +382,12 @@ impl Engine for CodexEngine {
         }
         let mut cmd = command_for_binary(bin);
         cmd.arg("exec");
+        if super::codex_auto_review::enabled(req.permission.as_deref()) {
+            // This belongs to `exec`, not `exec resume`; put it before the
+            // subcommand so new and resumed WSL sessions both select it.
+            cmd.arg("--approve-for-me");
+            cmd.args(["--enable", "guardian_approval"]);
+        }
         let mut preassigned = None;
         if let Some(session_id) = req.session_id.as_deref() {
             // `codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]`
@@ -387,9 +399,9 @@ impl Engine for CodexEngine {
             cmd.arg("--json");
         }
         cmd.arg("--skip-git-repo-check");
-        // exec auto-declines approval prompts, so "manual" is enforced by the
-        // sandbox instead: read-only means nothing can change without the
-        // user re-sending in a writable mode. codex exec has no plan mode.
+        // Manual remains read-only on the headless transport. Auto explicitly
+        // opts into Codex's native reviewer: recent exec versions lift their
+        // otherwise unconditional `never` policy only for --approve-for-me.
         // Sandbox goes through -c sandbox_mode (not --sandbox): `exec resume`
         // dropped the --sandbox flag, while -c works on both subcommands.
         match self.resolve_permission(req.permission.as_deref()) {
@@ -400,10 +412,7 @@ impl Engine for CodexEngine {
                 cmd.arg("-c");
                 cmd.arg("sandbox_mode=\"read-only\"");
             }
-            _ => {
-                cmd.arg("-c");
-                cmd.arg("sandbox_mode=\"workspace-write\"");
-            }
+            _ => {}
         }
         if let Some(model) = req.model.as_deref() {
             cmd.arg("-m");

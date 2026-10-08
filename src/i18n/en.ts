@@ -192,6 +192,22 @@ export const en: Messages = {
     permissionLearnMore: "Learn more",
     permissionLabel: "Permission: {{label}}",
     permissionAuto: "Auto",
+    permissionAutoReview: "Auto-review",
+    permissionAutoReviewDesc: "The official reviewer evaluates requests for additional permissions",
+    autoReview: {
+      title: "Automatic permission review", action: "Action", risk: "Risk", authorization: "User authorization", rationale: "Reason", unknown: "Not reported",
+      unavailable: "Cannot enable Codex Auto-review. Check the CLI version and managed permission settings.",
+      status: { inProgress: "Reviewing", approved: "Approved", denied: "Denied", timedOut: "Timed out", aborted: "Cancelled" },
+      actionType: { command: "Command", execve: "Program execution", writeStdin: "Process input", applyPatch: "File changes", networkAccess: "Network access", mcpToolCall: "MCP tool", requestPermissions: "Additional permissions" },
+      level: { low: "Low", medium: "Medium", high: "High", critical: "Critical", unknown: "Unknown" },
+    },
+    codexApproval: {
+      unsupported: "This client cannot handle this Codex approval request (such as an MCP form, URL, or verification code). The request was denied.",
+      title: "Permission approval", allowOnce: "Allow once", allowTurn: "Allow for this turn", decline: "Deny", submitting: "Submitting decision…",
+      turnScope: "Only the permissions in this request are granted, and they expire when this turn ends.",
+      status: { pending: "Waiting for your decision", allowed: "Allowed", declined: "Denied", cancelled: "Cancelled" },
+      kind: { command: "Command execution", file: "File changes", permissions: "Additional permissions", mcp: "MCP request" },
+    },
     permissionAutoDesc: "Agent decides by itself",
     permissionManual: "Manual",
     permissionManualDesc: "Always ask before making a change",
@@ -398,7 +414,7 @@ export const en: Messages = {
       images:
         "This thread is open in Codex Desktop, which can't take messages with images from here. Send it in Codex Desktop.",
       settings:
-        "This thread is open in Codex Desktop. Plan mode, Manual permission, Leader roles, computer use and tool limits only apply when CC GUI runs the thread itself, so the message was not handed over.",
+        "This thread is open in Codex Desktop. Desktop uses its own permissions and cannot preserve CC GUI's Auto-review, Plan mode, Manual permission, Leader roles, computer use or tool limits, so the message was not handed over. Close the thread in Desktop, then retry in CC GUI with the current permissions.",
       unavailable:
         "Another Codex client is using this thread, and no running Codex Desktop could take the message. Continue in that client, or close the thread there and retry.",
       elsewhere:
@@ -1046,7 +1062,7 @@ export const en: Messages = {
       "Official config, session history, and skills read this directory; the binary prefers bin/codex inside it. Leave empty to use ~/.codex and auto-detect the binary.",
     cliCustomHomeUnset: "~/.codex (default)",
     codexDesktopHandoffEnabled: "Allow handoff to Codex Desktop",
-    codexDesktopHandoffDesc: "Off by default. When an ordinary chat finds its thread occupied, allow Codex Desktop to execute it with Desktop's own model, effort and permissions. Images and messages requiring CC GUI-specific restrictions still cannot be handed over. Handoff status shows the actual backend. Stop or the 30-minute timeout only ends CC GUI's following; the original task may continue. Changes apply to subsequent handoffs.",
+    codexDesktopHandoffDesc: "Off by default. Eligible ordinary chats whose threads are occupied can run in Codex Desktop with Desktop's own model, effort and permissions. Auto-review (including the default permission), Plan mode, Manual permission, images and messages requiring CC GUI-specific restrictions cannot be handed over, even with this switch enabled. Handoff status shows the actual backend. Stop or the 30-minute timeout only ends CC GUI's following; the original task may continue. Changes apply to subsequent handoffs.",
     cliCustomHomeChoose: "Choose folder",
     cliCustomModels: "Custom models",
     cliCustomModelsDesc: "Add custom models for this CLI",

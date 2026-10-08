@@ -8,6 +8,7 @@ import {
 } from "./plan-review";
 import { errorText } from "@/lib/errors";
 import { desktopTaskMayContinue } from "../run-error";
+import { abortAutoReviews, readAutoReview, upsertAutoReview } from "./auto-review";
 import { dedupeTabs, persistTabs, sessionKey } from "./persistence";
 import {
   EMPTY_SESSION,
@@ -667,13 +668,14 @@ export function settleOrphanedRuns(
     let streamingByKey = s.streamingByKey;
     let retryingByKey = s.retryingByKey;
     let bySession = s.bySession;
-    for (const [, key] of orphaned) {
+    for (const [runId, key] of orphaned) {
       streamingByKey = setStreamingFlag(streamingByKey, key, false);
       retryingByKey = setRetryingFlag(retryingByKey, key, false);
       const cur = bySession[key];
-      if (cur?.streaming || cur?.retry) {
+      const messages = cur ? abortAutoReviews(cur.messages) : undefined;
+      if (cur && (cur.streaming || cur.retry || messages !== cur.messages)) {
         if (bySession === s.bySession) bySession = { ...s.bySession };
-        bySession[key] = { ...cur, streaming: false, turnStartedAt: null, retry: null, compaction: null, handoff: null, throughput: settleThroughput(cur.throughput, undefined, true) };
+        bySession[key] = { ...cur, messages: messages!, settledRunIds: rememberSettledRun(cur, runId), streaming: false, turnStartedAt: null, retry: null, compaction: null, handoff: null, throughput: settleThroughput(cur.throughput, undefined, true) };
       }
     }
     return { bySession, streamingByKey, retryingByKey };
@@ -796,6 +798,7 @@ function onError(
           )
         : cur.messages,
     );
+    messages = abortAutoReviews(messages);
     const durationMs = cur.turnStartedAt
       ? Math.max(0, Date.now() - cur.turnStartedAt)
       : null;
@@ -873,11 +876,12 @@ export function patchGrantBySeq(
   });
 }
 
-/** Patch a question card by its control-protocol request id (the settled
- * event carries the request id, not the row seq). */
+/** RPC request ids may restart at zero for every process. Match the owning
+ * run as well, including settled events and asynchronous answer receipts. */
 export function patchQuestionByRequestId(
   set: (fn: (s: ChatStore) => Partial<ChatStore>) => void,
   key: string,
+  runId: string,
   requestId: string,
   patch: (question: NonNullable<Message["question"]>) => NonNullable<Message["question"]>,
 ) {
@@ -886,7 +890,7 @@ export function patchQuestionByRequestId(
     if (!cur) return {};
     let changed = false;
     const messages = cur.messages.map((m) => {
-      if (m.role !== "question" || m.question?.requestId !== requestId) return m;
+      if (m.role !== "question" || m.question?.runId !== runId || m.question.requestId !== requestId) return m;
       changed = true;
       return { ...m, question: patch(m.question) };
     });
@@ -1002,7 +1006,7 @@ function onQuestion(
   const data = event.data as {
     requestId?: string;
     toolUseId?: string | null;
-    input?: { questions?: QuestionSpec[]; extui?: { method?: string } };
+    input?: { questions?: QuestionSpec[]; extui?: { method?: string }; codexApproval?: NonNullable<Message["question"]>["codexApproval"] };
   };
   const requestId = data.requestId?.trim();
   const questions = data.input?.questions;
@@ -1010,7 +1014,7 @@ function onQuestion(
   const method = data.input?.extui?.method;
   // The CLI's free-form editor, opened by a multi-select submit: the picked
   // labels travel as its text, so it must not surface as another card.
-  const editing = method === "editor" || method === "input" ? takeAskEditor(key) : undefined;
+  const editing = method === "editor" || method === "input" ? takeAskEditor(key, event.runId) : undefined;
   if (editing) {
     void ipc
       .answerQuestion(editing.runId, requestId, { [editing.base]: editing.text })
@@ -1026,7 +1030,7 @@ function onQuestion(
   // The CLI re-asks a multi-select question with a fresh request id after every
   // answer, so those frames resume the card the round already owns.
   const loop = askLoops.get(key);
-  if (loop && loop.base === frame.base) {
+  if (loop && loop.runId === event.runId && loop.base === frame.base) {
     if (loop.phase === "sent") {
       // It re-asked because the editor answer was lost: re-arm and re-send.
       loop.requestId = requestId;
@@ -1063,7 +1067,7 @@ function onQuestion(
     const messages = settleLiveRows(base);
     // A replayed frame (initialize re-arm) must not double-render the card.
     const dup = messages.some(
-      (m) => m.role === "question" && m.question?.requestId === requestId,
+      (m) => m.role === "question" && m.question?.runId === event.runId && m.question.requestId === requestId,
     );
     if (dup) return {};
     const seq = messages.length ? messages[messages.length - 1].seq + 1 : 1;
@@ -1084,6 +1088,7 @@ function onQuestion(
                 requestId,
                 runId: event.runId,
                 toolUseId: data.toolUseId ?? null,
+                codexApproval: data.input?.codexApproval,
                 // The CLI's runtime rows (free-form Other, done) are not the
                 // question's options: the card answers through the round.
                 questions:
@@ -1204,13 +1209,18 @@ function onQuestionSettled(
   key: string,
   deps: EngineEventDeps,
 ) {
-  const requestId = (event.data as { requestId?: string })?.requestId?.trim();
+  const data = event.data as { requestId?: string; answers?: Record<string, string | string[]> };
+  const requestId = data?.requestId?.trim();
   if (!requestId) return;
-  patchQuestionByRequestId(deps.set, key, requestId, (question) =>
-    question.status === "pending" ? { ...question, status: "cancelled" as const } : question,
-  );
+  patchQuestionByRequestId(deps.set, key, event.runId, requestId, (question) => {
+    if (question.codexApproval && ["allow_once", "decline"].includes(String(data.answers?.decision))) {
+      return { ...question, status: "answered", answers: data.answers, submitting: false, error: undefined };
+    }
+    return question.status === "pending" ? { ...question, status: "cancelled", submitting: false } : question;
+  });
   // A settled frame ends its round: whatever the CLI was waiting on is gone.
-  if (askLoops.get(key)?.requestId === requestId) askLoops.delete(key);
+  const loop = askLoops.get(key);
+  if (loop?.runId === event.runId && loop.requestId === requestId) askLoops.delete(key);
 }
 
 function onWarn(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
@@ -1359,6 +1369,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
         )
       : cur.messages;
     messages = settleLiveRows(messages);
+    messages = abortAutoReviews(messages);
     const turnStart = cur.turnStartedAt ?? prev.turnStartedAt;
     const durationMs = turnStart ? Math.max(0, Date.now() - turnStart) : null;
     const model = stampedModel(deps, event.engine, key);
@@ -1625,7 +1636,11 @@ export function handleEngineEvents(
       (candidate) => state.bySession[candidate]?.settledRunIds?.includes(event.runId),
     );
     if (key) touchRun(event.runId);
-    if (!key && event.sessionId) {
+    if (!key && event.kind === "auto_review" && event.sessionId) {
+      const exactKey = sessionKey(event.engine, event.sessionId, "");
+      if (exactKey in state.bySession) key = exactKey;
+    }
+    if (!key && event.kind !== "auto_review" && event.sessionId) {
       key = sessionKey(event.engine, event.sessionId, "");
       // sessionId-only key lacks workspace; find active match
       if (!(key in state.bySession)) {
@@ -1638,6 +1653,12 @@ export function handleEngineEvents(
     if (!key) continue;
     if (isReclaimedLeaderSession(key)) continue;
     const session = state.bySession[key];
+    if (event.kind === "auto_review") {
+      const data = readAutoReview(event.data);
+      if (!data || typeof data.threadId !== "string" || data.threadId !== event.sessionId || key !== sessionKey(event.engine, data.threadId, "") || settled || session?.interrupted || session?.settledRunIds?.includes(event.runId)) continue;
+      updatePlanMessages(deps, key, event, (messages) => upsertAutoReview(messages, data));
+      continue;
+    }
     if (event.kind === "throughput") {
       onThroughput(event, key, deps);
       continue;

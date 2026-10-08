@@ -8,6 +8,7 @@ mod claude_live_input_tests;
 mod claude_channel;
 pub mod codex;
 mod codex_app;
+mod codex_auto_review;
 mod codex_control;
 mod codex_throughput;
 mod codex_desktop;
@@ -242,6 +243,11 @@ pub trait Engine: Send + Sync {
     fn supports_effort(&self) -> bool {
         false
     }
+    /// `auto` delegates eligible permission requests to the engine's own
+    /// automatic reviewer, with its sandbox still enforced.
+    fn supports_auto_review(&self) -> bool {
+        false
+    }
     /// Whether this engine can enforce a per-call tool whitelist (mission
     /// read-only nodes). Engines that return false are rejected before
     /// spawn rather than silently running without the constraint.
@@ -369,6 +375,7 @@ pub struct EngineInfo {
     pub supports_computer_use: bool,
     /// Whether this engine supports reasoning effort configuration.
     pub supports_effort: bool,
+    pub supports_auto_review: bool,
     /// Whether this engine can enforce a per-call tool whitelist (mission
     /// read-only nodes); the workbench blocks read-only nodes otherwise.
     pub supports_tool_constraints: bool,
@@ -454,6 +461,7 @@ fn list_engines_blocking() -> Vec<EngineInfo> {
                 supports_images: engine.supports_images(),
                 supports_computer_use: engine.supports_computer_use(),
                 supports_effort: engine.supports_effort(),
+                supports_auto_review: engine.supports_auto_review(),
                 supports_tool_constraints: engine.supports_tool_constraints(),
                 permissions: engine
                     .supported_permissions()
@@ -1773,6 +1781,9 @@ pub async fn answer_question(
     // codex's app-server driver parks `item/tool/requestUserInput`: same stdin
     // response, but its answer map is keyed by the question ids the server
     // issued — the card answers by question text.
+    if input.get("codexApproval").is_some() {
+        return codex_app::answer_approval(&state.processes, &session_id, &request_id, answers.as_ref()).await;
+    }
     if let Some(app) = input.get("codexApp") {
         let frame = codex_app::answer_frame(app, answers.as_ref())?;
         state
@@ -2411,6 +2422,7 @@ mod permission_tests {
             supports_images: true,
             supports_computer_use: true,
             supports_effort: true,
+            supports_auto_review: false,
             supports_tool_constraints: false,
             permissions: vec!["auto".into()],
         };
@@ -2605,7 +2617,8 @@ mod permission_tests {
     fn codex_maps_modes_to_sandbox_flags() {
         let e = codex::CodexEngine;
         let auto = argv(&e, &req(Some("auto")));
-        assert!(auto.contains(&"sandbox_mode=\"workspace-write\"".to_string()));
+        assert!(auto.contains(&"--approve-for-me".to_string()));
+        assert!(auto.contains(&"guardian_approval".to_string()));
         assert!(!auto.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
 
         let manual = argv(&e, &req(Some("manual")));
@@ -2618,7 +2631,7 @@ mod permission_tests {
     #[test]
     fn codex_resume_avoids_unsupported_sandbox_flag() {
         // `codex exec resume` rejects --sandbox (clap exit 2); the sandbox must
-        // travel via -c sandbox_mode on both fresh and resumed sessions.
+        // travel via -c for manual mode or the parent's --approve-for-me for auto.
         let e = codex::CodexEngine;
         let mut resume = req(Some("manual"));
         resume.session_id = Some("00000000-0000-0000-0000-000000000000".to_string());
@@ -2629,7 +2642,7 @@ mod permission_tests {
 
         let fresh = argv(&e, &req(Some("auto")));
         assert!(!fresh.contains(&"--sandbox".to_string()));
-        assert!(fresh.contains(&"sandbox_mode=\"workspace-write\"".to_string()));
+        assert!(fresh.contains(&"--approve-for-me".to_string()));
     }
 
     #[test]

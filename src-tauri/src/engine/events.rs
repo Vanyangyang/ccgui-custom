@@ -35,6 +35,9 @@ pub enum EngineEvent {
     /// Passive token/time telemetry. Never advances lifecycle or participates
     /// in billing, context occupancy, text rendering, or tool execution.
     Throughput(Value),
+    /// The engine's own automatic permission review lifecycle. Decisions are
+    /// observations, never local authorization to run a requested action.
+    AutoReview(Value),
     /// Throughput accounting marker (never streamed to the UI): a model
     /// response's stream opened (`active: true`) or closed (`active: false`).
     /// `reader.rs` folds the spans into the next usage report's `genMs` wire
@@ -76,6 +79,14 @@ pub enum EngineEvent {
         request_id: String,
         tool_use_id: Option<String>,
         input: Value,
+    },
+    /// A typed human permission fallback. Store the complete backend-only
+    /// response context before publishing its display-only question card.
+    ApprovalQuestion {
+        request_id: String,
+        tool_use_id: Option<String>,
+        input: Value,
+        context: Value,
     },
     /// A parked question no longer needs an answer (the CLI cancelled it or
     /// the run settled): the UI resolves the card without a choice.

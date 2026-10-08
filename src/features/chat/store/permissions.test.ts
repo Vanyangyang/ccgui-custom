@@ -11,7 +11,7 @@ beforeEach(() => {
 });
 
 describe.each([
-  { web: true, fallback: "bypass" },
+  { web: true, fallback: "auto" },
   { web: false, fallback: "auto" },
 ])("permission preference (web=$web)", ({ web, fallback }) => {
   beforeEach(() => { runtime.web = web; });
