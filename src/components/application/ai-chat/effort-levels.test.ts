@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { EFFORT_LEVELS, getEffortLevels, normalizeEffortLevel } from "./effort-levels";
+import { EFFORT_LEVELS, getDefaultEffort, getEffortLevels, normalizeEffortLevel } from "./effort-levels";
 
 describe("engine effort levels", () => {
+  it("defaults Claude to xhigh and keeps other engines at medium", () => {
+    expect(getDefaultEffort("claude")).toBe("xhigh");
+    expect(getDefaultEffort("codex")).toBe("medium");
+    expect(getDefaultEffort("pi")).toBe("medium");
+  });
   it("uses five Claude stops and preserves the six-stop catalog for other engines", () => {
     expect(getEffortLevels("claude")).toEqual(["low", "medium", "high", "xhigh", "max"]);
     for (const engine of ["codex", "omp", "pi", "agy", "qoder", "qoder-cn", "grok", "opencode", "kimi", "dsh", "custom"]) {

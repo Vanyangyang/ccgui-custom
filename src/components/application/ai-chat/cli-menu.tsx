@@ -18,7 +18,7 @@ import { EngineIcon } from "@/components/foundations/icons/engine-icon";
 import { MOBILE_MEDIA, useMediaQuery } from "@/hooks/use-media-query";
 import { cx } from "@/utils/cx";
 import { usePopoverState } from "@/utils/use-dismiss-on-outside-press";
-import { EFFORT_LABEL_KEYS, getEffortLevels, normalizeEffortLevel, supportsEffort, type EffortLevel } from "./effort-levels";
+import { EFFORT_LABEL_KEYS, getDefaultEffort, getEffortLevels, normalizeEffortLevel, supportsEffort, type EffortLevel } from "./effort-levels";
 import { EngineFlyout, EngineModelPanel, type ChannelOption } from "./engine-model-panel";
 
 export type { EffortLevel } from "./effort-levels";
@@ -351,7 +351,7 @@ function EngineMenuBody({
             selectedModelId={models[flyoutOption.id] ?? ""}
             query={query}
             onQueryChange={onQueryChange}
-            effort={efforts[flyoutOption.id] ?? "medium"}
+            effort={efforts[flyoutOption.id] ?? getDefaultEffort(flyoutOption.id)}
             onPickModel={onPickModel}
             onEffortChange={onEffortChange}
             claudeUltracode={claudeUltracode}
@@ -430,7 +430,7 @@ function EngineModelDialog({
         selectedModelId={models[option.id] ?? ""}
         query={query}
         onQueryChange={onQueryChange}
-        effort={efforts[option.id] ?? "medium"}
+        effort={efforts[option.id] ?? getDefaultEffort(option.id)}
         onPickModel={onPickModel}
         onEffortChange={onEffortChange}
         claudeUltracode={claudeUltracode}
@@ -514,7 +514,7 @@ export function CliMenu({
   const selectedModelId = models[value] ?? "";
   const selectedModel = (modelsByEngine[value] ?? []).find((m) => m.id === selectedModelId);
   const engineName = CLI_DISPLAY_NAMES[value] ?? current?.label ?? value;
-  const triggerEffort: EffortLevel = efforts[value] ?? "medium";
+  const triggerEffort: EffortLevel = efforts[value] ?? getDefaultEffort(value);
 
   // Which engine's model flyout is open. Pre-opens on the active engine so
   // the current selection is visible the moment the menu opens.

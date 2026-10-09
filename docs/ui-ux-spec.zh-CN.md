@@ -1,6 +1,6 @@
 # CC GUI 界面与交互规范（UI/UX Spec）
 
-> **版本**：v0.84（随实现增量维护）
+> **版本**：v0.85（随实现增量维护）
 > **适用范围**：`src/styles`、`src/components`、`src/features` 中所有用户可见的界面与交互
 > **关联代码**：`src/styles/theme.css`（设计 token）、`src/styles/typography.css`（文本样式）、`src/components/base/*`（基础组件）、`src/i18n/{zh,en}.ts`（文案）
 
@@ -61,6 +61,8 @@
 - **回归**：`tests/browser/sidebar-collapse.html` 逐帧采样「WORKTREES」分组与 worktree 子行的展开/收起高度——每个方向必须经过 ≥3 个中间帧、收起期间行仍在 DOM（只有首尾两个值＝直接跳变）；`ai-chat-sidebar.test.tsx` 覆盖收起后 300ms 才卸载。
 
 ## 3. 状态与可用性
+
+- **Claude 设置默认值**：普通聊天与 Leader 子聊天在应用设置缺少 Claude 模型 / effort 时使用 Sonnet / xhigh，模型菜单的 effort 缺省显示同样为 xhigh；新建渠道的 `providerPresets.ts` / `buildDefaultClaudeSettings` 使用 Sonnet / xhigh；自动命名设置的 `AutoTitleModelSettings.tsx` 在 Claude 模型与 effort 缺省时显示 Sonnet / xhigh。默认值不覆盖已有渠道配置、显式模型或 effort 选择；打开设置页不触发保存，其他来源的命名 effort 缺省仍为 low。
 
 - **Spellcast 执行者交接**：执行代次从已读取的法阵快照进入步骤写入请求和既有 pending ledger；发送前不得自动换成最新代次或重发旧操作。已暂停法阵保留认领入口，隐藏推进/报告入口。交接确认仍在 Spellcast 原生窗口，CCGUI 身份只代表应用授权，不代表某个 Leader；不发送模型提示词或新增授权。复用现有读取刷新入口。
 
@@ -168,7 +170,7 @@
 
 - **文件 Markdown 预览用 Streamdown 渲染**：`MarkdownPreview.tsx` 用 Vercel Streamdown（`mode="static"` + `code`/`math`/`mermaid`/`cjk` 插件），不再是裸 react-markdown 加手写标题样式（旧预览的 GFM 表格渲染成无边框纯文本）。它的 shadcn token（`bg-background`、`text-muted-foreground`、`border-border` 等）在 `src/styles/globals.css` 桥接到语义 token（`:root` 映射 + `@theme inline` 导出、`@source` 扫描 dist），暗色随 `.dark` 翻转，不另写 `dark:`。表格/代码块/图表的复制、下载、全屏按钮文案走 `files.markdown.*` i18n；外链一律 `openExternal` 交系统浏览器（内置 link-safety 弹层关闭，避免双重确认）；本地相对图片仍解析到 Markdown 文件旁的真实路径（`resolveMarkdownImageSrc`）。Mermaid 图滚入视口才渲染（IntersectionObserver 懒渲染），离屏留白是设计行为；编辑预览用 deferred 草稿整篇重解析，不逐键击卡顿。回归：`tests/browser/markdown-preview.html`。
 
-- **会话标题：手动 > 自动 > 原标题，手动标题即锁**：侧栏、页签、搜索等显示点一律是 `customTitle || title`；原生端在 `list_sessions` / 会话搜索 / Leader 归档查询里已把 `title` 换成「自动标题 ?? 首条消息标题」，前端不再另做判断。自动命名在设置 → 通用 → 行为的「自动命名会话」开关下（`autoTitleEnabled`，默认关闭；说明写明通过所选命名来源的当前渠道或原生配置生成标题、消耗对应订阅额度或渠道用量、手动标题不会被覆盖）。「命名模型」仍为一个下拉：跨来源的条目用来源和原始模型 ID 联合标识，一次选择同时保存 `autoTitleEngine` 与 `autoTitleModel`，不同来源的同名 ID 不冲突；旧配置缺来源时保留 Claude Code / Sonnet。目录按已安装且启用的来源读取：Claude 使用原生别名和已登记自定义模型，Codex 使用原生模型目录，Pi 只使用禁扩展探针返回的已认证模型，不把未认证配置或「No models available」诊断当成可用模型。「命名 effort」（`autoTitleEffort`，默认 low）按条目能力显示：Claude 五档、Codex 六档、Pi 原生五档；旧 ultra 在 Claude/Pi 兼容为 max。两项仅用于自动命名及重命名弹窗的「生成标题」，不改写普通聊天模型、effort 或开关；在开关关闭时禁用而不隐藏，三行都登记在 `builtin-search.ts`。Haiku、旧模型及未确认能力的自定义模型禁用 effort；后台省略不支持的参数，保存的档位保留以便切回。已保存来源或模型消失时保留并显示「不可用」，仍能改选其他可用条目，不自动改成 Claude 或另一个模型；目录加载失败禁用选择并保留原值，保存失败显示原有错误行且不显示未保存的新选择。旧配置缺字段仍为关闭 / Claude / Sonnet / low，格式错误不使其他设置丢失；读取不自动启用功能。命名请求不创建聊天记录、不提供工具、hooks、MCP 或项目上下文：Claude 保留隔离 CLI 调用；Codex 使用无 thread/turn 的原生认证读取和纯 Responses 请求（`tools=[]`、`store=false`），按原生有效配置核对渠道/认证与 workspace 路由；Pi 使用无会话的隔离 print 调用并严格核对最终事件。无法忠实执行的来源或认证格式明确失败，不向其他供应商回退。存在手动标题时自动命名不覆盖它；清除手动标题（`rename_session` 传空串）即交还自动命名。重命名会话用专用弹窗 `RenameSessionDialog.tsx`（不再走通用 `PromptDialog`），三条规则：（1）**未改动不保存**：预填 `customTitle || title`，提交前 trim，与预填相同就直接关闭、不调 IPC——旧弹窗原样确认会把自动/原标题写成手动标题，等于悄悄锁死自动命名（判定在 `renameIntent`）；（2）**留空恢复自动命名**：有手动标题时清空确认 = 清除手动标题，没有手动标题时清空视为未改动；输入框下方常驻说明这一点；（3）**「生成标题」**（`suggest_session_title`，用户显式触发，不受开关与手动标题锁影响，只返回建议、不保存标题或跳过轮次基线；可能刷新派生的历史索引）：进行中按钮禁用、图标换成 `Loader2`（`animate-spin` + `motion-reduce:animate-none`，标签文字不变、不改变按钮宽度）；它是一次性生成而不是重新读取，不套 §4.1 的转圈 → 对号，也不进 §7。成功且 `changed` 为真时把建议填进输入框并全选，`role="status"` 行提示「确认后保存为手动标题」——只有用户确认才保存，保存即成为手动标题；`changed` 为假时同一行提示「当前标题已合适」，不改输入框；失败在行内 `role="alert"` 显示按错误码（`engine_disabled` / `not_found` / `no_content` / `timeout` / `invalid_output` / `failed`，未知串按 `failed`）映射的 `chat.suggestTitleError.*` 文案，草稿保留、可再点重试。生成期间仍可编辑草稿；一旦用户编辑，晚到的建议、保留原标题或错误一律丢弃，不抢焦点、不覆盖草稿，即使用户改后又恢复原值也一样，请求结束后允许重试。弹窗关闭（卸载）后晚到的结果与错误一律丢弃；换另一会话打开重命名按会话 key 重新挂载，不继承上一个的草稿与请求。远程（插件提供、无本地记录）会话不显示「生成标题」。回归：`RenameSessionDialog.test.tsx`、`auto-title-settings.test.tsx`、`builtin-search.test.tsx`。
+- **会话标题：手动 > 自动 > 原标题，手动标题即锁**：侧栏、页签、搜索等显示点一律是 `customTitle || title`；原生端在 `list_sessions` / 会话搜索 / Leader 归档查询里已把 `title` 换成「自动标题 ?? 首条消息标题」，前端不再另做判断。自动命名在设置 → 通用 → 行为的「自动命名会话」开关下（`autoTitleEnabled`，默认关闭；说明写明通过所选命名来源的当前渠道或原生配置生成标题、消耗对应订阅额度或渠道用量、手动标题不会被覆盖）。「命名模型」仍为一个下拉：跨来源的条目用来源和原始模型 ID 联合标识，一次选择同时保存 `autoTitleEngine` 与 `autoTitleModel`，不同来源的同名 ID 不冲突；旧配置缺来源时保留 Claude Code / Sonnet。目录按已安装且启用的来源读取：Claude 使用原生别名和已登记自定义模型，Codex 使用原生模型目录，Pi 只使用禁扩展探针返回的已认证模型，不把未认证配置或「No models available」诊断当成可用模型。「命名 effort」（`autoTitleEffort`，Claude 缺省为 xhigh，其他来源缺省为 low；显式保存的档位优先）按条目能力显示：Claude 五档、Codex 六档、Pi 原生五档；旧 ultra 在 Claude/Pi 兼容为 max。两项仅用于自动命名及重命名弹窗的「生成标题」，不改写普通聊天模型、effort 或开关；在开关关闭时禁用而不隐藏，三行都登记在 `builtin-search.ts`。Haiku、旧模型及未确认能力的自定义模型禁用 effort；后台省略不支持的参数，保存的档位保留以便切回。已保存来源或模型消失时保留并显示「不可用」，仍能改选其他可用条目，不自动改成 Claude 或另一个模型；目录加载失败禁用选择并保留原值，保存失败显示原有错误行且不显示未保存的新选择。旧配置缺字段仍为关闭 / Claude / Sonnet / xhigh，格式错误不使其他设置丢失；读取不自动启用功能。命名请求不创建聊天记录、不提供工具、hooks、MCP 或项目上下文：Claude 保留隔离 CLI 调用；Codex 使用无 thread/turn 的原生认证读取和纯 Responses 请求（`tools=[]`、`store=false`），按原生有效配置核对渠道/认证与 workspace 路由；Pi 使用无会话的隔离 print 调用并严格核对最终事件。无法忠实执行的来源或认证格式明确失败，不向其他供应商回退。存在手动标题时自动命名不覆盖它；清除手动标题（`rename_session` 传空串）即交还自动命名。重命名会话用专用弹窗 `RenameSessionDialog.tsx`（不再走通用 `PromptDialog`），三条规则：（1）**未改动不保存**：预填 `customTitle || title`，提交前 trim，与预填相同就直接关闭、不调 IPC——旧弹窗原样确认会把自动/原标题写成手动标题，等于悄悄锁死自动命名（判定在 `renameIntent`）；（2）**留空恢复自动命名**：有手动标题时清空确认 = 清除手动标题，没有手动标题时清空视为未改动；输入框下方常驻说明这一点；（3）**「生成标题」**（`suggest_session_title`，用户显式触发，不受开关与手动标题锁影响，只返回建议、不保存标题或跳过轮次基线；可能刷新派生的历史索引）：进行中按钮禁用、图标换成 `Loader2`（`animate-spin` + `motion-reduce:animate-none`，标签文字不变、不改变按钮宽度）；它是一次性生成而不是重新读取，不套 §4.1 的转圈 → 对号，也不进 §7。成功且 `changed` 为真时把建议填进输入框并全选，`role="status"` 行提示「确认后保存为手动标题」——只有用户确认才保存，保存即成为手动标题；`changed` 为假时同一行提示「当前标题已合适」，不改输入框；失败在行内 `role="alert"` 显示按错误码（`engine_disabled` / `not_found` / `no_content` / `timeout` / `invalid_output` / `failed`，未知串按 `failed`）映射的 `chat.suggestTitleError.*` 文案，草稿保留、可再点重试。生成期间仍可编辑草稿；一旦用户编辑，晚到的建议、保留原标题或错误一律丢弃，不抢焦点、不覆盖草稿，即使用户改后又恢复原值也一样，请求结束后允许重试。弹窗关闭（卸载）后晚到的结果与错误一律丢弃；换另一会话打开重命名按会话 key 重新挂载，不继承上一个的草稿与请求。远程（插件提供、无本地记录）会话不显示「生成标题」。回归：`RenameSessionDialog.test.tsx`、`auto-title-settings.test.tsx`、`builtin-search.test.tsx`。
 
 ## 4. 动作反馈
 
@@ -353,6 +355,7 @@ Claude 本机原生订阅渠道在输入框下方独立显示紧凑额度入口�
 
 | 版本 | 时间 | 内容 |
 |---|---|---|
+| v0.85 | 2026-10-09 | Claude 新建渠道及自动命名设置缺省统一为 Sonnet / xhigh，保留已有显式选择，其他来源命名 effort 默认不变 |
 | v0.84 | 2026-10-07 | OpenAI / Codex 运行中提供原生引导与下一轮排队；引导等待同回合原生确认，不打断任务；保留流式正文、计时与用量，失败和未知投递保留手动重试，覆盖完成 / 停止竞争 |
 | v0.83 | 2026-10-06 | 兼容合法 legacy node/reply 第 0 版读取并原样显示；仅接受精确关联版本，原生/项目 schema 保持；对现有不可用的第 0 版批注写入禁用并说明，布局 CAS 独立 |
 | v0.82 | 2026-10-06 | Canvas GET 独立 8 MiB 固定预算，超限准确报数并停止读取、不显示部分内容；其他读取/写回执及投影边界保持，未新增 UI 入口 |

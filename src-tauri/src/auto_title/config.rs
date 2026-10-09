@@ -2,7 +2,7 @@ use crate::settings::AppSettings;
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub(super) const DEFAULT_MODEL: &str = "sonnet";
-pub(super) const DEFAULT_EFFORT: &str = "low";
+pub(super) const DEFAULT_EFFORT: &str = "xhigh";
 pub(super) const DEFAULT_ENGINE: &str = "claude";
 
 /// A malformed naming field must not discard unrelated application settings.
@@ -47,7 +47,7 @@ pub(crate) fn normalize(settings: &mut AppSettings) {
         } else if matches!(effort, "low" | "medium" | "high" | "xhigh" | "max" | "ultra") {
             effort
         } else {
-            DEFAULT_EFFORT
+            "low"
         };
         settings.auto_title_effort = Some(effort.to_string());
     }
@@ -78,10 +78,10 @@ impl NamingConfig {
             model: settings
                 .auto_title_model
                 .unwrap_or_else(|| if engine == "claude" { DEFAULT_MODEL.into() } else { String::new() }),
-            engine,
             effort: settings
                 .auto_title_effort
-                .unwrap_or_else(|| DEFAULT_EFFORT.into()),
+                .unwrap_or_else(|| if engine == "claude" { DEFAULT_EFFORT.into() } else { "low".into() }),
+            engine,
         }
     }
 
@@ -210,6 +210,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn effort_defaults_are_engine_specific_and_preserve_explicit_choices() {
+        for engine in ["claude", "codex", "pi"] {
+            for saved in [None, Some("invalid"), Some("low"), Some("high")] {
+                let settings = AppSettings {
+                    auto_title_engine: Some(engine.into()),
+                    auto_title_effort: saved.map(str::to_string),
+                    ..Default::default()
+                };
+                let expected = match saved {
+                    Some("low") => "low",
+                    Some("high") => "high",
+                    _ if engine == "claude" => "xhigh",
+                    _ => "low",
+                };
+                assert_eq!(NamingConfig::from_settings(&settings).effort, expected);
+            }
+        }
+    }
+
+    #[test]
     fn legacy_invalid_and_explicit_disabled_settings_keep_chat_preferences() {
         for raw in [
             serde_json::json!({}),
@@ -225,7 +245,7 @@ mod tests {
             normalize(&mut settings);
             let config = NamingConfig::from_settings(&settings);
             assert_eq!(config.model, "sonnet");
-            assert_eq!(config.effort, "low");
+            assert_eq!(config.effort, "xhigh");
             assert_ne!(settings.auto_title_enabled, Some(true));
             assert_eq!(settings.default_models["claude"], "opus");
             assert_eq!(settings.default_efforts["claude"], "max");

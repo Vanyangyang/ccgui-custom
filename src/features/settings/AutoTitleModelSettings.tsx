@@ -42,7 +42,8 @@ export function AutoTitleModelSettings({ settings, onModelChange, onEffortChange
   const levels = getEffortLevels(engine).filter((level) => !selected?.effortLevels || selected.effortLevels.includes(level));
   const normalized = engine === "pi" && settings.autoTitleEffort === "ultra"
     ? "max" : normalizeEffortLevel(engine, settings.autoTitleEffort);
-  const effort = levels.includes(normalized as EffortLevel) ? normalized as EffortLevel : "low";
+  const effort = levels.includes(normalized as EffortLevel)
+    ? normalized as EffortLevel : engine === "claude" ? "xhigh" : "low";
   const enabled = settings.autoTitleEnabled === true;
   // A missing entry stays visible; selecting another callable entry is the
   // only action that changes the saved source/model pair.

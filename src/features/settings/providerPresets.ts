@@ -79,7 +79,7 @@ export function buildDefaultClaudeSettings(): Record<string, unknown> & {
     },
     hasCompletedOnboarding: true,
     language: "简体中文",
-    model: "opus",
+    model: "sonnet",
     skipAutoPermissionPrompt: true,
     teammateMode: "in-process",
     tui: "fullscreen",

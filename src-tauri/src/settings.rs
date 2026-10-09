@@ -48,7 +48,7 @@ pub struct AppSettings {
     pub enabled_builtin_agent_ids: Vec<String>,
     #[serde(default = "default_language")]
     pub language: String,
-    #[serde(default)]
+    #[serde(default = "default_models", deserialize_with = "deserialize_default_models")]
     pub default_models: HashMap<String, String>,
     /// Per-engine user-added custom model ids, merged into the chat model
     /// picker alongside the CLI's catalog (设置 → CLI → 自定义模型).
@@ -58,7 +58,7 @@ pub struct AppSettings {
     /// an empty list disables spawning children for that engine.
     #[serde(default)]
     pub leader_allowed_models: HashMap<String, Vec<String>>,
-    #[serde(default)]
+    #[serde(default = "default_claude_efforts", deserialize_with = "deserialize_default_efforts")]
     pub default_efforts: HashMap<String, String>,
     /// Independent Claude Ultracode default, supplied explicitly by chat clients.
     #[serde(default)]
@@ -206,7 +206,7 @@ pub struct AppSettings {
     /// Model selector for naming; None uses the source's default model.
     #[serde(default, deserialize_with = "crate::auto_title::config::optional_string")]
     pub auto_title_model: Option<String>,
-    /// Independent naming effort. None = legacy "low"; unsupported models omit it.
+    /// Independent naming effort. None = Claude xhigh, other engines low; unsupported models omit it.
     #[serde(default, deserialize_with = "crate::auto_title::config::optional_string")]
     pub auto_title_effort: Option<String>,
     /// Per-engine binary overrides. flatten keeps the legacy flat shape
@@ -329,16 +329,39 @@ pub fn generate_pair_key() -> String {
     out
 }
 
+fn default_models() -> HashMap<String, String> {
+    HashMap::from([("claude".into(), "sonnet".into())])
+}
+
+fn default_claude_efforts() -> HashMap<String, String> {
+    HashMap::from([("claude".into(), "xhigh".into())])
+}
+
+fn deserialize_default_models<'de, D: serde::Deserializer<'de>>(d: D) -> Result<HashMap<String, String>, D::Error> {
+    let saved = HashMap::<String, String>::deserialize(d)?;
+    let mut defaults = default_models();
+    defaults.extend(saved);
+    Ok(defaults)
+}
+
+fn deserialize_default_efforts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<HashMap<String, String>, D::Error> {
+    let saved = HashMap::<String, String>::deserialize(d)?;
+    let mut defaults = default_claude_efforts();
+    defaults.extend(saved);
+    Ok(defaults)
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         let mut default_efforts = HashMap::new();
-        // 为所有引擎设置默认推理强度为 "medium"
+        // Claude defaults to xhigh; other engines retain medium.
         for engine in &[
             "claude", "pi", "omp", "agy", "codex", "grok", "opencode", "kimi", "dsh", "qoder",
             "qoder-cn",
         ] {
             default_efforts.insert(engine.to_string(), "medium".to_string());
         }
+        default_efforts.extend(default_claude_efforts());
 
         Self {
             theme: default_theme(),
@@ -353,7 +376,7 @@ impl Default for AppSettings {
             web_relay_key: None,
             web_relay_on: None,
             language: default_language(),
-            default_models: HashMap::new(),
+            default_models: default_models(),
             custom_models: HashMap::new(),
             leader_allowed_models: HashMap::new(),
             default_efforts,
@@ -1016,6 +1039,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn claude_defaults_fill_missing_preferences_without_overwriting_saved_choices() {
+        let fresh = AppSettings::default();
+        assert_eq!(fresh.default_models["claude"], "sonnet");
+        assert_eq!(fresh.default_efforts["claude"], "xhigh");
+        assert_eq!(fresh.default_efforts["codex"], "medium");
+        for raw in [
+            serde_json::json!({}),
+            serde_json::json!({"defaultModels": {}, "defaultEfforts": {}}),
+            serde_json::json!({"defaultModels": {"codex": "saved"}, "defaultEfforts": {"codex": "high"}}),
+        ] {
+            let settings: AppSettings = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(settings.default_models["claude"], "sonnet");
+            assert_eq!(settings.default_efforts["claude"], "xhigh");
+            if raw["defaultModels"]["codex"].is_string() {
+                assert_eq!(settings.default_models["codex"], "saved");
+                assert_eq!(settings.default_efforts["codex"], "high");
+            }
+        }
+        for (model, effort) in [("opus", "low"), ("default", "medium"), ("", "")] {
+            let settings: AppSettings = serde_json::from_value(serde_json::json!({
+                "defaultModels": {"claude": model}, "defaultEfforts": {"claude": effort}
+            })).unwrap();
+            let reopened: AppSettings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+            assert_eq!(reopened.default_models["claude"], model);
+            assert_eq!(reopened.default_efforts["claude"], effort);
+        }
+    }
+
+    #[test]
     fn leader_model_policy_legacy_deserialization_and_round_trip() {
         let legacy: AppSettings = serde_json::from_value(serde_json::json!({"theme":"dark"})).unwrap();
         assert!(legacy.leader_allowed_models.is_empty());
@@ -1365,7 +1417,7 @@ mod tests {
             ("opus", "xhigh", "opus", "xhigh"),
             ("haiku", "max", "haiku", "max"),
             ("sonnet", "ultra", "sonnet", "max"),
-            ("bad", "bad", "sonnet", "low"),
+            ("bad", "bad", "sonnet", "xhigh"),
         ] {
             let mut settings = AppSettings {
                 auto_title_enabled: Some(false),

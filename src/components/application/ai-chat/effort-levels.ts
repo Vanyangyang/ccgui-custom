@@ -18,6 +18,10 @@ export function getEffortLevels(engineId: string): readonly EffortLevel[] {
   return engineId === "claude" ? CLAUDE_EFFORT_LEVELS : EFFORT_LEVELS;
 }
 
+export function getDefaultEffort(engineId: string): EffortLevel {
+  return engineId === "claude" ? "xhigh" : "medium";
+}
+
 /** Older Claude selections used ultra for the highest effort stop. */
 export function normalizeEffortLevel<T extends string | null | undefined>(
   engineId: string,

@@ -133,13 +133,29 @@ describe("General → 行为 auto-naming rows", () => {
     container.remove();
   });
 
-  it("defaults to off with Sonnet shown and the model select disabled", async () => {
+  it("defaults to off with Sonnet / xhigh shown and the selectors disabled", async () => {
     await mount(SETTINGS);
     expect(autoTitleSwitch().checked).toBe(false);
     expect(row("autoTitle").textContent).toContain(i18n.t("settings.autoTitleDesc"));
     expect(modelTrigger().disabled).toBe(true);
     expect(modelTrigger().textContent).toContain(i18n.t("settings.autoTitleModelSonnet"));
     expect(effortTrigger().disabled).toBe(true);
+    expect(effortTrigger().textContent).toContain(i18n.t("chat.effortXhigh"));
+    expect(updateAppSettings).not.toHaveBeenCalled();
+  });
+
+  it("preserves explicit Claude model and low effort without saving on read", async () => {
+    await mount({ ...SETTINGS, autoTitleEnabled: true, autoTitleModel: "opus", autoTitleEffort: "low" });
+    expect(modelTrigger().textContent).toContain("Opus");
+    expect(effortTrigger().textContent).toContain(i18n.t("chat.effortLow"));
+    expect(updateAppSettings).not.toHaveBeenCalled();
+  });
+
+  it.each(["codex", "pi"])("keeps %s missing effort at low", async (engine) => {
+    autoTitleModels.mockResolvedValueOnce([{
+      engine, provider: engine, id: "model", name: "Model", resolvedModel: "model", supportsEffort: true,
+    }]);
+    await mount({ ...SETTINGS, autoTitleEnabled: true, autoTitleEngine: engine, autoTitleModel: "model" });
     expect(effortTrigger().textContent).toContain(i18n.t("chat.effortLow"));
     expect(updateAppSettings).not.toHaveBeenCalled();
   });
@@ -220,7 +236,7 @@ describe("General → 行为 auto-naming rows", () => {
     await mount({ ...SETTINGS, autoTitleModel: "invalid", autoTitleEffort: "invalid", autoTitleEnabled: false });
     expect(modelTrigger().textContent).toContain("invalid · Claude Code");
     expect(modelTrigger().textContent).toContain(i18n.t("settings.autoTitleModelUnavailable"));
-    expect(effortTrigger().textContent).toContain(i18n.t("chat.effortLow"));
+    expect(effortTrigger().textContent).toContain(i18n.t("chat.effortXhigh"));
     expect(autoTitleSwitch().checked).toBe(false);
     expect(updateAppSettings).not.toHaveBeenCalled();
     await act(async () => root.unmount());
@@ -292,7 +308,7 @@ describe("General → 行为 auto-naming rows", () => {
     ] as AutoTitleModel[]);
     await mount({ ...SETTINGS, autoTitleEnabled: true });
     expect(modelTrigger().textContent).toContain(i18n.t("settings.autoTitleModelSonnet"));
-    expect(effortTrigger().textContent).toContain(i18n.t("chat.effortLow"));
+    expect(effortTrigger().textContent).toContain(i18n.t("chat.effortXhigh"));
     expect(updateAppSettings).not.toHaveBeenCalled();
     await pick(modelTrigger(), "Haiku");
     expect(updateAppSettings.mock.calls.at(-1)![0]).toMatchObject({ autoTitleEngine: "claude", autoTitleModel: "haiku" });
