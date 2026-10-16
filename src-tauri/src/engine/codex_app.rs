@@ -20,8 +20,8 @@
 //! usage (it arrives earlier via `thread/tokenUsage/updated`), and there is no
 //! `turn/failed` notification — a failed turn is a `turn/completed` whose
 //! `turn.status` is `failed` with an explanatory `turn.error.message`. Both
-//! shapes are terminal so a newer CLI cannot hang the pump until the prompt
-//! timeout.
+//! shapes are terminal. Active turns have no total time limit; RPC setup and
+//! interruption still have bounded deadlines.
 //!
 //! Auto selects Codex's own Auto-review with the workspace sandbox. Its
 //! effective policy, reviewer and feature are verified before a turn starts.
@@ -75,6 +75,9 @@ use super::{
 /// the same contract as the sibling drivers.
 const CANCELLED: &str = "codex turn cancelled";
 
+#[path = "sidechat_codex.rs"]
+mod sidechat_codex;
+
 /// `thread/start` builds the thread's context before it can answer — on a large
 /// workspace that is the expensive call of the whole turn, so it gets far more
 /// headroom than a plain RPC.
@@ -115,13 +118,16 @@ struct TurnView {
     /// it would print the answer twice. Same for reasoning.
     streamed_message: Option<String>,
     streamed_reasoning: Option<String>,
-    /// Turn id from the `turn/start` reply — the handle `turn/interrupt` needs.
+    /// Current turn from its own RPC reply. Child and stale
+    /// turn notifications must never replace this identity.
     turn_id: Option<String>,
     /// Last `thread/tokenUsage/updated` payload, folded into this turn's Done:
     /// the terminal notification itself carries no usage.
     last_usage: Option<Value>,
     /// Independent diagnostics; never changes content or billing projection.
     throughput: CodexThroughput,
+    /// Bound to the native account/config before this process starts.
+    quota_binding: Option<crate::codex_quota::Binding>,
     exit_unconfirmed: bool,
     isolated_home: Option<std::path::PathBuf>,
     /// This run is a human-approved planning turn (`permission == "plan"`):
@@ -135,6 +141,8 @@ struct TurnView {
     /// may be handed to it when the user enables it (see `codex_desktop`).
     desktop_handoff: bool,
     auto_review: bool,
+    /// Set only after this run's turn/start reply; cleared at settlement.
+    /// Also gates content and terminal notifications, not just approvals.
     accepting_approvals: bool,
     auto_reviews: codex_auto_review::Reviews,
     file_changes: HashMap<String, Value>,
@@ -204,7 +212,7 @@ impl AppServer {
         &mut self,
         label: &str,
         expect: Expect<'_>,
-        deadline: Instant,
+        deadline: Option<Instant>,
         killed: &AtomicBool,
         interrupt: Option<(&str, &str)>,
         // `Send` is required: the driver runs inside a spawned task, and a
@@ -230,7 +238,8 @@ impl AppServer {
                     // completion, not on the acknowledgement.
                     Some((thread_id, turn_id)) if !interrupted => {
                         interrupted = true;
-                        deadline = deadline.min(Instant::now() + INTERRUPT_SETTLE_TIMEOUT);
+                        let stop_deadline = Instant::now() + INTERRUPT_SETTLE_TIMEOUT;
+                        deadline = Some(deadline.map_or(stop_deadline, |at| at.min(stop_deadline)));
                         self.request(
                             "turn/interrupt",
                             json!({ "threadId": thread_id, "turnId": turn_id }),
@@ -247,7 +256,9 @@ impl AppServer {
             }
             // Poll in short slices instead of blocking on the socket, so a kill
             // is honored within KILL_POLL rather than at the next line.
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline
+                .map(|at| at.saturating_duration_since(Instant::now()))
+                .unwrap_or(KILL_POLL);
             if remaining.is_zero() {
                 return Err(if interrupted {
                     CANCELLED.to_string()
@@ -342,8 +353,22 @@ fn route(core: &TurnCore, state: &mut TurnState, view: &mut TurnView, value: &Va
     };
     let params = value.get("params").cloned().unwrap_or(Value::Null);
     if value.get("id").is_none_or(Value::is_null) {
-        if let Some(payload) = view.throughput.observe(method, &params) {
-            core.dispatch_event(state, EngineEvent::Throughput(payload));
+        if let Some(binding) = view.quota_binding.as_ref() {
+            if matches!(method, "account/rateLimits/updated" | "account/updated") {
+                crate::codex_quota::ingest_notification(binding, method, &params, &core.sink);
+            }
+        }
+        if method == "account/updated" && crate::codex_quota::account_notification_invalidates(&params) {
+            // A process bound to the previous identity must never attach late
+            // windows to a newer identity verified by a concurrent refresh.
+            view.quota_binding = None;
+        }
+        // Restored same-thread usage may seed throughput before turn/start,
+        // but a child thread must not replace that baseline during resume.
+        if belongs_to_thread(state, &params) {
+            if let Some(payload) = view.throughput.observe(method, &params) {
+                core.dispatch_event(state, EngineEvent::Throughput(payload));
+            }
         }
     }
     match value.get("id").filter(|id| !id.is_null()) {
@@ -366,6 +391,12 @@ fn handle_server_request(
         // question becomes an app card and the turn stays parked until the user
         // picks. `answer_frame` writes the response later, on this same pipe.
         "item/tool/requestUserInput" => {
+            if super::sidechat::is_side_run_id(&core.run_id)
+                || !notification_belongs_to_turn(state, view, params) {
+                // Do not park a child's or stale turn's question on the parent.
+                // It still needs a reply so the server cannot wait forever.
+                return Handled::Answer(jsonrpc_result_response(id, json!({ "answers": {} })));
+            }
             let (cards, ids) = question_cards(params);
             if cards.is_empty() {
                 // A question the card UI cannot render must not wedge the turn:
@@ -409,14 +440,22 @@ fn handle_notification(
     method: &str,
     params: &Value,
 ) -> Handled {
+    // One app-server connection also carries subagent notifications. Only the
+    // requested turn may project content/usage or end the pump. Account-wide
+    // events are handled independently in route; request resolution has its
+    // own thread + parked-request identity check below.
+    if method == "turn/started" {
+        // Only the start RPC reply can distinguish our new turn from a late
+        // same-thread notification belonging to a previous turn.
+        return Handled::Ignore;
+    }
+    if (method.starts_with("item/") || method.starts_with("turn/")
+        || matches!(method, "thread/tokenUsage/updated" | "error"))
+        && !notification_belongs_to_turn(state, view, params)
+    {
+        return Handled::Ignore;
+    }
     match method {
-        "turn/started" => {
-            if view.accepting_approvals && params.get("threadId").and_then(Value::as_str) == state.native_session_id.as_deref() {
-                if let Some(id) = params.pointer("/turn/id").and_then(Value::as_str) {
-                    view.turn_id = Some(id.to_string());
-                }
-            }
-        }
         "item/autoApprovalReview/started" | "item/autoApprovalReview/completed" => {
             if view.auto_review && view.accepting_approvals && belongs_to_turn(state, view, params) {
                 if let Some(review) = view.auto_reviews.observe(params) {
@@ -506,9 +545,8 @@ fn handle_notification(
             }
         }
         "thread/started" => {
-            if let Some(thread_id) = params.pointer("/thread/id").and_then(Value::as_str) {
-                core.dispatch_event(state, EngineEvent::SessionId(thread_id.to_string()));
-            }
+            // The matching thread/start, thread/resume or thread/fork RPC reply
+            // adopts the session. This notification can announce a child.
         }
         // Terminal. A failed turn arrives here as a completion whose status is
         // `failed` with an explanatory message, so both shapes are read the
@@ -517,7 +555,7 @@ fn handle_notification(
         "turn/completed" | "turn/failed" => {
             abort_reviews(core, state, view);
             let turn = params.get("turn");
-            let failed = turn
+            let failed = method == "turn/failed" || turn
                 .and_then(|turn| turn.get("status"))
                 .and_then(Value::as_str)
                 == Some("failed");
@@ -777,8 +815,26 @@ fn handle_item(
     }
 }
 
+fn belongs_to_thread(state: &TurnState, params: &Value) -> bool {
+    state.native_session_id.as_deref().is_some_and(|expected| {
+        params.get("threadId").and_then(Value::as_str) == Some(expected)
+    })
+}
+
+fn notification_belongs_to_turn(state: &TurnState, view: &TurnView, params: &Value) -> bool {
+    if !view.accepting_approvals || !belongs_to_thread(state, params) {
+        return false;
+    }
+    view.turn_id.as_deref().is_some_and(|expected| notification_turn_id(params) == Some(expected))
+}
+
+fn notification_turn_id(params: &Value) -> Option<&str> {
+    params.get("turnId").and_then(Value::as_str)
+        .or_else(|| params.pointer("/turn/id").and_then(Value::as_str))
+}
+
 fn belongs_to_turn(state: &TurnState, view: &TurnView, params: &Value) -> bool {
-    if params.get("threadId").and_then(Value::as_str) != state.native_session_id.as_deref() {
+    if !belongs_to_thread(state, params) {
         return false;
     }
     match (view.turn_id.as_deref(), params.get("turnId").and_then(Value::as_str)) {
@@ -1349,6 +1405,67 @@ fn spawn_app_server(command: &mut Command, workspace: &Path) -> Result<SpawnedCo
     })
 }
 
+/// A bounded, prompt-free account query using the same owned transport as chat.
+/// No thread, tools, user conversation, or registry entry is created.
+pub(crate) async fn read_account_quota(
+    binding: &crate::codex_quota::Binding,
+) -> Result<crate::codex_quota::QueryResult, &'static str> {
+    let settings = crate::settings::read_settings().map_err(|_| "cli_unavailable")?;
+    let bin = super::engine_bin(&settings, "codex");
+    let mut command = super::command_for_binary(&bin);
+    command.arg("app-server");
+    for config in ["mcp_servers={}", "features.hooks=false", "features.apps=false",
+        "features.plugins=false", "features.remote_plugin=false", "features.memories=false",
+        "features.goals=false", "cloud.skills.enabled=false", "notify=[]"] {
+        command.args(["-c", config]);
+    }
+    command.env("CODEX_HOME", &binding.home).env("PATH", super::resolve::cli_search_path());
+    crate::development_profile::enforce_homes(&mut command);
+    let mut spawned = spawn_app_server(&mut command, &binding.workspace).map_err(|_| "cli_unavailable")?;
+    let killed = AtomicBool::new(false);
+    let result = async {
+        let server = &mut spawned.server;
+        let deadline = Instant::now() + Duration::from_secs(22);
+        // Never echo CLI error strings or raw responses across IPC: they may
+        // contain provider configuration. The UI gets stable error codes only.
+        let key = server.request("initialize", json!({"clientInfo": {
+            "name":"ccgui_quota", "version":env!("CARGO_PKG_VERSION")
+        }})).await.map_err(|_| "query_failed")?;
+        let mut reject_request = |value: &Value| {
+            if value.get("method").is_some() {
+                if let Some(id) = value.get("id").filter(|v| !v.is_null()) {
+                    return Handled::Answer(json!({"id":id,"error":{"code":-32601,"message":"Account query does not execute tools"}}));
+                }
+            }
+            Handled::Ignore
+        };
+        server.pump("quota initialize", Expect::Reply(&key), Some(deadline), &killed, None, &mut reject_request)
+            .await.map_err(|_| "query_failed")?.ok_or("query_failed")?;
+        server.write(&json!({"method":"initialized","params":{}})).await.map_err(|_| "query_failed")?;
+        let key = server.request("config/read", json!({"cwd":binding.workspace,"includeLayers":false}))
+            .await.map_err(|_| "query_failed")?;
+        let config = server.pump("quota config", Expect::Reply(&key), Some(deadline), &killed, None, &mut reject_request)
+            .await.map_err(|_| "query_failed")?.ok_or("query_failed")?;
+        if !config.get("config").is_some_and(crate::codex_quota::official_config) {
+            return Err("provider_auth_unavailable");
+        }
+        let key = server.request("account/read", json!({"refreshToken":false})).await.map_err(|_| "query_failed")?;
+        let account = server.pump("quota account", Expect::Reply(&key), Some(deadline), &killed, None, &mut reject_request)
+            .await.map_err(|_| "query_failed")?.ok_or("query_failed")?;
+        let account = crate::codex_quota::parse_account(&account)?;
+        let key = server.request("account/rateLimits/read", json!({})).await.map_err(|_| "query_failed")?;
+        let limits = server.pump("quota limits", Expect::Reply(&key), Some(deadline), &killed, None, &mut reject_request)
+            .await.map_err(|_| "query_failed")?.ok_or("query_failed")?;
+        if !binding.current() { return Err("auth_changed"); }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let windows = crate::codex_quota::parse_limits(&limits, now).ok_or("quota_not_available")?;
+        let (credits, reset_credits) = crate::codex_quota::parse_credits(&limits, now);
+        Ok(crate::codex_quota::QueryResult { account, windows, credits, reset_credits })
+    }.await;
+    teardown(&mut spawned.child).await;
+    result
+}
+
 // ==================== turn driver ====================
 
 /// Run one app-server turn and settle it exactly like the sibling drivers: a
@@ -1459,6 +1576,14 @@ async fn settle(
     if !view.exit_unconfirmed {
         state.confirm_exit(core);
     }
+    super::sidechat::finish_run(&core.run_id);
+    if super::sidechat::is_ephemeral_run_id(&core.run_id) {
+        super::sidechat::spawn_ephemeral_cleanup(
+            core.db.clone(),
+            core.engine_id.clone(),
+            state.native_session_id.clone(),
+        );
+    }
     core.sink.flush();
 }
 
@@ -1494,11 +1619,28 @@ async fn drive(
     killed: &Arc<AtomicBool>,
     decision: Option<&DecisionCheck>,
 ) -> Result<(), String> {
+    if super::sidechat::is_side_run_id(&core.run_id) {
+        sidechat_codex::configure(command);
+        // No thread/model operation during discovery. CLI overrides merge
+        // maps, so mcp_servers={} cannot disable inherited servers.
+        let mut probe = spawn_app_server(command, &req.workspace)?;
+        let configuration = sidechat_config_probe(&mut probe.server, req, killed).await;
+        teardown(&mut probe.child).await;
+        if !matches!(probe.child.try_wait(), Ok(Some(_))) {
+            return Err("Codex Sidechat configuration probe did not exit".into());
+        }
+        sidechat_codex::disable_mcp(command, &configuration?)?;
+        super::sidechat::run_owner(&core.run_id)?;
+    }
     if codex_read_only::requested(req) {
+        view.quota_binding = None;
         view.isolated_home = Some(
             std::fs::canonicalize(codex_read_only::isolated_home(command)?)
                 .map_err(|_| "Cannot verify isolated Codex home")?,
         );
+    }
+    if !codex_read_only::requested(req) {
+        view.quota_binding = crate::codex_quota::binding(req.provider_id.as_deref(), Some(&req.workspace)).ok();
     }
     let mut spawned = spawn_app_server(command, &req.workspace)?;
     view.exit_unconfirmed = true;
@@ -1521,6 +1663,25 @@ async fn drive(
         || continue_in_desktop(core, state, view, req, killed),
     )
     .await
+}
+
+async fn sidechat_config_probe(
+    server: &mut AppServer,
+    req: &SendRequest,
+    killed: &AtomicBool,
+) -> Result<Value, String> {
+    let mut configuration = None;
+    for (method, params) in [
+        ("initialize", json!({"clientInfo":{"name":"ccgui-sidechat-preflight","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})),
+        ("config/read", json!({"cwd":req.workspace.to_string_lossy(),"includeLayers":false})),
+    ] {
+        let key = server.request(method, params).await?;
+        let result = server.pump(method, Expect::Reply(&key), Some(Instant::now() + RPC_HANDSHAKE_TIMEOUT),
+            killed, None, &mut |_| Handled::Ignore).await?
+            .ok_or("Codex Sidechat configuration probe ended without a response")?;
+        if method == "config/read" { configuration = Some(result); }
+    }
+    configuration.ok_or_else(|| "Codex Sidechat configuration probe returned no configuration".into())
 }
 
 /// Keep the settings read and Desktop execution lazy: a native success or an
@@ -1822,7 +1983,7 @@ async fn verify_auto_review_feature(
         let key = server.request("experimentalFeature/list", json!({
             "threadId":thread_id,"limit":1000,"cursor":cursor,
         })).await.map_err(|error| format!("{} {error}", codex_auto_review::UNAVAILABLE))?;
-        let page = server.pump("Codex Auto-review capability check", Expect::Reply(&key), deadline, killed, None,
+        let page = server.pump("Codex Auto-review capability check", Expect::Reply(&key), Some(deadline), killed, None,
             &mut |value| route(core, state, view, value)).await
             .map_err(|error| format!("{} {error}", codex_auto_review::UNAVAILABLE))?
             .ok_or_else(|| format!("{} Codex ended before the reviewer capability was verified", codex_auto_review::UNAVAILABLE))?;
@@ -1901,7 +2062,8 @@ async fn handshake_and_start(
     // them. If the server then refuses the fields, the rpc error fails the
     // turn — there is no degraded fallback.
     view.auto_review = codex_auto_review::enabled(req.permission.as_deref());
-    let experimental = view.auto_review || codex_read_only::requested(req)
+    let side_run = super::sidechat::is_side_run_id(&core.run_id);
+    let experimental = side_run || view.auto_review || codex_read_only::requested(req)
         || decision.is_some()
         || req.permission.as_deref() == Some("plan");
     let key = server
@@ -1917,7 +2079,7 @@ async fn handshake_and_start(
         .pump(
             "initialize",
             Expect::Reply(&key),
-            deadline,
+            Some(deadline),
             killed,
             None,
             &mut |value| route(core, state, view, value),
@@ -1938,7 +2100,7 @@ async fn handshake_and_start(
                 .pump(
                     method,
                     Expect::Reply(&key),
-                    Instant::now() + RPC_HANDSHAKE_TIMEOUT,
+                    Some(Instant::now() + RPC_HANDSHAKE_TIMEOUT),
                     killed,
                     None,
                     &mut |value| route(core, state, view, value),
@@ -1961,6 +2123,13 @@ async fn handshake_and_start(
             }
         }
     }
+    if side_run {
+        let key = server.request("config/read", json!({"cwd":req.workspace.to_string_lossy(),"includeLayers":false})).await?;
+        let response = server.pump("config/read", Expect::Reply(&key), Some(Instant::now() + RPC_HANDSHAKE_TIMEOUT),
+            killed, None, &mut |value| route(core, state, view, value)).await?
+            .ok_or("Codex Sidechat configuration verification ended without a response")?;
+        sidechat_codex::validate_config(&response)?;
+    }
     // Read the effective configuration only for managed role turns. Append to
     // the user's own developer instructions; never replace them with our role
     // guidance or write it to config.toml. Empty guidance clears a disabled role.
@@ -1969,7 +2138,7 @@ async fn handshake_and_start(
             "cwd": req.workspace.to_string_lossy(), "includeLayers": false,
         })).await?;
         let config = server.pump(
-            "config/read", Expect::Reply(&key), Instant::now() + RPC_HANDSHAKE_TIMEOUT,
+            "config/read", Expect::Reply(&key), Some(Instant::now() + RPC_HANDSHAKE_TIMEOUT),
             killed, None, &mut |value| route(core, state, view, value),
         ).await?.ok_or("Codex role configuration read ended without a response")?;
         Some(append_host_instructions(config.pointer("/config/developer_instructions").and_then(Value::as_str), role))
@@ -1985,6 +2154,21 @@ async fn handshake_and_start(
     let (method, mut params) = match req.session_id.as_deref() {
         Some(thread_id) => ("thread/resume", json!({ "threadId": thread_id })),
         None => ("thread/start", json!({})),
+    };
+    let (method, deadline) = match super::sidechat::codex_spec(&core.run_id) {
+        Some(spec) => {
+            if spec.ephemeral {
+                params["ephemeral"] = json!(true);
+            }
+            if let Some(parent_id) = spec.fork_from {
+                params["threadId"] = json!(parent_id);
+                params["deferGoalContinuation"] = json!(true);
+                ("thread/fork", Instant::now() + RESUME_TIMEOUT)
+            } else {
+                (method, deadline)
+            }
+        }
+        None => (method, deadline),
     };
     params["cwd"] = json!(req.workspace.to_string_lossy());
     if view.auto_review {
@@ -2023,7 +2207,7 @@ async fn handshake_and_start(
         .pump(
             method,
             Expect::Reply(&key),
-            deadline,
+            Some(deadline),
             killed,
             None,
             &mut |value| route(core, state, view, value),
@@ -2052,6 +2236,32 @@ async fn handshake_and_start(
     if state.saw_error || killed.load(Ordering::SeqCst) {
         return Err("Codex native session identity was rejected or the launch was stopped".into());
     }
+    // Adopt the newly created branch before a capability failure so its
+    // transcript remains owned/hidden and can be reclaimed on every exit.
+    let side_needs_goal_clear = if side_run {
+        sidechat_codex::validate_thread(&result)?;
+        sidechat_codex::requires_goal_clear(&result, super::sidechat::is_ephemeral_run_id(&core.run_id))?
+    } else { false };
+    if side_needs_goal_clear {
+        // Only the owned branch is touched; inherited goals must not continue
+        // the main task automatically after answering a side question.
+        // Ephemeral threads cannot have goals: native goal RPCs reject them.
+        for (method, params) in [
+            ("thread/goal/clear", json!({"threadId":&thread_id,"origin":"user"})),
+            ("thread/goal/get", json!({"threadId":&thread_id})),
+        ] {
+            let key = server.request(method, params).await?;
+            let response = server.pump(method, Expect::Reply(&key), Some(Instant::now() + RPC_HANDSHAKE_TIMEOUT),
+                killed, None, &mut |value| route(core, state, view, value)).await?
+                .ok_or("Codex Sidechat goal isolation ended without a response")?;
+            if method == "thread/goal/clear" && !response.get("cleared").is_some_and(Value::is_boolean) {
+                return Err("Codex Sidechat could not verify inherited goal removal".into());
+            }
+            if method == "thread/goal/get" && response.get("goal") != Some(&Value::Null) {
+                return Err("Codex Sidechat still has an inherited goal".into());
+            }
+        }
+    }
     let thread_model = result.get("model").and_then(Value::as_str).map(str::to_string);
     if let Some(model) = thread_model.as_deref() {
         core.dispatch_event(state, EngineEvent::Model(model.to_string()));
@@ -2072,7 +2282,7 @@ async fn handshake_and_start(
         verify_plan_item(server, core, state, view, &thread_id, check, killed).await?;
     }
     let mut turn_params = json!({ "threadId": thread_id, "input": turn_input(req) });
-    if codex_read_only::requested(req) {
+    if codex_read_only::requested(req) || side_run {
         turn_params["approvalPolicy"] = json!("never");
         turn_params["sandboxPolicy"] = json!({"type":"readOnly","networkAccess":false});
     }
@@ -2100,39 +2310,96 @@ async fn handshake_and_start(
             turn_params["model"] = json!(model);
         }
     }
+    if killed.load(Ordering::SeqCst) {
+        return Err("Codex launch was stopped before turn/start".into());
+    }
     view.throughput.begin(&thread_id, req.session_id.is_none());
+    start_requested_turn(server, core, state, view, turn_params, ack_timeout, killed).await
+}
+
+/// Notifications can precede turn/start's reply, including late notifications
+/// from an old turn on a resumed thread. Wait for the request's own identity
+/// before projecting any of them; a child completion cannot swallow this ack.
+async fn start_requested_turn(
+    server: &mut AppServer,
+    core: &TurnCore,
+    state: &mut TurnState,
+    view: &mut TurnView,
+    turn_params: Value,
+    ack_timeout: Duration,
+    killed: &AtomicBool,
+) -> Result<Option<TurnStarted>, String> {
+    let thread_id = turn_params.get("threadId").and_then(Value::as_str)
+        .ok_or("turn/start requires a thread id")?.to_string();
+    let mut early = Vec::new();
+    let mut early_bytes = 0usize;
+    let mut overflow = false;
     let key = server.request("turn/start", turn_params).await?;
-    view.accepting_approvals = true;
-    // A fast turn can be over before its own acknowledgement is read, so an
-    // ended pump here is a settled turn and not a missing reply.
-    let Some(result) = server
+    let result = server
         .pump(
             "turn/start",
             Expect::Reply(&key),
-            Instant::now() + ack_timeout,
+            Some(Instant::now() + ack_timeout),
             killed,
             None,
-            &mut |value| route(core, state, view, value),
+            &mut |value| {
+                if value.pointer("/params/threadId").and_then(Value::as_str) == Some(thread_id.as_str()) {
+                    // The acknowledgement deadline bounds waiting; this cap
+                    // also bounds memory if a peer floods events before it.
+                    early_bytes = early_bytes.saturating_add(value.to_string().len());
+                    if early_bytes > MAX_LINE_BYTES {
+                        overflow = true;
+                        return Handled::Ended;
+                    }
+                    early.push(value.clone());
+                    Handled::Ignore
+                } else {
+                    // Account events are independent; foreign thread events
+                    // remain ignored and requests still get a bounded reply.
+                    route(core, state, view, value)
+                }
+            },
         )
-        .await?
-    else {
-        return Ok(None);
-    };
+        .await?;
+    if overflow {
+        return Err("codex emitted too much data before acknowledging turn/start".into());
+    }
+    let result = result.ok_or("the codex app-server ended before turn/start was answered")?;
     let turn_id = result
         .pointer("/turn/id")
         .and_then(Value::as_str)
-        .map(str::to_string);
-    view.turn_id = turn_id.clone();
-    view.throughput.acknowledge(turn_id.as_deref());
-    if let Some(turn_id) = turn_id.as_deref() {
-        server.control.activate(&thread_id, turn_id);
+        .filter(|id| !id.is_empty())
+        .ok_or("turn/start returned no turn id")?
+        .to_string();
+    // Resume may replay the previous usage after the thread/resume reply.
+    // Keep it only as the baseline before this exact new turn first appears.
+    for value in &early {
+        let params = &value["params"];
+        if notification_turn_id(params) == Some(turn_id.as_str()) { break; }
+        if value["method"] == "thread/tokenUsage/updated" && value.get("id").is_none_or(Value::is_null) {
+            view.throughput.observe("thread/tokenUsage/updated", params);
+        }
     }
-    Ok(Some(TurnStarted { thread_id, turn_id }))
+    view.turn_id = Some(turn_id.clone());
+    view.accepting_approvals = true;
+    view.throughput.acknowledge(Some(&turn_id));
+    server.control.activate(&thread_id, &turn_id);
+    for value in early {
+        match route(core, state, view, &value) {
+            Handled::Ended => {
+                server.control.close();
+                return Ok(None);
+            }
+            Handled::Answer(frame) => server.write(&frame).await?,
+            _ => {}
+        }
+    }
+    Ok(Some(TurnStarted { thread_id, turn_id: Some(turn_id) }))
 }
 
 /// Everything after the `turn/start` ack: stream the turn to its terminal
-/// notification. A kill first asks the CLI to interrupt (so it can persist
-/// the rollout), exactly like the ordinary turn path.
+/// notification, without a total time limit. A kill first asks the CLI to
+/// interrupt (so it can persist the rollout), exactly like the ordinary turn path.
 async fn pump_turn_to_end(
     server: &mut AppServer,
     core: &TurnCore,
@@ -2152,7 +2419,7 @@ async fn pump_turn_to_end(
         .pump(
             "turn",
             Expect::Turn,
-            Instant::now() + PROMPT_TIMEOUT,
+            None,
             killed,
             interrupt
                 .as_ref()
@@ -2201,7 +2468,7 @@ async fn verify_plan_item(
         .pump(
             "thread/turns/list",
             Expect::Reply(&key),
-            Instant::now() + RESUME_TIMEOUT,
+            Some(Instant::now() + RESUME_TIMEOUT),
             killed,
             None,
             &mut |value| route(core, state, view, value),
@@ -2535,6 +2802,55 @@ mod tests {
     use crate::event_sink::{Emit, EventSink};
     use std::collections::HashMap;
     include!("codex_app_auto_review_tests.rs");
+    include!("codex_app_timeout_tests.rs");
+    include!("codex_app_isolation_tests.rs");
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn codex_resume_reply_then_usage_replay_keeps_terminal_throughput() {
+        let (core, _registry, emitter) = test_core();
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", r#"
+            [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+            [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+            $resume = [Console]::ReadLine() | ConvertFrom-Json
+            @{id=$resume.id;result=@{thread=@{id='thread'}}} | ConvertTo-Json -Compress -Depth 10
+            '{"method":"thread/tokenUsage/updated","params":{"threadId":"thread","turnId":"old-turn","tokenUsage":{"total":{"outputTokens":100},"last":{"outputTokens":40}}}}'
+            $start = [Console]::ReadLine() | ConvertFrom-Json
+            '{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"turn"}}}'
+            @{id=$start.id;result=@{turn=@{id='turn'}}} | ConvertTo-Json -Compress -Depth 10
+            '{"method":"thread/tokenUsage/updated","params":{"threadId":"thread","turnId":"turn","tokenUsage":{"total":{"outputTokens":130},"last":{"outputTokens":30}}}}'
+            '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed","durationMs":1000}}}'
+        "#]);
+        let mut spawned = spawn_app_server(&mut command, &std::env::temp_dir()).unwrap();
+        let killed = AtomicBool::new(false);
+        let mut state = TurnState::new(Some("thread".into()));
+        let mut view = TurnView::default();
+        let key = spawned.server.request("thread/resume", json!({"threadId":"thread"})).await.unwrap();
+        let reply = spawned.server.pump("resume fixture", Expect::Reply(&key),
+            Some(Instant::now() + Duration::from_secs(10)), &killed, None,
+            &mut |value| route(&core, &mut state, &mut view, value)).await.unwrap().unwrap();
+        assert_eq!(reply["thread"]["id"], "thread");
+        view.throughput.begin("thread", false);
+        let key = spawned.server.request("turn/start", json!({"threadId":"thread","input":[]})).await.unwrap();
+        view.accepting_approvals = true;
+        let reply = spawned.server.pump("start fixture", Expect::Reply(&key),
+            Some(Instant::now() + Duration::from_secs(10)), &killed, None,
+            &mut |value| route(&core, &mut state, &mut view, value)).await.unwrap().unwrap();
+        view.turn_id = reply.pointer("/turn/id").and_then(Value::as_str).map(str::to_string);
+        view.throughput.acknowledge(reply.pointer("/turn/id").and_then(Value::as_str));
+        spawned.server.pump("finish fixture", Expect::Turn,
+            Some(Instant::now() + Duration::from_secs(10)), &killed, None,
+            &mut |value| route(&core, &mut state, &mut view, value)).await.unwrap();
+        teardown(&mut spawned.child).await;
+        let terminal = flushed(&core, &emitter).into_iter()
+            .filter(|(kind, _)| kind == "throughput")
+            .map(|(_, payload)| payload)
+            .find(|payload| payload["status"] == "complete")
+            .expect("resumed turn must publish complete native throughput");
+        assert_eq!(terminal["outputTokens"], 30);
+        assert_eq!(terminal["elapsedMs"], 1000);
+    }
 
     #[cfg(windows)]
     #[tokio::test]
@@ -2566,7 +2882,7 @@ mod tests {
         };
         let (sent, pumped) = tokio::join!(
             send_steer(&registry, "test-run", &workspace, "调整🙂", &image_paths),
-            spawned.server.pump("fixture", Expect::Turn, Instant::now() + Duration::from_secs(10), &killed, None, &mut on_message),
+            spawned.server.pump("fixture", Expect::Turn, Some(Instant::now() + Duration::from_secs(10)), &killed, None, &mut on_message),
         );
         assert_eq!(sent.unwrap(), true);
         assert!(pumped.unwrap().is_none());
@@ -3071,7 +3387,7 @@ mod tests {
             ] {
                 let writing=params.pointer("/command/2")==Some(&json!("touch DENIED_WRITE"));
                 let key=spawned.server.request(method,params).await?;
-                let response=spawned.server.pump(method,Expect::Reply(&key),Instant::now()+Duration::from_secs(10),&killed,None,&mut |_| Handled::Ignore).await?
+                let response=spawned.server.pump(method,Expect::Reply(&key),Some(Instant::now()+Duration::from_secs(10)),&killed,None,&mut |_| Handled::Ignore).await?
                     .ok_or("Probe ended without a response")?;
                 match method {
                     "initialize"=>codex_read_only::validate_version(&response).map_err(|error| format!("{error}; reported user agent: {}",response["userAgent"]))?,
@@ -3353,11 +3669,30 @@ mod tests {
     // schedules its batch flush with `tokio::spawn`, and an error dispatch
     // kills the run through `spawn_blocking`.
 
+    fn active_test_turn() -> (TurnState, TurnView) {
+        (TurnState::new(Some("t1".into())), TurnView {
+            turn_id: Some("turn-1".into()),
+            accepting_approvals: true,
+            ..TurnView::default()
+        })
+    }
+
+    #[test]
+    fn sidechat_questions_do_not_park_an_invisible_interactive_card() {
+        let (mut core, _, _) = test_core();
+        core.run_id = "sidechat-question-test".into();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        let handled = handle_server_request(&core, &mut state, &mut view,
+            "item/tool/requestUserInput", &json!(1), &json!({"questions":[{"id":"q","question":"Choose","options":[]}]}));
+        let Handled::Answer(answer) = handled else { panic!("side question must be answered without parking"); };
+        assert_eq!(answer["result"]["answers"], json!({}));
+    }
+
     #[tokio::test]
     async fn route_parks_a_question_and_the_answer_frame_reads_what_it_parked() {
         let (core, registry, emitter) = test_core();
-        let mut state = TurnState::new(None);
-        let mut view = TurnView::default();
+        let (mut state, mut view) = active_test_turn();
         let handled = route(
             &core,
             &mut state,
@@ -3367,6 +3702,8 @@ mod tests {
                 "id": 12,
                 "method": "item/tool/requestUserInput",
                 "params": {
+                    "threadId": "t1",
+                    "turnId": "turn-1",
                     "itemId": "item-1",
                     "questions": [{
                         "id": "q1",
@@ -3412,8 +3749,7 @@ mod tests {
     #[tokio::test]
     async fn route_answers_an_unrenderable_question_instead_of_wedging_the_turn() {
         let (core, registry, _emitter) = test_core();
-        let mut state = TurnState::new(None);
-        let mut view = TurnView::default();
+        let (mut state, mut view) = active_test_turn();
         let handled = route(
             &core,
             &mut state,
@@ -3422,7 +3758,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 8,
                 "method": "item/tool/requestUserInput",
-                "params": { "questions": [] },
+                "params": { "threadId":"t1", "turnId":"turn-1", "questions": [] },
             }),
         );
         let Handled::Answer(frame) = handled else {
@@ -3463,15 +3799,14 @@ mod tests {
     #[tokio::test]
     async fn a_streamed_message_is_not_repeated_by_its_completed_item() {
         let (core, _registry, emitter) = test_core();
-        let mut state = TurnState::new(None);
-        let mut view = TurnView::default();
+        let (mut state, mut view) = active_test_turn();
         route(
             &core,
             &mut state,
             &mut view,
             &json!({
                 "method": "item/agentMessage/delta",
-                "params": { "itemId": "m1", "delta": "Hel" },
+                "params": { "threadId":"t1", "turnId":"turn-1", "itemId": "m1", "delta": "Hel" },
             }),
         );
         route(
@@ -3480,7 +3815,7 @@ mod tests {
             &mut view,
             &json!({
                 "method": "item/completed",
-                "params": { "item": { "id": "m1", "type": "agentMessage", "text": "Hello" } },
+                "params": { "threadId":"t1", "turnId":"turn-1", "item": { "id": "m1", "type": "agentMessage", "text": "Hello" } },
             }),
         );
         let events = flushed(&core, &emitter);
@@ -3497,15 +3832,14 @@ mod tests {
     #[tokio::test]
     async fn an_unstreamed_message_still_arrives_from_its_completed_item() {
         let (core, _registry, emitter) = test_core();
-        let mut state = TurnState::new(None);
-        let mut view = TurnView::default();
+        let (mut state, mut view) = active_test_turn();
         route(
             &core,
             &mut state,
             &mut view,
             &json!({
                 "method": "item/completed",
-                "params": { "item": { "id": "m2", "type": "agentMessage", "text": "Hello" } },
+                "params": { "threadId":"t1", "turnId":"turn-1", "item": { "id": "m2", "type": "agentMessage", "text": "Hello" } },
             }),
         );
         let events = flushed(&core, &emitter);
@@ -3518,8 +3852,7 @@ mod tests {
     #[tokio::test]
     async fn a_token_usage_notification_is_held_for_the_turn_end() {
         let (core, _registry, emitter) = test_core();
-        let mut state = TurnState::new(None);
-        let mut view = TurnView::default();
+        let (mut state, mut view) = active_test_turn();
         route(
             &core,
             &mut state,
@@ -3546,8 +3879,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_turn_settles_the_run_with_the_engines_own_message() {
         let (core, _registry, emitter) = test_core();
-        let mut state = TurnState::new(None);
-        let mut view = TurnView::default();
+        let (mut state, mut view) = active_test_turn();
         let handled = route(
             &core,
             &mut state,
@@ -3574,8 +3906,7 @@ mod tests {
     #[tokio::test]
     async fn a_clean_turn_ends_without_erroring() {
         let (core, _registry, emitter) = test_core();
-        let mut state = TurnState::new(None);
-        let mut view = TurnView::default();
+        let (mut state, mut view) = active_test_turn();
         let handled = route(
             &core,
             &mut state,
@@ -3596,6 +3927,8 @@ mod tests {
     fn plan_view() -> TurnView {
         TurnView {
             plan_mode: true,
+            accepting_approvals: true,
+            turn_id: Some("turn-1".into()),
             workspace: "/tmp/ws".to_string(),
             ..TurnView::default()
         }
@@ -3705,7 +4038,8 @@ mod tests {
         // 非计划轮:同样的 delta 一律忽略,永不进入审批主干。
         let (core, _registry, emitter) = test_core();
         let mut state = TurnState::new(Some("thread-1".into()));
-        let mut view = TurnView::default();
+        let mut view = plan_view();
+        view.plan_mode = false;
         route(
             &core,
             &mut state,
@@ -3773,8 +4107,8 @@ mod tests {
     async fn a_plan_item_outside_a_plan_run_never_becomes_a_review() {
         let (core, _registry, emitter) = test_core();
         let mut state = TurnState::new(Some("thread-1".into()));
-        let mut view = TurnView::default();
-        view.workspace = "/tmp/ws".into();
+        let mut view = plan_view();
+        view.plan_mode = false;
         route(
             &core,
             &mut state,
@@ -3931,8 +4265,7 @@ mod tests {
     #[tokio::test]
     async fn a_retryable_error_does_not_settle_the_turn() {
         let (core, _registry, emitter) = test_core();
-        let mut state = TurnState::new(None);
-        let mut view = TurnView::default();
+        let (mut state, mut view) = active_test_turn();
         assert!(matches!(
             route(
                 &core,
@@ -3940,7 +4273,7 @@ mod tests {
                 &mut view,
                 &json!({
                     "method": "error",
-                    "params": { "error": { "message": "upstream 502" }, "willRetry": true },
+                    "params": { "threadId":"t1", "turnId":"turn-1", "error": { "message": "upstream 502" }, "willRetry": true },
                 }),
             ),
             Handled::Ignore

@@ -13,7 +13,13 @@ export type ProcessItem = {
 };
 
 export type TimelineRow =
-  | { kind: "msg"; message: Message; turnFinal: boolean }
+  | {
+      kind: "msg";
+      message: Message;
+      turnFinal: boolean;
+      /** Tool calls in the turn this final reply closes; set on turnFinal rows only. */
+      turnTools?: number;
+    }
   | { kind: "process"; items: ProcessItem[]; firstSeq: number };
 
 /** Letters, digits, or emoji make a segment real content. Harnesses emit
@@ -31,25 +37,30 @@ function isPlaceholderMessage(message: Message): boolean {
  * stream flush reuses its wrapper and memoized row views skip it entirely.
  * WeakMaps keep no message alive beyond the session state that holds it. */
 type MsgRow = Extract<TimelineRow, { kind: "msg" }>;
-const msgRowCache = new WeakMap<Message, { final?: MsgRow; plain?: MsgRow }>();
+const msgRowCache = new WeakMap<Message, { final?: { tools: number; row: MsgRow }; plain?: MsgRow }>();
 const processItemCache = new WeakMap<Message, ProcessItem>();
 const processRowCache = new WeakMap<
   Message,
   { items: ProcessItem[]; row: Extract<TimelineRow, { kind: "process" }> }
 >();
 
-function getMsgRow(message: Message, turnFinal: boolean): MsgRow {
+function getMsgRow(message: Message, turnFinal: boolean, turnTools = 0): MsgRow {
   let slots = msgRowCache.get(message);
   if (!slots) {
     slots = {};
     msgRowCache.set(message, slots);
   }
-  const cached = turnFinal ? slots.final : slots.plain;
-  if (cached) return cached;
-  const row: MsgRow = { kind: "msg", message, turnFinal };
-  if (turnFinal) slots.final = row;
-  else slots.plain = row;
-  return row;
+  if (!turnFinal) {
+    slots.plain ??= { kind: "msg", message, turnFinal: false };
+    return slots.plain;
+  }
+  if (!slots.final || slots.final.tools !== turnTools) {
+    slots.final = {
+      tools: turnTools,
+      row: { kind: "msg", message, turnFinal: true, ...(turnTools > 0 ? { turnTools } : {}) },
+    };
+  }
+  return slots.final.row;
 }
 
 function getProcessItem(message: Message): ProcessItem {
@@ -116,6 +127,18 @@ export function buildRows(messages: Message[]): TimelineRow[] {
       i++;
     }
   }
+  // Tool calls per turn, with the same boundaries the footer uses (each user
+  // message starts a turn). The final reply of a turn reports its count.
+  const toolsPerTurn: number[] = [0];
+  const turnOfRow: number[] = [];
+  for (const row of rows) {
+    if (row.kind === "msg" && row.message.role === "user" && !row.message.steer) toolsPerTurn.push(0);
+    const turn = toolsPerTurn.length - 1;
+    turnOfRow.push(turn);
+    if (row.kind === "process") {
+      toolsPerTurn[turn] += row.items.reduce((n, item) => n + (item.type === "tool" ? 1 : 0), 0);
+    }
+  }
   // Footer (copy + meta) renders only on a reply's final assistant segment:
   // walk backwards, resetting at each user message. turnFinal variants are
   // cached too — a flip swaps in the other cached wrapper, no mutation.
@@ -124,11 +147,11 @@ export function buildRows(messages: Message[]): TimelineRow[] {
     const row = rows[j];
     if (row.kind !== "msg") continue;
     if (row.message.role === "user") {
-      seenAssistant = false;
-    } else {
+      if (!row.message.steer) seenAssistant = false;
+    } else if (row.message.role === "assistant") {
       const turnFinal = !seenAssistant;
       seenAssistant = true;
-      if (row.turnFinal !== turnFinal) rows[j] = getMsgRow(row.message, turnFinal);
+      if (turnFinal) rows[j] = getMsgRow(row.message, true, toolsPerTurn[turnOfRow[j]]);
     }
   }
   return rows;

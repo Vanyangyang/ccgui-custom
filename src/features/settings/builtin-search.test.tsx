@@ -29,7 +29,7 @@ const { getAppSettings, listPets, webDevices, dshHostStatus, listGrantedRoots } 
   }));
 vi.mock("@/lib/ipc", () => ({
   ipc: new Proxy(
-    { getAppSettings, refreshAppSettings: getAppSettings, listEngineModels: async () => ({ models: [], authoritative: false }), listPets, webDevices, listGrantedRoots, dshHostStatus },
+    { getAppSettings, refreshAppSettings: getAppSettings, officialConfigRead: async () => [], listEngineModels: async () => ({ models: [], authoritative: false }), listPets, webDevices, listGrantedRoots, dshHostStatus },
     {
       get: (target, prop) =>
         prop in target ? Reflect.get(target, prop) : async () => null,

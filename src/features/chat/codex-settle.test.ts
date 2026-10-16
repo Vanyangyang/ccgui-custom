@@ -35,7 +35,8 @@ if (!globalThis.localStorage) {
 
 const { ipc } = await import("@/lib/ipc");
 const { useChatStore } = await import("./store");
-const { handleEngineEvents } = await import("./store/engine-events");
+const { handleEngineEvents, captureEngineEventRuntime, restoreEngineEventRuntime } = await import("./store/engine-events");
+const initialEventRuntime = captureEngineEventRuntime();
 type EngineEventDeps = import("./store/engine-events").EngineEventDeps;
 const { sessionKey } = await import("./store/persistence");
 const { runRouting } = await import("./store/stream");
@@ -72,6 +73,7 @@ function resetStore() {
   localStorage.clear();
   vi.clearAllMocks();
   runRouting.clear();
+  restoreEngineEventRuntime(initialEventRuntime);
   useChatStore.setState({
     openTabs: [],
     active: null,
@@ -211,11 +213,106 @@ describe("codex turn settling", () => {
       ev("message", 2, { role: "assistant", text: "complete" }),
       ev("done", 3, { usage: null }),
     ], deps());
-    response.resolve({ runId: "run-1", sessionId: null });
+    response.resolve({ runId, sessionId: null });
     await sending;
-    expect(runRouting.has("run-1")).toBe(false);
+    expect(runRouting.has(runId)).toBe(false);
     handleEngineEvents([ev("warn", 4, "shutdown notice")], deps());
     expect(useChatStore.getState().bySession[PENDING]).toBeUndefined();
     expect(useChatStore.getState().streamingByKey).toEqual({});
+  });
+
+  it("settles a correlated run whose session and completion beat its send response", async () => {
+    useChatStore.getState().startNewChat(WS);
+    const response = Promise.withResolvers<{ runId: string; sessionId: null }>();
+    vi.mocked(ipc.sendMessage).mockReturnValueOnce(response.promise);
+    const sending = useChatStore.getState().send("hello", []);
+    const requested = vi.mocked(ipc.sendMessage).mock.calls.at(-1)![0].runId!;
+    handleEngineEvents([
+      ev("session", 1, "tid-1"),
+      ev("message", 2, { role: "assistant", text: "中文 🧪 completed" }),
+      ev("done", 3, { usage: null }),
+    ].map((event) => ({ ...event, runId: requested })), deps());
+    response.resolve({ runId: requested, sessionId: null });
+    await sending;
+    const state = useChatStore.getState();
+    expect(state.bySession[PENDING]).toBeUndefined();
+    expect(state.bySession[NATIVE].messages.map((message) => message.text)).toEqual(["hello", "中文 🧪 completed"]);
+    expect(state.bySession[NATIVE].streaming).toBe(false);
+    expect(state.streamingByKey).toEqual({});
+    expect(runRouting.size).toBe(0);
+  });
+
+  it("migrates only its recorded native placeholder when the session announcement arrives after the ACK", async () => {
+    useChatStore.getState().startNewChat(WS);
+    const response = Promise.withResolvers<{ runId: string; sessionId: null }>();
+    vi.mocked(ipc.sendMessage).mockReturnValueOnce(response.promise);
+    const sending = useChatStore.getState().send("hello", []);
+    useChatStore.setState({ drafts: { [PENDING]: "next draft" } });
+    handleEngineEvents([ev("message", 1, { role: "assistant", text: "early reply" })], deps());
+    const snapshot = captureEngineEventRuntime();
+    expect(snapshot.pendingSessionOrigins).toHaveLength(1);
+    restoreEngineEventRuntime(snapshot);
+    response.resolve({ runId, sessionId: null });
+    await sending;
+    handleEngineEvents([ev("session", 2, "tid-1")], deps());
+    const adopted = useChatStore.getState();
+    expect(adopted.bySession[PENDING]).toBeUndefined();
+    expect(adopted.bySession[NATIVE].messages.map((message) => message.text)).toEqual(["hello", "early reply"]);
+    expect(adopted.bySession[NATIVE].codexRunId).toBe(runId);
+    expect(adopted.bySession[NATIVE].throughput?.runId).toBe(runId);
+    expect(adopted.drafts[PENDING]).toBeUndefined();
+    expect(adopted.drafts[NATIVE]).toBe("next draft");
+    expect(captureEngineEventRuntime().pendingSessionOrigins).toEqual([]);
+    handleEngineEvents([ev("done", 3, { usage: null })], deps());
+    expect(useChatStore.getState().streamingByKey).toEqual({});
+  });
+
+  it("does not merge an existing native conversation into a pending launch", async () => {
+    useChatStore.getState().startNewChat(WS);
+    const response = Promise.withResolvers<{ runId: string; sessionId: null }>();
+    vi.mocked(ipc.sendMessage).mockReturnValueOnce(response.promise);
+    const sending = useChatStore.getState().send("pending hello", []);
+    const requested = vi.mocked(ipc.sendMessage).mock.calls.at(-1)![0].runId!;
+    const pending = useChatStore.getState().bySession[PENDING];
+    useChatStore.setState((state) => ({
+      bySession: { ...state.bySession, [NATIVE]: { ...pending, messages: [{ seq: 1, role: "user", text: "existing history", ts: null }], codexRunId: undefined, streaming: false } },
+      drafts: { [NATIVE]: "native draft", [PENDING]: "pending draft" },
+    }));
+    handleEngineEvents([ev("session", 1, "tid-1"), ev("message", 2, { role: "assistant", text: "native reply" })], deps());
+    const state = useChatStore.getState();
+    expect(state.bySession[PENDING]).toBe(pending);
+    expect(state.bySession[NATIVE].messages.map((message) => message.text)).toEqual(["existing history", "native reply"]);
+    expect(state.drafts).toEqual({ [NATIVE]: "native draft", [PENDING]: "pending draft" });
+    expect(state.active?.sessionId).toBeNull();
+    expect(captureEngineEventRuntime().pendingSessionOrigins).toEqual([]);
+    response.resolve({ runId: requested, sessionId: null });
+    await sending;
+    handleEngineEvents([ev("done", 3, { usage: null }), { ...ev("done", 1, { usage: null }, null), runId: requested }], deps());
+  });
+
+  it("does not guess ownership when two pending launches exist", async () => {
+    const otherWorkspace = "/tmp/ws-other";
+    const otherPending = sessionKey("codex", null, otherWorkspace);
+    const first = Promise.withResolvers<{ runId: string; sessionId: null }>();
+    const second = Promise.withResolvers<{ runId: string; sessionId: null }>();
+    vi.mocked(ipc.sendMessage).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    useChatStore.getState().startNewChat(WS);
+    const sendingFirst = useChatStore.getState().send("first pending", []);
+    const firstRun = vi.mocked(ipc.sendMessage).mock.calls.at(-1)![0].runId!;
+    useChatStore.getState().startNewChat(otherWorkspace);
+    const sendingSecond = useChatStore.getState().send("second pending", []);
+    const secondRun = vi.mocked(ipc.sendMessage).mock.calls.at(-1)![0].runId!;
+    const before = useChatStore.getState();
+    handleEngineEvents([ev("message", 1, { role: "assistant", text: "unrelated observed reply" }), ev("session", 2, "tid-1")], deps());
+    const after = useChatStore.getState();
+    expect(after.bySession[PENDING]).toBe(before.bySession[PENDING]);
+    expect(after.bySession[otherPending]).toBe(before.bySession[otherPending]);
+    expect(after.openTabs).toEqual(before.openTabs);
+    expect(after.active).toEqual(before.active);
+    expect(captureEngineEventRuntime().pendingSessionOrigins).toEqual([]);
+    first.resolve({ runId: firstRun, sessionId: null });
+    second.resolve({ runId: secondRun, sessionId: null });
+    await Promise.all([sendingFirst, sendingSecond]);
+    handleEngineEvents([ev("done", 3, { usage: null }), { ...ev("done", 1, { usage: null }, null), runId: firstRun }, { ...ev("done", 1, { usage: null }, null), runId: secondRun }], deps());
   });
 });

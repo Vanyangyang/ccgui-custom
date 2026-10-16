@@ -1,7 +1,7 @@
 use super::discovery::{
     codex_candidates, discover_agy, discover_claude, discover_grok, discover_kimi,
-    discover_opencode, discover_qoder, dsh_candidates, identify_head, is_codex_subagent_file,
-    is_dsh_subagent_file, path_is_under, pi_family_candidates,
+    discover_cursor, discover_opencode, discover_qoder, dsh_candidates, identify_head, is_codex_subagent_file,
+    is_cursor_bugbot_file, is_dsh_subagent_file, path_is_under, pi_family_candidates,
 };
 use super::{same_or_child, scan_summary_file, stat_signature, ScanSummary};
 use serde::Serialize;
@@ -97,6 +97,7 @@ fn gather_candidates(workspaces: &[String]) -> Vec<Candidate> {
             .chain(discover_kimi(&workspace))
             .chain(discover_grok(&workspace))
             .chain(discover_agy(&workspace))
+            .chain(discover_cursor(&workspace))
             .chain(discover_qoder(
                 &workspace,
                 crate::engine::qoder::QoderDistribution::Global,
@@ -311,6 +312,9 @@ fn prepare_candidate(
             (id, cwd)
         }
     };
+    if crate::engine::sidechat::is_hidden_session(cand.engine, &session_id) {
+        return None;
+    }
     let summary = scan_summary_file(cand.engine, &cand.path).ok()?;
     Some(PreparedUpsert {
         engine: cand.engine,
@@ -323,12 +327,14 @@ fn prepare_candidate(
     })
 }
 
-/// Drop Codex / DSH subagent sessions that were indexed as top-level chats.
+/// Drop Codex / DSH / Cursor Bugbot sessions that were indexed as top-level chats.
 /// Returns true when any row was removed.
 fn prune_hidden_subagent_sessions(db: &crate::db::Db) -> Result<bool, String> {
     let a = prune_engine_subagent_sessions(db, "codex", is_codex_subagent_file)?;
     let b = prune_engine_subagent_sessions(db, "dsh", is_dsh_subagent_file)?;
-    Ok(a || b)
+    // 【会话列表】已经进库的 Bugbot 顶层转录在下次扫描时删掉。
+    let c = prune_engine_subagent_sessions(db, "cursor", is_cursor_bugbot_file)?;
+    Ok(a || b || c)
 }
 
 fn prune_engine_subagent_sessions(
@@ -504,6 +510,7 @@ fn scan_inner(
     on_progress: impl Fn(crate::event_sink::ScanProgress),
     _guard: &parking_lot::MutexGuard<'_, ()>,
 ) -> Result<ScanReport, String> {
+    crate::engine::sidechat::ensure_hidden_loaded(db);
     let workspaces = db.workspace_paths()?;
     let candidates = gather_candidates(&workspaces);
     let (stats, signature) = stat_all(&workspaces, &candidates);
@@ -1072,6 +1079,93 @@ pub(super) mod tests {
             .map_err(|e| e.to_string())?
         };
         assert_eq!(title, "你好啊");
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    /// Cursor CLI writes a Bugbot review as its own top-level transcript.
+    /// The sidebar must keep the parent chat and drop the reviewer prompt.
+    #[test]
+    fn scan_skips_and_prunes_cursor_bugbot_sessions() -> Result<(), String> {
+        struct CursorHomeGuard {
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for CursorHomeGuard {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(value) => std::env::set_var("CURSOR_CONFIG_DIR", value),
+                    None => std::env::remove_var("CURSOR_CONFIG_DIR"),
+                }
+            }
+        }
+
+        let home = scratch_dir("scan-cursor-bugbot");
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let _home_guard = HomeGuard::set(&home);
+        let _cursor_guard = CursorHomeGuard {
+            prev: std::env::var_os("CURSOR_CONFIG_DIR"),
+        };
+        // 【会话列表】测试必须读临时目录，不能落到本机真实的 Cursor 配置。
+        std::env::set_var("CURSOR_CONFIG_DIR", home.join(".cursor"));
+        let slug = super::super::discovery::cursor_encode_project_slug(
+            &workspace.to_string_lossy(),
+            true,
+        );
+        let transcripts = home
+            .join(".cursor")
+            .join("projects")
+            .join(slug)
+            .join("agent-transcripts");
+        let parent_id = "parent";
+        let child_id = "bugbot-child";
+        let parent_path = transcripts.join(parent_id).join(format!("{parent_id}.jsonl"));
+        let child_path = transcripts.join(child_id).join(format!("{child_id}.jsonl"));
+        std::fs::create_dir_all(parent_path.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(child_path.parent().unwrap()).map_err(|e| e.to_string())?;
+        let parent = serde_json::json!({
+            "role": "user",
+            "message": {"content": [{"type": "text", "text": "<timestamp>t</timestamp>\n<user_query>\n改一下模型列表\n</user_query>"}]}
+        });
+        let child = serde_json::json!({
+            "role": "user",
+            "message": {"content": [{"type": "text", "text": "<timestamp>t</timestamp>\n<user_query>\nYou are reviewing local code changes for bugs.\n\nA missed bug is far more costly than a false positive.\n</user_query>"}]}
+        });
+        std::fs::write(&parent_path, format!("{parent}\n")).map_err(|e| e.to_string())?;
+        std::fs::write(&child_path, format!("{child}\n")).map_err(|e| e.to_string())?;
+
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        {
+            let conn = db.0.lock();
+            conn.execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
+                [workspace.to_string_lossy().to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, title) VALUES('cursor', ?1, ?2, ?3, 1, 1, 'You are reviewing local code changes for bugs.')",
+                rusqlite::params![
+                    child_id,
+                    workspace.to_string_lossy().to_string(),
+                    child_path.to_string_lossy().to_string()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let report = scan_with(&db, || {})?;
+        assert!(report.reparsed >= 1, "parent transcript was not indexed");
+        let ids: Vec<String> = {
+            let conn = db.0.lock();
+            let mut stmt = conn
+                .prepare("SELECT session_id FROM sessions WHERE engine='cursor' ORDER BY session_id")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+        assert_eq!(ids, vec![parent_id.to_string()]);
         drop(db);
         std::fs::remove_dir_all(&home).ok();
         Ok(())

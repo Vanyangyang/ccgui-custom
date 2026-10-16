@@ -5,7 +5,26 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     // The bin-path / custom-models rows read AppSettings on mount.
-    getAppSettings: () => Promise.resolve({ customModels: {} }),
+    getAppSettings: vi.fn(() => Promise.resolve({ customModels: {}, customModelLabels: {} })),
+    updateAppSettings: vi.fn(() => Promise.resolve()),
+    officialConfigRead: vi.fn(() =>
+      Promise.resolve([
+        {
+          path: "~/.gemini/antigravity-cli/settings.json",
+          format: "json",
+          content: "",
+          exists: true,
+        },
+      ]),
+    ),
+    agyQuotaRead: vi.fn(() =>
+      Promise.resolve({
+        status: "ready",
+        groups: [{ id: "gemini", windows: { fiveHour: { usedPercentage: 12 } } }],
+        credits: { remaining: 500 },
+      }),
+    ),
+    upsertProvider: vi.fn(() => Promise.resolve()),
   },
 }));
 // The auth section owns its own ipc state; CliConfigBody only places it.
@@ -15,6 +34,7 @@ vi.mock("./PiFamilyAuthSection", () => ({
 
 import { CLI_DISPLAY_NAMES } from "@/components/foundations/icons/engine-brands";
 import i18n from "@/lib/i18n";
+import { ipc } from "@/lib/ipc";
 import { CliConfigBody } from "./CliConfigBody";
 import type { CliConfigState } from "./useCliConfig";
 
@@ -176,5 +196,88 @@ describe("CliEngineSettingsCard official edit entry", () => {
     expect(container.textContent).not.toContain(
       i18n.t("settings.cliCustomHome", { name: CLI_DISPLAY_NAMES.codex }),
     );
+  });
+
+  it("agy: Vertex guardrail row opens the detail and does not show a key", async () => {
+    await render(makeCli({ engine: "agy" }));
+    const title = i18n.t("settings.agyVertexTitle");
+    expect(container.textContent).toContain(title);
+    const row = container.querySelector("[data-setting-anchor='agyVertexGuardrail']");
+    expect(row).toBeTruthy();
+    await act(async () => (row as HTMLElement).click());
+    const page = document.body.textContent ?? "";
+    expect(page).toContain("gemini-4-argon");
+    expect(page).toContain("project-1141a96f-5ab2-42b3-a5d");
+    expect(page).toContain("01E559-FC92E9-D4E9E7");
+    expect(page).not.toContain("$383.45");
+    expect(page).not.toContain("$51.13");
+    expect(page).toContain(i18n.t("settings.agyVertexBillingNotConnected"));
+    expect(page).toContain(":streamGenerateContent?alt=sse");
+    expect(page).toContain("curl -X POST");
+    expect(page).toContain("$30");
+    expect(page).not.toContain("AQ.");
+    expect(page).not.toContain("AIza");
+
+    const creditsBtn = document.body.querySelector(
+      `button[aria-label="${i18n.t("settings.agyVertexOpenCredits")}"]`,
+    ) as HTMLButtonElement | null;
+    expect(creditsBtn).toBeTruthy();
+    expect(creditsBtn?.title).toBe(
+      "https://console.cloud.google.com/billing/01E559-FC92E9-D4E9E7/credits/all?authuser=0&organizationId=0",
+    );
+  });
+
+  it("claude: hides the Vertex guardrail row", async () => {
+    await render(makeCli({ engine: "claude" }));
+    expect(container.textContent).not.toContain(i18n.t("settings.agyVertexTitle"));
+    expect(container.querySelector("[data-testid='agy-byok-section']")).toBeNull();
+  });
+
+  it("agy: separates native quota from unavailable Vertex balance and supports model naming", async () => {
+    await render(makeCli({ engine: "agy" }));
+    const section = container.querySelector("[data-testid='agy-byok-section']");
+    expect(section).not.toBeNull();
+    const text = section?.textContent ?? "";
+    expect(text).not.toContain("$383.45");
+    expect(text).not.toContain("$51.13");
+    expect(text).toContain(i18n.t("settings.agyVertexBillingNotConnected"));
+    expect(text).toContain(i18n.t("settings.agyVertexBillingSourceNote"));
+    expect(text).toContain("01E559-FC92E9-D4E9E7");
+    expect(text).toContain(".gemini/vertex-gemini-4-argon.txt");
+    expect(text).toContain("500");
+    expect(text).not.toContain("AQ.");
+    expect(text).not.toContain("AIza");
+
+    // Click configure naming / mount button to open inline editor
+    const configBtn = Array.from(section!.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === i18n.t("settings.agyByokConfigureNaming"),
+    );
+    expect(configBtn).toBeTruthy();
+    await act(async () => configBtn!.click());
+
+    // Save with custom alias ("Gemini 4 Argon (Vertex)")
+    const saveBtn = Array.from(section!.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === i18n.t("settings.agyByokSaveMount"),
+    );
+    expect(saveBtn).toBeTruthy();
+    await act(async () => saveBtn!.click());
+
+    expect(ipc.updateAppSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        customModels: { agy: ["gemini-4-argon"] },
+        customModelLabels: { agy: { "gemini-4-argon": "Gemini 4 Argon (Vertex)" } },
+      }),
+    );
+  });
+
+  it("agy: a failed native refresh clears the old quota and reports failure", async () => {
+    await render(makeCli({ engine: "agy" }));
+    const section = container.querySelector("[data-testid='agy-byok-section']")!;
+    expect(section.textContent).toContain("500");
+    vi.mocked(ipc.agyQuotaRead).mockRejectedValueOnce(new Error("offline"));
+    const refresh = section.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("settings.agyByokRefresh")}"]`)!;
+    await act(async () => refresh.click());
+    expect(section.textContent).not.toContain("500");
+    expect(section.textContent).toContain(i18n.t("settings.agyByokRefreshFailed"));
   });
 });

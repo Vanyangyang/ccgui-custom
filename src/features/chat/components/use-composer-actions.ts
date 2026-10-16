@@ -5,6 +5,15 @@ import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-ch
 import { mentionToken } from "@/components/application/ai-chat/file-tags";
 import { pickFiles } from "@/lib/platform";
 import { useChatStore, sessionKey as toSessionKey, type ActiveSession } from "../store";
+import {
+  resolveLiveSessionKey,
+  resolveLiveSessionTab,
+  resolveSessionEffort,
+  resolveSessionModel,
+  resolveSessionProvider,
+} from "../store/stream";
+import { cursorLaunchModel } from "@/components/application/ai-chat/cursor-models";
+import { isSidechatSupportedEngine, useSidechatStore } from "@/features/sidechat/store";
 import { parseAppCommand } from "@/components/application/ai-chat/app-commands";
 import {
   COMPUTER_USE_SETTINGS_HASH,
@@ -13,6 +22,7 @@ import {
 import { useMcpPanel } from "@/features/mcp/panel";
 import { recordPrompt } from "../prompt-history";
 import { IMAGE_EXTENSIONS } from "./use-composer-images";
+import { buildInteractiveAnswerPrompt } from "@/features/interactive-answer/prompt";
 
 /** Composer submit/draft/attach/stop handlers plus the pending-@mention
  * bridge, so ChatConversation stays a composition layer. */
@@ -71,31 +81,127 @@ export function useComposerActions({
 
   const submitWithMode = useCallback(
     (value: string, mode: "send" | "queue") => {
-      if (!active || (!value.trim() && images.length === 0)) return;
+      const current = useChatStore.getState();
+      const liveActive = resolveLiveSessionTab(active, current.openTabs);
+      if (!liveActive || (!value.trim() && images.length === 0)) return;
+      const liveKey = resolveLiveSessionKey(
+        toSessionKey(liveActive.engine, liveActive.sessionId, liveActive.workspacePath),
+        current.openTabs,
+      );
+      const isStreaming = Boolean(
+        streaming ||
+          current.streamingByKey[liveKey] ||
+          current.bySession[liveKey]?.streaming ||
+          current.bySession[liveKey]?.draftLaunching,
+      );
       const dispatch = (prompt: string, computerUse = false) => {
-        if (active.sessionId === null && !streaming) {
+        if (liveActive.sessionId === null && !isStreaming) {
           const clearSubmittedImages = captureImageSubmission(images);
           void send(prompt, images, { computerUse, onCommitted: () => {
-            const current = useChatStore.getState();
-            if (!current.openTabs.some((tab) => toSessionKey(tab.engine, tab.sessionId, tab.workspacePath) === sessionKey)) return;
-            if (current.drafts[sessionKey] === value) setDraft(sessionKey, "");
-            if (!source.current.mounted || source.current.key !== sessionKey) return;
+            const stateNow = useChatStore.getState();
+            const targetKey = resolveLiveSessionKey(liveKey, stateNow.openTabs);
+            if (!stateNow.openTabs.some((tab) => toSessionKey(tab.engine, tab.sessionId, tab.workspacePath) === targetKey)) return;
+            if ((stateNow.drafts[targetKey] ?? stateNow.drafts[liveKey] ?? stateNow.drafts[sessionKey]) === value) {
+              setDraft(targetKey, "");
+            }
+            const mountedKey = resolveLiveSessionKey(source.current.key, stateNow.openTabs);
+            if (!source.current.mounted || mountedKey !== targetKey) return;
             clearSubmittedImages();
-          } }, active);
+          } }, liveActive);
           return;
         }
-        setDraft(sessionKey, ""); clearImages();
-        if (streaming && mode === "queue") queueMessage(prompt, images, computerUse ? { computerUse: true } : undefined, active);
-        else if (streaming) void sendWhileBusy(prompt, images, computerUse ? { computerUse: true } : undefined, active);
-        else void send(prompt, images, computerUse ? { computerUse: true } : undefined, active);
+        setDraft(liveKey, ""); clearImages();
+        if (isStreaming && mode === "queue") queueMessage(prompt, images, computerUse ? { computerUse: true } : undefined, liveActive);
+        else if (isStreaming) void sendWhileBusy(prompt, images, computerUse ? { computerUse: true } : undefined, liveActive);
+        else void send(prompt, images, computerUse ? { computerUse: true } : undefined, liveActive);
       };
       // App commands resolve BEFORE the draft is cleared: a computer-use
       // send this session cannot honor leaves the user's text and
       // attachments in place to fix.
-      const appCommand =
-        images.length === 0
-          ? parseAppCommand(value, active.workspacePath)
-          : null;
+      const parsedCommand = parseAppCommand(value, liveActive.workspacePath);
+      const appCommand = images.length === 0 || parsedCommand?.command === "ui" ? parsedCommand : null;
+      if (appCommand?.command === "ui") {
+        if (liveActive.engine !== "codex") {
+          setSessionError(liveKey, t("interactiveAnswer.codexOnly"));
+          return;
+        }
+        if (!appCommand.arg) {
+          setSessionError(liveKey, t("interactiveAnswer.needsTask"));
+          return;
+        }
+        recordPrompt(value);
+        dispatch(buildInteractiveAnswerPrompt(appCommand.arg));
+        return;
+      }
+      if (appCommand?.command === "btw" || appCommand?.command === "sidechat") {
+        if (!isSidechatSupportedEngine(liveActive.engine)) {
+          setSessionError(liveKey, t("sidechat.unsupportedEngine"));
+          return;
+        }
+        const sessionState = current.bySession[liveKey];
+        const storedModel =
+          resolveSessionModel(
+            liveActive,
+            sessionState,
+            current.models[liveActive.engine],
+          ) || null;
+        const launchModel =
+          liveActive.engine === "cursor"
+            ? cursorLaunchModel(storedModel)
+            : storedModel;
+        const effort =
+          resolveSessionEffort(
+            liveActive,
+            sessionState,
+            current.efforts[liveActive.engine],
+            current.models[liveActive.engine],
+          ) ?? null;
+        const provider =
+          resolveSessionProvider(
+            liveActive,
+            sessionState,
+            current.providers[liveActive.engine],
+          ) ?? null;
+        const parentMessages = sessionState?.messages ?? [];
+
+        if (appCommand.command === "btw") {
+          if (!appCommand.arg) {
+            setSessionError(liveKey, t("sidechat.btwNeedsQuestion"));
+            return;
+          }
+          recordPrompt(value);
+          setDraft(liveKey, "");
+          clearImages();
+          void useSidechatStore.getState().askBtw({
+            sessionKey: liveKey,
+            engine: liveActive.engine,
+            workspacePath: liveActive.workspacePath,
+            parentSessionId: liveActive.sessionId,
+            question: appCommand.arg,
+            parentMessages,
+            model: launchModel,
+            effort,
+            providerId: provider,
+          });
+          return;
+        }
+
+        recordPrompt(value);
+        setDraft(liveKey, "");
+        clearImages();
+        void useSidechatStore.getState().openSidechat({
+          sessionKey: liveKey,
+          engine: liveActive.engine,
+          workspacePath: liveActive.workspacePath,
+          parentSessionId: liveActive.sessionId,
+          initialQuestion: appCommand.arg || undefined,
+          parentMessages,
+          model: launchModel,
+          effort,
+          providerId: provider,
+        });
+        return;
+      }
       if (appCommand?.command === "cua") {
         // Bare form opens the setup door: permission status and the grant
         // flow live in Settings → 电脑操控.
@@ -103,8 +209,8 @@ export function useComposerActions({
           window.location.hash = COMPUTER_USE_SETTINGS_HASH;
           return;
         }
-        if (!engineSupportsComputerUse(engines, active.engine)) {
-          setSessionError(sessionKey, t("chat.cuaUnsupportedEngine"));
+        if (!engineSupportsComputerUse(engines, liveActive.engine)) {
+          setSessionError(liveKey, t("chat.cuaUnsupportedEngine"));
           return;
         }
         recordPrompt(value);
@@ -119,17 +225,17 @@ export function useComposerActions({
       // user-defined catalog command of the same name takes precedence
       // (parseAppCommand).
       if (appCommand?.command === "new") {
-        setDraft(sessionKey, ""); clearImages();
-        startNewChat(active.workspacePath);
+        setDraft(liveKey, ""); clearImages();
+        startNewChat(liveActive.workspacePath);
         return;
       }
-      if (appCommand?.command === "compact" && active.sessionId && !streaming) {
-        setDraft(sessionKey, ""); clearImages();
-        void compactContext(sessionKey);
+      if (appCommand?.command === "compact" && liveActive.sessionId && !isStreaming) {
+        setDraft(liveKey, ""); clearImages();
+        void compactContext(liveKey);
         return;
       }
       if (appCommand?.command === "mcp") {
-        setDraft(sessionKey, ""); clearImages();
+        setDraft(liveKey, ""); clearImages();
         useMcpPanel.getState().openPanel();
         return;
       }
@@ -166,7 +272,10 @@ export function useComposerActions({
   ]);
 
   const handleDraftChange = useCallback(
-    (v: string) => setDraft(sessionKey, v),
+    (v: string) => {
+      const liveKey = resolveLiveSessionKey(sessionKey, useChatStore.getState().openTabs);
+      setDraft(liveKey, v);
+    },
     [sessionKey, setDraft],
   );
 

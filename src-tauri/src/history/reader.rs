@@ -55,7 +55,8 @@ pub fn list_sessions(state: tauri::State<'_, crate::AppState>) -> Result<Vec<Ses
 /// Displayed title: the user's custom_title is sent separately; `title` is
 /// the model-written auto title when there is one, else the scanner's.
 pub(crate) fn list_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>, String> {
-    query_rows(
+    crate::engine::sidechat::ensure_hidden_loaded(db);
+    let rows = query_rows(
         db,
         "SELECT s.engine, s.session_id, s.workspace_path, s.file_path, s.file_size, s.file_mtime_ms,
                 COALESCE(at.title, s.title), s.preview, s.created_at, s.updated_at, s.message_count, s.pinned, s.custom_title,
@@ -72,8 +73,16 @@ pub(crate) fn list_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>,
          )
          ORDER BY COALESCE(s.updated_at, 0) DESC",
         |r| {
+            let engine: String = r.get(0)?;
+            let model: Option<String> = r.get(13)?;
+            let effort: Option<String> = r.get::<_, Option<String>>(14)?.filter(|_| {
+                !(engine == "agy"
+                    && model
+                        .as_deref()
+                        .is_some_and(crate::engine::agy::model_encodes_effort))
+            });
             Ok(SessionMeta {
-                engine: r.get(0)?,
+                engine,
                 session_id: r.get(1)?,
                 workspace_path: r.get(2)?,
                 file_path: r.get(3)?,
@@ -86,15 +95,19 @@ pub(crate) fn list_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>,
                 message_count: r.get(10)?,
                 pinned: r.get::<_, i64>(11)? != 0,
                 custom_title: r.get(12)?,
-                model: r.get(13)?,
-                effort: r.get(14)?,
+                model,
+                effort,
                 provider: r.get(15)?,
                 claude_ultracode: r.get(16)?,
                 remote: None,
                 remote_path: None,
             })
         },
-    )
+    )?;
+    Ok(rows
+        .into_iter()
+        .filter(|s| !crate::engine::sidechat::is_hidden_session(&s.engine, &s.session_id))
+        .collect())
 }
 
 fn list_archived_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>, String> {
@@ -743,6 +756,7 @@ fn is_plausible_remote_session_path(engine: &str, path: &str) -> bool {
         "codex" | "kimi" | "grok" | "dsh" | "agy" => &["/sessions/", "/session/"],
         // pi 家族:~/.{pi,omp}/agent/sessions/…
         "pi" | "omp" => &["/agent/sessions/"],
+        "cursor" => &["/agent-transcripts/"],
         _ => &["/sessions/", "/session/", "/projects/"],
     };
     markers.iter().any(|m| path.contains(m))
@@ -819,7 +833,7 @@ pub async fn load_remote_session_page(
 /// so a session cannot "delete then resurrect" on the next scan.
 fn delete_session_disk(engine: &str, path: &Path) -> Result<(), String> {
     match engine {
-        "claude" | "codex" | "pi" | "omp" | "agy" | "qoder" | "qoder-cn" => {
+        "claude" | "codex" | "pi" | "omp" | "agy" | "qoder" | "qoder-cn" | "cursor" => {
             match std::fs::remove_file(path) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

@@ -19,6 +19,71 @@ export interface ClaudeQuotaSnapshot {
   errorCode?: string;
 }
 
+export interface CodexQuotaSnapshot extends Omit<ClaudeQuotaSnapshot, "source"> {
+  source?: "codex_app_server";
+  /** Read-only credit balance from the official usage read. */
+  credits?: { hasCredits: boolean; unlimited: boolean; balance?: string };
+  /** Read-only count of rate-limit reset chances; the GUI never redeems them. */
+  resetCredits?: { availableCount: number; nextExpiresAt?: number };
+}
+
+/** Narrow configuration view; never includes Codex credentials or TOML text. */
+export interface CodexContextWindowSettings {
+  contextWindow: number | null;
+  autoCompactTokenLimit: number | null;
+  block: string | null;
+}
+
+/** Cursor 账号本周期用量。不含令牌、邮箱或原始响应。 */
+export interface CursorQuotaSnapshot {
+  status: "ready" | "unavailable" | "stale";
+  collectedAt?: number;
+  planName?: string;
+  /** 计费周期结束，Unix 秒。 */
+  resetsAt?: number;
+  includedPercent?: number;
+  includedUsedCents?: number;
+  includedLimitCents?: number;
+  /** Auto / 第一方模型已用百分比。 */
+  autoPercent?: number;
+  /** API / 其他模型已用百分比。 */
+  apiPercent?: number;
+  onDemand?: { kind: "disabled" } | { kind: "fixed"; usedCents: number; limitCents: number };
+  includedMessage?: string;
+  autoMessage?: string;
+  apiMessage?: string;
+  errorCode?: string;
+}
+
+export interface AgyQuotaSnapshot {
+  status: "ready" | "unavailable" | "stale";
+  groups: Array<{ id: "gemini" | "third_party"; windows: ClaudeQuotaSnapshot["windows"] }>;
+  collectedAt?: number;
+  source?: "agy_usage";
+  /** AI credits from native `/credits`; absent when the query failed. */
+  credits?: { remaining: number };
+  errorCode?: string;
+}
+
+export interface ThroughputTotals {
+  outputTokens: number;
+  elapsedMs: number;
+  completedTurns: number;
+  excludedTurns: number;
+}
+export interface ThroughputStatsSnapshot {
+  global: ThroughputTotals;
+  session: ThroughputTotals;
+  byEngine: Record<string, ThroughputTotals>;
+  /** Unix milliseconds: when recording was enabled for this application profile. */
+  startedAt?: number;
+}
+export interface ThroughputStatsScope {
+  engine?: string;
+  sessionId?: string;
+  workspacePath?: string;
+}
+
 export interface SessionMeta {
   engine: string;
   sessionId: string;
@@ -383,6 +448,18 @@ export interface ComputerUsePermissionStatus {
   osPermissionsRequired: boolean;
 }
 
+/** Cursor 参数化模型。`default` 是 Auto，启动时再写成 CLI 的 `auto`。 */
+export interface CursorCatalogModel {
+  id: string;
+  name: string;
+  parameters: {
+    id: string;
+    name: string;
+    current?: string | null;
+    options: { value: string; name: string }[];
+  }[];
+}
+
 /** One entry of an engine's model catalog (`--list-models` probe). */
 export interface EngineModel {
   /** Selector passed to `--model` ("provider/model"). */
@@ -478,6 +555,7 @@ export interface CliConfig {
   opencode: ProviderSection;
   qoder: ProviderSection;
   "qoder-cn": ProviderSection;
+  cursor: ProviderSection;
 }
 
 export interface AppSettings {
@@ -504,9 +582,12 @@ export interface AppSettings {
   opencodeBin: string | null;
   qoderBin: string | null;
   qoderCnBin: string | null;
+  cursorBin: string | null;
   defaultModels: Record<string, string>;
   /** Per-engine user-added custom model ids (设置 → CLI → 自定义模型). */
   customModels: Record<string, string[]>;
+  /** Per-engine optional display aliases for custom/mounted models (modelId -> displayName). */
+  customModelLabels?: Record<string, Record<string, string>>;
   /** Leader child model policy: missing engine is unrestricted; [] blocks new children. */
   leaderAllowedModels?: Record<string, string[]>;
   defaultEfforts: Record<string, string>;
@@ -523,6 +604,8 @@ export interface AppSettings {
   spellcastConnectionEnabled?: boolean | null;
   /** Max sessions listed per workspace in the sidebar (default 5). */
   sidebarThreadLimit: number;
+  /** Sidebar session list mode ("workspace" | "recent"); absent/null = not yet saved in settings. */
+  sidebarChatListMode?: "workspace" | "recent" | null;
   /** UI font: "" = 系统默认 (bundled stack + system fallback), "custom" =
    *  the uploaded font file in `fontFile`. */
   fontFamily: string;
@@ -596,6 +679,8 @@ export interface AppSettings {
   webRelayUrl?: string | null;
   /** Shared relay key; also the phone URL's path segment. */
   webRelayKey?: string | null;
+  /** Developer opt-in; absent on legacy/stable configurations. */
+  webRelayProfileProtocol?: "ccgui-profile-v2" | null;
 }
 
 export interface DirEntry {
@@ -1125,8 +1210,21 @@ export interface PetPackage extends PetSummary {
 }
 
 export const ipc = {
+  throughputStatsRead: (options: ThroughputStatsScope = {}) =>
+    invoke<ThroughputStatsSnapshot>("throughput_stats_read", { ...options }),
+  developmentProfileActive: () => invoke<boolean>("development_profile_active"),
   claudeQuotaRead: (options: { force?: boolean; cacheOnly?: boolean; providerId?: string; workspacePath?: string } = {}) =>
     invoke<ClaudeQuotaSnapshot>("claude_quota_read", options),
+  codexQuotaRead: (options: { force?: boolean; cacheOnly?: boolean; providerId?: string; workspacePath?: string } = {}) =>
+    invoke<CodexQuotaSnapshot>("codex_quota_read", options),
+  codexContextWindowRead: (options: { providerId?: string; workspacePath?: string } = {}) =>
+    invoke<CodexContextWindowSettings>("codex_context_window_read", options),
+  codexContextWindowWrite: (options: { providerId?: string; workspacePath?: string; contextWindow: number | null; autoCompactTokenLimit: number | null }) =>
+    invoke<CodexContextWindowSettings>("codex_context_window_write", options),
+  agyQuotaRead: (options: { force?: boolean; cacheOnly?: boolean; providerId?: string; workspacePath?: string } = {}) =>
+    invoke<AgyQuotaSnapshot>("agy_quota_read", options),
+  cursorQuotaRead: (options: { force?: boolean } = {}) =>
+    invoke<CursorQuotaSnapshot>("cursor_quota_read", options),
   // config
   getCliConfig: () => invoke<CliConfig>("get_cli_config"),
   upsertProvider: (engine: string, id: string, json: unknown) =>
@@ -1224,6 +1322,7 @@ export const ipc = {
   /** 立即重启应用（标题栏样式等需重启生效的设置项用）。 */
   restartApp: () => invoke<void>("restart_app"),
   // engine
+  activeRunIds: (runIds: string[]) => invoke<string[]>("active_run_ids", { runIds }),
   sendMessage: (args: {
     /** Route events before the send invocation resolves (older callers may omit). */
     runId?: string;
@@ -1236,6 +1335,8 @@ export const ipc = {
     effort: string | null;
     /** Independent Claude workflow switch; omitted by callers that inherit native settings. */
     claudeUltracode?: boolean | null;
+    /** Session-only native subagent definition; false/omitted keeps the existing strategy. */
+    claudeHaikuAssist?: boolean;
     permission: string | null;
     providerId: string | null;
     /** 电脑操控: hand the agent the app's screenshot/input driver for this
@@ -1247,6 +1348,23 @@ export const ipc = {
     const { leaderOnStart, ...payload } = args;
     return invoke<SendResult>(leaderOnStart ? "send_leader_message" : "send_message", payload);
   },
+  sendSideMessage: (args: {
+    engine: string;
+    workspacePath: string;
+    parentSessionId?: string | null;
+    sideSessionId?: string | null;
+    prompt: string;
+    ephemeral: boolean;
+    fallbackTranscript?: string | null;
+    model?: string | null;
+    effort?: string | null;
+    providerId?: string | null;
+    runId?: string | null;
+  }) => invoke<SendResult>("send_side_message", args),
+  cleanupSideSession: (engine: string, sessionId: string, workspacePath: string, parentSessionId: string | null) =>
+    invoke<void>("cleanup_side_session", { engine, sessionId, workspacePath, parentSessionId }),
+  promoteSideSession: (engine: string, sessionId: string, workspacePath: string, parentSessionId: string | null) =>
+    invoke<void>("promote_side_session", { engine, sessionId, workspacePath, parentSessionId }),
   interruptSession: (sessionId: string) =>
     invoke<boolean>("interrupt_session", { sessionId }),
   /** Hand a user message to a live Claude CLI that is idle while background
@@ -1310,6 +1428,8 @@ export const ipc = {
     withGrantRetry(() =>
       invoke<EngineCatalog>("list_engine_models", { engine, workspace: workspace ?? null }),
     ),
+  /** Cursor 基础模型及上下文、推理、Fast 参数。远程工作区不使用这份本机目录。 */
+  cursorModelCatalog: () => invoke<CursorCatalogModel[]>("cursor_model_catalog"),
   // history
   listSessions: () => invoke<SessionMeta[]>("list_sessions"),
   listArchivedSessions: () => invoke<SessionMeta[]>("list_archived_sessions"),

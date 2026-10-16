@@ -7,11 +7,13 @@ import {
   applyPlanSettled,
 } from "./plan-review";
 import { errorText } from "@/lib/errors";
+import { encodedModelEffort } from "@/components/application/ai-chat/model-effort";
 import { desktopTaskMayContinue } from "../run-error";
 import { abortAutoReviews, readAutoReview, upsertAutoReview } from "./auto-review";
 import { dedupeTabs, persistTabs, sessionKey } from "./persistence";
 import {
   EMPTY_SESSION,
+  adoptedDraftKeys,
   appendToolMessages,
   applyStreamParts,
   bufferStreamPart,
@@ -23,6 +25,7 @@ import {
   resolveSessionEffort,
   resolveSessionModel,
   rememberSettledRun,
+  reconcileOrphanRuns,
   routeRun,
   runRouting,
   scheduleDeltaFlush,
@@ -49,6 +52,7 @@ import {
 import { mergeUsage, parseUsage, reportedContextWindow, type ParsedUsage } from "../usage";
 import { usageTrackingEnabled } from "@/features/settings/usage-tracking";
 import { migrateSelectedAgent } from "@/features/agents/selected-agent";
+import { handleSideRunEvent, isSideRunEvent, migrateSidechatSessionKey } from "@/features/sidechat/store";
 import { claimLeaderAssignment, isReclaimedLeaderSession, leaderEventAllowed, markLeaderSession, rememberLeaderSession } from "@/features/leader/event-state";
 import { beginNativeRun, mergeNativeTaskSnapshot, readNativeTasks } from "./native-tasks";
 import { followUpGuardActive, runsEffort, runsModel } from "./live-follow-up";
@@ -58,13 +62,23 @@ import { beginThroughput, mergeThroughput, parseThroughput, settleThroughput, up
 // Sequence floors distinguish a new reply delivered to the same native run
 // from samples already observed for its preceding reply. No store writes per delta.
 const throughputEventSeqs = new Map<string, number>();
+// Only event-created native placeholders may adopt a different provisional
+// run's pending state (older backends choose their own run id). Existing native
+// sessions never acquire this provenance, even when a pending tab is open.
+const pendingSessionOrigins = new Map<string, { nativeKey: string; pendingKey: string; localRunId: string }>();
+const MAX_PENDING_SESSION_ORIGINS = 256;
+function localSessionRun(session: ChatStore["bySession"][string] | undefined) {
+  return session?.codexRunId ?? session?.nativeTaskRunId ?? session?.throughput?.runId;
+}
 export function startThroughput(runId: string): ThroughputState {
   return beginThroughput(runId, throughputEventSeqs.get(runId) ?? -1);
 }
 
 function onThroughput(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   const sample = parseThroughput(event.data);
-  if (!sample || (event.engine === "claude" ? sample.source !== "claude" : event.engine !== "codex" || sample.source !== "codex_app_server")) return;
+  if (!sample || !((event.engine === "claude" && sample.source === "claude") ||
+    (event.engine === "codex" && sample.source === "codex_app_server") ||
+    (event.engine === "agy" && sample.source === "agy"))) return;
   const current = deps.get().bySession[key];
   if (current?.retiredNativeRunIds?.includes(event.runId)) return;
   // Sidecars cannot replace another run or revive the session's streaming flag.
@@ -203,7 +217,9 @@ function stampedEffort(
   const tab = s.openTabs.find(
     (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   );
-  return resolveSessionEffort(tab, s.bySession[key], s.efforts[engine]) || null;
+  const model = stampedModel(deps, engine, key);
+  if (model && encodedModelEffort(engine, model)) return null;
+  return resolveSessionEffort(tab, s.bySession[key], s.efforts[engine], s.models[engine]) || null;
 }
 
 function onModel(
@@ -219,14 +235,17 @@ function onModel(
   const current = deps.get().bySession[key]?.activeModel ?? "";
   const model =
     current === reported || current.endsWith(`/${reported}`) ? current : reported;
-  updatePendingStreamModel(key, model);
+  const clearEffort = Boolean(encodedModelEffort(event.engine, model));
+  updatePendingStreamModel(key, model, clearEffort ? null : undefined);
   deps.set((s) => {
     const cur = s.bySession[key];
     if (!cur) return {};
     let messages = cur.messages;
     if (messages.some((m) => m.role === "assistant" && m.live)) {
       messages = messages.map((m) =>
-        m.role === "assistant" && m.live ? { ...m, model } : m,
+        m.role === "assistant" && m.live
+          ? { ...m, model, ...(clearEffort ? { effort: null } : {}) }
+          : m,
       );
     }
     // A report is the CLI naming the model it runs (always the full id, which
@@ -253,6 +272,7 @@ function onModel(
         [key]: {
           ...cur,
           activeModel: model,
+          ...(clearEffort ? { activeEffort: null } : {}),
           ...(liveLaunch ? { liveLaunch } : {}),
           messages,
         },
@@ -271,6 +291,7 @@ function onEffort(
   deps.set((s) => {
     const cur = s.bySession[key];
     if (!cur || cur.activeEffort === reported) return {};
+    if (cur.activeModel && encodedModelEffort(event.engine, cur.activeModel)) return {};
     // Same as onModel: the report is what the live process runs, recorded
     // beside the launch spelling.
     let liveLaunch = cur.liveLaunch;
@@ -278,10 +299,10 @@ function onEffort(
       const tab = s.openTabs.find(
         (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
       );
-      const before = resolveSessionEffort(tab, cur, s.efforts[event.engine]) ?? null;
+      const before = resolveSessionEffort(tab, cur, s.efforts[event.engine], s.models[event.engine]) ?? null;
       if (runsEffort(liveLaunch, before)) {
         const after =
-          resolveSessionEffort(tab, { ...cur, activeEffort: reported }, s.efforts[event.engine]) ?? null;
+          resolveSessionEffort(tab, { ...cur, activeEffort: reported }, s.efforts[event.engine], s.models[event.engine]) ?? null;
         liveLaunch = { ...liveLaunch, reportedEffort: after };
       }
     }
@@ -429,6 +450,11 @@ function onSession(
   // active tab. A first message sent on a background tab must not adopt the
   // foreground tab's workspace (the session would be orphaned there).
   const state = deps.get();
+  const origin = pendingSessionOrigins.get(event.runId);
+  pendingSessionOrigins.delete(event.runId);
+  const originSession = origin ? state.bySession[origin.pendingKey] : undefined;
+  const ownsOrigin = !!origin && originSession?.streaming === true &&
+    localSessionRun(originSession) === origin.localRunId;
   const owner = state.openTabs.find(
     (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   );
@@ -442,8 +468,10 @@ function onSession(
   // With several pending tabs of one engine, guessing would pin the session
   // onto an unrelated tab's workspace. Adopt only a unique candidate;
   // otherwise fall back to the active tab's workspace.
+  const originTab = ownsOrigin ? pendingCandidates.find((t) =>
+    sessionKey(t.engine, t.sessionId, t.workspacePath) === origin!.pendingKey) : undefined;
   const tab =
-    owner ?? (pendingCandidates.length === 1 ? pendingCandidates[0] : undefined);
+    originTab ?? owner ?? (pendingCandidates.length === 1 ? pendingCandidates[0] : undefined);
   const workspacePath =
     tab?.workspacePath ?? deps.get().active?.workspacePath ?? "";
   const newKey = sessionKey(event.engine, nativeId, workspacePath);
@@ -452,10 +480,17 @@ function onSession(
   // flag still sit under the pending key then; migrate from there instead of
   // orphaning them on a key nothing renders.
   const pendingKey = sessionKey(event.engine, null, workspacePath);
+  const ownsPlaceholder = ownsOrigin && origin!.nativeKey === newKey && origin!.pendingKey === pendingKey;
   const fromKey =
-    pendingKey !== newKey && deps.get().bySession[pendingKey]
+    key === pendingKey ||
+    (pendingKey !== newKey &&
+      (!deps.get().bySession[newKey] || ownsPlaceholder) &&
+      deps.get().bySession[pendingKey] !== undefined)
       ? pendingKey
       : key;
+  if (fromKey !== newKey) {
+    adoptedDraftKeys.set(fromKey, newKey);
+  }
   if (event.engine === "claude") {
     const enabled = state.bySession[fromKey]?.claudeUltracode ?? state.bySession[newKey]?.claudeUltracode;
     if (enabled !== undefined) void persistClaudeUltracode(deps.set, enabled, nativeId);
@@ -489,18 +524,50 @@ function onSession(
       ?.catch(() => {});
   }
 
-  settleOrphanedRuns(deps.set, routeRun(event.runId, newKey));
+  routeAndReconcileRun(deps.set, event.runId, newKey);
   // Unflushed stream chunks sit under the pre-migration key; move them too.
   migratePendingStream(fromKey, newKey);
-  // Migrate pending key -> native key.
+  // Migrate pending key -> native key and stamp the owning pending tab atomically.
   deps.set((s) => {
+    const shouldAdoptPendingTab = fromKey === pendingKey;
+    // The pending tab owning this run adopts the native id. Stamp only the
+    // first match: blanketing every pending tab of this engine+workspace
+    // would turn a second "new chat" tab into a duplicate of this session
+    // (identical React keys break the tab strip). Match by the resolved
+    // workspace, so a background tab updates itself, not the foreground tab.
+    let stamped = !shouldAdoptPendingTab;
+    const openTabs = dedupeTabs(
+      s.openTabs.map((t) => {
+        if (
+          stamped ||
+          t.engine !== event.engine ||
+          t.sessionId !== null ||
+          t.workspacePath !== workspacePath
+        ) {
+          return t;
+        }
+        stamped = true;
+        return { ...t, sessionId: nativeId, effort: undefined, provider: undefined, claudeUltracode: undefined };
+      }),
+    );
+    const activeNext =
+      shouldAdoptPendingTab &&
+      s.active &&
+      s.active.engine === event.engine &&
+      s.active.sessionId === null &&
+      s.active.workspacePath === workspacePath
+        ? { ...s.active, sessionId: nativeId, effort: undefined, provider: undefined, claudeUltracode: undefined }
+        : s.active;
+    persistTabs(openTabs, activeNext);
+
     const prev = s.bySession[fromKey];
-    if (!prev) return {};
+    if (!prev) return { openTabs, active: activeNext };
     const cur = s.bySession[newKey];
     const messages =
       cur && cur !== prev && cur.messages.length > 0
         ? [...prev.messages, ...cur.messages]
         : prev.messages;
+    const throughput = mergeThroughput(prev.throughput, cur?.throughput);
     // prev (the sender's live turn under the pending key) owns the scalar
     // fields: queue, turnStartedAt, streaming and the active model/effort/
     // provider stamps. cur is a placeholder built from EMPTY_SESSION by
@@ -521,7 +588,8 @@ function onSession(
         nativeTaskSeq: cur?.nativeTaskSeq ?? prev.nativeTaskSeq,
         nativeActivity: cur?.nativeActivity ?? prev.nativeActivity,
         turnUsage: cur?.turnUsage ?? prev.turnUsage,
-        throughput: mergeThroughput(prev.throughput, cur?.throughput),
+        throughput: ownsPlaceholder && throughput?.runId !== event.runId ? startThroughput(event.runId) : throughput,
+        ...(ownsPlaceholder && event.engine === "codex" ? { codexRunId: event.runId } : {}),
         settledRunIds: [
           ...new Set([
             ...(prev.settledRunIds ?? []),
@@ -532,48 +600,20 @@ function onSession(
     };
     if (fromKey !== newKey) delete bySession[fromKey];
     const drafts = { ...s.drafts };
-    if (fromKey in drafts) {
-      drafts[newKey] = drafts[fromKey];
+    if (fromKey !== newKey && fromKey in drafts) {
+      if (drafts[fromKey] || !(newKey in drafts)) {
+        drafts[newKey] = drafts[fromKey];
+      }
       delete drafts[fromKey];
     }
     const streamingByKey = moveStreamingFlag(s.streamingByKey, fromKey, newKey);
     const retryingByKey = moveRetryingFlag(s.retryingByKey, fromKey, newKey);
-    const activeNext =
-      s.active &&
-      s.active.engine === event.engine &&
-      s.active.sessionId === null &&
-      s.active.workspacePath === workspacePath
-        ? { ...s.active, sessionId: nativeId, effort: undefined, provider: undefined, claudeUltracode: undefined }
-        : s.active;
-    return { bySession, drafts, streamingByKey, retryingByKey, active: activeNext };
-  });
-  // The pending tab owning this run adopts the native id. Stamp only the
-  // first match: blanketing every pending tab of this engine+workspace
-  // would turn a second "new chat" tab into a duplicate of this session
-  // (identical React keys break the tab strip). Match by the resolved
-  // workspace, so a background tab updates itself, not the foreground tab.
-  deps.set((s) => {
-    let stamped = false;
-    const openTabs = dedupeTabs(
-      s.openTabs.map((t) => {
-        if (
-          stamped ||
-          t.engine !== event.engine ||
-          t.sessionId !== null ||
-          t.workspacePath !== workspacePath
-        ) {
-          return t;
-        }
-        stamped = true;
-        return { ...t, sessionId: nativeId, effort: undefined, provider: undefined, claudeUltracode: undefined };
-      }),
-    );
-    persistTabs(openTabs, s.active);
-    return { openTabs };
+    return { bySession, drafts, streamingByKey, retryingByKey, openTabs, active: activeNext };
   });
   // The pinned agent followed the draft key; move it onto the native id so
   // the next send in this tab injects it again.
   migrateSelectedAgent(workspacePath, nativeId);
+  migrateSidechatSessionKey(fromKey, newKey, nativeId);
   // Sidebar row + tab title pick the new session up immediately instead of
   // waiting for the post-turn rescan.
   const firstUser = (deps.get().bySession[newKey]?.messages ?? []).find(
@@ -654,26 +694,44 @@ function scheduleUsageReread(deps: EngineEventDeps, runId: string, key: string) 
   }, USAGE_REREAD_DELAY_MS));
 }
 
-/** Drop every trace of runs the orphan sweep reaped: their usage maps here
- * and the session's stuck streaming state in the store — a dead run's
- * done/error never arrives to clear them. */
+/** Route immediately, then verify silent runs against the native registry. */
+export function routeAndReconcileRun(
+  set: (fn: (s: ChatStore) => Partial<ChatStore>) => void,
+  runId: string,
+  key: string,
+) {
+  routeRun(runId, key);
+  void reconcileOrphanRuns((ids) => ipc.activeRunIds(ids), (orphaned) => settleOrphanedRuns(set, orphaned));
+}
+
+/** Clear confirmed missing runs and their stuck state without disturbing a
+ * successor already routed to the same session. */
 export function settleOrphanedRuns(
   set: (fn: (s: ChatStore) => Partial<ChatStore>) => void,
   orphaned: Array<[string, string]>,
 ) {
   if (orphaned.length === 0) return;
   for (const [runId] of orphaned) dropRunUsage(runId);
-  for (const [, key] of orphaned) retryingKeys.delete(key);
   set((s) => {
     let streamingByKey = s.streamingByKey;
     let retryingByKey = s.retryingByKey;
     let bySession = s.bySession;
     for (const [runId, key] of orphaned) {
+      const cur = bySession[key];
+      // A late response must not alter a settled session or a live successor.
+      if ((cur && !cur.streaming) ||
+        [...runRouting].some(([id, routed]) => id !== runId && routed === key)) {
+        if (cur) {
+          if (bySession === s.bySession) bySession = { ...s.bySession };
+          bySession[key] = { ...cur, settledRunIds: rememberSettledRun(cur, runId) };
+        }
+        continue;
+      }
+      retryingKeys.delete(key);
       streamingByKey = setStreamingFlag(streamingByKey, key, false);
       retryingByKey = setRetryingFlag(retryingByKey, key, false);
-      const cur = bySession[key];
       const messages = cur ? abortAutoReviews(cur.messages) : undefined;
-      if (cur && (cur.streaming || cur.retry || messages !== cur.messages)) {
+      if (cur) {
         if (bySession === s.bySession) bySession = { ...s.bySession };
         bySession[key] = { ...cur, messages: messages!, settledRunIds: rememberSettledRun(cur, runId), streaming: false, turnStartedAt: null, retry: null, compaction: null, handoff: null, throughput: settleThroughput(cur.throughput, undefined, true) };
       }
@@ -709,6 +767,9 @@ function addTurnUsage(runId: string, parsed: ParsedUsage): ParsedUsage {
     cacheRead: (prev?.cacheRead ?? 0) + parsed.cacheRead,
     cacheWrite: (prev?.cacheWrite ?? 0) + parsed.cacheWrite,
     total: 0,
+    ...(prev?.reasoning != null || parsed.reasoning != null
+      ? { reasoning: (prev?.reasoning ?? 0) + (parsed.reasoning ?? 0) }
+      : {}),
     // A later report may omit the window; the last one that reported it wins.
     contextWindow: parsed.contextWindow ?? prev?.contextWindow,
   };
@@ -725,6 +786,7 @@ function usageSnapshot(totals: ParsedUsage): Record<string, number> {
     output_tokens: totals.output,
     cache_read_input_tokens: totals.cacheRead,
     cache_creation_input_tokens: totals.cacheWrite,
+    ...(totals.reasoning != null ? { reasoning_output_tokens: totals.reasoning } : {}),
     ...(totals.contextWindow ? { model_context_window: totals.contextWindow } : {}),
   };
 }
@@ -804,6 +866,10 @@ function onError(
       : null;
     if (durationMs != null && !responseCompletedRuns.has(event.runId)) {
       for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i].role === "user") {
+          if (messages[i].steer) continue;
+          break;
+        }
         if (messages[i].role === "assistant") {
           messages = [
             ...messages.slice(0, i),
@@ -992,10 +1058,16 @@ function onPermissionDenied(
 
 /** End a multi-select round through the CLI's free-form row: the only answer
  * that both stops the re-ask loop and reaches the formatted result. */
-function sendAskTerminator(loop: AskLoop, key: string, deps: EngineEventDeps) {
+let pendingQuestionWrites = 0;
+function deliverQuestionAnswer(runId: string, requestId: string, answers: Record<string, string>, key: string, deps: EngineEventDeps) {
+  pendingQuestionWrites++;
   void ipc
-    .answerQuestion(loop.runId, loop.requestId, { [loop.base]: ASK_OTHER_OPTION })
-    .catch((error) => patchSession(deps.set, key, { error: errorText(error) }));
+    .answerQuestion(runId, requestId, answers)
+    .catch((error) => patchSession(deps.set, key, { error: errorText(error) }))
+    .finally(() => { pendingQuestionWrites--; });
+}
+function sendAskTerminator(loop: AskLoop, key: string, deps: EngineEventDeps) {
+  deliverQuestionAnswer(loop.runId, loop.requestId, { [loop.base]: ASK_OTHER_OPTION }, key, deps);
 }
 
 function onQuestion(
@@ -1016,9 +1088,7 @@ function onQuestion(
   // labels travel as its text, so it must not surface as another card.
   const editing = method === "editor" || method === "input" ? takeAskEditor(key, event.runId) : undefined;
   if (editing) {
-    void ipc
-      .answerQuestion(editing.runId, requestId, { [editing.base]: editing.text })
-      .catch((error) => patchSession(deps.set, key, { error: errorText(error) }));
+    deliverQuestionAnswer(editing.runId, requestId, { [editing.base]: editing.text }, key, deps);
     return;
   }
   const spec = questions[0];
@@ -1394,7 +1464,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
             ...messages[i],
             ...(tokensReported && finalUsage ? { usage: finalUsage } : {}),
             ...(durationMs != null ? { durationMs } : {}),
-            ...(effort ? { effort } : {}),
+            ...(effort ? { effort } : model && encodedModelEffort(event.engine, model) ? { effort: null } : {}),
             ...(model ? { model } : {}),
           },
           ...messages.slice(i + 1),
@@ -1499,6 +1569,23 @@ function adoptObservedRun(
   deps: EngineEventDeps,
 ) {
   const cur = deps.get().bySession[key];
+  if (!cur && event.sessionId && key === sessionKey(event.engine, event.sessionId, "")) {
+    const state = deps.get();
+    const pending = state.openTabs.filter((tab) => tab.engine === event.engine && tab.sessionId === null)
+      .map((tab) => {
+        const pendingKey = sessionKey(tab.engine, null, tab.workspacePath);
+        const session = state.bySession[pendingKey];
+        const localRunId = localSessionRun(session);
+        return session?.streaming && localRunId && runRouting.get(localRunId) === pendingKey
+          ? { nativeKey: key, pendingKey, localRunId } : undefined;
+      }).filter((candidate) => candidate !== undefined);
+    if (pending.length === 1) {
+      pendingSessionOrigins.set(event.runId, pending[0]);
+      if (pendingSessionOrigins.size > MAX_PENDING_SESSION_ORIGINS) {
+        pendingSessionOrigins.delete(pendingSessionOrigins.keys().next().value!);
+      }
+    }
+  }
   // Ordinary content/tool batches must not allocate telemetry or add a store
   // write. The first actual sample creates it; only clear an existing old run.
   if (cur?.throughput && cur.throughput.runId !== event.runId) {
@@ -1520,7 +1607,7 @@ function adoptObservedRun(
     patchSession(deps.set, key, beginNativeRun(cur ?? EMPTY_SESSION, event.runId));
   }
   if (!runRouting.has(event.runId)) {
-    settleOrphanedRuns(deps.set, routeRun(event.runId, key));
+    routeAndReconcileRun(deps.set, event.runId, key);
   }
   if (!cur?.streaming) {
     patchSession(deps.set, key, {
@@ -1543,6 +1630,46 @@ function adoptObservedRun(
 export const settledRuns = new Map<string, "done" | "error">();
 const MAX_SETTLED_RUNS = 256;
 
+/** Only serializable bookkeeping crosses a renderer lifetime. Outstanding usage
+ * rereads are a readiness blocker; timer closures are never serialized. */
+export function captureEngineEventRuntime() {
+  return {
+    throughputEventSeqs: [...throughputEventSeqs], retryingKeys: [...retryingKeys],
+    pendingSessionModels: [...pendingSessionModels], pendingSessionEfforts: [...pendingSessionEfforts],
+    pendingSessionProviders: [...pendingSessionProviders], liveLedgerRuns: [...liveLedgerRuns],
+    turnUsageTotals: [...turnUsageTotals], responseCompletedRuns: [...responseCompletedRuns],
+    responseCompleteSeqs: [...responseCompleteSeqs], responseAssistantSeqs: [...responseAssistantSeqs],
+    settledRuns: [...settledRuns],
+    pendingSessionOrigins: [...pendingSessionOrigins],
+  };
+}
+
+export function engineEventCheckpointBlockers(): string[] {
+  return [
+    ...(usageRereadTimers.size ? ["usage-reread-pending"] : []),
+    ...(pendingQuestionWrites ? ["question-control-write-pending"] : []),
+  ];
+}
+
+export function restoreEngineEventRuntime(snapshot: ReturnType<typeof captureEngineEventRuntime>): void {
+  const restoreMap = <K, V>(target: Map<K, V>, values: Array<[K, V]>) => { target.clear(); for (const [key, value] of values) target.set(key, value); };
+  const restoreSet = <T>(target: Set<T>, values: T[]) => { target.clear(); for (const value of values) target.add(value); };
+  for (const timer of usageRereadTimers.values()) clearTimeout(timer);
+  usageRereadTimers.clear();
+  restoreMap(throughputEventSeqs, snapshot.throughputEventSeqs);
+  restoreSet(retryingKeys, snapshot.retryingKeys);
+  restoreMap(pendingSessionModels, snapshot.pendingSessionModels);
+  restoreMap(pendingSessionEfforts, snapshot.pendingSessionEfforts);
+  restoreMap(pendingSessionProviders, snapshot.pendingSessionProviders);
+  restoreSet(liveLedgerRuns, snapshot.liveLedgerRuns);
+  restoreMap(turnUsageTotals, snapshot.turnUsageTotals);
+  restoreSet(responseCompletedRuns, snapshot.responseCompletedRuns);
+  restoreMap(responseCompleteSeqs, snapshot.responseCompleteSeqs);
+  restoreMap(responseAssistantSeqs, snapshot.responseAssistantSeqs);
+  restoreMap(settledRuns, snapshot.settledRuns);
+  restoreMap(pendingSessionOrigins, (snapshot.pendingSessionOrigins ?? []).slice(-MAX_PENDING_SESSION_ORIGINS));
+}
+
 /** Resolve an event's session key (run routing, then session-id match) and
  * dispatch to the per-kind handler. */
 function adoptLeaderSession(event: ChatEngineEvent, nativeId: string | null, deps: EngineEventDeps) {
@@ -1564,7 +1691,7 @@ function adoptLeaderSession(event: ChatEngineEvent, nativeId: string | null, dep
   if (!deps.get().sessions.some((s) => s.engine === event.engine && s.sessionId === nativeId)) {
     deps.upsertSessionMeta(optimisticMeta(event.engine, nativeId, event.leader.workspacePath, event.leader.title));
   }
-  settleOrphanedRuns(deps.set, routeRun(event.runId, key));
+  routeAndReconcileRun(deps.set, event.runId, key);
 }
 
 export function handleEngineEvents(
@@ -1579,6 +1706,10 @@ export function handleEngineEvents(
     appendToolMessages(deps.set, key, tools, stampedModel(deps, event.engine, key));
   };
   for (const event of events) {
+    if (isSideRunEvent(event)) {
+      handleSideRunEvent(event);
+      continue;
+    }
     if (Number.isSafeInteger(event.seq)) {
       const seq = Math.max(throughputEventSeqs.get(event.runId) ?? -1, event.seq);
       throughputEventSeqs.delete(event.runId);
@@ -1683,6 +1814,7 @@ export function handleEngineEvents(
       continue;
     }
     if (event.kind === "done" || event.kind === "error") {
+      pendingSessionOrigins.delete(event.runId);
       settledRuns.set(event.runId, event.kind);
       if (settledRuns.size > MAX_SETTLED_RUNS) {
         settledRuns.delete(settledRuns.keys().next().value!);

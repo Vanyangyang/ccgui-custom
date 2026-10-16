@@ -18,16 +18,29 @@ import { QuestionDock, usePendingQuestion } from "./QuestionDock";
 import { PlanReviewDock, usePendingPlanReview } from "./PlanReviewDock";
 import { ErrorBanner } from "./ErrorBanner";
 import { sessionKey } from "../store";
+import { BtwOverlayCard } from "@/features/sidechat/BtwOverlayCard";
 import { ComposerSlotExtras } from "@/features/plugins/boundary/composer-slot-extras";
 import { COMPOSER_DRAFT_TOPIC, pluginBus } from "@/features/plugins/runtime/events";
+import { cursorContextOccupancyKnown } from "../usage";
 import { USAGE_PART_LABEL_KEYS, usageBreakdown } from "./usage-breakdown";
 import { useComposerFileDrop } from "./use-composer-file-drop";
 import { useClaudeContextWindow } from "./use-claude-context-window";
+import { useCodexContextWindow } from "./use-codex-context-window";
+import { CodexContextWindowEditor } from "./CodexContextWindowEditor";
 import { contextDisplayMax } from "../claude-context-window";
 import { ContextWindowEditor } from "./ContextWindowEditor";
 import { useClaudeQuota } from "./use-claude-quota";
 import { ClaudeQuotaStatus } from "./ClaudeQuotaStatus";
+import { useCodexQuota } from "./use-codex-quota";
+import { CodexQuotaStatus } from "./CodexQuotaStatus";
 import { ThroughputStatus } from "./ThroughputStatus";
+import { useAgyQuota } from "./use-agy-quota";
+import { AgyQuotaStatus } from "./AgyQuotaStatus";
+import { CursorQuotaStatus } from "./CursorQuotaStatus";
+import { useCursorQuota } from "./use-cursor-quota";
+import { selectAgyContext } from "./agy-context";
+import { useAgyContextWindow } from "./use-agy-context-window";
+import { AgyContextWindowEditor } from "./AgyContextWindowEditor";
 import type { ThroughputState } from "../throughput";
 
 /** Path → trailing name (folder or file) for status-bar and chip labels.
@@ -207,6 +220,7 @@ function FooterStatusBar({
   throughput,
   contextMax,
   contextMaxKnown,
+  model,
   providerId,
   branch,
   branches,
@@ -221,6 +235,7 @@ function FooterStatusBar({
   throughput?: ThroughputState | null;
   contextMax: number;
   contextMaxKnown: boolean;
+  model?: string;
   providerId?: string;
   branch: string | undefined;
   branches: BranchInfo[] | undefined;
@@ -234,19 +249,28 @@ function FooterStatusBar({
   const activeEngine = useChatStore((s) => s.activeEngine);
   const displayEngine = active?.engine ?? activeEngine;
   const quota = useClaudeQuota(displayEngine, providerId, active?.workspacePath);
+  const codexQuota = useCodexQuota(displayEngine, providerId, active?.workspacePath);
+  const agyQuota = useAgyQuota(displayEngine, providerId, active?.workspacePath);
+  const cursorQuota = useCursorQuota(displayEngine);
   const { window: autoCompactWindow, block: contextWindowBlock, refresh: refreshContextWindow, save: saveContextWindow } = useClaudeContextWindow(displayEngine);
+  const codexContextWindow = useCodexContextWindow(displayEngine, providerId, active?.workspacePath);
   const displayMax = contextDisplayMax(contextMax, autoCompactWindow, contextMaxKnown);
   const usage = useMemo(
     () => usageBreakdown(sessionUsage, displayMax),
     [sessionUsage, displayMax],
   );
+  // 【cursor上下文】整轮合计会远超所选窗口。只有一次请求放得进窗口时才画占用。
+  const cursorOccupancyKnown = displayEngine === "cursor" && cursorContextOccupancyKnown(sessionUsage, displayMax);
+  const cursorBillingOnly = displayEngine === "cursor" && usage !== null && !cursorOccupancyKnown;
+  const agyContextWindow = useAgyContextWindow(displayEngine);
+  const agyContext = useMemo(() => displayEngine === "agy" ? selectAgyContext(sessionUsage, agyContextWindow.window, contextMaxKnown ? contextMax : undefined) : undefined, [displayEngine, sessionUsage, agyContextWindow.window, contextMax, contextMaxKnown]);
   const contextSegments: ContextSegment[] | undefined = useMemo(
     () =>
-      usage?.parts.map((p) => ({
+      (agyContext?.parts ?? usage?.parts)?.map((p) => ({
         label: t(USAGE_PART_LABEL_KEYS[p.kind]),
         tokens: p.tokens,
       })),
-    [usage, t],
+    [usage, agyContext, t],
   );
   const archivedWorkspaces = useChatStore((s) => s.archivedWorkspaces);
   const compactContext = useChatStore((s) => s.compactContext);
@@ -273,13 +297,13 @@ function FooterStatusBar({
     if (!active || refreshing) return;
     setRefreshing(true);
     try {
-      await Promise.all([refreshSessionUsage(sessionKeyValue), refreshContextWindow()]);
+      await Promise.all([refreshSessionUsage(sessionKeyValue), refreshContextWindow(), codexContextWindow.refresh(), agyContextWindow.refresh()]);
     } finally {
       // No minimum-visible-busy delay here: the refresh button's feedback
       // finishes the spin lap (and checks) on its own.
       setRefreshing(false);
     }
-  }, [active, refreshing, refreshSessionUsage, refreshContextWindow, sessionKeyValue]);
+  }, [active, refreshing, refreshSessionUsage, refreshContextWindow, codexContextWindow.refresh, agyContextWindow.refresh, sessionKeyValue]);
 
   const visibleWorkspaces = useMemo(
     () => {
@@ -307,22 +331,33 @@ function FooterStatusBar({
         folders={statusFolders}
         selectedFolder={active ? baseName(active.workspacePath) : undefined}
         onFolderSelect={handleFolderSelect}
-        usagePct={usage?.pct}
-        contextMax={displayMax}
+        usagePct={agyContext ? agyContext.pct : usage?.pct}
+        contextMax={agyContext ? agyContext.max : displayMax}
+        contextMaxKnown={agyContext?.capacityKnown ?? contextMaxKnown}
+        contextOccupancyKnown={agyContext?.occupancyKnown ?? (displayEngine === "cursor" ? cursorOccupancyKnown : usage !== null)}
+        contextShowCapacity={agyContext?.capacityKnown ?? (displayEngine === "cursor" && contextMaxKnown)}
+        contextCountsKnown={agyContext?.countsKnown}
+        contextLabel={agyContext ? t(agyContext.labelKey) : undefined}
+        contextNote={cursorBillingOnly ? t("chat.cursorContextBilling") : agyContext?.noteKey ? t(agyContext.noteKey) : undefined}
         autoCompactWindow={autoCompactWindow}
-        modelContextMax={autoCompactWindow && contextMaxKnown ? contextMax : undefined}
-        contextSegments={contextSegments}
-        onContextOpen={() => { void refreshContextWindow(); }}
-        quotaStatus={quota.enabled ? <ClaudeQuotaStatus snapshot={quota.snapshot} now={quota.now} loading={quota.loading} refresh={quota.refresh} /> : undefined}
-        throughputStatus={active ? <ThroughputStatus key={sessionKeyValue} throughput={throughput} /> : undefined}
+        modelContextMax={agyContext ? agyContext.reportedMax : autoCompactWindow && contextMaxKnown ? contextMax : undefined}
+        contextSegments={cursorBillingOnly ? [] : contextSegments}
+        onContextOpen={() => { void refreshContextWindow(); void codexContextWindow.refresh(); void agyContextWindow.refresh(); }}
+        quotaStatus={quota.enabled ? <ClaudeQuotaStatus snapshot={quota.snapshot} now={quota.now} loading={quota.loading} refresh={quota.refresh} /> : codexQuota.enabled ? <CodexQuotaStatus snapshot={codexQuota.snapshot} now={codexQuota.now} loading={codexQuota.loading} refresh={codexQuota.refresh} /> : agyQuota.enabled ? <AgyQuotaStatus model={model} snapshot={agyQuota.snapshot} now={agyQuota.now} loading={agyQuota.loading} refresh={agyQuota.refresh} /> : cursorQuota.enabled ? <CursorQuotaStatus snapshot={cursorQuota.snapshot} now={cursorQuota.now} loading={cursorQuota.loading} refresh={cursorQuota.refresh} /> : undefined}
+        throughputStatus={active ? <ThroughputStatus key={sessionKeyValue} throughput={throughput} scope={{engine: active.engine, sessionId: active.sessionId ?? undefined, workspacePath: active.workspacePath}} /> : undefined}
         contextSettings={displayEngine === "claude" ? <ContextWindowEditor
           window={autoCompactWindow} modelWindow={contextMax} block={contextWindowBlock} onSave={saveContextWindow}
+        /> : displayEngine === "codex" ? <CodexContextWindowEditor
+          key={JSON.stringify([displayEngine, providerId, active?.workspacePath])}
+          settings={codexContextWindow.settings} reportedWindow={contextMaxKnown ? contextMax : undefined} onSave={codexContextWindow.save}
+        /> : displayEngine === "agy" ? <AgyContextWindowEditor
+          window={agyContextWindow.window} reportedWindow={agyContext?.reportedMax} onSave={agyContextWindow.save}
         /> : undefined}
         onCompactContext={handleCompact}
         onRefreshUsage={handleRefresh}
         compacting={compacting}
         refreshing={refreshing}
-        canCompact={Boolean(active) && !streaming && !compacting}
+        canCompact={displayEngine !== "agy" && Boolean(active) && !streaming && !compacting}
       />
     </div>
   );
@@ -377,6 +412,7 @@ export function ConversationFooter({
   throughput,
   contextMax,
   contextMaxKnown = true,
+  model,
   providerId,
   branch,
   branches,
@@ -421,6 +457,7 @@ export function ConversationFooter({
   throughput?: ThroughputState | null;
   contextMax: number;
   contextMaxKnown?: boolean;
+  model?: string;
   providerId?: string;
   branch: string | undefined;
   branches: BranchInfo[] | undefined;
@@ -484,7 +521,11 @@ export function ConversationFooter({
           onRemoveImage={onRemoveImage}
           onZoomImage={setZoomImage}
         />
+        <BtwOverlayCard
+          sessionKey={active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : ""}
+        />
         <ActiveRunStatus active={active} />
+
         {pendingPlan ? (
           <PlanReviewDock />
         ) : pendingQuestion ? (
@@ -517,6 +558,7 @@ export function ConversationFooter({
           throughput={throughput}
           contextMax={contextMax}
           contextMaxKnown={contextMaxKnown}
+          model={model}
           providerId={providerId}
           branch={branch}
           branches={branches}

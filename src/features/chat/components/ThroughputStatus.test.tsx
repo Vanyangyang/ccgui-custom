@@ -20,31 +20,41 @@ describe("composer throughput status", () => {
     await act(async () => root.render(<ThroughputStatus throughput={value ? { ...beginThroughput("run"), sample: value } : null} />));
   };
   const open = async () => { await act(async () => container.querySelector("button")!.click()); return document.querySelector('[role="dialog"]')!; };
-  it("shows the whole-turn average and accessible distinct generation details", async () => {
+  it("labels whole-turn throughput and suppresses unsupported legacy generation rates", async () => {
     await render(sample);
-    expect(container.textContent).toBe("Average TPS 10");
+    expect(container.textContent).toBe("Turn 10 tokens/s");
     expect(container.querySelector("button")?.getAttribute("aria-label")).toContain("Turn complete");
     expect(container.querySelector("button span")?.getAttribute("title")).toContain("including waiting, tools and thinking");
     const dialog = await open();
-    expect(dialog.textContent).toContain("49.5");
-    expect(dialog.textContent).toContain("first-to-last output span");
-    expect(dialog.textContent).toContain("first packet as one token");
-    expect(dialog.textContent).toContain("not a GPU benchmark");
+    expect(dialog.textContent).not.toContain("49.5");
+    expect(dialog.textContent).not.toContain("first packet");
+    expect(dialog.textContent).toContain("model generation speed is unavailable");
+    expect(dialog.textContent).not.toContain("Observed stream rate");
     expect(dialog.textContent).toContain("not live token-by-token");
     expect(dialog.textContent).toContain("Codex");
   });
-  it("keeps partial and unavailable values missing, including generation reasons", async () => {
-    await render({ ...sample, status: "partial" });
-    expect(container.textContent).toBe("Average TPS —");
+  it("hides the entry when no valid rate is measured, including AGY", async () => {
+    for (const value of [undefined, { ...sample, status: "partial" as const },
+      { ...sample, outputTokens: null, turnReason: "missing_baseline" as const },
+      { ...sample, source: "agy" as const, outputTokens: null }]) {
+      await render(value);
+      expect(container.textContent).toBe("");
+      expect(container.querySelector("button")).toBeNull();
+    }
+  });
+  it("keeps a measured zero rate visible", async () => {
+    await render({ ...sample, source: "agy", outputTokens: 0 });
+    expect(container.textContent).toBe("Turn 0 tokens/s");
+  });
+  it("shows completed Claude response observations even if the turn later fails", async () => {
+    await render({ ...sample, source: "claude", status: "partial", turnReason: "interrupted",
+      outputRate: { basis: "usage_reports", outputTokens: 80, elapsedMs: 2000, samples: 2, excludedSamples: 1 } });
+    expect(container.textContent).toBe("Observed stream rate 40 tokens/s");
     const dialog = await open();
-    expect(dialog.textContent).toContain("interrupted or failed");
-    expect(dialog.textContent).not.toContain("49.5");
-    await render({ ...sample, generation: null, generationReason: "reasoning" });
-    expect(dialog.textContent).toContain("output includes reasoning");
-    await render();
-    expect(container.textContent).toBe("Average TPS —");
-    expect(dialog.textContent).toContain("historical messages have no throughput data");
-    expect(dialog.textContent).toContain("unsupported engines show no rate");
+    expect(dialog.textContent).toContain("Observed stream rate40 tokens/s");
+    expect(dialog.textContent).toContain("Measured responses: 2 / 3");
+    expect(dialog.textContent).toContain("Turn interrupted or failed");
+    expect(dialog.textContent).not.toContain("model generation speed is unavailable");
   });
   it("uses Chinese labels and report-driven updates without a polling timer", async () => {
     await i18n.changeLanguage("zh");
@@ -54,10 +64,10 @@ describe("composer throughput status", () => {
     vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
     const polling = vi.spyOn(window, "setInterval");
     await render({ ...sample, status: "running" });
-    expect(container.textContent).toBe("平均 TPS 10");
+    expect(container.textContent).toBe("本轮效率 10 tokens/s");
     expect(container.querySelector("button span")?.getAttribute("title")).toContain("按引擎用量报告更新");
     await render({ ...sample, outputTokens: 200 });
-    expect(container.textContent).toBe("平均 TPS 20");
+    expect(container.textContent).toBe("本轮效率 20 tokens/s");
     expect(polling).not.toHaveBeenCalled();
   });
   it("provides wrapping and viewport-bounded details for narrow layouts", async () => {

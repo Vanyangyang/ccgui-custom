@@ -15,6 +15,8 @@ export interface ParsedUsage {
   cacheRead: number;
   cacheWrite: number;
   total: number;
+  /** Reasoning/thinking tokens when the engine reports them separately. */
+  reasoning?: number;
   /** Engine-reported window (Codex `model_context_window`). */
   contextWindow?: number;
 }
@@ -52,7 +54,9 @@ export function reportedContextWindow(usage: unknown): number | undefined {
  *  it bills (`total_tokens` = input + output), while Claude and the pi family
  *  report `cache_read_input_tokens` / `cacheRead` outside it. */
 function cacheInsideInput(u: Record<string, unknown>): boolean {
-  return typeof u.cached_input_tokens === "number";
+  // agy exposes the cache under both names; the claude-style key says it sits
+  // outside `input_tokens` (see engine/agy_throughput.rs).
+  return typeof u.cached_input_tokens === "number" && typeof u.cache_read_input_tokens !== "number";
 }
 
 /** Normalize the per-engine usage shapes (snake_case for claude/codex, bare
@@ -86,14 +90,28 @@ export function parseUsage(usage: unknown): ParsedUsage | null {
   const total =
     num(u, "total_tokens") || num(u, "totalTokens") || input + output + cacheRead + cacheWrite;
   if (!total) return null;
+  const reasoning =
+    num(u, "thinking_tokens") || num(u, "reasoning_output_tokens") || num(u, "reasoning_tokens");
   return {
     input,
     output,
     cacheRead,
     cacheWrite,
     total,
+    ...(reasoning ? { reasoning } : {}),
     contextWindow: reportedContextWindow(raw),
   };
+}
+
+/**
+ * Cursor 的 result.usage 把这一轮里每次模型调用的 token 加总，缓存已从 input 里拆出。
+ * 一次调用的提示词不会超过所选窗口太多；超过窗口的合计不能当成当前占用。
+ */
+export function cursorContextOccupancyKnown(usage: unknown, maxTokens: number): boolean {
+  const parsed = parseUsage(usage);
+  if (!parsed || !(maxTokens > 0)) return false;
+  const prompt = parsed.input + parsed.cacheRead + parsed.cacheWrite;
+  return prompt <= maxTokens * 1.05;
 }
 
 /** Keep a previously reported context window when a later snapshot omits it. */

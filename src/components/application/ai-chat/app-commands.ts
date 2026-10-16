@@ -12,7 +12,7 @@ import { useSlashCommandStore } from "./slash-commands";
  * defined that command for the CLI, and the CLI expands it — the app
  * shortcut is only the fallback when no such command exists.
  */
-export type AppCommand = "new" | "compact" | "mcp" | "cua";
+export type AppCommand = "new" | "compact" | "mcp" | "cua" | "ui" | "btw" | "sidechat";
 
 /** Bare input → catalog key. `/clear` is an alias of `/new`: in-place
  *  clearing is a TUI feature no headless/protocol launch honors, and a new
@@ -29,13 +29,16 @@ const APP_COMMAND_NAMES: Record<string, AppCommand> = {
   "/compact": "compact",
   "/mcp": "mcp",
   "/ccgui-cua": "cua",
+  "/ui": "ui",
+  "/btw": "btw",
+  "/sidechat": "sidechat",
 };
 
 /** Commands whose trailing text is a task argument rather than part of the
  *  command name. Every other app command matches the whole input —
  *  `/compact 聚焦改动` is the CLI's own command with an argument and must
  *  keep travelling to the engine verbatim. */
-const ARG_COMMANDS: ReadonlySet<AppCommand> = new Set<AppCommand>(["cua"]);
+const ARG_COMMANDS: ReadonlySet<AppCommand> = new Set<AppCommand>(["cua", "ui", "btw", "sidechat"]);
 
 /** One parsed app command: the command plus its task text (`""` for the
  *  argument-less forms). */
@@ -101,6 +104,26 @@ export function parseAppCommand(
  *  frontend-injected (the backend catalog never emits kind "app"). */
 export function appCommandEntries(): SlashCommandEntry[] {
   return [
+    {
+      name: "btw",
+      description: i18n.t("sidechat.slashBtw"),
+      argumentHint: i18n.t("sidechat.slashBtwArgHint"),
+      source: "app",
+      kind: "app",
+    },
+    {
+      name: "sidechat",
+      description: i18n.t("sidechat.slashSidechat"),
+      argumentHint: i18n.t("sidechat.slashSidechatArgHint"),
+      source: "app",
+      kind: "app",
+    },
+    {
+      name: "ui",
+      description: i18n.t("interactiveAnswer.command"),
+      source: "app",
+      kind: "app",
+    },
     {
       name: "new",
       description: i18n.t("chat.slashAppNew"),

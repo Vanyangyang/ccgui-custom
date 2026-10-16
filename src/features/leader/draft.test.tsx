@@ -98,9 +98,10 @@ describe("manual unsent Leader draft", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
-  it.each([["claude", false], ["codex", false], ["claude", true], ["codex", true]] as const)("sends one first %s Leader command with all task settings and preserves adoption (web=%s)", async (engine, web) => {
+  it.each([["claude", false], ["codex", false], ["agy", false], ["claude", true], ["codex", true], ["agy", true]] as const)("sends one first %s Leader command with all task settings and preserves adoption (web=%s)", async (engine, web) => {
     runtime.web = web;
     const selected = { ...tab, engine, model: "picked-model", effort: "xhigh" as const, provider: "picked-provider" };
+    const expectedEffort = engine === "agy" ? "high" : "xhigh";
     const draftKey = sessionKey(engine, null, workspace.path);
     useChatStore.setState({ active: selected, openTabs: [selected], activeEngine: engine, drafts: { [draftKey]: "unsent next text" },
       engines: [{ id: engine, available: true, enabled: true, supportsImages: true, supportsComputerUse: true, permissions: ["bypass"] }], permission: "bypass" });
@@ -112,13 +113,13 @@ describe("manual unsent Leader draft", () => {
     expect(nativeSends()).toHaveLength(1);
     const [command, payload] = nativeSends()[0];
     expect(command).toBe("send_leader_message");
-    expect(payload).toMatchObject({ sessionId: null, engine, workspacePath: workspace.path, prompt: "任务 中文 🚀", imagePaths: ["image.png"], model: "picked-model", effort: "xhigh", providerId: "picked-provider", permission: "bypass", computerUse: true });
+    expect(payload).toMatchObject({ sessionId: null, engine, workspacePath: workspace.path, prompt: "任务 中文 🚀", imagePaths: ["image.png"], model: "picked-model", effort: expectedEffort, providerId: "picked-provider", permission: "bypass", computerUse: true });
     expect(payload).not.toHaveProperty("leaderOnStart");
     state().queueMessage("next", ["next.png"]);
     const queued = state().bySession[draftKey].queue;
     launch.resolve({ runId: payload!.runId as string, sessionId: "actual" }); await sending;
     const actual = state().bySession[`${engine}/actual`];
-    expect(actual).toMatchObject({ activeModel: "picked-model", activeEffort: "xhigh", activeProvider: "picked-provider", queue: queued });
+    expect(actual).toMatchObject({ activeModel: "picked-model", activeEffort: expectedEffort, activeProvider: "picked-provider", queue: queued });
     expect(actual.messages).toMatchObject([{ text: "任务 中文 🚀", images: ["image.png"] }]);
     expect(actual.leaderOnStart).toBeUndefined(); expect(actual.draftLaunching).toBeUndefined();
     expect(state().bySession[draftKey]).toBeUndefined();

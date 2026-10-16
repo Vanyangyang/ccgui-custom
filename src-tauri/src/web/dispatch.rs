@@ -35,6 +35,25 @@ struct DeviceIdArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ActiveRunIdsArgs {
+    run_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase", deny_unknown_fields)]
+struct WorkerEventsArgs { stream_id:String, after:u64, limit:usize }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerControlArgs { request:crate::worker_host::ControlRequest }
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase", deny_unknown_fields)]
+struct WorkerStartArgs { run_id:String, args:crate::task_worker::StartArgs }
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase", deny_unknown_fields)]
+struct WorkerSourcesArgs { stream_ids:Option<Vec<String>> }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DeviceRenameArgs { id: String, name: String }
 
 #[derive(Deserialize)]
@@ -57,6 +76,30 @@ struct PiModelsArgs { engine: String, text: String }
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct QuotaArgs {
     provider_id: Option<String>, force: Option<bool>, cache_only: Option<bool>, workspace_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CodexContextArgs {
+    provider_id: Option<String>,
+    workspace_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CodexContextWriteArgs {
+    provider_id: Option<String>,
+    workspace_path: Option<String>,
+    context_window: Value,
+    auto_compact_token_limit: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThroughputStatsArgs {
+    engine: Option<String>,
+    session_id: Option<String>,
+    workspace_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -328,6 +371,7 @@ struct UpdateSettingsArgs {
 #[serde(rename_all = "camelCase")]
 struct SendMessageArgs {
     claude_ultracode: Option<bool>,
+    claude_haiku_assist: Option<bool>,
     run_id: Option<String>,
     engine: String,
     workspace_path: String,
@@ -436,6 +480,14 @@ struct UsageRecordArgs {
 struct EngineSessionArgs {
     engine: String,
     session_id: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SideSessionArgs {
+    engine: String,
+    session_id: String,
+    workspace_path: String,
+    parent_session_id: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -770,6 +822,7 @@ pub(super) async fn dispatch(
                 .legacy_query_authorized(args.request, || authorize_spellcast_request(app, cmd, context).is_ok()).await)
         }
         // config
+        "development_profile_active" => ser(Ok::<_, String>(crate::development_profile::development_profile_active())),
         "get_cli_config" => ser(crate::config::get_cli_config()),
         "upsert_provider" => {
             let a: UpsertProviderArgs = parse_args(&raw)?;
@@ -904,7 +957,31 @@ pub(super) async fn dispatch(
             let a: QuotaArgs = parse_args(&raw)?;
             ser(crate::claude_quota::claude_quota_read(app.state(), a.provider_id, a.force, a.cache_only, a.workspace_path).await)
         }
+        "codex_quota_read" => {
+            let a: QuotaArgs = parse_args(&raw)?;
+            ser(crate::codex_quota::codex_quota_read(app.state(), a.provider_id, a.force, a.cache_only, a.workspace_path).await)
+        }
+        "codex_context_window_read" => {
+            let a: CodexContextArgs = parse_args(&raw)?;
+            ser(crate::codex_context_window::codex_context_window_read(a.provider_id, a.workspace_path))
+        }
+        "codex_context_window_write" => {
+            let a: CodexContextWriteArgs = parse_args(&raw)?;
+            ser(crate::codex_context_window::codex_context_window_write(app.state(), a.provider_id, a.workspace_path, a.context_window, a.auto_compact_token_limit))
+        }
+        "agy_quota_read" => {
+            let a: QuotaArgs = parse_args(&raw)?;
+            ser(crate::agy_quota::agy_quota_read(app.state(), a.provider_id, a.force, a.cache_only, a.workspace_path).await)
+        }
+        "throughput_stats_read" => {
+            let a: ThroughputStatsArgs = parse_args(&raw)?;
+            ser(crate::throughput_stats::throughput_stats_read(app.state(), a.engine, a.session_id, a.workspace_path))
+        }
         // engine
+        "active_run_ids" => {
+            let a: ActiveRunIdsArgs = parse_args(&raw)?;
+            ser(crate::engine::active_run_ids(app.state(), a.run_ids))
+        }
         "leader_snapshot" => ser(crate::leader::snapshot()),
         "leader_set_mode" => {
             let a: LeaderModeArgs = parse_args(&raw)?;
@@ -926,7 +1003,7 @@ pub(super) async fn dispatch(
             ser(crate::engine::send_leader_message_authorized(&app.state::<crate::AppState>(),
                 a.engine, a.workspace_path, a.session_id, a.prompt, a.image_paths,
                 a.model, a.effort, a.permission, a.provider_id, a.run_id, a.computer_use,
-                a.claude_ultracode).await)
+                a.claude_ultracode, a.claude_haiku_assist).await)
         }
         "send_message" => {
             let a: SendMessageArgs = parse_args(&raw)?;
@@ -944,8 +1021,67 @@ pub(super) async fn dispatch(
                 a.run_id,
                 a.computer_use,
                 a.claude_ultracode,
+                a.claude_haiku_assist,
             )
             .await)
+        }
+        "send_side_message" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct SendSideMessageArgs {
+                engine: String,
+                workspace_path: String,
+                parent_session_id: Option<String>,
+                side_session_id: Option<String>,
+                prompt: String,
+                ephemeral: bool,
+                fallback_transcript: Option<String>,
+                model: Option<String>,
+                effort: Option<String>,
+                provider_id: Option<String>,
+                run_id: Option<String>,
+            }
+            let a: SendSideMessageArgs = parse_args(&raw)?;
+            ser(crate::engine::send_side_message(
+                app.state(),
+                a.engine,
+                a.workspace_path,
+                a.parent_session_id,
+                a.side_session_id,
+                a.prompt,
+                a.ephemeral,
+                a.fallback_transcript,
+                a.model,
+                a.effort,
+                a.provider_id,
+                a.run_id,
+            )
+            .await)
+        }
+        "cleanup_side_session" => {
+            let a: SideSessionArgs = parse_args(&raw)?;
+            ser(crate::engine::cleanup_side_session(app.state(), a.engine, a.session_id, a.workspace_path, a.parent_session_id).await)
+        }
+        "promote_side_session" => {
+            let a: SideSessionArgs = parse_args(&raw)?;
+            ser(crate::engine::promote_side_session(app.state(), a.engine, a.session_id, a.workspace_path, a.parent_session_id))
+        }
+        "runtime_worker_sources" => {
+            let a:WorkerSourcesArgs = parse_args(&raw)?;
+            ser(crate::worker_host::runtime_worker_sources(a.stream_ids).await)
+        }
+        "runtime_observer_snapshot" => crate::handoff::runtime_observer_snapshot(app.clone()).await,
+        "runtime_worker_events" => {
+            let a:WorkerEventsArgs = parse_args(&raw)?;
+            ser(crate::worker_host::runtime_worker_events(a.stream_id, a.after, a.limit).await)
+        }
+        "runtime_worker_control" => {
+            let a:WorkerControlArgs = parse_args(&raw)?;
+            crate::worker_host::runtime_worker_control(a.request).await
+        }
+        "runtime_worker_start" => {
+            let a:WorkerStartArgs = parse_args(&raw)?;
+            crate::worker_host::runtime_worker_start(app.state(), a.run_id, a.args).await
         }
         "interrupt_session" => {
             let a: SessionIdArgs = parse_args(&raw)?;
@@ -958,6 +1094,10 @@ pub(super) async fn dispatch(
         "respond_plan_review" => {
             let a: RespondPlanReviewArgs = parse_args(&raw)?;
             ser(crate::engine::respond_plan_review(app.state(), a.plan_id, a.expected_revision, a.decision, a.feedback).await)
+        }
+        "runtime_worker_plan_review" => {
+            let a: RespondPlanReviewArgs = parse_args(&raw)?;
+            crate::engine::runtime_worker_plan_review(app.state(), a.plan_id, a.expected_revision, a.decision, a.feedback).await
         }
         // Native follow-up / Esc against a live claude CLI: the remote UI runs
         // the same chat store, so it calls them too (else `unknown command`).
@@ -1613,21 +1753,22 @@ pub(super) async fn dispatch(
 // browser writes. An authenticated LAN-token connection has no device row.
 fn collaboration_write_required(command: &str) -> Option<bool> {
     match command {
-        "leader_snapshot" | "list_plan_reviews" | "mcp_inventory" | "skills_hub_query"
+        "active_run_ids" | "leader_snapshot" | "list_plan_reviews" | "mcp_inventory" | "skills_hub_query"
         | "grant_scope" | "list_granted_roots" | "plugin_list" | "plugin_read_artwork"
         | "plugin_read_file" | "plugin_storage_get"
         | "cli_version_status" | "cli_update_plan" | "cli_update_snapshot"
         | "dsh_host_status" | "pi_family_auth_list" | "pi_family_models_config_read"
-        | "claude_quota_read" | "git_worktree_list" | "git_worktree_creation_snapshot"
+        | "claude_quota_read" | "codex_quota_read" | "codex_context_window_read" | "agy_quota_read" | "throughput_stats_read" | "git_worktree_list" | "git_worktree_creation_snapshot"
         | "git_branch_merged" | "git_resolve_pr" | "remote_control_active" => Some(false),
-        "leader_set_mode" | "leader_branch_action" | "leader_group_action" | "send_leader_message"
+        "runtime_worker_start" | "runtime_worker_control" | "runtime_worker_plan_review"
+        | "leader_set_mode" | "leader_branch_action" | "leader_group_action" | "send_leader_message"
         | "respond_plan_review" | "add_workspace" | "plugin_add_workspace" | "mcp_set_enabled"
         | "mcp_probe" | "skills_hub_mutate" | "grant_root" | "revoke_granted_root"
         | "plugin_agent_start" | "plugin_agent_interrupt" | "plugin_http_request"
         | "plugin_exec_run" | "plugin_exec_spawn" | "plugin_exec_kill"
         | "plugin_storage_set" | "plugin_storage_delete"
         | "cli_update" | "dsh_host_start" | "dsh_host_stop"
-        | "pi_family_auth_set_api_key" | "pi_family_auth_delete_credential" | "pi_family_models_config_write"
+        | "pi_family_auth_set_api_key" | "pi_family_auth_delete_credential" | "pi_family_models_config_write" | "codex_context_window_write"
         | "git_worktree_create" | "git_worktree_create_cancel" | "git_worktree_remove"
         | "plugin_install_from_path" | "plugin_install_from_marketplace" | "plugin_set_enabled"
         | "plugin_uninstall" | "plugin_reload" | "creator_skill_install"
@@ -1693,9 +1834,10 @@ mod follow_up_args_tests {
     fn collaboration_controls_recheck_approval_origin_and_socket_lifetime() {
         let db = crate::db::Db::open_at(std::path::Path::new(":memory:")).unwrap();
         let commands = [
+            ("active_run_ids", false),
             ("leader_snapshot", false), ("leader_set_mode", true), ("leader_branch_action", true),
             ("leader_group_action", true), ("send_leader_message", true), ("list_plan_reviews", false),
-            ("respond_plan_review", true), ("mcp_inventory", false), ("mcp_set_enabled", true),
+            ("respond_plan_review", true), ("runtime_worker_plan_review", true), ("mcp_inventory", false), ("mcp_set_enabled", true),
             ("mcp_probe", true), ("skills_hub_query", false), ("skills_hub_mutate", true),
             ("grant_scope", false), ("grant_root", true), ("list_granted_roots", false),
             ("revoke_granted_root", true), ("add_workspace", true), ("plugin_add_workspace", true),
@@ -1707,7 +1849,7 @@ mod follow_up_args_tests {
             ("dsh_host_status", false), ("dsh_host_start", true), ("dsh_host_stop", true),
             ("pi_family_auth_list", false), ("pi_family_models_config_read", false),
             ("pi_family_auth_set_api_key", true), ("pi_family_auth_delete_credential", true), ("pi_family_models_config_write", true),
-            ("claude_quota_read", false), ("git_worktree_list", false), ("git_worktree_creation_snapshot", false),
+            ("claude_quota_read", false), ("codex_quota_read", false), ("codex_context_window_read", false), ("codex_context_window_write", true), ("agy_quota_read", false), ("throughput_stats_read", false), ("git_worktree_list", false), ("git_worktree_creation_snapshot", false),
             ("git_branch_merged", false), ("git_resolve_pr", false), ("git_worktree_create", true),
             ("git_worktree_create_cancel", true), ("git_worktree_remove", true),
             ("plugin_install_from_path", true), ("plugin_install_from_marketplace", true),
@@ -1788,6 +1930,13 @@ mod follow_up_args_tests {
         assert_eq!(quota.cache_only, Some(true));
         assert_eq!(quota.force, Some(false));
         assert_eq!(quota.workspace_path.as_deref(), Some("/ws"));
+        let totals: ThroughputStatsArgs = parse_args(&json!({"engine":"codex","sessionId":"thread","workspacePath":"/ws"})).unwrap();
+        assert_eq!(totals.engine.as_deref(), Some("codex"));
+        assert_eq!(totals.session_id.as_deref(), Some("thread"));
+        assert_eq!(totals.workspace_path.as_deref(), Some("/ws"));
+        assert!(parse_args::<ThroughputStatsArgs>(&json!({})).is_ok());
+        assert!(parse_args::<ThroughputStatsArgs>(&json!({"sessionId":42})).is_err());
+        assert!(parse_args::<ThroughputStatsArgs>(&json!({"database":"/arbitrary"})).is_err());
     }
 
     #[test]
@@ -1982,6 +2131,35 @@ mod follow_up_args_tests {
             assert_eq!(remembered.enabled, enabled);
         }
         assert!(parse_args::<RememberClaudeUltracodeArgs>(&json!({"sessionId":"s"})).is_err());
+    }
+
+    #[test]
+    fn codex_context_args_require_explicit_values_and_reject_extra_files() {
+        let read: CodexContextArgs = parse_args(&json!({"providerId":null,"workspacePath":"C:/fixture"})).unwrap();
+        assert_eq!(read.workspace_path.as_deref(), Some("C:/fixture"));
+        let write: CodexContextWriteArgs = parse_args(&json!({"contextWindow":500000,"autoCompactTokenLimit":400000})).unwrap();
+        assert_eq!(write.context_window, json!(500000));
+        assert_eq!(write.auto_compact_token_limit, json!(400000));
+        let reset: CodexContextWriteArgs = parse_args(&json!({"contextWindow":null,"autoCompactTokenLimit":null})).unwrap();
+        assert!(reset.context_window.is_null());
+        assert!(parse_args::<CodexContextWriteArgs>(&json!({})).is_err());
+        assert!(parse_args::<CodexContextWriteArgs>(&json!({"contextWindow":null})).is_err());
+        assert!(parse_args::<CodexContextWriteArgs>(&json!({"contextWindow":null,"autoCompactTokenLimit":null,"files":["auth.json"]})).is_err());
+    }
+
+    #[test]
+    fn claude_haiku_assist_wire_args_default_off_and_validate_boolean() {
+        let mut raw = json!({"engine":"claude", "workspacePath":"/ws", "prompt":"hi", "model":"opus", "permission":"manual"});
+        assert_eq!(parse_args::<SendMessageArgs>(&raw).unwrap().claude_haiku_assist, None);
+        for enabled in [false, true] {
+            raw["claudeHaikuAssist"] = json!(enabled);
+            let args: SendMessageArgs = parse_args(&raw).unwrap();
+            assert_eq!(args.claude_haiku_assist, Some(enabled));
+            assert_eq!(args.model.as_deref(), Some("opus"));
+            assert_eq!(args.permission.as_deref(), Some("manual"));
+        }
+        raw["claudeHaikuAssist"] = json!("true");
+        assert!(parse_args::<SendMessageArgs>(&raw).is_err());
     }
 
     #[test]

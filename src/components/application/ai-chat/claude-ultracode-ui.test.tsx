@@ -6,9 +6,6 @@ import { CliMenu } from "./cli-menu";
 import { EngineModelPanel } from "./engine-model-panel";
 import type { EffortLevel } from "./effort-levels";
 
-// Verify when the slider requests the effect without invoking jsdom's canvas.
-vi.mock("./effort-flame", () => ({ FlameOverlay: () => <span data-testid="effort-flame" /> }));
-
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const onEffortChange = vi.fn();
@@ -66,40 +63,39 @@ describe("Claude effort and independent Ultracode UI", () => {
 
   const render = async (node: React.ReactNode) => { await act(async () => root.render(node)); };
   const toggle = () => document.querySelector<HTMLInputElement>(`input[role="switch"][aria-label="${i18n.t("chat.ultracode")}"]`)!;
-  const slider = () => document.querySelector<HTMLInputElement>('input[type="range"]')!;
+  const radios = () => [...document.querySelectorAll<HTMLButtonElement>('[role="radiogroup"] [role="radio"][data-effort]')];
+  const selected = () => radios().find((button) => button.getAttribute("aria-checked") === "true")!;
   const key = async (value: string) => {
     await act(async () => {
-      slider().focus();
-      slider().dispatchEvent(new KeyboardEvent("keydown", { key: value, bubbles: true }));
-      slider().dispatchEvent(new KeyboardEvent("keyup", { key: value, bubbles: true }));
+      selected().focus();
+      selected().dispatchEvent(new KeyboardEvent("keydown", { key: value, bubbles: true }));
+      selected().dispatchEvent(new KeyboardEvent("keyup", { key: value, bubbles: true }));
     });
   };
   const click = async (element: HTMLElement) => { await act(async () => element.click()); };
 
-  it("renders five Claude stops, with the highest stop igniting at max and legacy ultra displayed as max", async () => {
+  it("renders five labeled Claude choices with legacy ultra displayed as max", async () => {
     await render(<PanelHarness initialEffort="ultra" />);
-    expect(slider().max).toBe("4");
-    expect(slider().value).toBe("4");
+    expect(radios().map((button) => button.dataset.effort)).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    expect(selected().dataset.effort).toBe("max");
     expect(container.textContent).toContain(i18n.t("chat.effortMax"));
     expect([...container.querySelectorAll("span")].some((span) => span.textContent === i18n.t("chat.effortUltra"))).toBe(false);
-    expect(container.querySelector('[data-testid="effort-flame"]')).toBeTruthy();
-    expect([...container.querySelectorAll("span")].filter((span) => span.classList.contains("w-[3px]"))).toHaveLength(5);
+    expect(radios().map((button) => button.textContent)).toEqual(["chat.effortLow", "chat.effortMedium", "chat.effortHigh", "chat.effortXhigh", "chat.effortMax"].map((key) => i18n.t(key)));
     expect(onEffortChange).not.toHaveBeenCalled();
     await key("Home");
     await key("End");
     expect(onEffortChange).toHaveBeenLastCalledWith("claude", "max");
   });
 
-  it.each(["codex", "omp", "kimi"])("keeps all six %s stops and ignites only at ultra", async (engine) => {
+  it.each(["codex", "omp", "kimi"])("keeps all six labeled %s choices and selects ultra with End", async (engine) => {
     await render(<PanelHarness engine={engine} initialEffort="max" />);
-    expect(slider().max).toBe("5");
-    expect(slider().value).toBe("4");
-    expect(container.querySelector('[data-testid="effort-flame"]')).toBeNull();
-    expect([...container.querySelectorAll("span")].filter((span) => span.classList.contains("w-[3px]"))).toHaveLength(6);
+    expect(radios().map((button) => button.dataset.effort)).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+    expect(selected().dataset.effort).toBe("max");
+
     expect(toggle()).toBeNull();
     await key("End");
     expect(onEffortChange).toHaveBeenLastCalledWith(engine, "ultra");
-    expect(container.querySelector('[data-testid="effort-flame"]')).toBeTruthy();
+    expect(selected().dataset.effort).toBe("ultra");
   });
 
   it("keeps effort and Ultracode independent in both directions", async () => {
@@ -111,14 +107,14 @@ describe("Claude effort and independent Ultracode UI", () => {
     expect(onUltracodeChange).toHaveBeenLastCalledWith(true);
     expect(toggle().checked).toBe(true);
     expect(onEffortChange).not.toHaveBeenCalled();
-    expect(slider().value).toBe("1");
+    expect(selected().dataset.effort).toBe("medium");
     await key("End");
     expect(onEffortChange).toHaveBeenLastCalledWith("claude", "max");
     expect(toggle().checked).toBe(true);
     expect(onUltracodeChange).toHaveBeenCalledTimes(1);
     await click(toggle());
     expect(onUltracodeChange).toHaveBeenLastCalledWith(false);
-    expect(slider().value).toBe("4");
+    expect(selected().dataset.effort).toBe("max");
     expect(onEffortChange).toHaveBeenCalledTimes(1);
     await key("Home");
     expect(toggle().checked).toBe(false);
@@ -141,7 +137,7 @@ describe("Claude effort and independent Ultracode UI", () => {
       expect(document.querySelector("[data-engine-flyout]")).toBeTruthy();
     }
     expect(toggle().checked).toBe(true);
-    expect(slider().max).toBe("4");
+    expect(radios().map((button) => button.dataset.effort)).toEqual(["low", "medium", "high", "xhigh", "max"]);
     await click(toggle());
     expect(toggle().checked).toBe(false);
     expect(onUltracodeChange).toHaveBeenLastCalledWith(false);

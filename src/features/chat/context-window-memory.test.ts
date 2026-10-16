@@ -64,6 +64,23 @@ describe("context window memory", () => {
     expect(resolveContextMaxInfo(opts)).toEqual({ max: 200_000, known: true });
   });
 
+  it("accepts explicit capacity without token usage and rejects nonfinite capacity", () => {
+    const opts = { engine: "agy", model: "fixture", usage: { model_context_window: 1000000 } };
+    expect(resolveContextMaxInfo(opts)).toEqual({ max: 1000000, known: true });
+    rememberContextWindow("agy", "fixture", Infinity);
+    expect(recallContextWindow("agy", "fixture")).toBeUndefined();
+    localStorage.setItem("ccgui.context-window.agy.fixture", "Infinity");
+    expect(resolveContextMaxInfo({ ...opts, usage: null, catalogWindow: Infinity }).known).toBe(false);
+  });
+
+  it("shows the documented Gemini 4 API capacity without guessing subscription aliases", () => {
+    const opts = { engine: "agy", model: "gemini-4-argon", usage: null };
+    expect(resolveContextMaxInfo(opts)).toEqual({ max: 1_048_576, known: true });
+    expect(resolveContextMaxInfo({ ...opts, usage: { model_context_window: 256_000 } })).toEqual({ max: 256_000, known: true });
+    expect(resolveContextMaxInfo({ ...opts, model: "gemini-4-argon-high" }).known).toBe(false);
+    expect(resolveContextMaxInfo({ ...opts, model: "custom-model" }).known).toBe(false);
+  });
+
   it("prefers a live report, then memory, then the catalog, then the guess", () => {
     rememberContextWindow("claude", "default", 500_000);
 

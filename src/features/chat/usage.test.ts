@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { mergeUsage, parseUsage, reportedContextWindow } from "./usage";
+import { cursorContextOccupancyKnown, mergeUsage, parseUsage, reportedContextWindow } from "./usage";
 import { usageBreakdown } from "./components/usage-breakdown";
+
+describe("cursor context occupancy", () => {
+  it("accepts one request inside the selected window and rejects a summed run", () => {
+    const oneCall = { input_tokens: 20_000, output_tokens: 1_000, cache_read_input_tokens: 180_000, cache_creation_input_tokens: 0 };
+    const summed = { input_tokens: 1_200_000, output_tokens: 80_000, cache_read_input_tokens: 3_000_000, cache_creation_input_tokens: 0 };
+    expect(cursorContextOccupancyKnown(oneCall, 256_000)).toBe(true);
+    expect(cursorContextOccupancyKnown(summed, 256_000)).toBe(false);
+    expect(cursorContextOccupancyKnown(null, 256_000)).toBe(false);
+  });
+});
 
 describe("parseUsage", () => {
   it("recognizes 1M metadata before tokens arrive and rejects invalid capacities", () => {

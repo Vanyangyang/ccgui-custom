@@ -29,6 +29,52 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.32",
+    date: "2026-10-16",
+    content: {
+      zh: `定制维护版
+- **轻量旁聊**：Claude、Codex、Antigravity、Cursor 支持 /btw 临时提问与 /sidechat 连续旁聊，主任务可继续运行。旁聊独立归属，支持复制、插回主输入框和转为独立对话；缓存读数以引擎实际报告为准。
+- **底栏与上下文**：隐藏无有效读数的 TPS，整理额度和上下文布局；AGY 可展示已知模型容量，未知实时占用不显示假百分比。
+- **Vertex 通道**：通过本机桥接发送真实 Vertex 请求，接入独立会话历史和恢复，拒绝跨计费通道续聊与错误模型替换；请求失败不回退订阅。赠金余额未接入时提供官方账单入口，不再显示固定金额。
+- **每轮小结**：回答结束后展示可得的耗时、token、缓存、思考量、工具次数与整轮均速；缺失数据隐藏，原生历史不完整用量明确标注。`,
+      en: `Maintained custom build
+- **Sidechat**: Claude, Codex, Antigravity and Cursor support temporary /btw questions and ongoing /sidechat conversations while the main task continues. Side sessions have separate ownership, with copy, insert into the main draft and promote-to-chat actions. Cache counts use actual engine reports.
+- **Footer and context**: hide TPS without valid measurements and tidy quota/context controls. AGY can show known model capacity without inventing current occupancy.
+- **Vertex routing**: send Vertex requests through a local bridge, discover and restore its separate history, and reject cross-billing resumes or model substitutions. Failures never fall back to subscription billing. Link to official billing instead of showing fixed credit balances.
+- **Turn summaries**: show available elapsed time, tokens, cache, reasoning, tool counts and whole-turn average speed after replies. Omit missing data and label incomplete native history usage.`,
+    },
+  },
+  {
+    version: "1.1.1+protected.31.quotatpsagy",
+    date: "2026-10-14",
+    content: {
+      zh: `定制维护版
+- **订阅额度与 TPS**：保留同账户的有效订阅额度，避免会话结束后被空通知清空；周额度显示剩余比例。恢复 Codex 会话时使用原生恢复的 Token 基线，修复本轮 TPS 缺失；重连后刷新统计。
+- **Codex 上下文配置**：支持设置上下文窗口和自动压缩阈值，下一次 CLI 进程启动时生效；占用条仍使用 CLI 实际报告的容量。
+- **AGY Leader 接入**：支持本地草稿及已保存会话的父子任务管理、独立模型策略和 30 分钟默认 TTL；每轮通过临时插件注入宿主工具与规则，结束后清理。上下文占用只显示原生当前上下文数据。
+- **代理入口**：移除聊天底栏的代理按钮，通过设置控制，新配置默认使用本机代理。`,
+      en: `Maintained custom build
+- **Subscription quotas and TPS**: preserve valid quotas for the same account instead of clearing them on empty end-of-turn notifications; show weekly remaining percentages. Use native restored token baselines for resumed Codex turns and refresh statistics after reconnection.
+- **Codex context configuration**: configure the context window and automatic compaction threshold for the next CLI process. The usage gauge continues to use capacity reported by the CLI.
+- **AGY Leader integration**: support parent/child management for local drafts and saved sessions, independent model policies and a 30-minute default TTL. Inject host tools and rules through a temporary per-turn plugin and clean it up afterward. Context occupancy uses native current-context data only.
+- **Proxy controls**: remove the chat-footer proxy button; control the proxy in Settings, with the local proxy enabled for new configurations.`,
+    },
+  },
+  {
+    version: "1.1.1+protected.31",
+    date: "2026-10-13",
+    content: {
+      zh: `定制维护版
+- **Antigravity CLI 适配与模型同步**：按本机 CLI 实时读取模型与推理档位，离线保留最近有效目录和选择；发布快照已同步到 AGY 1.3.4。修复计划模式参数冲突、会话恢复、流式空白和工具错误/拒绝反馈。
+- **AGY 统计与额度**：本轮平均 TPS 使用主机会话耗时与去重后的原生 Token 数，累计账单不重复计入；原生命令 /usage 展示 Gemini、Claude/GPT 的五小时与每周剩余额度和重置时间。
+- **上下文与权限说明**：最近一次模型请求的 Token 数单独标注；CLI 未报告真实容量或当前占用时显示未知，不显示假 0% 或估算容量。权限保留默认、原生计划与 Turbo；逐条审批暂不可用时明确禁用并说明原因。`,
+      en: `Maintained custom build
+- **Antigravity compatibility and model synchronization**: read live model/effort choices from the installed CLI; retain the last valid catalog and selection offline. The bundled snapshot matches AGY 1.3.4. Fix planning flags, session recovery, streamed whitespace, and tool error/denial feedback.
+- **AGY statistics and quotas**: average turn TPS uses host elapsed time and deduplicated native token counts, without recounting cumulative billing. Native /usage reports Gemini and Claude/GPT five-hour and weekly remaining quotas with reset times.
+- **Context and permission semantics**: label the latest model request's token counts separately. Missing capacity or current occupancy remains unknown without a fabricated percentage. Default, native Plan and Turbo remain available; unsupported interactive approval is explicitly disabled and explained.`,
+    },
+  },
+  {
     version: "1.1.1+protected.29",
     date: "2026-10-06",
     content: {

@@ -54,6 +54,79 @@ fn write_fake_cli(fixture: &TestHarness, name: &str, hang: bool) -> std::path::P
     write_fake_cli_with_origin_gate(fixture, name, hang, false)
 }
 
+fn write_fake_haiku_cli(fixture: &TestHarness, supports_agents: bool) {
+    let path = write_fake_cli(fixture, "claude", false);
+    let script = std::fs::read_to_string(&path).unwrap();
+    let probes = fixture.root().join("help-probes.txt");
+    let help = if supports_agents { "  --agents <json-or-file> Define custom agents" } else { "  --model <model> Main model" };
+    #[cfg(windows)]
+    let script = format!("if ($args.Count -eq 1 -and $args[0] -eq '--help') {{ [IO.File]::AppendAllText('{}', 'help' + [Environment]::NewLine); [Console]::Out.WriteLine('{help}'); exit 0 }}\r\n{script}", probes.display());
+    #[cfg(unix)]
+    let script = format!("#!/bin/sh\nif [ \"$1\" = '--help' ]; then printf 'help\\n' >> '{}'; printf '%s\\n' '{help}'; exit 0; fi\n{}", probes.display(), script.strip_prefix("#!/bin/sh\n").unwrap());
+    std::fs::write(path, script).unwrap();
+}
+
+fn haiku_cli_args(fixture: &TestHarness) -> Vec<String> {
+    let raw = std::fs::read_to_string(fixture.root().join("ws/claude-args.json")).unwrap();
+    #[cfg(windows)]
+    { serde_json::from_str(&raw).unwrap() }
+    #[cfg(unix)]
+    { raw.lines().map(str::to_string).collect() }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn haiku_assist_default_on_off_and_session_isolation_reach_fake_cli() {
+    let fixture = TestHarness::new().unwrap();
+    write_fake_haiku_cli(&fixture, true);
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, events) = build_app(&fixture);
+    let mut original = Vec::new();
+    for (index, (enabled, session)) in [(None, "session-a"), (Some(true), "session-a"), (None, "session-b"), (Some(false), "session-a")].into_iter().enumerate() {
+        events.lock().unwrap().clear();
+        engine::send_message(app.state::<AppState>(), "claude".into(), workspace.clone(), Some(session.into()), "fake task".into(),
+            None, Some("opus".into()), Some("high".into()), Some("manual".into()), None, Some(format!("haiku-{index}")), None, None, enabled).await.unwrap();
+        wait_for_settlement(&app, &events).await;
+        let mut args = haiku_cli_args(&fixture);
+        assert!(args.windows(2).any(|w| w == ["--model", "opus"]));
+        assert!(args.windows(2).any(|w| w == ["--permission-mode", "default"]));
+        assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
+        assert!(!args.iter().any(|arg| arg == "--dangerously-skip-permissions"));
+        if enabled == Some(true) {
+            let position = args.iter().position(|arg| arg == "--agents").unwrap();
+            let agents: Value = serde_json::from_str(&args[position + 1]).unwrap();
+            assert_eq!(agents["ccgui-haiku-assist"]["model"], "haiku");
+            assert!(agents["ccgui-haiku-assist"].get("permissionMode").is_none());
+            args.drain(position..position + 2);
+            assert_eq!(args, original, "enabling changed arguments beyond the optional definition");
+        } else {
+            assert!(!args.iter().any(|arg| arg == "--agents"));
+            if index == 0 { original = args.clone(); }
+            if index == 3 { assert_eq!(args, original, "turning off must restore the original argv"); }
+        }
+    }
+    assert_eq!(std::fs::read_to_string(fixture.root().join("help-probes.txt")).unwrap().lines().count(), 1);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn haiku_assist_unsupported_cli_refuses_launch_and_off_recovers() {
+    let fixture = TestHarness::new().unwrap();
+    write_fake_haiku_cli(&fixture, false);
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, events) = build_app(&fixture);
+    let error = engine::send_message(app.state::<AppState>(), "claude".into(), workspace.clone(), None, "fake task".into(),
+        None, Some("opus".into()), None, Some("manual".into()), None, Some("haiku-unsupported".into()), None, None, Some(true)).await.err().unwrap();
+    assert!(error.starts_with("CLAUDE_HAIKU_ASSIST_UNAVAILABLE:"), "{error}");
+    assert!(!fixture.root().join("ws/fixture-started.txt").exists(), "model process launched after failed capability probe");
+    assert!(app.state::<AppState>().processes.0.lock().unwrap().is_empty(), "failed probe leaked a reservation");
+    engine::send_message(app.state::<AppState>(), "claude".into(), workspace, None, "fake recovery".into(),
+        None, Some("opus".into()), None, Some("manual".into()), None, Some("haiku-off-recovery".into()), None, None, Some(false)).await.unwrap();
+    wait_for_settlement(&app, &events).await;
+    assert!(!haiku_cli_args(&fixture).iter().any(|arg| arg == "--agents"));
+    assert_eq!(std::fs::read_to_string(fixture.root().join("help-probes.txt")).unwrap().lines().count(), 1);
+}
+
 /// Holds the first protocol event and the final process exit independently,
 /// allowing assertions while the actual reader's origin registration is live.
 fn write_fake_cli_with_origin_gate(
@@ -182,8 +255,8 @@ fn write_fake_codex_responses(fixture: &TestHarness, extra: Vec<(&str, Vec<Value
         }})]),
         ("turn/start", vec![
             serde_json::json!({"id":REPLY_ID,"result":{"turn":{"id":"fake-codex-turn"}}}),
-            serde_json::json!({"method":"item/agentMessage/delta","params":{"delta":"isolated codex"}}),
-            serde_json::json!({"method":"turn/completed","params":{"turn":{"id":"fake-codex-turn","status":"completed"}}}),
+            serde_json::json!({"method":"item/agentMessage/delta","params":{"threadId":"fake-codex-thread","turnId":"fake-codex-turn","delta":"isolated codex"}}),
+            serde_json::json!({"method":"turn/completed","params":{"threadId":"fake-codex-thread","turn":{"id":"fake-codex-turn","status":"completed"}}}),
         ]),
     ];
     responses.retain(|(method, _)| !extra.iter().any(|(override_method, _)| method == override_method));
@@ -465,7 +538,7 @@ async fn own_transport_isolated_agents_do_not_emit_chat_events() {
     engine::send_message(
         app.state::<AppState>(), "codex".into(), workspace, None, "ordinary fixture".into(),
         None, None, None, None, None, Some("ordinary-own-chat".into()), None,
-        None,
+        None, None,
     ).await.unwrap_or_else(|error| panic!("ordinary fake app-server launch failed: {error}"));
     wait_for_settlement(&app, &chat_events).await;
     assert!(chat_events.lock().unwrap().iter().any(|event| event["runId"] == "ordinary-own-chat" && event["kind"] == "delta"));
@@ -577,7 +650,7 @@ fn live_codex(fixture: &TestHarness) {
     write_fake_codex_responses(fixture, vec![
         ("thread/resume", vec![auto_review_thread_reply()]),
         ("turn/start", vec![serde_json::json!({"id":REPLY_ID,"result":{"turn":{"id":"fake-codex-turn"}}}),
-            serde_json::json!({"method":"item/agentMessage/delta","params":{"delta":"first root still running"}})]),
+            serde_json::json!({"method":"item/agentMessage/delta","params":{"threadId":"fake-codex-thread","turnId":"fake-codex-turn","delta":"first root still running"}})]),
     ]);
 }
 
@@ -591,7 +664,7 @@ async fn codex_auto_review_unavailable_stops_before_task_and_drains_run() {
     let (app, events) = build_app(&fixture);
     let run = "auto-review-disabled";
     engine::send_message(app.state::<AppState>(), "codex".into(), workspace, None, "must not reach model".into(),
-        None, None, None, Some("auto".into()), None, Some(run.into()), None, None).await.unwrap();
+        None, None, None, Some("auto".into()), None, Some(run.into()), None, None, None).await.unwrap();
     wait_until("failed reviewer preflight", || count(&events, run, &["error"]) == 1).await;
     wait_until("failed reviewer process drain", || app.state::<AppState>().processes.0.lock().unwrap().is_empty()).await;
     assert_eq!(count(&events, run, &["done", "delta"]), 0);
@@ -606,12 +679,12 @@ async fn codex_steer_keeps_one_native_turn_and_waits_for_ack() {
     write_fake_codex_responses(&fixture, vec![
         ("turn/start", vec![
             serde_json::json!({"id":REPLY_ID,"result":{"turn":{"id":"fake-codex-turn"}}}),
-            serde_json::json!({"method":"item/agentMessage/delta","params":{"delta":"initial "}}),
+            serde_json::json!({"method":"item/agentMessage/delta","params":{"threadId":"fake-codex-thread","turnId":"fake-codex-turn","delta":"initial "}}),
         ]),
         ("turn/steer", vec![
             serde_json::json!({"id":REPLY_ID,"result":{"turnId":"fake-codex-turn"}}),
-            serde_json::json!({"method":"item/agentMessage/delta","params":{"delta":"steered response"}}),
-            serde_json::json!({"method":"turn/completed","params":{"turn":{"id":"fake-codex-turn","status":"completed"}}}),
+            serde_json::json!({"method":"item/agentMessage/delta","params":{"threadId":"fake-codex-thread","turnId":"fake-codex-turn","delta":"steered response"}}),
+            serde_json::json!({"method":"turn/completed","params":{"threadId":"fake-codex-thread","turn":{"id":"fake-codex-turn","status":"completed"}}}),
         ]),
     ]);
     let workspace = fixture.root().join("ws").to_string_lossy().to_string();
@@ -619,7 +692,7 @@ async fn codex_steer_keeps_one_native_turn_and_waits_for_ack() {
     let run = "codex-steer-live";
     engine::send_message(
         app.state::<AppState>(), "codex".into(), workspace.clone(), None, "initial task".into(),
-        None, None, None, None, None, Some(run.into()), None, None,
+        None, None, None, None, None, Some(run.into()), None, None, None,
     ).await.unwrap();
     wait_until("initial Codex delta", || count(&events, run, &["delta"]) == 1).await;
     assert_eq!(count(&events, run, &["done", "error"]), 0);
@@ -655,6 +728,46 @@ async fn codex_steer_keeps_one_native_turn_and_waits_for_ack() {
 }
 
 #[tokio::test]
+async fn codex_child_completion_keeps_parent_available_for_steering() {
+    let fixture = TestHarness::new().unwrap();
+    write_fake_codex_responses(&fixture, vec![
+        ("turn/start", vec![
+            serde_json::json!({"id":REPLY_ID,"result":{"turn":{"id":"fake-codex-turn"}}}),
+            serde_json::json!({"method":"item/agentMessage/delta","params":{"threadId":"fake-codex-thread","turnId":"fake-codex-turn","delta":"parent waiting "}}),
+            serde_json::json!({"method":"thread/started","params":{"thread":{"id":"child-thread"}}}),
+            serde_json::json!({"method":"item/agentMessage/delta","params":{"threadId":"child-thread","turnId":"child-turn","delta":"child final"}}),
+            serde_json::json!({"method":"thread/tokenUsage/updated","params":{"threadId":"child-thread","turnId":"child-turn","tokenUsage":{"last":{"outputTokens":471}}}}),
+            serde_json::json!({"method":"turn/completed","params":{"threadId":"child-thread","turn":{"id":"child-turn","status":"completed"}}}),
+            serde_json::json!({"method":"item/agentMessage/delta","params":{"threadId":"fake-codex-thread","turnId":"fake-codex-turn","delta":"still active "}}),
+        ]),
+        ("turn/steer", vec![
+            serde_json::json!({"id":REPLY_ID,"result":{"turnId":"fake-codex-turn"}}),
+            serde_json::json!({"method":"item/agentMessage/delta","params":{"threadId":"fake-codex-thread","turnId":"fake-codex-turn","delta":"parent final"}}),
+            serde_json::json!({"method":"thread/tokenUsage/updated","params":{"threadId":"fake-codex-thread","turnId":"fake-codex-turn","tokenUsage":{"last":{"outputTokens":17}}}}),
+            serde_json::json!({"method":"turn/completed","params":{"threadId":"fake-codex-thread","turn":{"id":"fake-codex-turn","status":"completed"}}}),
+        ]),
+    ]);
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app, events) = build_app(&fixture);
+    let run = "codex-child-isolation";
+    engine::send_message(app.state::<AppState>(), "codex".into(), workspace.clone(), None, "parent task".into(),
+        None, None, None, None, None, Some(run.into()), None, None, None).await.unwrap();
+    wait_until("parent continued after child completion", || count(&events, run, &["delta"]) == 2).await;
+    assert_eq!(count(&events, run, &["done", "error"]), 0);
+    assert!(app.state::<AppState>().processes.0.lock().unwrap().contains_key(run));
+    assert!(engine::send_follow_up(app.state::<AppState>(), "fake-codex-thread".into(), "codex".into(), workspace,
+        "continue parent".into(), None).await.unwrap());
+    wait_for_settlement(&app, &events).await;
+    let collected = events.lock().unwrap();
+    let own: Vec<_> = collected.iter().filter(|event| event["runId"] == run).collect();
+    let text: String = own.iter().filter(|event| event["kind"] == "delta").filter_map(|event| event["data"].as_str()).collect();
+    assert_eq!(text, "parent waiting still active parent final");
+    assert_eq!(own.iter().filter(|event| event["kind"] == "done").count(), 1);
+    assert!(own.iter().all(|event| event["sessionId"] != "child-thread"));
+    assert_eq!(own.iter().find(|event| event["kind"] == "done").unwrap()["data"]["usage"]["output_tokens"], 17);
+}
+
+#[tokio::test]
 async fn codex_steer_protocol_error_mismatch_and_terminal_never_report_success() {
     for reply in [
         Some(serde_json::json!({"id":REPLY_ID,"error":{"code":-32602,"message":"turn rejected"}})),
@@ -663,11 +776,11 @@ async fn codex_steer_protocol_error_mismatch_and_terminal_never_report_success()
     ] {
         let fixture = TestHarness::new().unwrap();
         let mut frames: Vec<Value> = reply.into_iter().collect();
-        frames.push(serde_json::json!({"method":"turn/completed","params":{"turn":{"id":"fake-codex-turn","status":"completed"}}}));
+        frames.push(serde_json::json!({"method":"turn/completed","params":{"threadId":"fake-codex-thread","turn":{"id":"fake-codex-turn","status":"completed"}}}));
         write_fake_codex_responses(&fixture, vec![
             ("turn/start", vec![
                 serde_json::json!({"id":REPLY_ID,"result":{"turn":{"id":"fake-codex-turn"}}}),
-                serde_json::json!({"method":"item/agentMessage/delta","params":{"delta":"initial"}}),
+                serde_json::json!({"method":"item/agentMessage/delta","params":{"threadId":"fake-codex-thread","turnId":"fake-codex-turn","delta":"initial"}}),
             ]),
             ("turn/steer", frames),
         ]);
@@ -675,7 +788,7 @@ async fn codex_steer_protocol_error_mismatch_and_terminal_never_report_success()
         let (app, events) = build_app(&fixture);
         let run = "codex-steer-rejected";
         engine::send_message(app.state::<AppState>(), "codex".into(), workspace.clone(), None, "initial task".into(),
-            None, None, None, None, None, Some(run.into()), None, None).await.unwrap();
+            None, None, None, None, None, Some(run.into()), None, None, None).await.unwrap();
         wait_until("initial Codex delta", || count(&events, run, &["delta"]) == 1).await;
         assert!(engine::send_follow_up(app.state::<AppState>(), run.into(), "codex".into(), workspace,
             "adjust task".into(), None).await.is_err());
@@ -692,16 +805,16 @@ async fn codex_steer_cancel_wakes_pending_acknowledgement() {
     write_fake_codex_responses(&fixture, vec![
         ("turn/start", vec![
             serde_json::json!({"id":REPLY_ID,"result":{"turn":{"id":"fake-codex-turn"}}}),
-            serde_json::json!({"method":"item/agentMessage/delta","params":{"delta":"initial"}}),
+            serde_json::json!({"method":"item/agentMessage/delta","params":{"threadId":"fake-codex-thread","turnId":"fake-codex-turn","delta":"initial"}}),
         ]),
         ("turn/steer", vec![]),
-        ("turn/interrupt", vec![serde_json::json!({"method":"turn/completed","params":{"turn":{"id":"fake-codex-turn","status":"interrupted"}}})]),
+        ("turn/interrupt", vec![serde_json::json!({"method":"turn/completed","params":{"threadId":"fake-codex-thread","turn":{"id":"fake-codex-turn","status":"interrupted"}}})]),
     ]);
     let workspace = fixture.root().join("ws").to_string_lossy().to_string();
     let (app, events) = build_app(&fixture);
     let run = "codex-steer-cancel";
     engine::send_message(app.state::<AppState>(), "codex".into(), workspace.clone(), None, "initial task".into(),
-        None, None, None, None, None, Some(run.into()), None, None).await.unwrap();
+        None, None, None, None, None, Some(run.into()), None, None, None).await.unwrap();
     wait_until("initial Codex delta", || count(&events, run, &["delta"]) == 1).await;
     let (steered, ()) = tokio::join!(
         engine::send_follow_up(app.state::<AppState>(), run.into(), "codex".into(), workspace, "adjust task".into(), None),
@@ -745,10 +858,20 @@ async fn first_root_live_case(name: &str, root_engine: &str) {
     let list = ccgui_next_lib::leader::dispatch(state.inner(), caller.clone(), "leader_list", serde_json::json!({})).await.unwrap();
     assert_eq!(list["branches"].as_array().unwrap().len(), 0);
     assert_eq!(state.db.0.lock().query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    // Assert the full root contract, not merely a role label. The fake Claude
+    // CLI captures its prompt file before reading the first task from stdin.
+    let root_guidance = concat!(
+        "Leader mode is enabled for this task. You retain responsibility for decisions, integration and acceptance. ",
+        "Delegate when useful and verify deliverables before reporting completion. ",
+        "Each child sees only its task and shares workspace files: specify scope and coordinate edits. ",
+        "Operate only direct children. Inspect leader_list modelPolicy before choosing a model; omitted model and effort use user defaults. ",
+        "Use leader_wait when results are needed. TTL expiry prompts inspection, not termination. Completion preserves conversations.",
+    );
     if root_engine == "claude" {
         let args = claude_args(&fixture);
         let instructions = std::fs::read_to_string(fixture.root().join("ws/claude-system.txt")).unwrap();
-        assert!(args.contains("append-system-prompt-file") && instructions.contains("You are this chat's Leader"), "missing initial root system guidance: {args}");
+        assert!(args.contains("--append-system-prompt-file"), "missing initial root prompt file: {args}");
+        assert_eq!(instructions, root_guidance, "incomplete initial root system guidance");
         let tasks = std::fs::read_to_string(fixture.root().join("ws/claude-tasks.ndjson")).unwrap();
         assert_eq!(tasks.lines().count(), 1);
         assert!(tasks.contains("first root task"));
@@ -756,7 +879,10 @@ async fn first_root_live_case(name: &str, root_engine: &str) {
         wait_until("Codex first task", || fake_requests(&fixture).iter().any(|frame| frame["method"] == "turn/start")).await;
         let requests = fake_requests(&fixture);
         let thread = requests.iter().find(|frame| frame["method"] == "thread/start").unwrap();
-        assert!(thread["params"]["developerInstructions"].as_str().unwrap().contains("You are this chat's Leader"));
+        assert_eq!(thread["params"]["developerInstructions"].as_str().unwrap(), root_guidance);
+        let configured = requests.iter().position(|frame| frame["method"] == "thread/start").unwrap();
+        let first_turn = requests.iter().position(|frame| frame["method"] == "turn/start").unwrap();
+        assert!(configured < first_turn, "root guidance must precede the first model turn");
         assert_eq!(requests.iter().filter(|frame| frame["method"] == "turn/start").count(), 1);
         assert!(requests.iter().find(|frame| frame["method"] == "turn/start").unwrap().to_string().contains("first root task"));
     }
@@ -1269,7 +1395,7 @@ async fn send_message_streams_events_end_to_end() {
         None,
         None,
         None,
-        None,
+        None, None,
     )
     .await
     .expect("send_message must succeed");
@@ -1351,7 +1477,7 @@ async fn auto_title_origin_local_send_adopts_native_identity_and_retires_after_e
     let result = engine::send_message(
         state, "claude".into(), workspace_path.clone(), None, "fixture turn".into(),
         None, None, None, None, None, Some(run.into()), None,
-        None,
+        None, None,
     ).await.unwrap();
     assert_eq!(result.run_id, run);
 
@@ -1477,7 +1603,7 @@ async fn interrupt_kills_running_child() {
         None,
         None,
         None,
-        None,
+        None, None,
     )
     .await
     .unwrap();
@@ -1640,7 +1766,7 @@ async fn omp_send_uses_persisted_tier_and_model_without_touching_cli_config() {
             None,
             None,
             None,
-            None,
+            None, None,
         )
         .await
         .unwrap();
@@ -1709,7 +1835,7 @@ async fn missing_fake_cli_never_falls_back_to_installed_or_external_binaries() {
             None,
             None,
             None,
-            None,
+            None, None,
         )
         .await
         .err()
@@ -1894,7 +2020,7 @@ async fn a_thread_held_by_codex_desktop_continues_there() {
         engine::send_message(
             app.state::<AppState>(), "codex".into(), workspace.clone(), Some(THREAD.into()),
             "好的 🧭".into(), images, None, None, Some("bypass".into()), None, Some(run.into()), None,
-            None,
+            None, None,
         )
     };
 
@@ -2001,7 +2127,7 @@ async fn a_thread_held_by_another_client_is_not_handed_to_desktop() {
     engine::send_message(
         app.state::<AppState>(), "codex".into(), workspace, Some(THREAD.into()), "继续".into(),
         None, None, None, Some("bypass".into()), None, Some("held-elsewhere".into()), None,
-        None,
+        None, None,
     )
     .await
     .unwrap();

@@ -302,10 +302,87 @@ pub(super) fn discover_qoder(
     out
 }
 
+/// Cursor project dir name for a workspace: every run of non-alphanumeric
+/// characters collapses to one `-`, ends trimmed, and a Windows drive letter
+/// is lowercased (`G:\VibeProj\ccgui-custom` → `g-VibeProj-ccgui-custom`,
+/// `/Users/foo/bar` → `Users-foo-bar`).
+pub(super) fn cursor_encode_project_slug(path: &str, lowercase_drive: bool) -> String {
+    let path = path.trim();
+    let mut chars: Vec<char> = path.chars().collect();
+    if lowercase_drive && chars.len() >= 2 && chars[1] == ':' && chars[0].is_ascii_alphabetic() {
+        chars[0] = chars[0].to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(chars.len());
+    for ch in chars {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// Cursor sessions: `<cursor-home>/projects/<slug>/agent-transcripts/<id>/<id>.jsonl`
+/// (older layouts keep `<id>.jsonl` directly under `agent-transcripts`).
+pub(super) fn discover_cursor(workspace: &Path) -> Vec<SessionFile> {
+    let base = crate::engine::cursor::cursor_home().join("projects");
+    let raw = workspace.to_string_lossy().to_string();
+    let trimmed = raw.trim_end_matches(['/', '\\']).to_string();
+    let mut slugs = Vec::new();
+    for spelling in [&raw, &trimmed] {
+        for lowercase in [true, false] {
+            let slug = cursor_encode_project_slug(spelling, lowercase);
+            if !slug.is_empty() && !slugs.contains(&slug) {
+                slugs.push(slug);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for slug in slugs {
+        let Ok(entries) = std::fs::read_dir(base.join(slug).join("agent-transcripts")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let (id, file) = if path.is_dir() {
+                let Some(id) = path.file_name().and_then(|n| n.to_str()).map(str::to_string)
+                else {
+                    continue;
+                };
+                let file = path.join(format!("{id}.jsonl"));
+                (id, file)
+            } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string)
+                else {
+                    continue;
+                };
+                (id, path)
+            } else {
+                continue;
+            };
+            // 【会话列表】Bugbot 子代理会被 Cursor 写成顶层转录，不能和普通会话一起收录。
+            if file.is_file() && seen.insert(id.clone()) && !is_cursor_bugbot_file(&file) {
+                out.push(SessionFile {
+                    engine: "cursor",
+                    session_id: id,
+                    workspace_path: raw.clone(),
+                    file_path: file,
+                });
+            }
+        }
+    }
+    out
+}
+
 /// OpenCode data roots holding `storage/{session,message,part}/…` and
 /// `opencode.db` (reference commands_opencode_catalog.rs
 /// ::opencode_data_candidate_roots).
-fn opencode_data_roots(workspace: &Path) -> Vec<PathBuf> {
+pub(crate) fn opencode_data_roots(workspace: &Path) -> Vec<PathBuf> {
+    if let Some(home) = crate::development_profile::home() {
+        return vec![home.join(".local/share/opencode")];
+    }
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(home) = std::env::var_os("OPENCODE_HOME") {
         roots.push(PathBuf::from(home));
@@ -518,7 +595,33 @@ fn discover_grok_in(sessions_root: &Path, workspace: &Path) -> Vec<SessionFile> 
 /// Antigravity conversations live under `~/.gemini/antigravity-cli/` as
 /// sqlite files, indexed by `conversation_summaries.db` (`workspace_uris`).
 pub(super) fn discover_agy(workspace: &Path) -> Vec<SessionFile> {
-    let home = crate::engine::agy::agy_home();
+    discover_agy_in(workspace, &crate::engine::agy::session_homes())
+}
+
+fn discover_agy_in(workspace: &Path, homes: &[PathBuf]) -> Vec<SessionFile> {
+    let mut sessions = std::collections::HashMap::<String, SessionFile>::new();
+    let mut ambiguous = std::collections::HashSet::new();
+    for home in homes {
+        for session in discover_agy_home(workspace, home) {
+            if let Some(previous) = sessions.get(&session.session_id) {
+                if previous.file_path != session.file_path {
+                    ambiguous.insert(session.session_id.clone());
+                }
+            } else {
+                sessions.insert(session.session_id.clone(), session);
+            }
+        }
+    }
+    // Detect collisions even when only one store associates the ID with this
+    // workspace; a subsequent --conversation must remain unambiguous.
+    sessions.into_values().filter(|session| {
+        !ambiguous.contains(&session.session_id) && homes.iter().filter(|home|
+            home.join("conversations").join(format!("{}.db", session.session_id)).is_file()
+        ).count() == 1
+    }).collect()
+}
+
+fn discover_agy_home(workspace: &Path, home: &Path) -> Vec<SessionFile> {
     let conv_dir = home.join("conversations");
     let mut by_id: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
 
@@ -613,6 +716,49 @@ fn from_hex(b: u8) -> Option<u8> {
     }
 }
 
+/// Cursor CLI 的 Task/`bugbot` 有时不写 `subagents/`，而是另开一份顶层
+/// `agent-transcripts/<id>/<id>.jsonl`。文件里没有 parent id，首条
+/// `user_query` 就是审查提示，侧栏标题会变成 “You are reviewing…”。
+/// 嵌套在 `subagents/` 下的记录本来就不会被 `discover_cursor` 扫到。
+const CURSOR_BUGBOT_OPENER: &str = "You are reviewing local code changes for bugs.";
+const CURSOR_BUGBOT_MARKER: &str = "A missed bug is far more costly than a false positive.";
+
+/// 【会话列表】只看文件开头：审查提示在第一条 user 文本的前几百字节里。
+/// 认不出时保留会话，避免把普通聊天误藏。
+pub(super) fn is_cursor_bugbot_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 4096];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    cursor_bugbot_prefix(&String::from_utf8_lossy(&buf[..n]))
+}
+
+/// 原始 JSON 里换行是 `\n` 两个字符。提示必须紧跟 `<user_query>`，
+/// 并且带上第二句固定文案，避免只引用了开头一句的用户消息被藏掉。
+fn cursor_bugbot_prefix(head: &str) -> bool {
+    let Some(idx) = head.find("<user_query>") else {
+        return false;
+    };
+    let mut rest = &head[idx + "<user_query>".len()..];
+    loop {
+        let trimmed = rest.trim_start();
+        if let Some(next) = trimmed.strip_prefix("\\n") {
+            rest = next;
+            continue;
+        }
+        if trimmed.len() != rest.len() {
+            rest = trimmed;
+            continue;
+        }
+        break;
+    }
+    rest.starts_with(CURSOR_BUGBOT_OPENER) && rest.contains(CURSOR_BUGBOT_MARKER)
+}
+
 /// Codex Desktop / `codex exec` writes one rollout per spawned subagent.
 /// Those files reuse the parent's first user line as the title, so listing
 /// them next to the parent looks like duplicate conversations. The live
@@ -698,7 +844,7 @@ pub(super) fn identify_head(engine: &str, path: &Path) -> Option<(String, String
 }
 
 /// Codex rollout files (readdir only, no content reads).
-pub(super) fn codex_candidates() -> Vec<PathBuf> {
+pub(crate) fn codex_candidates() -> Vec<PathBuf> {
     // Beyond the active home, every v0.9 managed provider home keeps its
     // own sessions tree.
     let mut homes = vec![crate::engine::codex_home()];
@@ -828,6 +974,28 @@ pub(super) fn path_is_under(path: &str, home: &Path) -> bool {
 mod tests {
     use super::super::scanner::tests::{scratch_dir, write_zstd_jsonl, HomeGuard, HOME_LOCK};
     use super::*;
+
+    #[test]
+    fn agy_discovers_both_billing_homes_without_ambiguous_ids() {
+        let root = std::env::temp_dir().join(format!("agy-discovery-{}", uuid::Uuid::new_v4()));
+        let workspace = root.join("workspace");
+        let homes = [root.join("native"), root.join("vertex")];
+        for (home, id) in homes.iter().zip(["native", "vertex"]) {
+            std::fs::create_dir_all(home.join("conversations")).unwrap();
+            std::fs::create_dir_all(home.join("cache")).unwrap();
+            std::fs::write(home.join("conversations").join(format!("{id}.db")), "").unwrap();
+            std::fs::write(home.join("cache/last_conversations.json"), serde_json::json!({workspace.to_string_lossy().to_string(): id}).to_string()).unwrap();
+        }
+        let sessions = discover_agy_in(&workspace, &homes);
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions.iter().any(|s| s.session_id == "vertex" && s.file_path.starts_with(&homes[1])));
+        // The second copy need not appear in this workspace's index to be ambiguous.
+        std::fs::write(homes[1].join("conversations/native.db"), "").unwrap();
+        let sessions = discover_agy_in(&workspace, &homes);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, "vertex");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// Env-mutating guard for CLAUDE_CONFIG_DIR; shares HOME_LOCK so every
     /// env-dependent scanner test stays serialized.
@@ -1090,6 +1258,32 @@ mod tests {
         assert_eq!(found[0].session_id, "g1");
 
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn cursor_bugbot_prefix_matches_only_the_reviewer_opener() {
+        let opener = "You are reviewing local code changes for bugs.";
+        let marker = "A missed bug is far more costly than a false positive.";
+        let bugbot = format!(
+            r#"{{"role":"user","message":{{"content":[{{"type":"text","text":"<timestamp>t</timestamp>\n<user_query>\n{opener}\n\n{marker}\n"}}]}}}}"#
+        );
+        assert!(cursor_bugbot_prefix(&bugbot));
+        let quoted = format!(
+            r#"{{"text":"<user_query>\n用户转发：{opener}\n{marker}"}}"#
+        );
+        assert!(!cursor_bugbot_prefix(&quoted));
+        let opener_only = format!(r#"<user_query>\n{opener}\n"#);
+        assert!(!cursor_bugbot_prefix(&opener_only));
+    }
+
+    #[test]
+    fn cursor_project_slug_collapses_separators_and_lowercases_the_drive() {
+        assert_eq!(
+            cursor_encode_project_slug(r"G:\VibeProj\ccgui-custom", true),
+            "g-VibeProj-ccgui-custom"
+        );
+        assert_eq!(cursor_encode_project_slug("/Users/foo/bar/", true), "Users-foo-bar");
+        assert_eq!(cursor_encode_project_slug(r"G:\VibeProj", false), "G-VibeProj");
     }
 
     #[test]

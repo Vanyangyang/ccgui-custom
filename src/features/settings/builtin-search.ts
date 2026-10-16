@@ -231,6 +231,12 @@ function cliPageEntries(engine: EngineId): SettingsSearchEntry[] {
     rows.push({ anchor: "cliBinPath", labelKey: "settings.cliCustomPath" });
   }
   rows.push({ anchor: "cliCustomModels", labelKey: "settings.cliCustomModels" });
+  // 【Vertex 防护】搜索项与设置行一样，只登记在 Antigravity 页。
+  if (engine === "agy") {
+    rows.push({ anchor: "agyByokBalance", labelKey: "settings.agyByokBalanceTitle" });
+    rows.push({ anchor: "agyByokMount", labelKey: "settings.agyByokMountTitle" });
+    rows.push({ anchor: "agyVertexGuardrail", labelKey: "settings.agyVertexTitle" });
+  }
   if (engine === "dsh") {
     rows.push({ anchor: "dshHost", labelKey: "settings.dshLocalHost" });
     rows.push({
@@ -335,12 +341,19 @@ export const builtinSearchEntries: SettingsSearchEntry[] = [
     labelKey: "settings.checkUpdates",
     keywords: ["update", "version"],
   },
+  {
+    page: "update",
+    anchor: "liveUpdate",
+    labelKey: "settings.liveUpdateLocalPackage",
+    sectionKey: "settings.liveUpdateTitle",
+    keywords: ["update", "local package", "自更新", "本地包"],
+  },
 
   ...betaFeatureEntries,
 
   ...webAccessEntries,
 
-  ...["claude", "codex"].map((engine) => ({
+  ...["claude", "codex", "agy", "cursor"].map((engine) => ({
     page: "leader",
     anchor: `leaderModels:${engine}`,
     labelKey: "settings.leaderRestrictModels",

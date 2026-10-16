@@ -42,7 +42,7 @@ it("notifies snapshot consumers on initial and reconnected handshakes and remove
   expect(changed).toHaveBeenCalledWith({ payload: null });
 
   const pending = invoke("leader_snapshot");
-  const rejected = expect(pending).rejects.toThrow("web bridge disconnected");
+  const rejected = expect(pending).rejects.toMatchObject({ code: "request-uncertain", command: "leader_snapshot" });
   await Promise.resolve();
   first.close();
   await rejected;
@@ -65,13 +65,15 @@ it("preserves typed tool errors without changing ordinary command failures", asy
   const rejected = expect(first).rejects.toEqual(error);
   const socket = Socket.instances[0];
   socket.open();
+  expect(socket.send).not.toHaveBeenCalled();
+  socket.message({ type: "hello", version: "1" });
   await Promise.resolve();
   const request = JSON.parse(socket.send.mock.calls[0][0]);
   socket.message({ type: "response", id: request.id, ok: false, error: JSON.stringify(error) });
   await rejected;
 
   const second = invoke("skills_hub_mutate", {});
-  const disconnected = expect(second).rejects.toThrow("web bridge disconnected");
+  const disconnected = expect(second).rejects.toMatchObject({ code: "request-uncertain", command: "skills_hub_mutate" });
   await Promise.resolve();
   socket.close();
   await disconnected;

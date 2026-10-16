@@ -11,6 +11,8 @@ import {
   type EffortLevel,
   type ModelOption,
 } from "@/components/application/ai-chat/cli-menu";
+import { useCursorModelPrefs } from "@/components/application/ai-chat/cursor-model-picker";
+import { cursorContextTokens, matchCursorBase, type CursorModel } from "@/components/application/ai-chat/cursor-models";
 import {
   effectivePermission,
   useChatStore,
@@ -22,6 +24,7 @@ import {
 
 import { MessageTimeline } from "./MessageTimeline";
 import { ConversationFooter } from "./ConversationFooter";
+import { ClaudeHaikuAssistControl } from "./ClaudeHaikuAssistControl";
 import { useComposerActions } from "./use-composer-actions";
 import { filterEngineOptions, orderEngineOptions } from "./engine-options";
 import { useCliNavOrder } from "@/lib/cli-nav-order";
@@ -31,7 +34,7 @@ import { useBranchSwitcher } from "./use-branch-switcher";
 import { useComposerImages } from "./use-composer-images";
 import { useEngineModels } from "./use-engine-models";
 import { useTabModelDisplay } from "./use-tab-model-display";
-import { resolveClaudeUltracode } from "../store/stream";
+import { resolveClaudeUltracode, resolveSessionModel } from "../store/stream";
 import type { EngineInfo, Workspace } from "@/lib/ipc";
 import type { OmpServiceTier } from "@/lib/omp-service-tier";
 import { EmptyState } from "@/components/base/empty-state";
@@ -42,6 +45,8 @@ import { ConversationModePane, ConversationModePicker } from "@/features/plugins
 import { SessionScope } from "../split/session-scope";
 import { usePlanReviewGateActive } from "./PlanReviewDock";
 import { useConversationMode } from "@/features/plugins/conversation/use-conversation-mode";
+import { SidechatPanel } from "@/features/sidechat/SidechatPanel";
+import { SidechatToggle } from "@/features/sidechat/SidechatToggle";
 
 
 const EMPTY_QUEUE: QueuedMessage[] = [];
@@ -50,10 +55,12 @@ const EMPTY_QUEUE: QueuedMessage[] = [];
  * messages array once per animation frame, and this boundary keeps that
  * high-frequency re-render from reaching the composer/status bar above. */
 const SessionTimeline = memo(function SessionTimeline({
+  engine,
   sessionKey: key,
   workspacePath,
   onLoadEarlier,
 }: {
+  engine: string;
   sessionKey: string;
   workspacePath: string;
   onLoadEarlier: () => void;
@@ -63,6 +70,8 @@ const SessionTimeline = memo(function SessionTimeline({
   return (
     <MessageTimeline
       key={key}
+      engine={engine}
+      sessionIdentity={key}
       session={session}
       streaming={session.streaming}
       onLoadEarlier={onLoadEarlier}
@@ -103,6 +112,7 @@ function ConversationBody({
         />
       )}
       <SessionTimeline
+        engine={active.engine}
         sessionKey={key}
         workspacePath={active.workspacePath}
         onLoadEarlier={onLoadEarlier}
@@ -139,6 +149,7 @@ function useConversationMenus({
   refreshModels,
   loadingEngines,
   allowedEngines,
+  cursorModels,
 }: {
   engines: EngineInfo[];
   engineInfo: EngineInfo | undefined;
@@ -167,6 +178,7 @@ function useConversationMenus({
   loadingEngines: readonly string[];
   /** 接管工作区(桥返回非 null):仅列允许表内引擎(null = 不过滤)。 */
   allowedEngines: string[] | null;
+  cursorModels?: CursorModel[];
 }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -240,6 +252,7 @@ function useConversationMenus({
           onCodexServiceTierChange={setCodexServiceTier}
           onRefreshModels={refreshModels}
           loadingEngines={loadingEngines}
+          cursorModels={cursorModels}
         />
       ),
     [
@@ -265,11 +278,13 @@ function useConversationMenus({
       setCodexServiceTier,
       refreshModels,
       loadingEngines,
+      cursorModels,
     ],
   );
   const permissionMenu = useMemo(
     () => (
       <PermissionMenu
+        engine={activeEngine}
         value={effectivePermission(engines, activeEngine, permission)}
         onChange={setPermission}
         supported={engineInfo?.permissions}
@@ -333,6 +348,13 @@ export const ChatConversation = memo(function ChatConversation({
       ? resolveClaudeUltracode(active, s.bySession[key], s.defaultClaudeUltracode)
       : s.defaultClaudeUltracode,
   );
+  const haikuAssistMainModel = useChatStore((s) => active?.engine === "claude"
+    ? resolveSessionModel(active, s.bySession[key], s.models.claude) : undefined);
+  const runningHaikuAssist = useChatStore((s) => {
+    const session = s.bySession[key];
+    return active?.engine === "claude" && session?.streaming && session.liveLaunch
+      ? session.liveLaunch.claudeHaikuAssist ?? false : undefined;
+  });
   // Engine/effort/model prefs: low-frequency, grouped into one shallow watch.
   const { activeEngine, efforts, models, providers, ompServiceTier, codexServiceTier } = useChatStore(
     useShallow((s) => ({
@@ -399,7 +421,7 @@ export const ChatConversation = memo(function ChatConversation({
     pasteImages,
     importImageFiles,
     dismissImageError,
-  } = useComposerImages();
+  } = useComposerImages(key || undefined);
 
   const { displayModels, displayEfforts, displayProviders } = useTabModelDisplay({
     active,
@@ -414,6 +436,7 @@ export const ChatConversation = memo(function ChatConversation({
     catalogs,
     modelsByEngine,
     channelsByEngine,
+    cursorPickerModels,
     refresh: refreshModels,
     pendingEngines,
   } = useEngineModels(engines, models, pinModels, displayProviders, active?.workspacePath);
@@ -423,6 +446,10 @@ export const ChatConversation = memo(function ChatConversation({
   );
 
   const displayModel = displayModels[activeEngine];
+  const cursorPrefs = useCursorModelPrefs();
+  const cursorModel = activeEngine === "cursor" ? matchCursorBase(displayModel ?? "", cursorPickerModels) : undefined;
+  // 【cursor模型】选中的 256K/500K/1M 是上下文刻度的分母；用量回报仍优先。
+  const cursorWindow = cursorContextTokens(cursorModel, cursorModel ? cursorPrefs.params[cursorModel.id] : undefined);
   // Conversation-reported window (Codex token_count, Claude's modelUsage)
   // wins; a fresh session starts from the last window this engine+model was
   // seen reporting; the model catalog is the fallback for engines that never
@@ -431,7 +458,7 @@ export const ChatConversation = memo(function ChatConversation({
     usage: sessionUsage,
     engine: activeEngine,
     model: displayModel,
-    catalogWindow: (catalogs[activeEngine]?.models ?? []).find(
+    catalogWindow: cursorWindow ?? (catalogs[activeEngine]?.models ?? []).find(
       (m) => m.id === displayModel,
     )?.contextWindow,
   });
@@ -522,6 +549,7 @@ export const ChatConversation = memo(function ChatConversation({
       setCodexServiceTier,
       refreshModels,
       loadingEngines,
+      cursorModels: cursorPickerModels,
     });
 
   if (active && conversationMode.exitBlocked && !conversationMode.mode) {
@@ -540,58 +568,67 @@ export const ChatConversation = memo(function ChatConversation({
 
   return (
     <SessionScope session={active}>
-      <ConversationBody
-        active={active}
-        hasSession={hasSession}
-        sessionError={sessionError}
-        sessionKey={key}
-        onDismissError={() => dismissSessionError(key)}
-        onLoadEarlier={handleLoadEarlier}
-      />
+      <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden max-md:flex-col">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <ConversationBody
+          active={active}
+          hasSession={hasSession}
+          sessionError={sessionError}
+          sessionKey={key}
+          onDismissError={() => dismissSessionError(key)}
+          onLoadEarlier={handleLoadEarlier}
+        />
 
-      <ConversationFooter
-        active={active}
-        workspaces={workspaces}
-        queue={queue}
-        onRemoveQueued={handleRemoveQueued}
-        onMoveQueued={handleMoveQueued}
-        onSendQueuedNow={handleSendQueuedNow}
-        onClearQueued={handleClearQueue}
-        imageError={imageError}
-        branchError={branchError}
-        onDismissImageError={dismissImageError}
-        onDismissBranchError={dismissBranchError}
-        images={images}
-        previews={previews}
-        onRemoveImage={removeImage}
-        draft={draft}
-        onDraftChange={handleDraftChange}
-        onSubmit={submit}
-        onQueue={active?.engine === "codex" && streaming ? queueDraft : undefined}
-        sendShortcut={sendShortcut}
-        onStop={handleStop}
-        streaming={streaming}
-        noEnabledEngines={noEnabledEngines}
-        composerInputRef={composerInputRef}
-        addMenu={addMenu}
-        cliMenu={<>{cliMenu}<ConversationModePicker disabled={!active || streaming || queue.length > 0 || planReviewGate} onSelect={conversationMode.onSelect} /></>}
-        permissionMenu={permissionMenu}
-        supportsImages={supportsImages}
-        onPasteImages={pasteImages}
-        onDropPaths={active ? handleDroppedPaths : undefined}
-        onDropFiles={supportsImages ? pasteImages : undefined}
-        sessionUsage={sessionUsage}
-        throughput={throughput}
-        contextMax={contextMax}
-        contextMaxKnown={contextMaxKnown}
-        providerId={displayProviders[activeEngine]}
-        branch={branch}
-        branches={branches}
-        branchRepoName={branchRepoName}
-        onBranchSelect={handleBranchSelect}
-        startNewChat={startNewChat}
-      />
+        <ConversationFooter
+          active={active}
+          workspaces={workspaces}
+          queue={queue}
+          onRemoveQueued={handleRemoveQueued}
+          onMoveQueued={handleMoveQueued}
+          onSendQueuedNow={handleSendQueuedNow}
+          onClearQueued={handleClearQueue}
+          imageError={imageError}
+          branchError={branchError}
+          onDismissImageError={dismissImageError}
+          onDismissBranchError={dismissBranchError}
+          images={images}
+          previews={previews}
+          onRemoveImage={removeImage}
+          draft={draft}
+          onDraftChange={handleDraftChange}
+          onSubmit={submit}
+          onQueue={active?.engine === "codex" && streaming ? queueDraft : undefined}
+          sendShortcut={sendShortcut}
+          onStop={handleStop}
+          streaming={streaming}
+          noEnabledEngines={noEnabledEngines}
+          composerInputRef={composerInputRef}
+          addMenu={addMenu}
+          cliMenu={<>{cliMenu}{active?.engine === "claude" && (
+            <ClaudeHaikuAssistControl enabled={active.claudeHaikuAssist === true} mainModel={haikuAssistMainModel} runningEnabled={runningHaikuAssist}
+              onChange={(enabled) => useChatStore.getState().setClaudeHaikuAssist(enabled, active)} />
+          )}<SidechatToggle active={active} /><ConversationModePicker disabled={!active || streaming || queue.length > 0 || planReviewGate} onSelect={conversationMode.onSelect} /></>}
+          permissionMenu={permissionMenu}
+          supportsImages={supportsImages}
+          onPasteImages={pasteImages}
+          onDropPaths={active ? handleDroppedPaths : undefined}
+          onDropFiles={supportsImages ? pasteImages : undefined}
+          sessionUsage={sessionUsage}
+          throughput={throughput}
+          contextMax={contextMax}
+          contextMaxKnown={contextMaxKnown}
+          model={displayModel}
+          providerId={displayProviders[activeEngine]}
+          branch={branch}
+          branches={branches}
+          branchRepoName={branchRepoName}
+          onBranchSelect={handleBranchSelect}
+          startNewChat={startNewChat}
+        />
 
+        </div>
+        <SidechatPanel active={active} sessionKey={key} />
+      </div>
     </SessionScope>
   );
 });

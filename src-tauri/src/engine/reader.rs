@@ -139,6 +139,55 @@ pub(super) fn redact_secrets(text: &str) -> String {
     }
     out
 }
+/// AGY reports canonical failure metadata on stderr, independently of its
+/// stdout result. Keep every field (including retryability and error id), but
+/// prefer the structured record over unrelated startup diagnostics.
+fn agy_stderr_diagnostic(stderr: &str) -> Option<String> {
+    stderr.lines().rev().find_map(|line| {
+        let json = line.trim().strip_prefix("AGY_ERROR:")?.trim();
+        let mut value: Value = serde_json::from_str(json).ok()?;
+        if !value.is_object() {
+            return None;
+        }
+        redact_diagnostic_value(&mut value);
+        Some(format!("AGY_ERROR: {value}"))
+    })
+}
+
+fn redact_diagnostic_value(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = redact_secrets(text),
+        Value::Array(items) => items.iter_mut().for_each(redact_diagnostic_value),
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "api_key" | "apikey" | "token" | "access_token" | "authorization"
+                ) {
+                    *value = Value::String("***".into());
+                } else {
+                    redact_diagnostic_value(value);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Successful headless runs can still return truncated output or ignore an
+/// option. Those explicit warnings must remain visible even with exit code 0.
+fn agy_stderr_warnings(stderr: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for line in stderr.lines().map(str::trim) {
+        if line.to_ascii_lowercase().starts_with("warning:") {
+            let warning = redact_secrets(line);
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+    }
+    warnings
+}
 /// Mutable per-run streaming state shared by the reader loop's dispatch.
 pub(crate) struct TurnState {
     seq: u64,
@@ -400,6 +449,35 @@ impl TurnCore {
     /// claim the registry alias (never overwriting another run's), and only
     /// then commit and remember it for subsequent event payloads.
     fn adopt_session_id(&self, state: &mut TurnState, id: &str, announce: bool) -> bool {
+        if super::sidechat::is_side_run_id(&self.run_id) {
+            let validation = super::sidechat::run_owner(&self.run_id).and_then(|owner| {
+                if !super::sidechat::is_safe_session_id(id) || owner.engine != self.engine_id
+                    || owner.parent_session_id.as_deref() == Some(id) {
+                    return Err("Engine returned an invalid or parent Sidechat session identity".into());
+                }
+                self.registry.rekey(&self.run_id, id.to_string())?;
+                super::sidechat::register_owned_session(&self.run_id, id, self.db.as_deref())
+            });
+            if let Err(error) = validation {
+                self.dispatch_event(state, EngineEvent::Error(error));
+                let registry = Arc::clone(&self.registry);
+                let run_id = self.run_id.clone();
+                tokio::task::spawn_blocking(move || { registry.kill(&run_id); });
+                return false;
+            }
+            state.native_session_id = Some(id.to_string());
+            if announce {
+                let run_id = self.current_run_id(state);
+                state.push(
+                    &self.sink,
+                    &run_id,
+                    &self.engine_id,
+                    "session",
+                    Value::String(id.to_string()),
+                );
+            }
+            return true;
+        }
         if state.native_session_id.as_deref() == Some(id) {
             return true;
         }
@@ -449,6 +527,13 @@ impl TurnCore {
         }
         crate::host_chat::adopt_session(&self.run_id, id);
         crate::auto_title::origin::adopt_session(&self.run_id, &self.engine_id, id);
+        if let Some(db) = &self.db {
+            match crate::throughput_stats::bind_session(db, &self.engine_id, &self.run_id, id) {
+                Ok(true) => self.sink.emit_throughput_changed(),
+                Ok(false) => {},
+                Err(error) => eprintln!("[throughput] bind terminal observations: {error}"),
+            }
+        }
         if announce {
             let run_id = self.current_run_id(state);
             state.push(
@@ -485,6 +570,20 @@ impl TurnCore {
         let run_id = self.current_run_id(state);
         match event {
             EngineEvent::Throughput(sample) => {
+                // The host writes terminal observations once, independently of
+                // UI delivery. Running reports never acquire the database lock.
+                if matches!(sample.get("status").and_then(Value::as_str), Some("complete" | "partial")) {
+                    if let Some(db) = &self.db {
+                        match crate::throughput_stats::record_terminal(
+                            db, &self.engine_id, &self.run_id, &run_id, state.seq + 1,
+                            state.native_session_id.as_deref(), &sample,
+                        ) {
+                            Ok(true) => self.sink.emit_throughput_changed(),
+                            Ok(false) => {},
+                            Err(error) => eprintln!("[throughput] persist terminal observation: {error}"),
+                        }
+                    }
+                }
                 state.push(&self.sink, &run_id, &self.engine_id, "throughput", sample);
             }
             EngineEvent::Delta(text) => {
@@ -1008,6 +1107,7 @@ pub(crate) struct RunContext {
 }
 impl Drop for RunContext {
     fn drop(&mut self) {
+        super::sidechat::abort_run(&self.core.run_id);
         // Also runs when the reader is aborted during interrupt or shutdown.
         cleanup_staged_files(&self.cleanup_files);
         if let Some(restore) = &self.mcp_restore {
@@ -1031,8 +1131,23 @@ impl Drop for RunContext {
 }
 impl RunContext {
     fn dispatch_event(&self, state: &mut TurnState, event: EngineEvent) {
-        self.core.dispatch_event(state, event);
+        dispatch_child_event(self.engine_impl.as_ref(), &self.core, state, event);
     }
+}
+fn finish_child_telemetry(engine: &dyn Engine, core: &TurnCore, state: &mut TurnState, interrupted: bool) {
+    let mut events = Vec::new();
+    engine.finish_telemetry(interrupted, &mut events);
+    for event in events {
+        core.dispatch_event(state, event);
+    }
+}
+fn dispatch_child_event(engine: &dyn Engine, core: &TurnCore, state: &mut TurnState, event: EngineEvent) {
+    // Host protocol failures must settle the observer before terminal dispatch
+    // starts rejecting late telemetry. Native errors already settled it.
+    if matches!(event, EngineEvent::Error(_)) {
+        finish_child_telemetry(engine, core, state, true);
+    }
+    core.dispatch_event(state, event);
 }
 /// Abort-safe registry cleanup for virtual (host-stream) runs, which own no
 /// [`RunContext`]: their settle code sits at the end of the transport task,
@@ -1057,6 +1172,7 @@ impl VirtualRunGuard {
 
 impl Drop for VirtualRunGuard {
     fn drop(&mut self) {
+        super::sidechat::abort_run(&self.run_id);
         self.registry
             .remove_run_if_pid(&self.run_id, self.virtual_pid);
         crate::host_chat::finish_run(&self.run_id);
@@ -1069,7 +1185,14 @@ impl Drop for VirtualRunGuard {
 /// at startup is safe. Only these two known names are touched.
 pub fn sweep_staging_dirs() {
     let home = crate::paths::app_home();
-    for name in ["claude-staging", "grok-staging", "codex-plan-staging", super::host_instructions::STAGING_DIRECTORY] {
+    for name in [
+        "claude-staging",
+        "grok-staging",
+        "codex-plan-staging",
+        "agy-host-staging",
+        "cursor-host-staging",
+        super::host_instructions::STAGING_DIRECTORY,
+    ] {
         let dir = home.join(name);
         if dir.exists() {
             if let Err(error) = std::fs::remove_dir_all(&dir) {
@@ -1369,17 +1492,46 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
     // A non-empty stderr on a failed exit must reach the user even when a
     // done/error event already settled the turn; dropping it hides exactly
     // the errors the user cannot otherwise see.
-    let stderr_tail = ctx
+    let stderr_text = ctx
         .stderr_buf
         .lock()
-        .map(|g| redact_secrets(g.trim()))
+        .map(|g| g.trim().to_string())
         .unwrap_or_default();
+    let mut stderr_tail = redact_secrets(&stderr_text);
     let failed = status.map(|s| !s.success()).unwrap_or(true);
     let killed = ctx.killed.load(std::sync::atomic::Ordering::SeqCst);
+    finish_child_telemetry(ctx.engine_impl.as_ref(), &ctx.core, &mut state, killed || failed);
     let unfinished_tasks = state.tasks.iter().any(|task| matches!(task.status.as_str(), "running" | "paused") && task.ambient != Some(true));
     ctx.core.settle_tasks(&mut state, if killed { "stopped" } else { "unknown" });
     let run_id = ctx.core.current_run_id(&state);
-    if failed && !state.saw_error && !stderr_tail.is_empty() {
+    if ctx.core.engine_id == "agy" && (!killed || state.saw_error) {
+        for warning in agy_stderr_warnings(&stderr_text) {
+            state.push(
+                &ctx.core.sink,
+                &run_id,
+                &ctx.core.engine_id,
+                "warn",
+                Value::String(warning),
+            );
+        }
+        if let Some(diagnostic) = agy_stderr_diagnostic(&stderr_text) {
+            stderr_tail = diagnostic;
+            // stdout may already have explained the failure. Attach the
+            // canonical metadata without emitting a second terminal event.
+            if state.saw_error || !failed {
+                state.push(
+                    &ctx.core.sink,
+                    &run_id,
+                    &ctx.core.engine_id,
+                    "warn",
+                    Value::String(stderr_tail.clone()),
+                );
+            }
+        }
+    }
+    if failed && !state.saw_error && !stderr_tail.is_empty()
+        && !(ctx.core.engine_id == "agy" && killed)
+    {
         state.push(
             &ctx.core.sink,
             &run_id,
@@ -1459,6 +1611,14 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
     if status.is_some() {
         state.confirm_exit(&ctx.core);
     }
+    if super::sidechat::is_ephemeral_run_id(&ctx.core.run_id) {
+        super::sidechat::spawn_ephemeral_cleanup(
+            ctx.core.db.clone(),
+            ctx.core.engine_id.clone(),
+            state.native_session_id.clone(),
+        );
+    }
+    super::sidechat::finish_run(&ctx.core.run_id);
     ctx.core.sink.flush();
 }
 #[cfg(test)]
@@ -1466,6 +1626,26 @@ mod staging_tests {
     use super::*;
     use crate::engine::ChildEntry;
     use std::collections::HashMap;
+
+    #[test]
+    fn agy_structured_stderr_keeps_failure_metadata_and_redacts_secrets() {
+        let stderr = "startup notice\nAGY_ERROR: {\"status\":\"RESOURCE_EXHAUSTED\",\"code\":429,\"retryable\":false,\"error_id\":\"quota-1\",\"message\":\"bearer private-token\"}\n";
+        let diagnostic = agy_stderr_diagnostic(stderr).unwrap();
+        let value: Value =
+            serde_json::from_str(diagnostic.strip_prefix("AGY_ERROR: ").unwrap()).unwrap();
+        assert_eq!(value["code"], 429);
+        assert_eq!(value["retryable"], false);
+        assert_eq!(value["error_id"], "quota-1");
+        assert!(!diagnostic.contains("private-token"));
+        assert!(!diagnostic.contains("startup notice"));
+        assert!(agy_stderr_diagnostic("AGY_ERROR: {truncated").is_none());
+    }
+
+    #[test]
+    fn agy_success_warnings_preserve_partial_output_notice_without_startup_noise() {
+        assert_eq!(agy_stderr_warnings("Fetching models...\nwarning: output may be truncated\nwarning: output may be truncated\n"), vec!["warning: output may be truncated"]);
+        assert!(agy_stderr_warnings("ordinary startup notice").is_empty());
+    }
 
     /// The ring truncates by byte count: a naive drain start can land
     /// mid-CJK and panic (killing the stderr capture task silently).
@@ -1662,13 +1842,68 @@ mod terminal_event_tests {
     use super::*;
 
     #[derive(Default)]
-    struct Collector(Mutex<Vec<Value>>);
+    struct Collector(Mutex<Vec<Value>>, Mutex<Vec<String>>);
     impl event_sink::Emit for Collector {
-        fn emit_json(&self, _: &str, raw: &str) {
-            self.0
-                .lock()
-                .unwrap()
-                .extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
+        fn emit_json(&self, name: &str, raw: &str) {
+            if matches!(name, event_sink::ENGINE_EVENT_NAME | event_sink::PLUGIN_AGENT_EVENT_NAME) {
+                self.0.lock().unwrap().extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
+            } else {
+                assert_eq!(raw, "null");
+                self.1.lock().unwrap().push(name.to_owned());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn agy_reader_preserves_error_cleanup_metadata_and_success_warnings() {
+        let diagnostic = r#"AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","retryable":false,"error_id":"quota-fixture"}"#;
+        let cases = [
+            (r#"{"event":"result","result":{"status":"ERROR","error":"quota exhausted"}}"#, diagnostic, 3, true, true, false, true),
+            (r#"{"event":"result","result":{"status":"SUCCESS"}}"#, "warning: output may be truncated", 0, false, false, true, false),
+            ("", diagnostic, 3, true, false, false, false),
+        ];
+        for (line, stderr, exit_code, killed, has_diagnostic, has_warning, has_error) in cases {
+            // A real bounded child supplies stdout; the stderr ring is seeded
+            // so the test is independent of the two pipes' scheduling order.
+            let mut command = Command::new(if cfg!(windows) { "powershell.exe" } else { "sh" });
+            if cfg!(windows) {
+                command.args(["-NoProfile", "-NonInteractive", "-Command", &format!("[Console]::Out.WriteLine('{line}'); exit {exit_code}")]);
+            } else {
+                command.args(["-c", &format!("printf '%s\\n' '{line}'; exit {exit_code}")]);
+            }
+            command.stdout(std::process::Stdio::piped());
+            let mut child = command.spawn().unwrap();
+            let stdout = child.stdout.take().unwrap();
+            assert_eq!(child.wait().await.unwrap().code(), Some(exit_code));
+            let collector = Arc::new(Collector::default());
+            let ctx = RunContext {
+                core: TurnCore {
+                    sink: event_sink::EventSink::new(collector.clone()),
+                    registry: Arc::new(ProcessRegistry::default()),
+                    engine_id: "agy".into(),
+                    run_id: "agy-stderr-fixture".into(),
+                    db: None,
+                },
+                engine_impl: Box::new(crate::engine::agy::AgyEngine::new()),
+                pid: 0,
+                preassigned_session_id: None,
+                initial_model: None,
+                initial_effort: None,
+                child: Arc::new(TokioMutex::new(child)),
+                killed: Arc::new(std::sync::atomic::AtomicBool::new(killed)),
+                cleanup_files: Vec::new(),
+                mcp_restore: None,
+                stderr_buf: Arc::new(Mutex::new(stderr.into())),
+                stdout_plain_buf: Arc::new(Mutex::new(String::new())),
+                #[cfg(windows)]
+                _tree_guard: None,
+            };
+            run_reader(stdout, ctx).await;
+            let events = collector.0.lock().unwrap();
+            assert_eq!(events.iter().any(|e| e["kind"] == "warn" && e["data"].as_str().is_some_and(|text| text.contains("quota-fixture"))), has_diagnostic);
+            assert_eq!(events.iter().any(|e| e["kind"] == "warn" && e["data"] == "warning: output may be truncated"), has_warning);
+            assert_eq!(events.iter().any(|e| e["kind"] == "error"), has_error);
+            if has_error { assert!(!events.iter().any(|e| e["kind"] == "done")); }
         }
     }
 
@@ -1736,6 +1971,41 @@ mod terminal_event_tests {
     }
 
     #[tokio::test]
+    async fn agy_host_protocol_error_records_one_excluded_observation() {
+        let db = Arc::new(crate::db::Db::open_at(std::path::Path::new(":memory:")).unwrap());
+        let collector = Arc::new(Collector::default());
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::new(ProcessRegistry::default()), engine_id: "agy".into(),
+            run_id: "agy-host-error-test".into(), db: Some(Arc::clone(&db)),
+        };
+        let engine = crate::engine::agy::AgyEngine::new();
+        let mut state = TurnState::new(None);
+        for line in [
+            serde_json::json!({"event":"init","conversation_id":"root","init":{}}),
+            serde_json::json!({"event":"step_update","step_update":{"conversation_id":"root","step_type":"user_input","state":"DONE","step_index":0}}),
+            serde_json::json!({"event":"step_update","step_update":{"conversation_id":"root","step_type":"agent_response","state":"DONE","step_index":1,"usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}}),
+        ] {
+            let mut events = Vec::new();
+            engine.parse_line(&line.to_string(), &mut events);
+            for event in events { dispatch_child_event(&engine, &core, &mut state, event); }
+        }
+        dispatch_child_event(&engine, &core, &mut state, EngineEvent::Error("protocol line too long".into()));
+        finish_child_telemetry(&engine, &core, &mut state, true);
+        let totals = crate::throughput_stats::read(&db, Some("agy"), Some("root")).unwrap();
+        assert_eq!(totals.session.completed_turns, 0);
+        assert_eq!(totals.session.excluded_turns, 1);
+        assert_eq!(totals.session.output_tokens, 0);
+        core.sink.flush();
+        let events = collector.0.lock().unwrap();
+        let kinds: Vec<_> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["session", "throughput", "error"]);
+        assert_eq!(events[1]["data"]["status"], "partial");
+        assert!(state.saw_error);
+        assert_eq!(state.continuations, 0);
+    }
+
+    #[tokio::test]
     async fn throughput_is_passive_and_cannot_reopen_a_completed_turn() {
         let collector = Arc::new(Collector::default());
         let core = TurnCore {
@@ -1770,6 +2040,38 @@ mod terminal_event_tests {
         assert_eq!(events[0]["data"], sample);
         assert_eq!(events[1]["data"], "完整输出 🐎");
         assert_eq!(events[2]["seq"].as_u64().unwrap(), events[1]["seq"].as_u64().unwrap() + 1);
+    }
+
+    #[tokio::test]
+    async fn throughput_ledger_keeps_continuations_and_adopts_late_session_ids() {
+        let db = Arc::new(crate::db::Db::open_at(std::path::Path::new(":memory:")).unwrap());
+        // No GUI/global notifier exists here, just as in a task worker.
+        let collector = Arc::new(Collector::default());
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::new(ProcessRegistry::default()), engine_id: "claude".into(),
+            run_id: "throughput-ledger-test".into(), db: Some(Arc::clone(&db)),
+        };
+        let mut state = TurnState::new(None);
+        let sample = serde_json::json!({"version":1,"source":"claude","status":"complete","outputTokens":20,"elapsedMs":1000});
+        core.dispatch_event(&mut state, EngineEvent::Throughput(sample.clone()));
+        core.dispatch_event(&mut state, EngineEvent::Done { session_id: None, usage: None });
+        core.dispatch_event(&mut state, EngineEvent::Throughput(sample.clone()));
+        assert_eq!(crate::throughput_stats::read(&db, None, None).unwrap().global.completed_turns, 1);
+        assert_eq!(*collector.1.lock().unwrap(), ["throughput://changed"]);
+        core.dispatch_event(&mut state, EngineEvent::SessionId("throughput-native".into()));
+        assert_eq!(crate::throughput_stats::read(&db, Some("claude"), Some("throughput-native")).unwrap().session.completed_turns, 1);
+        assert_eq!(collector.1.lock().unwrap().len(), 2, "late binding must invalidate session totals");
+        core.dispatch_event(&mut state, EngineEvent::Delta("another reply".into()));
+        assert_eq!(state.continuations, 1);
+        core.dispatch_event(&mut state, EngineEvent::Throughput(sample));
+        core.dispatch_event(&mut state, EngineEvent::Done { session_id: None, usage: None });
+        let totals = crate::throughput_stats::read(&db, Some("claude"), Some("throughput-native")).unwrap();
+        assert_eq!(totals.session.completed_turns, 2);
+        assert_eq!(totals.session.output_tokens, 40);
+        assert_eq!(totals.session.elapsed_ms, 2000.0);
+        assert_eq!(*collector.1.lock().unwrap(), ["throughput://changed"; 3]);
+        assert_eq!(crate::throughput_stats::read(&db, Some("claude"), Some("other-session")).unwrap().session.completed_turns, 0);
     }
 
     #[tokio::test]

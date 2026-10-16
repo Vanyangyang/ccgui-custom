@@ -5,12 +5,18 @@ pub mod browser;
 pub mod cc_switch;
 pub mod cli_lifecycle;
 pub mod claude_quota;
+pub mod codex_quota;
+pub mod codex_context_window;
+pub mod agy_quota;
+pub mod cursor_quota;
+pub mod throughput_stats;
 pub mod computer_use;
 pub mod computer_use_ax;
 pub mod config;
 pub mod creator_skill;
 pub mod cu_overlay;
 pub mod db;
+mod development_profile;
 pub mod dsh_host;
 pub mod engine;
 pub mod event_sink;
@@ -38,10 +44,17 @@ pub mod provider_models;
 pub mod proxy;
 pub mod quit_guard;
 pub mod relay;
+mod runtime_events;
+mod task_worker;
+mod worker_host;
+mod worker_archive;
+mod handoff;
+mod live_update;
 pub mod settings;
 pub mod skills_hub;
 pub mod spellcast;
 pub mod slash_commands;
+mod launch_protection;
 mod startup;
 #[cfg(windows)]
 mod single_instance;
@@ -78,10 +91,36 @@ pub struct AppState {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let mode = match startup::mode(std::env::args_os()) {
-        Ok(mode) => mode,
+    let options = match startup::options(std::env::args_os()) {
+        Ok(options) => options,
         Err(error) => { eprintln!("[startup] {error}"); std::process::exit(2); }
     };
+    if options.mode == startup::Mode::TaskWorkerProbe {
+        println!("{}", task_worker::probe());
+        return;
+    }
+    if let Err(error) = paths::initialize_profile(options.profile.as_deref()) {
+        eprintln!("[startup] {error}");
+        std::process::exit(2);
+    }
+    let mode = options.mode;
+    // Protect both the installed launcher and retained self-update releases.
+    // Service modes inherit the strict environment without opening a dialog.
+    launch_protection::arm(&mode);
+    if mode == startup::Mode::UpdateSupervisor {
+        if let Err(error) = live_update::activation::run_stdio() {
+            eprintln!("[live-update] {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if mode == startup::Mode::TaskWorker {
+        if let Err(error) = task_worker::run_worker_stdio() {
+            eprintln!("[task-worker] {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // The CLI's per-run chat MCP child only relays to its owning desktop.
     // It must not initialize another GUI, scan history, or emit stdout logs.
     if mode == startup::Mode::HostChatMcp {
@@ -102,6 +141,25 @@ pub fn run() {
         }
         return;
     }
+    // Each GUI generation owns an inner breakaway scope, including launchers
+    // that redirect to the committed version. An independent supervisor may
+    // inherit a restrictive outer Job; its next GUI must still be able to start
+    // another worker/supervisor without escaping that external restriction.
+    #[cfg(windows)]
+    let _gui_service_scope = match engine::job::GuiServiceScope::acquire() {
+        Ok(scope) => scope,
+        Err(error) => {
+            eprintln!("[startup] {error}");
+            std::process::exit(1);
+        }
+    };
+    if options.resume.is_none() {
+        match handoff::redirect_committed() {
+            Ok(true) => return,
+            Ok(false) => {},
+            Err(error) => { eprintln!("[live-update] {error}"); std::process::exit(1); }
+        }
+    }
     // Hold ownership on this main thread until the event loop has returned.
     // Service children above remain independent; a duplicate GUI stops before
     // sweeping files, importing configuration or starting any app services.
@@ -118,29 +176,49 @@ pub fn run() {
     #[cfg(windows)]
     let window_marker = gui_instance.window_marker();
     paths::ensure_dirs().expect("failed to create app home");
-    engine::images::sweep_pasted_images();
+    if let Err(error) = handoff::load_resume(options.resume.as_deref()) {
+        eprintln!("[live-update] {error}");
+        std::process::exit(1);
+    }
+    let running_workers = worker_host::startup_workers().unwrap_or_else(|error| {
+        eprintln!("[worker-host] {error}");
+        #[cfg(windows)]
+        startup::show_single_instance_error(&error);
+        std::process::exit(1);
+    });
+    let has_running_workers = !running_workers.is_empty() || handoff::has_resume();
+    if !has_running_workers { engine::images::sweep_pasted_images(); }
     // Restore workspace .omp/mcp.json files left injected by a crash
     // (computer use writes them per send and restores on run exit).
-    computer_use::sweep_mcp_injections();
-    config::import_legacy_config_once();
+    if !has_running_workers { computer_use::sweep_mcp_injections(); }
+    if !paths::is_dev_profile() {
+        config::import_legacy_config_once();
+    }
     // A .app launched from Finder/Launchpad gets the launchd PATH
     // (/usr/bin:/bin:…), so `which::which` can't see CLIs installed via
     // homebrew/npm/nvm and every engine greys out. Adopt the login shell's
     // PATH before any detection/spawn runs.
-    adopt_login_shell_path();
+    if development_profile::automatic_integrations_allowed() {
+        adopt_login_shell_path();
+    }
     // Apply the persisted network proxy to this process's env before any
     // engine/terminal spawn, so children inherit HTTP(S)_PROXY/ALL_PROXY.
     if let Ok(settings) = settings::read_settings() {
+        if development_profile::automatic_integrations_allowed() {
         if let Err(error) = proxy::apply_app_proxy_settings(&settings) {
             eprintln!("[proxy] failed to apply persisted proxy settings: {error}");
         }
         settings::apply_codex_home(&settings);
+        }
     }
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init());
+    let builder = if development_profile::automatic_integrations_allowed() {
+        builder.plugin(tauri_plugin_updater::Builder::new().build())
+    } else { builder };
+    builder
         .plugin(tauri_plugin_process::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -159,26 +237,29 @@ pub fn run() {
         .setup(move |app| {
             let db = Arc::new(db::Db::open().expect("failed to open app db"));
             // Sweep per-send credential staging left behind by a crash.
-            engine::sweep_staging_dirs();
-            if let Err(error) = db::import_legacy_workspaces_once(&db) {
-                // Import failure must never block startup; the sidebar simply
-                // starts empty and the user adds workspaces by hand.
-                eprintln!("[db] legacy workspace import failed: {error}");
-            }
+            if !has_running_workers { engine::sweep_staging_dirs(); }
+            // Explicit development profiles start empty; never import user data.
+            if !paths::is_dev_profile() {
+                if let Err(error) = db::import_legacy_workspaces_once(&db) {
+                    // Import failure must never block startup; the sidebar simply
+                    // starts empty and the user adds workspaces by hand.
+                    eprintln!("[db] legacy workspace import failed: {error}");
+                }
 
-            if let Err(error) = settings::import_legacy_groups_once(&db) {
-                // Same non-fatal rule: groups stay unassigned and the user can
-                // redo them in Settings → 工作区.
-                eprintln!("[settings] legacy group import failed: {error}");
-            }
+                if let Err(error) = settings::import_legacy_groups_once(&db) {
+                    // Same non-fatal rule: groups stay unassigned and the user can
+                    // redo them in Settings → 工作区.
+                    eprintln!("[settings] legacy group import failed: {error}");
+                }
 
-            if let Err(error) = agents::import_legacy_agents_once(&db) {
-                // Same non-fatal rule: the `#` picker simply starts empty.
-                eprintln!("[agents] legacy agent import failed: {error}");
-            }
-            if let Err(error) = prompts::import_legacy_prompts_once(&db) {
-                // Same non-fatal rule: the `!` picker simply starts empty.
-                eprintln!("[prompts] legacy prompt import failed: {error}");
+                if let Err(error) = agents::import_legacy_agents_once(&db) {
+                    // Same non-fatal rule: the `#` picker simply starts empty.
+                    eprintln!("[agents] legacy agent import failed: {error}");
+                }
+                if let Err(error) = prompts::import_legacy_prompts_once(&db) {
+                    // Same non-fatal rule: the `!` picker simply starts empty.
+                    eprintln!("[prompts] legacy prompt import failed: {error}");
+                }
             }
             // files.rs commands inject State<'_, Arc<db::Db>> for workspace
             // confinement, so the Arc itself must be managed alongside.
@@ -223,29 +304,49 @@ pub fn run() {
             // Persistent default-on local connection; this never starts Spellcast
             // or a model. Only the fixed, safe projects GET probes a running service.
             app.manage(spellcast::workbench::WorkbenchAccess::from_env());
+            development_profile::run_automatic(|| {
             let connection_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let access = connection_app.state::<spellcast::workbench::WorkbenchAccess>();
                 let _ = access.status_authorized(|| true).await;
             });
+            });
             app.manage(Arc::clone(&claude_quota::STATE));
             claude_quota::install_events(app.handle());
+            app.manage(Arc::clone(&codex_quota::STATE));
+            codex_quota::install_events(app.handle());
+            app.manage(Arc::clone(&agy_quota::STATE));
+            agy_quota::install_events(app.handle());
             // Virtual cursor overlay + its loopback control channel: the
             // --computer-use-mcp child posts action targets here so the
             // blue pointer can follow the agent.
+            development_profile::run_automatic(|| {
             if let Err(error) = cu_overlay::init(app.handle()) {
                 eprintln!("[cu-overlay] init failed (overlay disabled): {error}");
             }
             if let Err(error) = leader::init(app.handle()) {
                 eprintln!("[leader] init failed (Leader tools unavailable): {error}");
             }
-            if let Err(error) = host_chat::init(app.handle()) {
-                eprintln!("[host-chat] init failed (chat tools unavailable): {error}");
+            });
+            let restored = tauri::async_runtime::block_on(handoff::restore_services(app.handle(), &running_workers))
+                .map_err(std::io::Error::other)?;
+            #[cfg(feature = "test-harness")]
+            if test_harness::runtime_fixture_enabled() { leader::init(app.handle()).map_err(std::io::Error::other)?; }
+            if !restored {
+                development_profile::run_automatic(|| {
+                    if let Err(error) = host_chat::init(app.handle()) { eprintln!("[host-chat] init failed (chat tools unavailable): {error}"); }
+                });
+                #[cfg(feature = "test-harness")]
+                if test_harness::runtime_fixture_enabled() { host_chat::init(app.handle()).map_err(std::io::Error::other)?; }
             }
+            tauri::async_runtime::block_on(worker_host::initialize(app.handle(), running_workers))
+                .map_err(std::io::Error::other)?;
+            if restored { worker_host::set_paused(true); }
+            tauri::async_runtime::block_on(handoff::restore_sources()).map_err(std::io::Error::other)?;
             app.manage(metrics::MetricsState::load().map_err(std::io::Error::other)?);
             // Keep the pairing key from lingering: while the switch is on, a
             // fresh code is minted every ten minutes and broadcast.
-            {
+            development_profile::run_automatic(|| {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let mut interval = tokio::time::interval(std::time::Duration::from_secs(600));
@@ -254,16 +355,16 @@ pub fn run() {
                         let _ = crate::settings::rotate_web_auth_key(&handle);
                     }
                 });
-            }
+            });
             // Initial history scan, non-blocking.
-            history::scanner::spawn_scan(scan_db, scan_sink);
+            development_profile::run_automatic(|| history::scanner::spawn_scan(scan_db, scan_sink));
             // 内置「插件开发」skill：同步进已存在引擎的 skills 根（幂等，失败
             // 只记日志）——skill 只有落在 CLI 自己的根里才会被引擎加载，
             // 见 creator_skill.rs 模块注释。
-            creator_skill::install_at_startup(app.handle());
+            development_profile::run_automatic(|| creator_skill::install_at_startup(app.handle()));
             // DSH host autostart: adopt-or-spawn in the background when
             // enabled; failures are logged, never fatal to startup.
-            {
+            development_profile::run_automatic(|| {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let settings = settings::read_settings().unwrap_or_default();
@@ -275,12 +376,12 @@ pub fn run() {
                         eprintln!("[dsh] autostart failed: {error}");
                     }
                 });
-            }
+            });
             // Relay autostart: the outbound tunnel is what keeps the machine
             // reachable with nobody at the desk, so it comes back on launch
             // when the switch was left on. Failures are logged, never fatal;
             // the running task retries the dial by itself from there.
-            {
+            development_profile::run_automatic(|| {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let settings = settings::read_settings().unwrap_or_default();
@@ -291,12 +392,12 @@ pub fn run() {
                         eprintln!("[relay] autostart failed: {error}");
                     }
                 });
-            }
+            });
             // Dev convenience: `CCGUI_WEB_AUTOSTART=1 pnpm dev` starts the LAN
             // bridge at launch and prints the URL, so the web build can be
             // exercised without clicking the settings toggle.
             #[cfg(debug_assertions)]
-            if std::env::var_os("CCGUI_WEB_AUTOSTART").is_some() {
+            if development_profile::automatic_integrations_allowed() && std::env::var_os("CCGUI_WEB_AUTOSTART").is_some() {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     match web::web_access_start(handle).await {
@@ -320,6 +421,20 @@ pub fn run() {
             .title("CC GUI")
             .inner_size(1400.0, 900.0)
             .min_inner_size(900.0, 600.0);
+            #[cfg(feature = "test-harness")]
+            if test_harness::runtime_fixture_enabled() { window_builder = window_builder.visible(false); }
+            if let Some(directory) = development_profile::webview_dir() {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    window_builder = window_builder.data_directory(directory);
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    use sha2::{Digest, Sha256};
+                    let digest = Sha256::digest(directory.to_string_lossy().as_bytes());
+                    window_builder = window_builder.data_store_identifier(digest[..16].try_into().unwrap());
+                }
+            }
             #[cfg(target_os = "macos")]
             {
                 // 原 tauri.conf.json: titleBarStyle "Overlay" + hiddenTitle true。
@@ -339,6 +454,9 @@ pub fn run() {
             let _main_window = window_builder
                 .build()
                 .expect("failed to create main window");
+            #[cfg(feature = "test-harness")]
+            test_harness::install_runtime_fixture_bridge(app.handle(), &_main_window)
+                .map_err(std::io::Error::other)?;
             #[cfg(windows)]
             {
                 let publication = _main_window
@@ -358,7 +476,7 @@ pub fn run() {
             quit_guard::install(app.handle());
             // The pet is a separate transparent native window. It is created
             // only when the persisted setting is enabled; the default is off.
-            pet_overlay::init(app.handle());
+            development_profile::run_automatic(|| pet_overlay::init(app.handle()));
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -369,6 +487,7 @@ pub fn run() {
                 if window.label() != "main" {
                     return;
                 }
+                tauri::async_runtime::block_on(worker_host::shutdown(handoff::preserving_workers()));
                 #[cfg(windows)]
                 if let Err(error) = startup::withdraw_instance_marker(window.app_handle()) {
                     eprintln!("[single-instance] window retirement failed: {error}");
@@ -390,6 +509,20 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            handoff::live_update_status,
+            handoff::live_update_stage,
+            handoff::live_update_begin,
+            handoff::live_update_activate,
+            handoff::live_update_abort,
+            handoff::live_update_bootstrap,
+            handoff::live_update_frontend_ready,
+            handoff::live_update_confirm,
+            handoff::runtime_observer_respond,
+            worker_host::runtime_worker_sources,
+            worker_host::runtime_worker_events,
+            worker_host::runtime_worker_control,
+            worker_host::runtime_worker_start,
+            development_profile::development_profile_active,
             spellcast::spellcast_status,
             spellcast::spellcast_query,
             spellcast::workbench::spellcast_workbench_status,
@@ -414,6 +547,12 @@ pub fn run() {
             // config
             config::get_cli_config,
             claude_quota::claude_quota_read,
+            codex_quota::codex_quota_read,
+            codex_context_window::codex_context_window_read,
+            codex_context_window::codex_context_window_write,
+            agy_quota::agy_quota_read,
+            cursor_quota::cursor_quota_read,
+            throughput_stats::throughput_stats_read,
             config::upsert_provider,
             config::delete_provider,
             config::set_current_provider,
@@ -474,6 +613,10 @@ pub fn run() {
             plugins::market::plugin_check_updates,
             // engine
             engine::send_message,
+            engine::send_side_message,
+            engine::cleanup_side_session,
+            engine::promote_side_session,
+            engine::active_run_ids,
             engine::send_leader_message,
             engine::interrupt_session,
             engine::interrupt_turn,
@@ -481,9 +624,11 @@ pub fn run() {
             engine::send_follow_up,
             engine::answer_question,
             engine::respond_plan_review,
+            engine::runtime_worker_plan_review,
             engine::list_plan_reviews,
             engine::list_engines,
             engine::models::list_engine_models,
+            engine::cursor_picker::cursor_model_catalog,
             engine::pi_family_auth::pi_family_auth_list,
             engine::pi_family_auth::pi_family_auth_set_api_key,
             engine::pi_family_auth::pi_family_auth_delete_credential,

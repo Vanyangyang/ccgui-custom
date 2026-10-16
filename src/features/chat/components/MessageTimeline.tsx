@@ -22,8 +22,9 @@ import { PlanReviewCard } from "./PlanReviewCard";
 import { MESSAGE_ANCHOR_RAIL_BAND_CLASS, MessageAnchorRail } from "./MessageAnchorRail";
 import { createAnchorRowsBuilder } from "./timeline-anchors";
 import { buildRows, collectToolKeys, rowKey, type TimelineRow } from "./timeline-rows";
-import { formatDuration } from "./format-duration";
+import { TurnSummaryBar } from "./TurnSummaryBar";
 import { modelDisplayName } from "@/features/settings/usage-model";
+import { encodedModelEffort } from "@/components/application/ai-chat/model-effort";
 import { ProcessDisclosure, type ProcessSearchTarget } from "./ProcessDisclosure";
 import { CollapsibleMessage } from "./CollapsibleMessage";
 import { useScrollFollow, useTailPin } from "./use-scroll-follow";
@@ -44,6 +45,8 @@ import {
 } from "./timeline-search";
 
 const TimelineRowView = memo(function TimelineRowView({
+  engine,
+  sessionIdentity,
   row,
   workspacePath,
   turnLive,
@@ -52,6 +55,8 @@ const TimelineRowView = memo(function TimelineRowView({
   seenTools,
   searchTarget,
 }: {
+  engine?: string;
+  sessionIdentity?: string;
   row: TimelineRow;
   workspacePath: string;
   /** True while the current turn is still streaming; suppresses the footer. */
@@ -96,9 +101,12 @@ const TimelineRowView = memo(function TimelineRowView({
   }
   return (
     <MessageRow
+      engine={engine}
+      sessionIdentity={sessionIdentity}
       message={row.message}
       workspacePath={workspacePath}
       turnFinal={row.turnFinal && !turnLive}
+      turnTools={row.turnTools}
     />
   );
 });
@@ -106,10 +114,12 @@ const TimelineRowView = memo(function TimelineRowView({
 const LazyMarkdown = lazy(() => import("./Markdown"));
 
 /** Markdown body; the react-markdown/highlight stack loads in a lazy chunk. */
-function Markdown({ text, workspacePath, streaming }: {
+function Markdown({ text, workspacePath, streaming, interactive, interactiveIdentity }: {
   text: string;
   workspacePath: string;
   streaming?: boolean;
+  interactive?: boolean;
+  interactiveIdentity?: string;
 }) {
   return (
     <Suspense
@@ -119,7 +129,7 @@ function Markdown({ text, workspacePath, streaming }: {
         </div>
       }
     >
-      <LazyMarkdown text={text} workspacePath={workspacePath} streaming={streaming} />
+      <LazyMarkdown text={text} workspacePath={workspacePath} streaming={streaming} interactive={interactive} interactiveIdentity={interactiveIdentity} />
     </Suspense>
   );
 }
@@ -140,9 +150,7 @@ function formatMessageTime(ts: string | null | undefined): string | null {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
 }
 
-/** Compact token usage for one message: "↑3.2k ↓412". Input is the whole
- *  prompt side — fresh tokens plus cache reads/writes — so a cache-heavy turn
- *  does not read as if it had sent almost nothing. */
+/** Compact usage for the live reply, including cache reads/writes in input. */
 function formatUsage(usage: unknown): string | null {
   const u = parseUsage(usage);
   if (!u) return null;
@@ -154,21 +162,18 @@ function formatUsage(usage: unknown): string | null {
   return parts.join(" ");
 }
 
-/** Passive per-message facts, revealed on message hover: time · duration · token usage · model · effort. */
-function MessageMeta({ message }: { message: Message }) {
+/** Passive per-message facts, revealed on message hover: time · model · effort.
+ *  Duration and token usage live in the always-visible TurnSummaryBar. */
+function MessageMeta({ message, engine }: { message: Message; engine?: string }) {
   const { t } = useTranslation();
   const effortText = useMemo(() => {
     if (!message.effort) return null;
+    if (message.model && encodedModelEffort(engine ?? "agy", message.model)) return null;
     const key = `chat.effort${message.effort.charAt(0).toUpperCase() + message.effort.slice(1).toLowerCase()}`;
     const translated = t(key);
     const effortVal = translated && translated !== key ? translated : message.effort;
     return t("chat.metaEffort", { effort: effortVal });
-  }, [message.effort, t]);
-
-  const durationFormatted = useMemo(() => {
-    const d = formatDuration(message.durationMs);
-    return d ? t("chat.metaDuration", { duration: d }) : null;
-  }, [message.durationMs, t]);
+  }, [engine, message.effort, message.model, t]);
 
   const modelFormatted = useMemo(() => {
     return message.model
@@ -178,8 +183,6 @@ function MessageMeta({ message }: { message: Message }) {
 
   const parts = [
     formatMessageTime(message.ts),
-    durationFormatted,
-    formatUsage(message.usage),
     modelFormatted,
     effortText,
   ].filter((p): p is string => Boolean(p));
@@ -273,13 +276,20 @@ function UserMessageRow({ message }: { message: Message }) {
 }
 
 export const MessageRow = memo(function MessageRow({
+  engine,
+  sessionIdentity,
   message,
   workspacePath,
   turnFinal,
+  turnTools,
 }: {
+  engine?: string;
+  sessionIdentity?: string;
   message: Message;
   workspacePath: string;
   turnFinal: boolean;
+  /** Tool calls in the turn this reply closes (turnFinal rows only). */
+  turnTools?: number;
 }) {
   // A live row's text grows per store flush; a full markdown reparse per
   // flush scales linearly with reply length (~30ms at 32KB) and starves the
@@ -308,13 +318,15 @@ export const MessageRow = memo(function MessageRow({
   }
   return (
     <div className="group flex flex-col text-left">
-      <Markdown text={text} workspacePath={workspacePath} streaming={message.live} />
+      <Markdown text={text} workspacePath={workspacePath} streaming={message.live} interactive={engine === "codex"}
+        interactiveIdentity={sessionIdentity ? JSON.stringify([sessionIdentity, message.seq]) : undefined} />
       {turnFinal && (
         <div className="mt-1 flex items-center gap-2">
           <MessageActions text={message.text} />
-          <MessageMeta message={message} />
+          <MessageMeta message={message} engine={engine} />
         </div>
       )}
+      {turnFinal && <TurnSummaryBar message={message} tools={turnTools ?? 0} />}
     </div>
   );
 });
@@ -459,11 +471,15 @@ function useTimelineSearch({
 }
 
 export const MessageTimeline = memo(function MessageTimeline({
+  engine,
+  sessionIdentity,
   session,
   streaming,
   onLoadEarlier,
   workspacePath,
 }: {
+  engine?: string;
+  sessionIdentity?: string;
   session: SessionState;
   streaming: boolean;
   onLoadEarlier: () => void;
@@ -565,12 +581,14 @@ export const MessageTimeline = memo(function MessageTimeline({
 
   const activeEffort = useMemo(() => {
     if (handoff) return handoff.effort;
+    if (activeModel && encodedModelEffort(engine ?? "agy", activeModel)) return null;
     if (session.activeEffort) return session.activeEffort;
     for (let i = items.length - 1; i >= 0; i--) {
+      if (items[i].model && encodedModelEffort(engine ?? "agy", items[i].model!)) return null;
       if (items[i].effort) return items[i].effort;
     }
     return null;
-  }, [handoff, session.activeEffort, items]);
+  }, [activeModel, engine, handoff, session.activeEffort, items]);
 
   const activeModelFormatted = useMemo(() => {
     return activeModel
@@ -703,6 +721,8 @@ export const MessageTimeline = memo(function MessageTimeline({
                   />
                 ) : (
                   <TimelineRowView
+                    engine={engine}
+                    sessionIdentity={sessionIdentity}
                     row={rows[item.index]}
                     workspacePath={workspacePath}
                     turnLive={turnLive}

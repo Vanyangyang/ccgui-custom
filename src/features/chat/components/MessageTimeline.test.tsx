@@ -327,4 +327,53 @@ describe("user bubble copy affordance", () => {
     expect(shown).toContain("↑1.5M");
     expect(shown).toContain("↓2.2k");
   });
+
+  it("hides independent effort readout when an Antigravity model already encodes its tier", async () => {
+    await i18n.changeLanguage("zh");
+    const messages: Message[] = [
+      { seq: 1, role: "user", text: "你好", ts: null },
+      {
+        seq: 2,
+        role: "assistant",
+        text: "已完成",
+        ts: null,
+        model: "gemini-4-argon-high",
+        effort: "medium",
+      },
+    ];
+    await act(async () => {
+      root.render(
+        <MessageTimeline
+          engine="agy"
+          session={{
+            ...EMPTY_SESSION,
+            messages,
+            streaming: true,
+            activeModel: "gemini-4-argon-high",
+            activeEffort: "medium",
+          }}
+          streaming
+          onLoadEarlier={() => {}}
+          workspacePath="/ws"
+        />,
+      );
+    });
+    const statusText = container.querySelector('[role="status"]')?.textContent ?? "";
+    expect(statusText).toContain("模型 gemini-4-argon-high");
+    expect(statusText).not.toContain("推理档位");
+
+    await act(async () => {
+      root.render(
+        <MessageRow
+          engine="agy"
+          message={messages[1]}
+          workspacePath="/ws"
+          turnFinal
+        />,
+      );
+    });
+    const rowText = container.textContent ?? "";
+    expect(rowText).toContain("模型 gemini-4-argon-high");
+    expect(rowText).not.toContain("推理档位");
+  });
 });

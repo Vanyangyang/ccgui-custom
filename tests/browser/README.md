@@ -1,5 +1,26 @@
 # Chat streaming regression
 
+Open `/tests/browser/sidechat.html` for the real BTW card and Sidechat panel.
+Use `?lang=en&theme=dark&state=complete` (also `streaming` or `error`).
+At 768 and 320 px, verify wrapped controls, Markdown/emoji, copy and insertion.
+Insertion appends to the existing main draft without sending. Storage and IPC
+are document-local mocks; this is frontend evidence, not a live CLI fork test.
+
+Open `/tests/browser/turn-summary.html` for complete, partial, time-only and
+context-only turn metadata at 768/480/320 px. Use `?lang=en` for English.
+Missing fields stay absent; partial history must not calculate cache ratios or
+whole-turn speed. These fixtures make no model request.
+
+Open `/tests/browser/interactive-answer.html` for GPT interactive answers. It
+renders `tests/fixtures/interactive-answer/gpt-budget.md`, captured from one
+real Codex/GPT generation using synthetic budget inputs, through the production
+Markdown and closed component runtime. Adjust inputs, reset, hide/show the
+answer, replay streaming, and inspect the rejected-action fallback. Check 360 px,
+light/dark themes, keyboard slider input and local state preservation. IPC and
+browser storage are document-local mocks; opening the fixture makes no model
+request and does not use real conversations or settings. This is frontend
+acceptance, separate from installed native-client or Spellcast persistence checks.
+
 Open `/tests/browser/auto-review.html` (`?lang=en` for English) for the real
 AutoReviewCard, CodexApprovalCard and PermissionMenu. All IPC, localStorage and
 sessionStorage are mocked in document-local memory before production imports;
@@ -59,6 +80,16 @@ reset times remain visible beside the percentages without opening details. The
 fixture reports PASS only when neither date overflows and both precede usage at
 the wide size. Narrow footers wrap, preserving the proxy/context controls.
 This uses mocked IPC and no native app, model or quota request.
+
+Open `/tests/browser/usage-status.html` (`?lang=en` for English) for the Codex
+weekly-only subscription display and whole-turn throughput.
+The real status components and hooks use document-local IPC and storage fixtures.
+The fixture starts with turn 50, session A 10 and global 30 tokens/s; switch to
+session B for 40 tokens/s. Open both details, expand the initially collapsed
+historical throughput, and check valid samples / recorded turns. Exercise statistics
+failure/recovery and verify 768/480/320 px wrapping. No real account, model, configuration,
+or saved history is accessed. The layout readout is meaningful only after running
+the page in a real browser; DOM unit tests alone do not verify browser geometry.
 
 Open `/tests/browser/relay-plugin.html` for the installable Relay plugin's actual
 React UI with a fake Agent transport. The plugin source is a sibling checkout at
@@ -121,12 +152,17 @@ its trigger width and popover position while cycling the engine's reasoning leve
 The fixture waits for fonts and the entrance animation before measuring; it
 uses local React state and never changes app settings or sends a model request.
 Add `?engine=claude&manual=1` (and `&lang=en` for English) for the actual Claude
-five-stop slider and independent Ultracode switch. Resize to 320 px for the
+five named effort choices and independent Ultracode switch. Resize to 320 px for the
 mobile second-level modal, then open the trigger and select Claude Code. Check
 that the description wraps, the switch remains clickable, and enabling it leaves
 the selected effort and the adjacent mock send control intact. The visible
 readout records effort and switch changes separately. Storage and every Tauri
 IPC call are mocked before imports; no native config, model, or Tauri app is used.
+
+Use `?engine=agy&manual=1` to check grouped model variants: choosing a level
+changes the complete model ID and the composer summary, without changing the
+independent effort value. The custom model retains separate effort controls.
+Use `?engine=codex&manual=1&lang=en` to check all six named choices and Fast mode.
 
 Open `/tests/browser/usage-pane.html` to check the usage page against a seeded
 ledger: the same model recorded once as a relay-qualified slug

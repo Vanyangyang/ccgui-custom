@@ -3,6 +3,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -11,7 +12,6 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import GitMerge from "lucide-react/dist/esm/icons/git-merge";
-import Globe from "lucide-react/dist/esm/icons/globe";
 import {
   Button as AriaButton,
   Dialog as AriaDialog,
@@ -23,7 +23,6 @@ import {
   type ContextSegment,
   type UsageLimit,
 } from "@/components/application/agent-limits/agent-limits-card";
-import { Tooltip, TooltipContent } from "@/components/base/tooltip/tooltip";
 import { ProjectFolderMenu } from "@/components/application/ai-chat/project-folder-menu";
 import {
   BranchMenu,
@@ -45,9 +44,6 @@ import {
   sanitizeEditableHtml,
   setCaretOffset,
 } from "@/components/application/ai-chat/file-tags";
-import { ipc } from "@/lib/ipc";
-import { listenSettingsChanged } from "@/lib/events";
-import { useTauriEvent } from "@/hooks/use-tauri-event";
 import { ASSUMED_CONTEXT_WINDOW } from "@/features/chat/usage";
 import {
   usePromptCompletion,
@@ -151,14 +147,17 @@ export function Composer({
 
   /** Last text we emitted upward; the value-sync effect skips our own echoes. */
   const lastEmittedRef = useRef("");
+  const [submitTick, setSubmitTick] = useState(0);
 
   const emitChange = useCallback(() => {
     const el = editableRef.current;
     if (!el) return;
     // Keep the DOM truly empty when the text is, so the :empty placeholder
-    // shows (browsers like to leave a stray <br> behind).
+    // shows (browsers like to leave a stray <br> behind). Never wipe the
+    // element while an IME composition session is active, or the browser/
+    // WebView cancels the active composition and swallows the candidate.
     const text = extractText(el);
-    if (text === "" && el.innerHTML !== "") el.innerHTML = "";
+    if (!isComposingRef.current && text === "" && el.innerHTML !== "") el.innerHTML = "";
     lastEmittedRef.current = text;
     onValueChange?.(text);
   }, [onValueChange]);
@@ -228,20 +227,38 @@ export function Composer({
   });
 
   // External value changes (draft restore on tab switch, clear on submit,
-  // 插件中心「创建插件」预填命令): the effect below rebuilds the DOM from text;
-  // the mention picker resets itself on the same signal (see useMentionPicker).
-  // Own emissions are already in the DOM and skip both paths through
-  // lastEmittedRef.
+  // 插件中心「创建插件」预填命令): the layout effect below rebuilds the DOM
+  // synchronously during commit so a follow-up keystroke or IME composition
+  // started right after Enter never lands before a delayed clear.
   //
   // 光标必须我们自己落位：DOM 一重建，浏览器手里的插入点就没了，随后的
   // focus()（例如 creator flow 的 focusComposerWhenVisible）会把光标放到
   // 内容开头。落到文本末尾，用户可以直接接着敲需求。
-  useEffect(() => {
+  useLayoutEffect(() => {
     const v = value ?? "";
     if (v === lastEmittedRef.current) return;
     lastEmittedRef.current = v;
     replaceEditableText(v);
-  }, [value, replaceEditableText]);
+  }, [value, submitTick, replaceEditableText]);
+
+  const handleSubmit = useCallback(
+    (submitted: string) => {
+      if (value !== undefined) setSubmitTick((n) => n + 1);
+      onSubmit?.(submitted);
+    },
+    [onSubmit, value],
+  );
+
+  const handleQueue = useMemo(
+    () =>
+      onQueue
+        ? (queued: string) => {
+            if (value !== undefined) setSubmitTick((n) => n + 1);
+            onQueue(queued);
+          }
+        : undefined,
+    [onQueue, value],
+  );
 
   // Expose the field handle (focus + mention insertion from the file tree).
   useComposerInputHandle({
@@ -320,7 +337,7 @@ export function Composer({
           syncTags={syncTags}
           updateTriggers={updateTriggers}
           disabled={disabled}
-          onSubmit={onSubmit}
+          onSubmit={handleSubmit}
           onPasteImages={onPasteImages}
           manualHeightPx={manualHeightPx}
         />
@@ -334,8 +351,19 @@ export function Composer({
           streaming={streaming}
           disabled={disabled}
           onStop={onStop}
-          onSend={() => onSubmit?.(value ?? "")}
-          onQueue={onQueue ? () => onQueue(value ?? "") : undefined}
+          onSend={() =>
+            handleSubmit(
+              editableRef.current ? extractText(editableRef.current) : (value ?? ""),
+            )
+          }
+          onQueue={
+            handleQueue
+              ? () =>
+                  handleQueue(
+                    editableRef.current ? extractText(editableRef.current) : (value ?? ""),
+                  )
+              : undefined
+          }
         />
       )}
     </div>
@@ -353,101 +381,6 @@ const CONTEXT_POPOVER_CLASSES = cx(
 
 const EMPTY_LIMITS: UsageLimit[] = [];
 const EMPTY_PLAN = "";
-
-/**
- * Mirrors `validate_proxy_settings` in src-tauri/src/proxy.rs: enabling the
- * proxy requires a configured URL with an http(s)/socks5 scheme and a host.
- * Disabling never fails validation, so an enabled toggle stays operable even
- * if the stored URL is later broken.
- */
-function isUsableProxyUrl(value: string | null): boolean {
-  const trimmed = value?.trim() ?? "";
-  if (!trimmed) return false;
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return false;
-  }
-  const scheme = parsed.protocol.replace(":", "");
-  return (
-    ["http", "https", "socks5", "socks5h"].includes(scheme) &&
-    parsed.hostname.length > 0
-  );
-}
-
-/**
- * One-click network-proxy switch for the composer footer: the glyph carries
- * the state (dim = off, green = on) and the click persists `systemProxyEnabled`
- * through the same read-modify-write funnel the settings page uses, so the two
- * surfaces can never clobber each other.
- *
- * Hidden entirely while off without a usable proxy URL — enabling would fail
- * backend validation anyway, so the entry only appears once the settings page
- * has a valid URL to flip on.
- */
-function ProxyQuickToggle() {
-  const { t } = useTranslation();
-  const [state, setState] = useState<{ enabled: boolean; url: string | null } | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  const read = useCallback(() => {
-    void ipc
-      .getAppSettings()
-      .then((s) =>
-        setState({ enabled: s.systemProxyEnabled ?? false, url: s.systemProxyUrl ?? null }),
-      )
-      .catch(() => {});
-  }, []);
-
-  useEffect(() => read(), [read]);
-  // The settings page (desktop or phone) writes the same field.
-  useTauriEvent(() => listenSettingsChanged(read));
-
-  const toggle = useCallback(async () => {
-    if (busy || !state) return;
-    setBusy(true);
-    try {
-      const latest = await ipc.getAppSettings();
-      const next = !(latest.systemProxyEnabled ?? false);
-      await ipc.updateAppSettings({ ...latest, systemProxyEnabled: next });
-      setState({ enabled: next, url: latest.systemProxyUrl ?? null });
-    } catch {
-      // Persist failed: keep the old glyph, the settings page is where the
-      // reason is shown.
-    } finally {
-      setBusy(false);
-    }
-  }, [busy, state]);
-
-  if (!state) return null;
-  const { enabled } = state;
-  // Off + no valid URL → enabling is impossible; hide the entry. On → always
-  // shown, disabling never fails validation.
-  if (!enabled && !isUsableProxyUrl(state.url)) return null;
-  const label = enabled ? t("chat.proxyOn") : t("chat.proxyOff");
-  const tip = enabled ? t("chat.proxyTipOn") : t("chat.proxyTipOff");
-  // Mirror the context-meter button exactly: react-aria AriaButton, the same
-  // shape/focus classes, colour carries the state. That control never shows
-  // a stray circle, so this one should not either.
-  return (
-    <Tooltip>
-      <AriaButton
-        aria-label={label}
-        aria-pressed={enabled}
-        isDisabled={busy}
-        onPress={() => void toggle()}
-        className={cx(
-          "flex cursor-pointer items-center rounded-full p-1.5 outline-none transition-colors duration-150 ease focus-visible:ring-2 focus-visible:ring-border-focus-ring",
-          enabled ? "text-notification-success-foreground" : "text-foreground-icon-tertiary",
-        )}
-      >
-        <Globe className="size-4 shrink-0" strokeWidth={1.75} aria-hidden />
-      </AriaButton>
-      <TooltipContent>{tip}</TooltipContent>
-    </Tooltip>
-  );
-}
 
 /** 16px circular context meter at `pct` percent. */
 function ContextRing({ pct }: { pct: number }) {
@@ -480,6 +413,12 @@ export function StatusBar({
   onFolderSelect,
   usagePct,
   contextMax,
+  contextMaxKnown = true,
+  contextOccupancyKnown = true,
+  contextShowCapacity = false,
+  contextCountsKnown = false,
+  contextLabel,
+  contextNote,
   modelContextMax,
   autoCompactWindow,
   contextSegments,
@@ -509,6 +448,14 @@ export function StatusBar({
   usagePct?: number;
   /** Context window size in tokens for the breakdown card. */
   contextMax?: number;
+  contextMaxKnown?: boolean;
+  contextOccupancyKnown?: boolean;
+  /** 占用未知时，药丸和卡片仍显示已知窗口，不显示百分比。 */
+  contextShowCapacity?: boolean;
+  contextCountsKnown?: boolean;
+  /** Localized label/note for request counts that are not current occupancy. */
+  contextLabel?: string;
+  contextNote?: string;
   /** Model capacity, kept separate when the gauge uses an auto-compact budget. */
   modelContextMax?: number;
   /** Explicit auto-compaction setting, including before model capacity is known. */
@@ -542,12 +489,13 @@ export function StatusBar({
   // left group after the branch switcher, each behind its own boundary.
   const pluginItems = useRegistry(composerStatusRegistry);
   const limitsContext = useMemo(
-    () => ({ max: contextMax ?? ASSUMED_CONTEXT_WINDOW, segments: contextSegments ?? [] }),
-    [contextMax, contextSegments],
+    () => ({ max: contextMax ?? ASSUMED_CONTEXT_WINDOW, segments: contextSegments ?? [], capacityKnown: contextMaxKnown, occupancyKnown: contextOccupancyKnown, showCapacity: contextShowCapacity, countsKnown: contextCountsKnown }),
+    [contextMax, contextSegments, contextMaxKnown, contextOccupancyKnown, contextShowCapacity, contextCountsKnown],
   );
   const limitsText = useMemo(
     () => ({
-      contextWindow: t(autoCompactWindow ? "chat.autoCompactWindow" : "chat.contextWindow"),
+      contextWindow: contextLabel ?? t(autoCompactWindow ? "chat.autoCompactWindow" : "chat.contextWindow"),
+      unknown: t("chat.contextUnknown"),
       freeSpace: t("chat.freeSpace"),
       planUsageLimits: t("chat.planUsageLimits"),
       managePlan: t("chat.managePlan"),
@@ -558,10 +506,10 @@ export function StatusBar({
       refreshUsageTooltip: t("chat.refreshUsageTooltip"),
       refreshing: t("chat.refreshing"),
     }),
-    [t, autoCompactWindow],
+    [t, autoCompactWindow, contextLabel],
   );
   return (
-    <div className="flex min-h-[26px] w-full flex-wrap items-center justify-between gap-x-2 select-none">
+    <div className="flex min-h-[26px] w-full flex-wrap items-center justify-between gap-x-3 gap-y-1 select-none">
       <div className="flex min-w-0 flex-wrap items-center gap-x-3">
         {folders && folders.length > 0 && (
           <ProjectFolderMenu
@@ -599,11 +547,10 @@ export function StatusBar({
           );
         })}
       </div>
-      <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-x-1.5">
+      <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-x-2 gap-y-1">
         {throughputStatus}
         {quotaStatus}
-        <ProxyQuickToggle />
-        {/* Context meter is always on: 0% until the first usage report. */}
+        {/* Keep capacity visible independently of measured occupancy. */}
         <AriaDialogTrigger
           isOpen={contextOpen}
           onOpenChange={(o) => {
@@ -615,11 +562,12 @@ export function StatusBar({
           <AriaButton
             ref={contextTriggerRef}
             aria-label={limitsText.contextWindow}
-            className="flex cursor-pointer items-center gap-1 rounded-[40px] py-1 pr-2 pl-1.5 outline-none transition-colors duration-150 ease focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+            className="flex cursor-pointer items-center gap-1.5 rounded-full bg-background-secondary-default px-2 py-1 outline-none transition-colors duration-150 ease hover:bg-background-tertiary-default focus-visible:ring-2 focus-visible:ring-border-focus-ring"
           >
-            <ContextRing pct={usagePct ?? 0} />
-            <span className="text-body-2-medium whitespace-nowrap text-text-secondary">
-              {usagePct ?? 0}%
+            <span className="text-caption-1-regular text-text-tertiary">{t("chat.contextWindow")}</span>
+            {contextMaxKnown && contextOccupancyKnown && <ContextRing pct={usagePct ?? 0} />}
+            <span className="text-caption-1-medium whitespace-nowrap tabular-nums text-text-secondary">
+              {contextMaxKnown && contextOccupancyKnown ? `${usagePct ?? 0}%` : contextMaxKnown && contextShowCapacity && contextMax ? formatTokens(contextMax) : t("chat.contextUnknown")}
             </span>
           </AriaButton>
           <AriaPopover
@@ -641,6 +589,7 @@ export function StatusBar({
                 refreshing={refreshing}
                 canCompact={canCompact}
               />
+              {contextNote && <p className="px-4 pb-3 text-caption-1-regular text-text-tertiary">{contextNote}</p>}
               {modelContextMax && (
                 <p className="px-4 pb-3 text-caption-1-regular text-text-tertiary">
                   {t("chat.modelContextCapacity", { tokens: formatTokens(modelContextMax) })}
