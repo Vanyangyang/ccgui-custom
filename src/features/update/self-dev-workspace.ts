@@ -53,6 +53,7 @@ export function extractChannelSourceRoot(
     channel?.updateRequest?.sourceRoot,
     channel?.ready?.[0]?.sourceRoot,
     channel?.working?.[0]?.sourceRoot,
+    channel?.defaultSourceRoot,
   ];
   for (const candidate of candidates) {
     const trimmed = candidate?.trim();

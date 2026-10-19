@@ -173,10 +173,12 @@ pub struct Channel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_request: Option<UpdateRequest>,
     pub batch: Option<Batch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_source_root: Option<String>,
 }
 impl Default for Channel {
     fn default() -> Self {
-        Self { version: 1, working: Vec::new(), ready: Vec::new(), update_request: None, batch: None }
+        Self { version: 1, working: Vec::new(), ready: Vec::new(), update_request: None, batch: None, default_source_root: None }
     }
 }
 
@@ -402,6 +404,16 @@ impl UpdateStore {
                     TransactionPhase::Failed => Phase::Failed,
                 };
                 batch.error = tx.failure_reason.map(|reason| format!("{reason:?}"));
+            }
+        }
+        if channel.default_source_root.is_none() {
+            if let Ok(raw) = fs::read_to_string(self.root.join("default-source-root.txt")) {
+                let trimmed = raw.trim();
+                if source_path_valid(trimmed)
+                    && Path::new(trimmed).join("src-tauri").join("tauri.conf.json").is_file()
+                {
+                    channel.default_source_root = Some(trimmed.to_owned());
+                }
             }
         }
         Ok(channel)

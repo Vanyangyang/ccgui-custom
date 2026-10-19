@@ -55,6 +55,7 @@ export interface LiveUpdateChannel {
     error?: string | null;
     autoBuild?: boolean;
   } | null;
+  defaultSourceRoot?: string | null;
 }
 export interface LiveUpdateStatus {
   supported: boolean;

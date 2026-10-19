@@ -73,6 +73,19 @@ export function useSelfDevWorkspace() {
     }
   }, [resolved.path, storedPath]);
 
+  useEffect(() => {
+    const defaultRoot = channel?.defaultSourceRoot?.trim();
+    if (!defaultRoot || resolved.inWorkspaces) return;
+    try {
+      const seededKey = "ccgui-next.selfDevWorkspaceAutoSeeded:v1";
+      if (localStorage.getItem(seededKey) === "1") return;
+      localStorage.setItem(seededKey, "1");
+    } catch {
+      return;
+    }
+    void addWorkspace(defaultRoot, { selfDev: true });
+  }, [channel?.defaultSourceRoot, resolved.inWorkspaces, addWorkspace]);
+
   const isArchived = Boolean(
     resolved.workspace && archivedWorkspaces.includes(resolved.workspace.id),
   );

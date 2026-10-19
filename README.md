@@ -32,9 +32,19 @@ Through dedicated native protocol adapters in Rust, it unifies command-line AI c
 
 This repository is a customized distribution (`custom/protected`) based on upstream `v1.1.0` / `v1.1.1`. It focuses on multi-agent orchestration, task continuity across live updates, quota observability, and stricter privacy boundaries.
 
+> [!IMPORTANT]
+> **Verified CLI Channel Compatibility Scope**
+> This custom distribution currently checks and verifies compatibility **only for the following 4 CLI channels**:
+> - **Claude Code**
+> - **Codex CLI**
+> - **Antigravity CLI (AGY)**
+> - **Cursor CLI**
+>
+> Other upstream CLI channels (such as Kimi CLI, Grok CLI, Pi CLI, OMP CLI, DeepSeek Harness, OpenCode, Qoder, etc.) have **not been verified** in this custom build.
+
 ### 1. Added & Enhanced
 
-1. **Engine Expansions & Deep Runtime Integrations**
+1. **Deep Runtime Integrations for the 4 Verified Engines (Claude Code / Codex CLI / Antigravity CLI / Cursor CLI)**
    - **Cursor CLI Engine**: Added native Cursor CLI adapter with session history discovery, model selection, and effort controls.
    - **Antigravity (AGY) & Vertex Channel**: Added live CLI model/effort synchronization, host workspace staging, and isolated Vertex billing routing (preventing cross-billing session mix-ups or silent subscription fallback).
    - **Codex Desktop Thread Handoff**: Automatically delegates turns to Codex Desktop over its local named pipe when a thread already has an active Desktop writer, streaming progress back to CC GUI.
@@ -61,7 +71,7 @@ This repository is a customized distribution (`custom/protected`) based on upstr
 6. **Independent Task Workers & Zero-Downtime Live Self-Update**
    - Ordinary local Claude and Codex runs execute in detached `task-worker` processes backed by durable `events.jsonl` logs and idempotent command receipts, surviving GUI restarts.
    - Built-in `ccgui-self-update` coordinator and `self-update-build.mjs`: supports isolated source-snapshot incremental builds, externalized frontend asset bundles, UI/cursor checkpointing, supervisor-managed live host switching, and automatic rollback on health timeout.
-   - **Self-Dev Workspace (`ccgui-custom [Self-Dev]`) & One-Click "Build & Live Update"**: Dedicated purple `[Self-Dev]` sidebar badge, explicit removal consent guard, and a one-click **"Build & Live Update"** button in `Settings → Workspaces` and `Settings → Check for Updates → Update while running` to build and hot-swap directly from your `ccgui-custom` working tree after AI edits or `git pull`.
+   - **Auto-Generated Self-Dev Workspace (`ccgui-custom [Self-Dev]`) & One-Click "Build & Live Update"**: Automatically registers your local `git clone` repository on first launch after building, with a dedicated purple `[Self-Dev]` sidebar badge, explicit removal consent guard, and a one-click **"Build & Live Update"** button in `Settings → Workspaces` and `Settings → Check for Updates → Update while running` to build and hot-swap directly from your working tree after AI edits or `git pull`.
 
 7. **Proxy Tunneling & Tri-State Adaptive Launch Protection**
    - Outbound WebSocket relay tunnels strictly through the configured HTTP CONNECT proxy and refuses direct fallback when the proxy is unavailable.
@@ -108,9 +118,9 @@ pnpm maint:build
 pnpm dev
 ```
 
-### 2. Does the `ccgui-custom` Self-Dev Workspace Need Manual Building?
-**No manual terminal build is needed during daily use inside CC GUI:**
-1. Bind your cloned `ccgui-custom` directory in **Settings → Workspaces → CC GUI Self-Dev Workspace** (it appears in the sidebar with a purple **`Self-Dev`** badge).
+### 2. Is the `ccgui-custom` Self-Dev Workspace Auto-Generated? Does It Need Manual Building?
+**It is automatically generated after building from `git clone`, and no manual terminal build is needed during daily use:**
+1. **Auto-Generated on First Launch**: Running `pnpm maint:build` or `pnpm dev` automatically records your local Git checkout path; when CC GUI opens, both the sidebar (`ccgui-custom [Self-Dev]`) and **Settings → Workspaces → CC GUI Self-Dev Workspace** are automatically populated without manual folder selection.
 2. **AI-Assisted Live Update**: Ask AI in a `ccgui-custom` chat to customize CC GUI. Once verified, the AI registers the change as ready (`coordinate_self_update(ready)`), and you simply say **"Update"** to build and hot-swap in the background.
 3. **One-Click "Build & Live Update" after `git pull` or Manual Edits**: After pulling updates from GitHub (`git pull`) or editing source files yourself, click **"Build & Live Update"** in **Settings → Workspaces → CC GUI Self-Dev Workspace** (or **Settings → Check for Updates → Update while running**) to trigger an incremental background build and hot-swap without touching the command line.
 
