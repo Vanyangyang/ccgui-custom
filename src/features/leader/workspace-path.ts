@@ -5,8 +5,10 @@ export function isWindowsWorkspacePath(path: string): boolean {
 
 export function leaderWorkspacePathKey(path: string): string {
   if (!isWindowsWorkspacePath(path)) return path;
-  // Never resolve case, trailing separators, dot segments or links.
-  return path.replace(/\\/g, "/");
+  // Collapse equivalent separators only for drive-absolute Windows paths.
+  // Preserve case, trailing-separator presence, dot segments and links;
+  // POSIX, remote and UNC paths pass through unchanged above.
+  return path.replace(/[\\/]+/g, "/");
 }
 
 export function sameLeaderWorkspace(a: string, b: string): boolean {

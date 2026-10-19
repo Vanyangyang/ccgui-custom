@@ -15,7 +15,7 @@ use std::time::Duration;
 use tauri::Manager;
 use tokio::sync::Notify;
 
-const CHANGED: &str = "leader://changed";
+const CHANGED: &str = "task://changed";
 const MAX_DIRECT_BRANCHES: usize = 128;
 const MAX_RESULT_CHARS: usize = 65_536;
 const MAX_INPUT_CHARS: usize = 130_000;
@@ -24,6 +24,7 @@ const IDLE_ADVISORY_MS: i64 = 300_000;
 const RETIRE_TIMEOUT: Duration = Duration::from_secs(20);
 static MANAGER: OnceLock<Arc<LeaderManager>> = OnceLock::new();
 mod archive;
+mod branch_delete;
 mod model_policy;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -93,20 +94,20 @@ pub struct Caller {
 pub struct SpawnArgs {
     /// Idempotency key you choose (1-128 characters). Reuse it only to retry this exact call.
     pub request_id: String,
-    /// "claude" or "codex".
+    /// "claude", "codex", "agy" or "cursor".
     pub engine: String,
     /// Short label for the child in the sidebar.
     pub title: String,
     /// Everything the child receives: it cannot see this conversation, so include the goal,
     /// relevant paths and facts, constraints, and what its final reply should report.
     pub task: String,
-    /// Inspect leader_list modelPolicy before choosing an exact model ID. A denied ID
+    /// Inspect task_list modelPolicy before choosing an exact model ID. A denied ID
     /// fails before launch. Omit to use the effective default in that policy.
     pub model: Option<String>,
     /// Reasoning effort such as low, medium, high, xhigh or max. Omit to use the user's default.
     pub effort: Option<String>,
     /// Seconds until the branch is flagged for inspection (60-86400).
-    /// Default: Claude Code 3600 (60 minutes), Codex 1800 (30 minutes), by child engine.
+    /// Default: Claude Code 3600 (60 minutes), Codex/AGY/Cursor 1800 (30 minutes), by child engine.
     /// Expiry only prompts inspection; it never stops, retries, deletes or compresses the child.
     pub ttl_seconds: Option<u64>,
 }
@@ -148,13 +149,12 @@ pub struct ListArgs {}
 pub fn is_method(method: &str) -> bool {
     matches!(
         method,
-        "leader_spawn"
-            | "leader_list"
-            | "leader_wait"
-            | "leader_send"
-            | "leader_renew"
-            | "leader_stop"
-            | "leader_reclaim"
+        "task_spawn"
+            | "task_list"
+            | "task_wait"
+            | "task_send"
+            | "task_renew"
+            | "task_stop"
     )
 }
 
@@ -179,14 +179,14 @@ fn default_ttl(engine: &str) -> u64 {
 }
 
 fn supported(engine: &str) -> Result<(), String> {
-    if !matches!(engine, "claude" | "codex") {
-        return Err("Leader supports local Claude and Codex chats only".into());
+    if !matches!(engine, "claude" | "codex" | "agy" | "cursor") {
+        return Err("Task coordination supports local Claude, Codex, AGY and Cursor chats only".into());
     }
     Ok(())
 }
 
 fn decode<T: serde::de::DeserializeOwned>(arguments: Value) -> Result<T, String> {
-    serde_json::from_value(arguments).map_err(|e| format!("invalid Leader arguments: {e}"))
+    serde_json::from_value(arguments).map_err(|e| format!("invalid task arguments: {e}"))
 }
 
 fn encoded<T: Serialize>(arguments: &T) -> Result<Value, String> {
@@ -240,7 +240,7 @@ fn tool_branch(branch: &LeaderBranch, budget: usize) -> Result<Value, String> {
 
 pub fn validate_arguments(method: &str, arguments: Value) -> Result<Value, String> {
     match method {
-        "leader_spawn" => {
+        "task_spawn" => {
             let a: SpawnArgs = decode(arguments)?;
             supported(&a.engine)?;
             text_limit(&a.request_id, "request_id", 128)?;
@@ -254,27 +254,26 @@ pub fn validate_arguments(method: &str, arguments: Value) -> Result<Value, Strin
             ttl(a.ttl_seconds.unwrap_or_else(|| default_ttl(&a.engine)))?;
             encoded(&a)
         }
-        "leader_send" => {
+        "task_send" => {
             let a: SendArgs = decode(arguments)?;
             text_limit(&a.branch_id, "branch_id", 128)?;
             text_limit(&a.request_id, "request_id", 128)?;
             text_limit(&a.message, "message", MAX_INPUT_CHARS)?;
             encoded(&a)
         }
-        "leader_reclaim" => Err("Leader tools cannot delete conversations. Use whole-group deletion in Leader management".into()),
-        "leader_stop" => {
+        "task_stop" => {
             let a: BranchArgs = decode(arguments)?;
             text_limit(&a.branch_id, "branch_id", 128)?;
             encoded(&a)
         }
-        "leader_renew" => {
+        "task_renew" => {
             let a: RenewArgs = decode(arguments)?;
             text_limit(&a.branch_id, "branch_id", 128)?;
             ttl(a.ttl_seconds)?;
             encoded(&a)
         }
-        "leader_list" => encoded(&decode::<ListArgs>(arguments)?),
-        "leader_wait" => {
+        "task_list" => encoded(&decode::<ListArgs>(arguments)?),
+        "task_wait" => {
             let a: WaitArgs = decode(arguments)?;
             if a.timeout_seconds.unwrap_or(20) > 20 {
                 return Err("timeout_seconds must be at most 20".into());
@@ -289,7 +288,7 @@ pub fn validate_arguments(method: &str, arguments: Value) -> Result<Value, Strin
             }
             encoded(&a)
         }
-        _ => Err("unknown Leader method".into()),
+        _ => Err("Unknown task method".into()),
     }
 }
 
@@ -354,6 +353,8 @@ struct Output {
     /// replaces this segment instead of appending the same text twice.
     stream_start: Option<usize>,
     stream_prefix_truncated: bool,
+    active_tool: Option<String>,
+    tool_calls: u32,
 }
 
 enum Reservation<T> {
@@ -410,12 +411,12 @@ struct Run {
     workspace_path: String,
     permission: String,
     branch_id: Option<String>,
-    // Launch bookkeeping never grants an isolated agent a Leader caller capability.
+    // Launch bookkeeping never grants an isolated agent a task capability.
     leader_eligible: bool,
-    // Main-window first-turn intent belongs to this reserved run only. A
-    // durable role is created only after the reader owns a genuine native id.
+    // A fresh ordinary chat awaits its attested native identity. This flag is
+    // transient launch provenance, never a user mode or persistent role.
     root_on_start: bool,
-    // First-bound and resumed enabled roots may never change native identity.
+    // First-bound and resumed parent chats may never change native identity.
     root_identity_bound: bool,
     // Captured before this fresh process can write native history. Keep a
     // scanner's newly indexed own row distinct from already saved identities.
@@ -430,6 +431,32 @@ struct Run {
     last_seq: HashMap<String, u64>,
 }
 
+/// Native-only continuation of an already admitted ordinary worker. This is
+/// carried by the existing authenticated host-chat checkpoint, never by tool
+/// arguments or an independently discovered worker manifest.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct WorkerTaskRegistration {
+    pub(crate) run_id: String,
+    pub(crate) engine: String,
+    pub(crate) session_id: Option<String>,
+    pub(crate) workspace_path: String,
+    permission: String,
+    root_on_start: bool,
+    root_identity_bound: bool,
+    root_saved_baseline: Option<HashSet<String>>,
+    root_foreign_claims: Option<HashSet<String>>,
+    verified_new_root: bool,
+}
+
+impl WorkerTaskRegistration {
+    pub(crate) fn matches_origin(&self, run_id: &str, engine: &str, workspace: &str, session: Option<&str>) -> bool {
+        self.run_id == run_id && self.engine == engine
+            && same_workspace(&self.workspace_path, workspace)
+            && self.session_id.as_deref() == session
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     leaders: HashMap<IdentityKey, LeaderIdentity>,
@@ -439,7 +466,7 @@ struct Inner {
     runs: HashMap<String, Run>,
     // Successful native first-root binding is exact-workspace provenance for
     // the history scan gap. It is bounded, memory-only, and never reconstructed
-    // from durable roles on restart.
+    // from durable role flags on restart; worker checkpoints carry their proof.
     verified_new_roots: HashMap<IdentityKey, i64>,
     // run id -> (engine, native session) validated but not yet committed:
     // the reader still has to claim the registry alias. Every fence sees it.
@@ -483,7 +510,20 @@ fn workspace_key(path: &str) -> String {
     if cfg!(windows) && bytes.len() >= 3 && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\')
     {
-        path.replace('\\', "/")
+        let mut out = String::with_capacity(path.len());
+        let mut prev_slash = false;
+        for ch in path.chars() {
+            if matches!(ch, '/' | '\\') {
+                if !prev_slash {
+                    out.push('/');
+                    prev_slash = true;
+                }
+            } else {
+                out.push(ch);
+                prev_slash = false;
+            }
+        }
+        out
     } else {
         path.to_owned()
     }
@@ -507,6 +547,17 @@ fn belongs(branch: &LeaderBranch, parent: &LeaderIdentity) -> bool {
         && same_workspace(&branch.workspace_path, &parent.workspace_path)
 }
 
+fn refresh_parents(inner: &mut Inner) {
+    inner.leaders = inner.branches.values()
+        .filter(|record| record.branch.state != "reclaimed")
+        .map(|record| {
+            let b = &record.branch;
+            let parent = identity(&b.parent_engine, &b.parent_session_id, &b.workspace_path);
+            (key(&parent), parent)
+        }).collect();
+    inner.disabled.clear();
+}
+
 fn delete_role(conn: &rusqlite::Connection, parent: &LeaderIdentity) -> Result<(), String> {
     let mut stmt = conn.prepare("SELECT workspace_path FROM leader_roles WHERE engine=?1 AND session_id=?2")
         .map_err(|e| e.to_string())?;
@@ -520,6 +571,7 @@ fn delete_role(conn: &rusqlite::Connection, parent: &LeaderIdentity) -> Result<(
     Ok(())
 }
 
+#[cfg(test)]
 fn role_enabled(conn: &rusqlite::Connection, parent: &LeaderIdentity) -> Result<bool, String> {
     let mut stmt = conn.prepare("SELECT workspace_path,enabled FROM leader_roles WHERE engine=?1 AND session_id=?2")
         .map_err(|e| e.to_string())?;
@@ -536,6 +588,7 @@ fn role_enabled(conn: &rusqlite::Connection, parent: &LeaderIdentity) -> Result<
     Ok(enabled)
 }
 
+#[cfg(test)]
 fn write_role(conn: &mut rusqlite::Connection, parent: &LeaderIdentity, enabled: bool) -> Result<(), String> {
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     delete_role(&tx, parent)?;
@@ -544,7 +597,7 @@ fn write_role(conn: &mut rusqlite::Connection, parent: &LeaderIdentity, enabled:
     tx.commit().map_err(|e| e.to_string())
 }
 
-/// A branch view's readiness for `leader_wait`, and what has to change for it
+/// A branch view's readiness for `task_wait`, and what has to change for it
 /// to count as news: its run, state or attention flag.
 fn wait_mark(view: &Value) -> (bool, Value) {
     let ready = view.get("needsAttention") == Some(&Value::Bool(true))
@@ -591,7 +644,7 @@ fn terminal(state: &str) -> bool {
     )
 }
 
-fn ensure_schema(db: &Db) -> Result<(), String> {
+pub(crate) fn ensure_schema(db: &Db) -> Result<(), String> {
     db.0.lock().execute_batch(
         "CREATE TABLE IF NOT EXISTS leader_roles (
             engine TEXT NOT NULL, session_id TEXT NOT NULL, workspace_path TEXT NOT NULL,
@@ -629,6 +682,74 @@ fn ensure_schema(db: &Db) -> Result<(), String> {
     }
     Ok(())
 }
+
+pub(crate) fn schema_contract_descriptor() -> Value {
+    let identity = LeaderIdentity {
+        engine: String::new(),
+        session_id: String::new(),
+        workspace_path: String::new(),
+    };
+    let branch = LeaderBranch {
+        id: String::new(),
+        parent_engine: String::new(),
+        parent_session_id: String::new(),
+        workspace_path: String::new(),
+        engine: String::new(),
+        session_id: Some(String::new()),
+        title: String::new(),
+        task: String::new(),
+        model: Some(String::new()),
+        effort: Some(String::new()),
+        run_id: Some(String::new()),
+        state: String::new(),
+        created_at: 0,
+        updated_at: 0,
+        last_activity_at: 0,
+        deadline_at: 0,
+        expired: false,
+        result: String::new(),
+        result_truncated: false,
+        error: Some(String::new()),
+    };
+    let request = Request {
+        parent: identity.clone(),
+        request_id: String::new(),
+        method: String::new(),
+        arguments: Value::Null,
+        arguments_fingerprint: Some(String::new()),
+        branch_id: String::new(),
+        state: String::new(),
+        response: Some(Value::Null),
+        error: Some(String::new()),
+    };
+    let archived_group = LeaderArchivedGroup {
+        root: identity.clone(),
+        title: String::new(),
+        archived_at: 0,
+        members: vec![identity],
+        branch_ids: vec![String::new()],
+        deletion_started: false,
+    };
+    json!({
+        "branchRecord": branch,
+        "requestRecord": request,
+        "archivedGroupRecord": archived_group,
+        "branchStates": [
+            "starting",
+            "running",
+            "waiting",
+            "completed",
+            "failed",
+            "stopped",
+            "unknown",
+            "reclaiming",
+            "reclaimed",
+        ],
+    })
+}
+
+#[cfg(feature = "test-harness")]
+pub fn initialize_worker_fixture_schema(db:&Db) -> Result<(),String> { ensure_schema(db) }
 
 fn write_branch(conn: &rusqlite::Connection, record: &BranchRecord) -> Result<(), String> {
     let b = &record.branch;
@@ -679,33 +800,8 @@ impl LeaderManager {
         let mut inner = Inner::default();
         {
             let mut conn = db.0.lock();
-            let mut stmt = conn
-                .prepare("SELECT engine,session_id,workspace_path,enabled FROM leader_roles")
-                .map_err(|e| e.to_string())?;
-            let leaders = stmt
-                .query_map([], |r| {
-                    Ok((
-                        identity(
-                            &r.get::<_, String>(0)?,
-                            &r.get::<_, String>(1)?,
-                            &r.get::<_, String>(2)?,
-                        ),
-                        r.get::<_, bool>(3)?,
-                    ))
-                })
-                .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
-            drop(stmt);
-            for (leader, enabled) in leaders {
-                if enabled {
-                    inner.leaders.insert(key(&leader), leader);
-                } else {
-                    inner.disabled.insert(key(&leader));
-                }
-            }
-            // Conflicting legacy spellings must not resurrect a disabled role.
-            inner.leaders.retain(|id, _| !inner.disabled.contains(id));
+            // Old mode rows are deliberately not loaded. Actual branches and
+            // archived membership are the only persistent ownership evidence.
             let mut stmt = conn
                 .prepare("SELECT record_json,permission FROM leader_branches")
                 .map_err(|e| e.to_string())?;
@@ -785,6 +881,17 @@ impl LeaderManager {
                     .map_err(|e| format!("invalid Leader request record: {e}"))?;
                 let mut changed =
                     request.arguments_fingerprint.is_none() || !request.arguments.is_null();
+                // Migrate only durable receipts. Old public method names are
+                // rejected; keeping this key and fingerprint prevents replay.
+                let method = match request.method.as_str() {
+                    "leader_spawn" => Some("task_spawn"),
+                    "leader_send" => Some("task_send"),
+                    _ => None,
+                };
+                if let Some(method) = method {
+                    request.method = method.into();
+                    changed = true;
+                }
                 request.erase_arguments()?;
                 if request.state == "starting" {
                     request.state = "unknown".into();
@@ -822,6 +929,7 @@ impl LeaderManager {
             for record in inner.branches.values_mut() {
                 record.dirty = false;
             }
+            refresh_parents(&mut inner);
         }
         Ok(Self {
             db,
@@ -880,7 +988,8 @@ impl LeaderManager {
     }
 
     fn snapshot_memory(&self) -> LeaderSnapshot {
-        let inner = self.inner.lock();
+        let mut inner = self.inner.lock();
+        refresh_parents(&mut inner);
         let mut leaders: Vec<_> = inner.leaders.values().cloned().collect();
         leaders.sort_by(|a, b| key(a).cmp(&key(b)));
         let mut branches: Vec<_> = inner
@@ -963,8 +1072,6 @@ impl LeaderManager {
             {
                 return Err("Caller does not match an available managed branch identity".into());
             }
-        } else if !inner.leaders.contains_key(&key(&parent)) {
-            return Err("Leader mode is not enabled for this chat".into());
         }
         Ok((parent, run.permission.clone()))
     }
@@ -1053,7 +1160,7 @@ impl LeaderManager {
         let mut inner = self.inner.lock();
         self.authorize(&inner, caller)?;
         if let Some(response) =
-            self.replay(&inner, parent, &args.request_id, "leader_spawn", &arguments)?
+            self.replay(&inner, parent, &args.request_id, "task_spawn", &arguments)?
         {
             return Ok(Reservation::Replay(response));
         }
@@ -1064,7 +1171,7 @@ impl LeaderManager {
             .count()
             >= MAX_DIRECT_BRANCHES
         {
-            return Err(format!("This parent has {MAX_DIRECT_BRANCHES} retained branches; reuse existing direct children or ask the user to start a new Leader task group. Completed branches are retained"));
+            return Err(format!("This parent has {MAX_DIRECT_BRANCHES} retained branches; reuse existing direct children or ask the user to start a new task group. Completed branches are retained"));
         }
         let id = uuid::Uuid::new_v4().to_string();
         let run_id = uuid::Uuid::new_v4().to_string();
@@ -1103,7 +1210,7 @@ impl LeaderManager {
         let request = Request {
             parent: parent.clone(),
             request_id: args.request_id.clone(),
-            method: "leader_spawn".into(),
+            method: "task_spawn".into(),
             arguments_fingerprint: Some(arguments_fingerprint(&arguments)?),
             arguments: Value::Null,
             branch_id: id.clone(),
@@ -1136,6 +1243,7 @@ impl LeaderManager {
             },
         );
         inner.branches.insert(id.clone(), record);
+        refresh_parents(&mut inner);
         inner
             .requests
             .insert((key(parent), args.request_id.clone()), request);
@@ -1153,7 +1261,7 @@ impl LeaderManager {
         let mut inner = self.inner.lock();
         self.authorize(&inner, caller)?;
         if let Some(response) =
-            self.replay(&inner, parent, &args.request_id, "leader_send", &arguments)?
+            self.replay(&inner, parent, &args.request_id, "task_send", &arguments)?
         {
             return Ok(Reservation::Replay(response));
         }
@@ -1168,7 +1276,7 @@ impl LeaderManager {
         }
         if previous.branch.session_id.is_none() {
             return Err(
-                "Child has no native session identity; inspect it in Leader management".into(),
+                "Child has no native session identity; inspect it in task management".into(),
             );
         }
         let run_id = uuid::Uuid::new_v4().to_string();
@@ -1191,7 +1299,7 @@ impl LeaderManager {
         let request = Request {
             parent: parent.clone(),
             request_id: args.request_id.clone(),
-            method: "leader_send".into(),
+            method: "task_send".into(),
             arguments_fingerprint: Some(arguments_fingerprint(&arguments)?),
             arguments: Value::Null,
             branch_id: args.branch_id.clone(),
@@ -1478,7 +1586,7 @@ fn validate_workspace(db: &Db, workspace: &str) -> Result<(), String> {
             let meta: Value =
                 serde_json::from_str(&raw).map_err(|_| "Workspace metadata is invalid")?;
             if meta.get("wsl").is_some() {
-                return Err("Leader does not support WSL or remote workspaces".into());
+                return Err("Child tasks do not support WSL or remote workspaces".into());
             }
         }
     }
@@ -1494,18 +1602,6 @@ pub(crate) fn validate_first_root_workspace(
 ) -> Result<(), String> {
     supported(engine)?;
     validate_workspace(db, workspace)
-}
-
-pub(crate) fn prepare_first_root_run(
-    db: &Db,
-    run_id: &str,
-    engine: &str,
-    workspace: &str,
-    permission: Option<&str>,
-    launch_marker: &Arc<std::sync::atomic::AtomicBool>,
-) -> Result<String, String> {
-    validate_first_root_workspace(db, engine, workspace)?;
-    manager()?.prepare_first_root(run_id, engine, workspace, permission, launch_marker)
 }
 
 fn validate_parent(db: &Db, parent: &LeaderIdentity, managed: bool) -> Result<(), String> {
@@ -1540,18 +1636,98 @@ fn validate_parent(db: &Db, parent: &LeaderIdentity, managed: bool) -> Result<()
 
 fn require_main(window: &tauri::WebviewWindow) -> Result<(), String> {
     if window.label() != "main" {
-        return Err("Leader controls are available only in the main local window".into());
+        return Err("Task controls are available only in the main local window".into());
     }
     Ok(())
 }
 
 fn role(child: bool) -> String {
-    let description: String = if child {
-        "You own this managed chat's assigned task. Work within its scope and report useful results and remaining uncertainty to your parent. Your parent receives only the text of your replies, not your tool output or the files you read, so end with a self-contained report: what you found or changed, how you checked it, and what remains open. Questions or plan approvals you raise wait for the human in this chat's window, not for your parent. If your assigned task benefits from further delegation, briefly explain the split and prefer leader_spawn for substantial or independently trackable work so its status, TTL and results remain visible in the CC GUI task tree. Reserve engine-native internal subagents for brief read-only assistance. Choose useful delegation rather than a fixed number of workers or roles, then integrate and check their results. Each Leader child starts a full session that sees only the task you write. Operate only your own direct children; your direct parent alone may renew or stop this chat. Completion keeps branch records and conversations. The human chooses whole-group archive or deletion in Leader management. Default child TTL is 60 minutes for Claude Code and 30 minutes for Codex. TTL expiry only prompts inspection; it never automatically stops, reassigns, deletes or compresses work.".into()
+    let description = if child {
+        "Work within the assigned managed task. Return a self-contained report of results, verification and uncertainty to your parent. Questions and approvals wait for the human in this chat."
     } else {
-        "You are this chat's Leader, coordinating the user's single task. Before substantial execution, briefly explain the division of work to the user: what you will own, what you will delegate, and why. Inspect the minimum context needed to decide, then delegate useful independent work early. Prefer leader_spawn for substantial or independently trackable work so its status, TTL and results remain visible in the CC GUI task tree. Reserve engine-native internal subagents for brief read-only assistance. You remain responsible for core reasoning and architecture, necessary implementation, integration and acceptance. Choose delegation and model settings to suit the task, not a fixed number of workers or roles. If there is no useful independent piece, briefly explain why and proceed yourself. Each child sees only the task you write, not this conversation, and works on the same workspace files as you and its siblings, so give self-contained scope and coordinate concurrent edits. A child's result is the text of its replies: inspect the actual deliverables and verification evidence, resolve material gaps, and return one integrated report with any remaining uncertainty. A child's completed status alone does not mean the user's task is done. Children do not wake you when they finish: while you need their results in this turn, keep calling leader_wait; otherwise tell the user what is still running. Questions or plan approvals in a child's chat wait for the human in that child's window. You control only your direct children. Completion keeps all branch records and conversations; the human chooses whole-group archive or deletion in Leader management. Default child TTL is 60 minutes for Claude Code and 30 minutes for Codex. TTL expiry only prompts inspection; it never automatically stops, reassigns, deletes or compresses work.".into()
+        "Collaboration is available for this task without a separate mode. You retain responsibility for decisions, integration and acceptance. Delegate within the user's task when useful and verify deliverables before reporting completion."
     };
-    format!("{description} Before choosing a child model, inspect leader_list modelPolicy: null allowedModels permits any engine model ID, an empty list disables new children for that engine, and a nonempty list permits only its exact IDs, including aliases. Explicit denied choices fail; an omitted model uses the policy defaultModel. Choose a valid engine effort autonomously or omit it for the user's effort default.")
+    format!("{description} Each child sees only its task and shares workspace files: specify scope and coordinate edits. Operate only direct children you created. Existing chats contacted with send_message remain independent. Inspect task_list modelPolicy before choosing a model; omitted model and effort use user defaults. Use task_wait when results are needed. TTL expiry prompts inspection, not termination. Completion preserves conversations.")
+}
+
+pub(crate) fn unscoped_task_instructions() -> String { role(false) }
+
+pub(crate) fn owned_task_instructions() -> String {
+    format!("This chat owns managed child tasks and must retain its CC GUI task controls.\n\n{}", role(false))
+}
+
+pub(crate) fn run_owns_tasks(run_id: &str) -> bool {
+    MANAGER.get().is_some_and(|manager| {
+        let inner = manager.inner.lock();
+        let Some(run) = inner.runs.get(run_id).filter(|run| !run.retired && run.leader_eligible) else { return false; };
+        run.session_id.as_deref().is_some_and(|session| {
+            let parent = identity(&run.engine, session, &run.workspace_path);
+            inner.branches.values().any(|record| record.branch.state != "reclaimed" && belongs(&record.branch, &parent))
+        })
+    })
+}
+
+/// Detached workers cannot initialize/migrate the coordinator or quietly resume
+/// a managed chat without its Leader integration. All checks here are read-only.
+pub(crate) fn validate_worker_session(
+    db: &Db,
+    engine: &str,
+    session_id: Option<&str>,
+) -> Result<(), String> {
+    if !matches!(engine, "claude" | "codex" | "agy" | "cursor") { return Ok(()); }
+    let conn = db.0.lock();
+    for sql in [
+        "SELECT engine,session_id,workspace_path,enabled FROM leader_roles LIMIT 0",
+        "SELECT id,parent_engine,parent_session_id,workspace_path,engine,session_id,state,record_json,permission FROM leader_branches LIMIT 0",
+        "SELECT engine,session_id,workspace_path,root_engine,root_session_id,root_workspace_path FROM leader_archived_members LIMIT 0",
+    ] {
+        conn.prepare(sql).map_err(|_| "Detached worker requires the host's initialized compatible Leader schema".to_string())?;
+    }
+    if let Some(session) = session_id {
+        archive::ensure_not_archived(&conn, engine, session)?;
+        let managed: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM leader_branches WHERE engine=?1 AND session_id=?2)",
+            params![engine, session], |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        if managed { return Err("Detached worker does not support managed Leader chats".into()); }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod worker_schema_tests {
+    use super::*;
+
+    #[test]
+    fn worker_rejects_legacy_schema_without_migrating_it() {
+        let db = Db(parking_lot::Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+        db.0.lock().execute_batch("CREATE TABLE leader_roles(engine TEXT, session_id TEXT, workspace_path TEXT);").unwrap();
+        let schema = || db.0.lock().query_row(
+            "SELECT group_concat(sql, ';') FROM sqlite_master WHERE sql IS NOT NULL", [],
+            |row| row.get::<_, String>(0),
+        ).unwrap();
+        let before = schema();
+        assert!(validate_worker_session(&db, "claude", Some("session-1")).is_err());
+        assert_eq!(schema(), before);
+    }
+
+    #[test]
+    fn worker_accepts_ordinary_parents_and_legacy_roles_but_not_managed_children() {
+        let db = Db(parking_lot::Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+        ensure_schema(&db).unwrap();
+        for engine in ["codex", "agy"] {
+            assert!(validate_worker_session(&db, engine, None).is_ok());
+            assert!(validate_worker_session(&db, engine, Some("ordinary")).is_ok());
+            db.0.lock().execute(
+                "INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES(?1,'leader','fixture',1)", [engine],
+            ).unwrap();
+            assert!(validate_worker_session(&db, engine, Some("leader")).is_ok());
+            db.0.lock().execute("INSERT INTO leader_branches(id,parent_engine,parent_session_id,workspace_path,engine,session_id,state,record_json,permission)
+                VALUES(?1,?1,'leader','fixture',?1,'child','completed','{}','manual')", [engine]).unwrap();
+            assert!(validate_worker_session(&db, engine, Some("leader")).is_ok());
+            assert!(validate_worker_session(&db, engine, Some("child")).unwrap_err().contains("does not support"));
+        }
+    }
 }
 
 pub fn prepare_run(
@@ -1572,6 +1748,98 @@ pub fn prepare_run(
     manager.prepare(run_id, engine, session_id, workspace_path, permission)
 }
 
+pub(crate) fn prepare_worker_run(
+    db: &Db, run_id: &str, engine: &str, session_id: Option<&str>,
+    workspace_path: &str, permission: Option<&str>,
+) -> Result<(), String> {
+    validate_worker_session(db, engine, session_id)?;
+    if is_managed_child(run_id) {
+        return Err("Managed child launches require the task coordinator's native path".into());
+    }
+    let Some(manager) = MANAGER.get() else { return Ok(()); };
+    let entry = manager.processes.get(run_id).ok_or("Worker has no trusted run reservation")?;
+    if entry.pid != 0 || entry.child.is_some() || entry.killed.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("Worker does not own an active new run reservation".into());
+    }
+    manager.prepare(run_id, engine, session_id, workspace_path,
+        permission.filter(|value| !value.trim().is_empty()))?;
+    Ok(())
+}
+
+pub(crate) fn capture_worker_registration(run_id: &str) -> Option<WorkerTaskRegistration> {
+    MANAGER.get()?.capture_worker_registration(run_id)
+}
+
+pub(crate) fn restore_worker_registration(registration: &WorkerTaskRegistration) -> Result<(), String> {
+    manager()?.restore_worker_registration(registration)
+}
+
+impl LeaderManager {
+    fn capture_worker_registration(&self, run_id: &str) -> Option<WorkerTaskRegistration> {
+        let inner = self.inner.lock();
+        let run = inner.runs.get(run_id)?;
+        if run.retired || !run.leader_eligible || run.branch_id.is_some() { return None; }
+        let entry = self.processes.get(run_id)?;
+        if entry.killed.load(std::sync::atomic::Ordering::SeqCst) { return None; }
+        Some(WorkerTaskRegistration {
+            run_id: run_id.into(), engine: run.engine.clone(), session_id: run.session_id.clone(),
+            workspace_path: run.workspace_path.clone(), permission: run.permission.clone(),
+            root_on_start: run.root_on_start, root_identity_bound: run.root_identity_bound,
+            root_saved_baseline: run.root_saved_baseline.as_deref().cloned(),
+            root_foreign_claims: run.root_foreign_claims.clone(),
+            verified_new_root: run.session_id.as_deref().is_some_and(|session|
+                inner.verified_new_roots.contains_key(&key(&identity(&run.engine, session, &run.workspace_path)))),
+        })
+    }
+
+    fn restore_worker_registration(&self, saved: &WorkerTaskRegistration) -> Result<(), String> {
+        supported(&saved.engine)?;
+        text_limit(&saved.run_id, "worker run_id", 128)?;
+        text_limit(&saved.workspace_path, "worker workspace", 4096)?;
+        if let Some(session) = &saved.session_id { text_limit(session, "worker session_id", 256)?; }
+        if !matches!(saved.permission.as_str(), "auto" | "manual" | "plan" | "bypass")
+            || saved.root_on_start != saved.session_id.is_none()
+            || saved.root_identity_bound != saved.session_id.is_some()
+            || saved.root_on_start != saved.root_saved_baseline.is_some()
+            || saved.root_on_start != saved.root_foreign_claims.is_some()
+            || (saved.verified_new_root && saved.session_id.is_none()) {
+            return Err("Invalid worker task registration".into());
+        }
+        validate_worker_session(&self.db, &saved.engine, saved.session_id.as_deref())?;
+        let entry = self.processes.get(&saved.run_id).ok_or("Recovered worker has no live routing proxy")?;
+        if entry.run_id != saved.run_id || entry.pid == 0 || entry.killed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Recovered worker routing proxy is not active".into());
+        }
+        let mut inner = self.inner.lock();
+        if inner.shutdown { return Err("Task coordinator is shutting down".into()); }
+        if let Some(run) = inner.runs.get(&saved.run_id) {
+            if run.retired || !run.leader_eligible || run.branch_id.is_some()
+                || run.engine != saved.engine || run.session_id != saved.session_id
+                || !same_workspace(&run.workspace_path, &saved.workspace_path) || run.permission != saved.permission {
+                return Err("Recovered worker conflicts with an existing task registration".into());
+            }
+            return Ok(());
+        }
+        if let Some(session) = &saved.session_id {
+            archive::ensure_available(&inner, &saved.engine, session, None)?;
+            self.ensure_no_isolated_run(&inner, &saved.engine, session)?;
+            if saved.verified_new_root {
+                inner.verified_new_roots.insert(key(&identity(&saved.engine, session, &saved.workspace_path)), (self.clock)());
+            }
+        }
+        inner.runs.insert(saved.run_id.clone(), Run {
+            engine: saved.engine.clone(), session_id: saved.session_id.clone(),
+            workspace_path: saved.workspace_path.clone(), permission: saved.permission.clone(),
+            branch_id: None, leader_eligible: true, root_on_start: saved.root_on_start,
+            root_identity_bound: saved.root_identity_bound,
+            root_saved_baseline: saved.root_saved_baseline.clone().map(Arc::new),
+            root_foreign_claims: saved.root_foreign_claims.clone(), isolated_resume_session: None,
+            launch_pending: false, retired: false, last_seq: HashMap::new(),
+        });
+        Ok(())
+    }
+}
+
 /// Whether an admitted run belongs to a managed child chat, launched by its
 /// parent or sent from the child's own tab. A run's branch never changes
 /// after `prepare_run`.
@@ -1586,6 +1854,24 @@ pub fn is_managed_child(run_id: &str) -> bool {
     })
 }
 
+/// Presentation capability only. Tool dispatch still verifies the active caller.
+/// Read after prepare_run so first-turn roots need no saved session identity.
+pub(crate) fn run_has_task_capability(run_id: &str) -> bool {
+    MANAGER.get().is_some_and(|manager| manager.run_has_task_capability(run_id))
+}
+
+impl LeaderManager {
+    fn run_has_task_capability(&self, run_id: &str) -> bool {
+        let inner = self.inner.lock();
+        let Some(run) = inner.runs.get(run_id) else { return false; };
+        if inner.shutdown || run.retired || !run.leader_eligible { return false; }
+        if let Some(id) = &run.branch_id {
+            return inner.branches.get(id).is_some_and(|record| !fenced(&record.branch.state) && !record.stopping);
+        }
+        self.processes.get(run_id).is_some_and(|entry| !entry.killed.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
 /// Independent sinks and constrained/remote sends own no Leader capability,
 /// but their launch must share the coordinator's retirement and identity fence.
 pub fn prepare_isolated_run(
@@ -1596,7 +1882,7 @@ pub fn prepare_isolated_run(
     workspace_path: &str,
     launch_marker: &Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
-    if !matches!(engine, "claude" | "codex") {
+    if !matches!(engine, "claude" | "codex" | "agy" | "cursor") {
         return Ok(());
     }
     if let Some(manager) = MANAGER.get() {
@@ -1609,8 +1895,7 @@ pub fn prepare_isolated_run(
         let conn = db.0.lock();
         archive::ensure_not_archived(&conn, engine, session)?;
         let managed: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM leader_roles WHERE engine=?1 AND session_id=?2 AND enabled=1)
-             OR EXISTS(SELECT 1 FROM leader_branches WHERE engine=?1 AND session_id=?2)
+            "SELECT EXISTS(SELECT 1 FROM leader_branches WHERE engine=?1 AND session_id=?2)
              OR EXISTS(SELECT 1 FROM leader_branches WHERE parent_engine=?1 AND parent_session_id=?2 AND state!='reclaimed')",
             params![engine, session], |row| row.get(0),
         ).map_err(|error| error.to_string())?;
@@ -1764,6 +2049,7 @@ impl LeaderManager {
         Ok(())
     }
 
+    #[cfg(test)]
     fn prepare_first_root(
         &self,
         run_id: &str,
@@ -1828,7 +2114,7 @@ impl LeaderManager {
         workspace_path: &str,
         permission: Option<&str>,
     ) -> Result<Option<String>, String> {
-        if !matches!(engine, "claude" | "codex") {
+        if !matches!(engine, "claude" | "codex" | "agy" | "cursor") {
             return Ok(None);
         }
         let mut inner = self.inner.lock();
@@ -1882,8 +2168,6 @@ impl LeaderManager {
                     .map(|r| r.branch.id.clone())
             })
         });
-        let mut enabled = false;
-        let mut disabled = false;
         if let Some(id) = &branch_id {
             let record = inner.branches.get(id).ok_or("Managed branch is missing")?;
             if record.branch.engine != engine
@@ -1901,11 +2185,6 @@ impl LeaderManager {
             {
                 return Err("This managed branch already has an active run".into());
             }
-            enabled = true;
-        } else if let Some(session) = session_id {
-            let parent_key = key(&identity(engine, session, workspace_path));
-            enabled = inner.leaders.contains_key(&parent_key);
-            disabled = inner.disabled.contains(&parent_key);
         }
         let permission = permission.unwrap_or("auto");
         if !matches!(permission, "auto" | "manual" | "plan" | "bypass") {
@@ -1923,12 +2202,29 @@ impl LeaderManager {
                 );
             }
         }
-        let root_on_start = inner.runs.get(run_id).is_some_and(|run| run.root_on_start);
+        let root_on_start = branch_id.is_none() && session_id.is_none();
         let root_identity_bound = inner.runs.get(run_id).is_some_and(|run| run.root_identity_bound)
-            || (enabled && branch_id.is_none() && session_id.is_some());
-        let root_saved_baseline = inner.runs.get(run_id).and_then(|run| run.root_saved_baseline.clone());
-        let root_foreign_claims = inner.runs.get(run_id).and_then(|run| run.root_foreign_claims.clone());
-        enabled |= root_on_start;
+            || (branch_id.is_none() && session_id.is_some());
+        let root_saved_baseline = if root_on_start {
+            if let Some(baseline) = inner.runs.get(run_id).and_then(|run| run.root_saved_baseline.clone()) {
+                Some(baseline)
+            } else {
+                let conn = self.db.0.lock();
+                let mut query = conn.prepare("SELECT session_id FROM sessions WHERE engine=?1 UNION SELECT session_id FROM session_archives WHERE engine=?1")
+                    .map_err(|e| e.to_string())?;
+                let ids = query.query_map([engine], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?
+                    .collect::<Result<HashSet<_>, _>>().map_err(|e| e.to_string())?;
+                Some(Arc::new(ids))
+            }
+        } else { None };
+        let root_foreign_claims = if root_on_start {
+            Some(inner.runs.get(run_id).and_then(|run| run.root_foreign_claims.clone()).unwrap_or_else(|| {
+                inner.runs.iter().filter(|(id, run)| id.as_str() != run_id && run.engine == engine)
+                    .flat_map(|(_, run)| run.session_id.iter().chain(run.isolated_resume_session.iter()))
+                    .chain(inner.pending_bindings.iter().filter(|(id, (e, _))| id.as_str() != run_id && e == engine).map(|(_, (_, session))| session))
+                    .cloned().collect()
+            }))
+        } else { None };
         inner.runs.insert(
             run_id.into(),
             Run {
@@ -1977,19 +2273,12 @@ impl LeaderManager {
                 .runs
                 .retain(|_, r| !r.retired || r.branch_id.is_some());
         }
-        Ok(if enabled {
-            Some(role(
-                inner
-                    .runs
-                    .get(run_id)
-                    .and_then(|r| r.branch_id.as_ref())
-                    .is_some(),
-            ))
-        } else if disabled {
-            Some(String::new())
-        } else {
-            None
-        })
+        let child = inner.runs.get(run_id).and_then(|r| r.branch_id.as_ref()).is_some();
+        let owns_tasks = session_id.is_some_and(|session| {
+            let parent = identity(engine, session, workspace_path);
+            inner.branches.values().any(|record| record.branch.state != "reclaimed" && belongs(&record.branch, &parent))
+        });
+        Ok(Some(if child { role(true) } else if owns_tasks { owned_task_instructions() } else { role(false) }))
     }
 }
 
@@ -2105,14 +2394,8 @@ impl LeaderManager {
             }
             validate_first_root_workspace(&self.db, engine, &run.workspace_path)?;
             let parent = identity(engine, session, &run.workspace_path);
-            let mut conn = self.db.0.lock();
-            let tx = conn.transaction().map_err(|e| e.to_string())?;
-            ensure_first_root_identity(&tx, run, engine, session)?;
-            tx.execute(
-                "INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES(?1,?2,?3,1)",
-                params![engine, session, parent.workspace_path],
-            ).map_err(|e| format!("Unable to persist first-turn Leader role: {e}"))?;
-            tx.commit().map_err(|e| format!("Unable to persist first-turn Leader role: {e}"))?;
+            let conn = self.db.0.lock();
+            ensure_first_root_identity(&conn, run, engine, session)?;
             drop(conn);
             inner.pending_bindings.remove(run_id);
             if inner.verified_new_roots.len() >= 2048 {
@@ -2123,7 +2406,6 @@ impl LeaderManager {
                 }
             }
             inner.verified_new_roots.insert(key(&parent), (self.clock)());
-            inner.leaders.insert(key(&parent), parent);
             let run = inner.runs.get_mut(run_id).ok_or("First-turn Leader run is missing")?;
             run.session_id = Some(session.into());
             run.root_on_start = false;
@@ -2233,6 +2515,7 @@ impl LeaderManager {
                 };
             }
             if inner.retiring.contains(&(engine.into(), session.into()))
+                || inner.verified_new_roots.keys().any(|(e, s, _)| e == engine && s == session)
                 || inner.leaders.keys().chain(inner.disabled.iter())
                     .any(|(e, s, _)| e == engine && s == session)
                 || inner.branches.values().any(|record| {
@@ -2288,6 +2571,9 @@ impl LeaderManager {
             .keys()
             .chain(inner.disabled.iter())
             .any(|(e, s, _)| e == engine && s == session)
+            || inner.verified_new_roots.keys().any(|(e, s, _)| e == engine && s == session)
+            || inner.runs.iter().any(|(other_id, other)| other_id != run_id && other.leader_eligible && other.engine == engine
+                && (other.session_id.as_deref() == Some(session) || other.isolated_resume_session.as_deref() == Some(session)))
             || inner.branches.values().any(|other| {
                 other.branch.id != *id
                     && other.branch.engine == engine
@@ -2332,7 +2618,6 @@ fn ensure_first_root_identity(conn: &rusqlite::Connection, run: &Run, engine: &s
     }
     let known: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM session_archives WHERE engine=?1 AND session_id=?2)
-         OR EXISTS(SELECT 1 FROM leader_roles WHERE engine=?1 AND session_id=?2)
          OR EXISTS(SELECT 1 FROM leader_branches WHERE engine=?1 AND session_id=?2)
          OR EXISTS(SELECT 1 FROM leader_branches WHERE parent_engine=?1 AND parent_session_id=?2)",
         params![engine, session], |row| row.get(0),
@@ -2358,7 +2643,7 @@ fn prune_verified_roots(inner: &mut Inner, conn: &rusqlite::Connection) -> Resul
              OR EXISTS(SELECT 1 FROM session_archives WHERE engine=?1 AND session_id=?2)",
             params![engine, session], |row| row.get(0),
         ).map_err(|e| e.to_string())?;
-        if indexed_or_forgotten || !role_enabled(conn, &identity(engine, session, workspace))? {
+        if indexed_or_forgotten {
             remove.push((engine.clone(), session.clone(), workspace.clone()));
         }
     }
@@ -2540,6 +2825,7 @@ impl LeaderManager {
             }
             "message" if can_progress => {
                 if data.get("role").and_then(Value::as_str) == Some("assistant") {
+                    record.output.active_tool = None;
                     if let Some(text) = data.get("text").and_then(Value::as_str) {
                         if let Some(start) = record.output.stream_start.take() {
                             // Replace just the stream's trailing suffix. Unicode
@@ -2563,6 +2849,19 @@ impl LeaderManager {
                     }
                 } else {
                     record.output.stream_start = None;
+                    if data.get("role").and_then(Value::as_str) == Some("tool") {
+                        if data.get("patch").and_then(Value::as_bool) == Some(true)
+                            || data.get("result").is_some()
+                        {
+                            record.output.active_tool = None;
+                        } else {
+                            record.output.tool_calls = record.output.tool_calls.saturating_add(1);
+                            record.output.active_tool = data
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .map(|s| s.chars().take(64).collect());
+                        }
+                    }
                 }
             }
             "question" if can_progress => {
@@ -2603,6 +2902,7 @@ impl LeaderManager {
             }
             "done" if can_progress => {
                 record.output.stream_start = None;
+                record.output.active_tool = None;
                 record.branch.state = if record.stopping {
                     "stopped"
                 } else if !record.questions.is_empty() || !record.plans.is_empty() {
@@ -2615,6 +2915,7 @@ impl LeaderManager {
             }
             "error" if can_progress => {
                 record.output.stream_start = None;
+                record.output.active_tool = None;
                 record.branch.state = if record.stopping { "stopped" } else { "failed" }.into();
                 record.branch.error = data.as_str().map(str::to_string).or_else(|| {
                     data.get("message")
@@ -2689,7 +2990,7 @@ pub fn finish_run(run_id: &str) {
 }
 
 #[tauri::command]
-pub async fn leader_group_action(
+pub async fn task_group_action(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, crate::AppState>,
     engine: String,
@@ -2707,7 +3008,7 @@ pub(crate) async fn group_action(db: &Db, engine: String, session_id: String, wo
 }
 
 #[tauri::command]
-pub fn leader_snapshot(
+pub fn task_snapshot(
     window: tauri::WebviewWindow,
     _state: tauri::State<'_, crate::AppState>,
 ) -> Result<LeaderSnapshot, String> {
@@ -2719,64 +3020,6 @@ pub(crate) fn snapshot() -> Result<LeaderSnapshot, String> {
     manager()?.snapshot()
 }
 
-#[tauri::command]
-pub fn leader_set_mode(
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, crate::AppState>,
-    engine: String,
-    session_id: String,
-    workspace_path: String,
-    enabled: bool,
-) -> Result<LeaderSnapshot, String> {
-    require_main(&window)?;
-    set_mode(&state.db, engine, session_id, workspace_path, enabled)
-}
-
-pub(crate) fn set_mode(db: &Db, engine: String, session_id: String, workspace_path: String, enabled: bool) -> Result<LeaderSnapshot, String> {
-    let parent = identity(&engine, &session_id, &workspace_path);
-    validate_parent(db, &parent, false)?;
-    let manager = manager()?;
-    let mut inner = manager.inner.lock();
-    archive::ensure_available(&inner, &engine, &session_id, None)?;
-    if enabled {
-        manager.ensure_no_isolated_run(&inner, &engine, &session_id)?;
-    }
-    if inner
-        .retiring
-        .contains(&(engine.clone(), session_id.clone()))
-    {
-        return Err("This chat is being archived or deleted".into());
-    }
-    if !enabled
-        && inner
-            .branches
-            .values()
-            .any(|r| belongs(&r.branch, &parent) && r.branch.state != "reclaimed")
-    {
-        return Err("Reclaim this chat's child branches before disabling Leader mode".into());
-    }
-    if inner.branches.values().any(|r| {
-        r.branch.engine == engine
-            && r.branch.session_id.as_deref() == Some(&session_id)
-            && fenced(&r.branch.state)
-    }) {
-        return Err("This managed chat is being retired or has been reclaimed".into());
-    }
-    let mut conn = db.0.lock();
-    write_role(&mut conn, &parent, enabled)?;
-    if enabled {
-        inner.disabled.remove(&key(&parent));
-        inner.leaders.insert(key(&parent), parent);
-    } else {
-        inner.leaders.remove(&key(&parent));
-        inner.disabled.insert(key(&parent));
-    }
-    drop(conn);
-    drop(inner);
-    manager.emit();
-    manager.snapshot()
-}
-
 /// History archive/delete must call this before touching files or cache rows.
 pub fn ensure_unmanaged(db: &Db, engine: &str, session_id: &str) -> Result<(), String> {
     ensure_schema(db)?;
@@ -2785,12 +3028,12 @@ pub fn ensure_unmanaged(db: &Db, engine: &str, session_id: &str) -> Result<(), S
     let managed:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM leader_branches WHERE engine=?1 AND session_id=?2 AND state!='reclaimed')",
         params![engine,session_id],|r|r.get(0)).map_err(|e|e.to_string())?;
     if managed {
-        return Err("This is a managed child chat; use whole-group archive or deletion in Leader management".into());
+        return Err("This is a managed child chat; use whole-group archive or deletion in task management".into());
     }
     let children:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM leader_branches WHERE parent_engine=?1 AND parent_session_id=?2 AND state!='reclaimed')",
         params![engine,session_id],|r|r.get(0)).map_err(|e|e.to_string())?;
     if children {
-        return Err("This chat owns Leader children; use whole-group archive or deletion in Leader management".into());
+        return Err("This chat owns child tasks; use whole-group archive or deletion in task management".into());
     }
     Ok(())
 }
@@ -2804,7 +3047,8 @@ pub(crate) fn ensure_session_not_group_archived(
     archive::ensure_not_archived(conn, engine, session_id)
 }
 
-/// Ordinary archive/delete must also retain enabled roots with no children.
+/// Ordinary archive/delete protects actual task relationships, never an old
+/// opt-in flag on a chat that has no children.
 /// Keep this check on the same connection as the eventual history mutation.
 pub(crate) fn ensure_session_archive_delete_allowed(
     conn: &rusqlite::Connection,
@@ -2812,18 +3056,19 @@ pub(crate) fn ensure_session_archive_delete_allowed(
     session_id: &str,
 ) -> Result<(), String> {
     archive::ensure_not_archived(conn, engine, session_id)?;
-    let has_roles: bool = conn
+    let has_branches: bool = conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='leader_roles')",
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='leader_branches')",
             [],
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
-    if has_roles && conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM leader_roles WHERE engine=?1 AND session_id=?2 AND enabled=1)",
+    if has_branches && conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM leader_branches WHERE state!='reclaimed' AND
+         ((engine=?1 AND session_id=?2) OR (parent_engine=?1 AND parent_session_id=?2)))",
         params![engine,session_id], |r|r.get::<_,bool>(0),
     ).map_err(|e|e.to_string())? {
-        return Err("This is an enabled Leader chat; use whole-group archive or deletion in Leader management".into());
+        return Err("This chat belongs to a managed task group; use whole-group archive or deletion in task management".into());
     }
     Ok(())
 }
@@ -2844,7 +3089,7 @@ pub(crate) fn ensure_leader_delete_owned(
     ).map_err(|e|e.to_string())?;
     if !owned {
         return Err(
-            "Native transcript deletion requires whole-group deletion in Leader management".into(),
+            "Native transcript deletion requires confirmed deletion in the main local window".into(),
         );
     }
     let ownership: Option<(String, String)> = conn.query_row(
@@ -2852,7 +3097,11 @@ pub(crate) fn ensure_leader_delete_owned(
         params![engine,session_id], |r| Ok((r.get(0)?,r.get(1)?)),
     ).optional().map_err(|e|e.to_string())?;
     let mismatch = ownership.is_some_and(|(saved, owned)| !same_workspace(&saved, &owned));
-    if mismatch {
+    let branch_ownership: Option<(String, String)> = conn.query_row(
+        "SELECT s.workspace_path,b.workspace_path FROM sessions s JOIN leader_branches b ON b.engine=s.engine AND b.session_id=s.session_id WHERE s.engine=?1 AND s.session_id=?2 AND b.state='reclaiming'",
+        params![engine,session_id], |r| Ok((r.get(0)?,r.get(1)?)),
+    ).optional().map_err(|e|e.to_string())?;
+    if mismatch || branch_ownership.is_some_and(|(saved, owned)| !same_workspace(&saved, &owned)) {
         return Err("Native chat deletion refused: saved workspace ownership changed".into());
     }
     Ok(())
@@ -2999,11 +3248,18 @@ impl LeaderManager {
             (a.branch.created_at, &a.branch.id).cmp(&(b.branch.created_at, &b.branch.id))
         });
         let budget = response_budget / records.len().max(1);
+        let now = (self.clock)();
+        let cache_windows = crate::history::prompt_cache::load_all(&self.db.0.lock()).map_err(|e| e.to_string())?;
         records
             .into_iter()
             .map(|r| {
                 let mut view = tool_branch(&r.branch, budget.saturating_sub(256))?;
                 let alive = self.active(inner, &r.branch);
+                let idle_ms = (now - r.branch.last_activity_at).max(0);
+                let idle_secs = (idle_ms / 1000) as u64;
+                let ttl_remaining_secs = ((r.branch.deadline_at - now).max(0) / 1000) as u64;
+                let cache_window = r.branch.session_id.as_ref().and_then(|id| cache_windows.get(&format!("{}:{id}", r.branch.engine)));
+                let cache_warmth = cache_window.map_or("unknown", |w| w.heat(now));
                 view["processAlive"] = Value::Bool(alive);
                 view["needsAttention"] = Value::Bool(
                     r.branch.expired
@@ -3014,8 +3270,27 @@ impl LeaderManager {
                 view["idleProgressAdvisory"] = Value::Bool(
                     alive
                         && r.branch.state != "waiting"
-                        && (self.clock)() - r.branch.last_activity_at >= IDLE_ADVISORY_MS,
+                        && idle_ms >= IDLE_ADVISORY_MS,
                 );
+                view["idleSeconds"] = Value::from(idle_secs);
+                view["ttlRemainingSeconds"] = Value::from(ttl_remaining_secs);
+                view["cacheWarmth"] = Value::String(cache_warmth.into());
+                if let Some(window) = cache_window {
+                    view["cacheRetentionSeconds"] = Value::from(window.ttl_seconds);
+                    view["cacheEvidence"] = Value::String(window.source.clone());
+                    if let Some(reference) = &window.reference {
+                        view["cacheReference"] = Value::Bool(true);
+                        view["cacheRetentionMaxSeconds"] = Value::from(reference.max_ttl_seconds);
+                        view["lastCacheReadTokens"] = Value::from(reference.cache_read_tokens);
+                    }
+                }
+                view["activeTool"] = r
+                    .output
+                    .active_tool
+                    .as_ref()
+                    .map(|t| Value::String(t.clone()))
+                    .unwrap_or(Value::Null);
+                view["toolCalls"] = Value::from(r.output.tool_calls);
                 Ok(view)
             })
             .collect()
@@ -3242,6 +3517,7 @@ impl LeaderManager {
             inner.disabled.remove(&key(&parent));
             inner.verified_new_roots.remove(&key(&parent));
         }
+        refresh_parents(&mut inner);
         Ok(())
     }
 
@@ -3251,7 +3527,7 @@ impl LeaderManager {
         parent: &LeaderIdentity,
         id: &str,
     ) -> Result<LeaderBranch, String> {
-        self.reclaim_owned(parent, id, None).await
+        self.reclaim_owned(parent, id, None, None).await
     }
 
     async fn reclaim_owned(
@@ -3259,8 +3535,10 @@ impl LeaderManager {
         parent: &LeaderIdentity,
         id: &str,
         group_root: Option<&LeaderIdentity>,
+        expected_branch_ids: Option<&[String]>,
     ) -> Result<LeaderBranch, String> {
-        let ids = {
+        let idle_only = expected_branch_ids.is_some();
+        let (ids, _retirement_guards) = {
             let mut inner = self.inner.lock();
             let record = if let Some(root) = group_root {
                 let group = inner
@@ -3302,6 +3580,20 @@ impl LeaderManager {
             }) {
                 return Err("A descendant is already being stopped or reclaimed".into());
             }
+            // The human-only path admits and fences the entire affected subtree
+            // under this same lock. It never stops an active run as a side effect.
+            let members = if idle_only {
+                let expected = expected_branch_ids.unwrap();
+                let expected_set: HashSet<_> = expected.iter().collect();
+                if expected.len() != expected_set.len()
+                    || expected_set != ids.iter().collect::<HashSet<_>>()
+                {
+                    return Err("Task subtree changed after confirmation. Review and confirm deletion again".into());
+                }
+                self.validate_branch_deletion(&inner, parent, &ids)?
+            } else {
+                Vec::new()
+            };
             let mut staged = Vec::new();
             for id in &ids {
                 let mut record = inner
@@ -3324,13 +3616,28 @@ impl LeaderManager {
             for record in staged {
                 inner.branches.insert(record.branch.id.clone(), record);
             }
-            ids
+            let guards = members.into_iter().map(|member| {
+                let identity = (member.engine, member.session_id);
+                inner.retiring.insert(identity.clone());
+                RetirementGuard { manager: Some(self.clone()), identity }
+            }).collect::<Vec<_>>();
+            if idle_only {
+                for run in inner.runs.values_mut() {
+                    if run.branch_id.as_ref().is_some_and(|id| ids.contains(id)) {
+                        run.retired = true;
+                        run.launch_pending = false;
+                    }
+                }
+            }
+            (ids, guards)
         };
         self.emit();
-        self.stop_runs(&ids);
-        if let Err(error) = self.wait_retired(&ids).await {
-            self.reclaim_failed(&ids, &error)?;
-            return Err(error);
+        if !idle_only {
+            self.stop_runs(&ids);
+            if let Err(error) = self.wait_retired(&ids).await {
+                self.reclaim_failed(&ids, &error)?;
+                return Err(error);
+            }
         }
         for branch_id in &ids {
             let branch = {
@@ -3366,17 +3673,19 @@ impl LeaderManager {
         self.emit();
         self.emitter
             .emit_json(crate::event_sink::SESSIONS_CHANGED_EVENT, "null");
-        self.inner
+        let result = self.inner
             .lock()
             .branches
             .get(id)
             .map(|r| r.branch.clone())
-            .ok_or_else(|| "Reclaimed branch is missing".into())
+            .ok_or_else(|| "Reclaimed branch is missing".into());
+        // Drop the lookup lock before retirement guards reacquire it on exit.
+        result
     }
 }
 
 #[tauri::command]
-pub async fn leader_branch_action(
+pub async fn task_branch_action(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, crate::AppState>,
     parent_engine: String,
@@ -3392,7 +3701,7 @@ pub async fn leader_branch_action(
 
 pub(crate) async fn branch_action(db: &Db, parent_engine: String, parent_session_id: String, workspace_path: String, branch_id: String, action: String, ttl_seconds: Option<u64>) -> Result<LeaderBranch, String> {
     if action == "reclaim" {
-        return Err("Use whole-group deletion in Leader management; individual branch deletion is unavailable".into());
+        return Err("Shared branch actions cannot delete conversations. Use the deletion confirmation controls in the main local window".into());
     }
     let manager = manager()?;
     let parent = identity(&parent_engine, &parent_session_id, &workspace_path);
@@ -3410,8 +3719,8 @@ pub(crate) async fn branch_action(db: &Db, parent_engine: String, parent_session
     match action.as_str() {
         "renew" => manager.renew(&parent, &branch_id, ttl_seconds),
         "stop" => manager.stop(&parent, &branch_id).await,
-        "reclaim" => Err("Use whole-group deletion in Leader management; individual branch deletion is unavailable".into()),
-        _ => Err("Unknown Leader branch action".into()),
+        "reclaim" => Err("Shared branch actions cannot delete conversations. Use the deletion confirmation controls in the main local window".into()),
+        _ => Err("Unknown task branch action".into()),
     }
 }
 
@@ -3421,9 +3730,6 @@ pub async fn dispatch(
     method: &str,
     arguments: Value,
 ) -> Result<Value, String> {
-    if method == "leader_reclaim" {
-        return Err("Leader tools cannot delete conversations. Use whole-group deletion in Leader management".into());
-    }
     let arguments = validate_arguments(method, arguments)?;
     let manager = manager()?;
     let (parent, permission) = {
@@ -3439,7 +3745,7 @@ pub async fn dispatch(
     };
     validate_parent(&state.db, &parent, managed)?;
     match method {
-        "leader_spawn" => {
+        "task_spawn" => {
             let args: SpawnArgs = decode(arguments.clone())?;
             {
                 let inner = manager.inner.lock();
@@ -3464,6 +3770,10 @@ pub async fn dispatch(
                     .get(&args.engine)
                     .filter(|s| !s.trim().is_empty())
                     .cloned()
+            }).filter(|e| {
+                args.engine != "agy"
+                    || crate::engine::agy::effort_flag(Some(e), model.as_deref().unwrap_or(""))
+                        .is_some()
             });
             // Revalidate after detection's await and atomically recheck the key
             // with reservation, so concurrent duplicate calls launch once.
@@ -3510,7 +3820,7 @@ pub async fn dispatch(
             let _ = id;
             manager.acknowledge(&parent, &args.request_id, &run_id, result)
         }
-        "leader_send" => {
+        "task_send" => {
             let args: SendArgs = decode(arguments.clone())?;
             let (branch, run_id) = {
                 let inner = manager.inner.lock();
@@ -3545,7 +3855,7 @@ pub async fn dispatch(
             .await;
             manager.acknowledge(&parent, &args.request_id, &run_id, result)
         }
-        "leader_list" => {
+        "task_list" => {
             manager.checkpoint()?;
             let settings = crate::settings::read_settings()?;
             let policy = model_policy::snapshot(&settings)?;
@@ -3553,7 +3863,7 @@ pub async fn dispatch(
             manager.authorize(&inner, &caller)?;
             manager.list_response(&inner, &parent, policy)
         }
-        "leader_wait" => {
+        "task_wait" => {
             let args: WaitArgs = decode(arguments)?;
             let deadline = tokio::time::Instant::now()
                 + Duration::from_secs(args.timeout_seconds.unwrap_or(20));
@@ -3588,23 +3898,45 @@ pub async fn dispatch(
                 tokio::select! {_=notified=>{},_=tokio::time::sleep_until(deadline)=>{}}
             }
         }
-        "leader_renew" => {
+        "task_renew" => {
             let args: RenewArgs = decode(arguments)?;
             tool_branch(
                 &manager.renew(&parent, &args.branch_id, Some(args.ttl_seconds))?,
                 MAX_TOOL_RESPONSE_BYTES - 8192,
             )
         }
-        "leader_stop" => {
+        "task_stop" => {
             let args: BranchArgs = decode(arguments)?;
             tool_branch(
                 &manager.stop(&parent, &args.branch_id).await?,
                 MAX_TOOL_RESPONSE_BYTES - 8192,
             )
         }
-        _ => Err("Unknown Leader method".into()),
+        _ => Err("Unknown task method".into()),
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[tauri::command]
+pub async fn task_delete_branch(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, crate::AppState>,
+    parent_engine: String,
+    parent_session_id: String,
+    workspace_path: String,
+    branch_id: String,
+    expected_branch_ids: Vec<String>,
+) -> Result<LeaderSnapshot, String> {
+    require_main(&window)?;
+    supported(&parent_engine)?;
+    text_limit(&parent_session_id, "parent_session_id", 256)?;
+    text_limit(&branch_id, "branch_id", 256)?;
+    validate_workspace(&state.db, &workspace_path)?;
+    manager()?.delete_branch_for_user(
+        &identity(&parent_engine, &parent_session_id, &workspace_path),
+        &branch_id,
+        &expected_branch_ids,
+    ).await
+}

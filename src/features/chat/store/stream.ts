@@ -3,6 +3,7 @@ import type { NativeActivity, NativeTask } from "@/lib/events";
 import type { LiveLaunch } from "./live-follow-up";
 import type { ThroughputState } from "../throughput";
 import { normalizeEffortLevel } from "@/components/application/ai-chat/effort-levels";
+import { encodedModelEffort } from "@/components/application/ai-chat/model-effort";
 
 /**
  * Streaming buffers and bySession write helpers. Leaf module: functions are
@@ -43,8 +44,6 @@ export interface HandoffState {
 export type QueueMoveDirection = "up" | "down";
 
 export interface SessionState {
-  /** Manual, unsent draft intent. Native session role is authoritative after adoption. */
-  leaderOnStart?: boolean;
   /** A draft's first send is preparing or awaiting native launch. */
   draftLaunching?: string;
   messages: Message[];
@@ -183,16 +182,20 @@ export function resolveSessionModel(
  * override. This prevents stale persisted tab fields from shadowing a newer
  * level recorded by another client. */
 export function resolveSessionEffort(
-  tab: { engine: string; sessionId?: string | null; effort?: string | null } | null | undefined,
-  session: Pick<SessionState, "activeEffort" | "messages"> | undefined,
+  tab: { engine: string; sessionId?: string | null; effort?: string | null; model?: string } | null | undefined,
+  session: Pick<SessionState, "activeEffort" | "activeModel" | "messages"> | undefined,
   engineDefault?: string,
+  modelDefault?: string,
 ): string | undefined {
   if (!tab) return engineDefault;
+  const model = resolveSessionModel(tab, session, modelDefault);
+  if (model && encodedModelEffort(tab.engine, model)) return undefined;
   if (tab.sessionId === null && tab.effort) return normalizeEffortLevel(tab.engine, tab.effort);
   if (session?.activeEffort) return normalizeEffortLevel(tab.engine, session.activeEffort);
   const messages = session?.messages;
   if (messages) {
     for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].model && encodedModelEffort(tab.engine, messages[i].model!)) return undefined;
       const effort = messages[i].effort;
       if (effort) return normalizeEffortLevel(tab.engine, effort);
     }
@@ -245,32 +248,28 @@ export function rememberSettledRun(session: SessionState | undefined, runId: str
  * event). A run that dies without done/error (engine crash, killed process)
  * never gets its routing entry removed by the settling paths, so each newly
  * routed run sweeps entries silent for longer than the TTL — bounded, no
- * timer. Activity-based rather than start-based so an hours-long codex turn
- * is never swept while it is still talking. */
-const runActivity = new Map<string, { seenAt: number; nativeBackgroundActive: boolean }>();
+ * timer. Silence only requests a native registry check; it never proves
+ * that a turn ended. Replacing records fences late registry responses. */
+const runActivity = new Map<string, { seenAt: number; checkedAt: number; nativeBackgroundActive: boolean }>();
 const RUN_ORPHAN_TTL_MS = 30 * 60_000;
 
-/** Route a run to its session key and stamp its activity. Each call also
- * sweeps runs silent past the TTL; the returned `[runId, sessionKey]` pairs
- * are the dropped orphans, so the caller can clear their other run-scoped
- * state (usage maps, streaming flags). */
-export function routeRun(runId: string, key: string): Array<[string, string]> {
+/** Route a run and invalidate any pending check for its previous identity. */
+export function routeRun(runId: string, key: string): void {
   runRouting.set(runId, key);
-  runActivity.set(runId, { seenAt: Date.now(), nativeBackgroundActive: runActivity.get(runId)?.nativeBackgroundActive ?? false });
-  return sweepOrphanRuns();
+  runActivity.set(runId, { seenAt: Date.now(), checkedAt: 0, nativeBackgroundActive: runActivity.get(runId)?.nativeBackgroundActive ?? false });
 }
 
 /** Refresh a live run's activity stamp on each routed event. */
 export function touchRun(runId: string) {
   const activity = runActivity.get(runId);
-  if (activity) activity.seenAt = Date.now();
+  if (activity) runActivity.set(runId, { ...activity, seenAt: Date.now() });
 }
 
 /** A native task catalog explicitly proves background work is still running.
  * Silence cannot end that work; real done/error/stop removes this entry. */
 export function setNativeBackgroundActive(runId: string, active: boolean) {
   const activity = runActivity.get(runId);
-  if (activity) activity.nativeBackgroundActive = active;
+  if (activity) runActivity.set(runId, { ...activity, nativeBackgroundActive: active });
 }
 
 /** Forget a settled run (its routing entry is dropped by the settling path). */
@@ -278,18 +277,51 @@ export function untrackRun(runId: string) {
   runActivity.delete(runId);
 }
 
-/** Drop routing entries silent past the TTL — their done/error never came. */
-function sweepOrphanRuns(): Array<[string, string]> {
-  const now = Date.now();
-  const orphaned: Array<[string, string]> = [];
-  for (const [runId, activity] of runActivity) {
-    if (activity.nativeBackgroundActive || now - activity.seenAt < RUN_ORPHAN_TTL_MS) continue;
-    runActivity.delete(runId);
-    const key = runRouting.get(runId);
-    runRouting.delete(runId);
-    if (key !== undefined) orphaned.push([runId, key]);
-  }
-  return orphaned;
+let orphanCheck: Promise<void> | undefined;
+let orphanCheckRequested = false;
+
+/** Coalesce routing-triggered checks. Missing/failed native queries preserve
+ * candidates; only a confirmed absent, unchanged run may be settled. */
+export function reconcileOrphanRuns(
+  activeRunIds: (runIds: string[]) => Promise<string[]>,
+  settle: (orphaned: Array<[string, string]>) => void,
+): Promise<void> {
+  orphanCheckRequested = true;
+  if (orphanCheck) return orphanCheck;
+  orphanCheck = Promise.resolve().then(async () => {
+    while (orphanCheckRequested) {
+      orphanCheckRequested = false;
+      const now = Date.now();
+      const candidates = [...runActivity].flatMap(([runId, activity]) => {
+        const key = runRouting.get(runId);
+        return key !== undefined && !activity.nativeBackgroundActive &&
+          now - Math.max(activity.seenAt, activity.checkedAt) >= RUN_ORPHAN_TTL_MS
+          ? [{ runId, key, activity }] : [];
+      });
+      for (let offset = 0; offset < candidates.length; offset += 256) {
+        const batch = candidates.slice(offset, offset + 256);
+        let active: Set<string>;
+        try {
+          const ids = await activeRunIds(batch.map(({ runId }) => runId));
+          if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string")) continue;
+          active = new Set(ids);
+        } catch { continue; }
+        const orphaned: Array<[string, string]> = [];
+        for (const { runId, key, activity } of batch) {
+          if (runActivity.get(runId) !== activity || runRouting.get(runId) !== key) continue;
+          if (active.has(runId)) {
+            runActivity.set(runId, { ...activity, checkedAt: Date.now() });
+          } else {
+            runActivity.delete(runId);
+            runRouting.delete(runId);
+            orphaned.push([runId, key]);
+          }
+        }
+        if (orphaned.length) settle(orphaned);
+      }
+    }
+  }).finally(() => { orphanCheck = undefined; });
+  return orphanCheck;
 }
 
 /** One ordered stream chunk. Thinking and text deltas interleave within a
@@ -309,6 +341,80 @@ interface PendingStream {
 const pendingStreams = new Map<string, PendingStream>();
 let rafScheduled = false;
 let fallbackScheduled = false;
+let streamGeneration = 0;
+
+export const adoptedDraftKeys = new Map<string, string>();
+
+/** Resolve a pending draft key (`new:<engine>:<ws>`) that was adopted into a
+ *  native session key (`<engine>/<sessionId>`), so a composer callback or
+ *  store action whose closure still holds the pre-adoption key/tab before
+ *  React re-renders routes to the adopted session instead of a dead key. */
+export function resolveLiveSessionKey(
+  key: string,
+  openTabs?: ReadonlyArray<{ engine: string; sessionId: string | null; workspacePath: string }>,
+): string {
+  if (!key.startsWith("new:")) return key;
+  if (
+    openTabs?.some(
+      (t) => t.sessionId === null && `new:${t.engine}:${t.workspacePath}` === key,
+    )
+  ) {
+    return key;
+  }
+  const adopted = adoptedDraftKeys.get(key);
+  if (!adopted) return key;
+  if (!openTabs) return adopted;
+  const slash = adopted.indexOf("/");
+  const engine = slash > 0 ? adopted.slice(0, slash) : "";
+  const sessionId = slash > 0 ? adopted.slice(slash + 1) : "";
+  return openTabs.some((t) => t.engine === engine && t.sessionId === sessionId)
+    ? adopted
+    : key;
+}
+
+export function resolveLiveSessionTab<
+  T extends { engine: string; sessionId: string | null; workspacePath: string },
+>(
+  tab: T | null | undefined,
+  openTabs?: readonly T[],
+): T | null {
+  if (!tab) return null;
+  if (tab.sessionId !== null) return tab;
+  const key = `new:${tab.engine}:${tab.workspacePath}`;
+  const resolvedKey = resolveLiveSessionKey(key, openTabs);
+  if (resolvedKey === key) return tab;
+  const slash = resolvedKey.indexOf("/");
+  const sessionId = slash > 0 ? resolvedKey.slice(slash + 1) : null;
+  if (!sessionId) return tab;
+  return (
+    openTabs?.find(
+      (t) =>
+        t.engine === tab.engine &&
+        t.sessionId === sessionId &&
+        t.workspacePath === tab.workspacePath,
+    ) ?? { ...tab, sessionId }
+  );
+}
+
+export interface StreamRuntimeCheckpoint {
+  routes: Array<[string, string]>;
+  activity: Array<[string, { seenAt: number; checkedAt: number; nativeBackgroundActive: boolean }]>;
+  pending: Array<[string, PendingStream]>;
+}
+
+export function captureStreamRuntime(): StreamRuntimeCheckpoint {
+  return { routes: [...runRouting], activity: [...runActivity], pending: [...pendingStreams] };
+}
+
+export function restoreStreamRuntime(snapshot: StreamRuntimeCheckpoint): void {
+  streamGeneration++;
+  rafScheduled = false;
+  fallbackScheduled = false;
+  runRouting.clear(); runActivity.clear(); pendingStreams.clear(); adoptedDraftKeys.clear();
+  for (const [id, key] of snapshot.routes) runRouting.set(id, key);
+  for (const [id, activity] of snapshot.activity) runActivity.set(id, activity);
+  for (const [key, pending] of snapshot.pending) pendingStreams.set(key, pending);
+}
 
 /** Fold stream parts into the message list in place. omp interleaves the
  *  thinking and text channels within ONE assistant message (GLM emits
@@ -389,10 +495,11 @@ export function bufferStreamPart(
   pendingStreams.set(key, pending);
 }
 
-export function updatePendingStreamModel(key: string, model: string) {
+export function updatePendingStreamModel(key: string, model: string, effort?: string | null) {
   const pending = pendingStreams.get(key);
   if (pending) {
     pending.model = model;
+    if (effort !== undefined) pending.effort = effort;
   }
 }
 
@@ -417,7 +524,11 @@ export function migratePendingStream(fromKey: string, toKey: string) {
   pendingStreams.set(
     toKey,
     existing
-      ? { model: existing.model ?? pending.model, parts: [...existing.parts, ...pending.parts] }
+      ? {
+          model: existing.model ?? pending.model,
+          effort: existing.effort ?? pending.effort,
+          parts: [...existing.parts, ...pending.parts],
+        }
       : pending,
   );
 }
@@ -491,7 +602,7 @@ export function appendToolMessages<T extends BySessionSlice>(
   set((s) => {
     const prev = s.bySession[key] ?? EMPTY_SESSION;
     let messages = pending
-      ? applyStreamParts(prev.messages, pending.parts, pending.model ?? model)
+      ? applyStreamParts(prev.messages, pending.parts, pending.model ?? model, pending.effort)
       : prev.messages;
     messages = settleLiveRows(messages);
     const emptyTools = new Map<string, { indices: number[]; cursor: number }>();
@@ -594,7 +705,7 @@ export function flushPendingStreams<T extends BySessionSlice>(set: SetFn<T>) {
       const prev = bySession[key] ?? EMPTY_SESSION;
       bySession[key] = {
         ...prev,
-        messages: applyStreamParts(prev.messages, pending.parts, pending.model),
+        messages: applyStreamParts(prev.messages, pending.parts, pending.model, pending.effort),
       };
     }
     return { bySession } as Partial<T>;
@@ -603,6 +714,7 @@ export function flushPendingStreams<T extends BySessionSlice>(set: SetFn<T>) {
 }
 
 export function scheduleDeltaFlush<T extends BySessionSlice>(set: SetFn<T>) {
+  const generation = streamGeneration;
   // rAF stalls while the webview is occluded or the tab is backgrounded;
   // the timer guarantees buffered deltas still land within ~100ms. The
   // structural paths (tool row / done / error) drain the map directly, so a
@@ -610,6 +722,7 @@ export function scheduleDeltaFlush<T extends BySessionSlice>(set: SetFn<T>) {
   if (!fallbackScheduled) {
     fallbackScheduled = true;
     setTimeout(() => {
+      if (generation !== streamGeneration) return;
       fallbackScheduled = false;
       flushPendingStreams(set);
     }, 100);
@@ -617,6 +730,7 @@ export function scheduleDeltaFlush<T extends BySessionSlice>(set: SetFn<T>) {
   if (rafScheduled) return;
   rafScheduled = true;
   requestAnimationFrame(() => {
+    if (generation !== streamGeneration) return;
     rafScheduled = false;
     flushPendingStreams(set);
   });

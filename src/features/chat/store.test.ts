@@ -381,7 +381,7 @@ describe("compactContext and refreshSessionUsage", () => {
     expect(useChatStore.getState().sessions).toEqual([]);
   });
 
-  it("archiveSession hides the row, closes its tab, and remembers the key", async () => {
+  it("archiveSession hides the row, closes its tab, preserves unsent drafts, and restoreSession brings it back", async () => {
     const meta: SessionMeta = {
       engine: "codex",
       sessionId: "archive-1",
@@ -403,6 +403,7 @@ describe("compactContext and refreshSessionUsage", () => {
       openTabs: [tab],
       active: tab,
       bySession: { "codex/archive-1": { ...EMPTY_SESSION } },
+      drafts: { "codex/archive-1": "unsent thought" },
     });
 
     await useChatStore.getState().archiveSession(meta);
@@ -413,6 +414,13 @@ describe("compactContext and refreshSessionUsage", () => {
     expect(useChatStore.getState().active).toBeNull();
     expect(useChatStore.getState().archivedSessionKeys["codex/archive-1"]).toBe(true);
     expect(useChatStore.getState().bySession["codex/archive-1"]).toBeUndefined();
+    expect(useChatStore.getState().drafts["codex/archive-1"]).toBe("unsent thought");
+
+    await useChatStore.getState().restoreSession(meta);
+    expect(ipc.restoreSession).toHaveBeenCalledWith("codex", "archive-1");
+    expect(useChatStore.getState().sessions).toEqual([meta]);
+    expect(useChatStore.getState().archivedSessionKeys["codex/archive-1"]).toBeUndefined();
+    expect(useChatStore.getState().drafts["codex/archive-1"]).toBe("unsent thought");
   });
 
   it("pinModels(updates, false) 只更新内存 models,不触碰 persisted 默认", async () => {
@@ -485,6 +493,43 @@ describe("compactContext and refreshSessionUsage", () => {
 
     expect(ipc.loadSessionPage).toHaveBeenCalledWith("claude", "sess-compact", 100);
     expect(useChatStore.getState().bySession[key]?.usage).toEqual(newUsage);
+  });
+
+  it("compactContext forwards custom instructions and refuses blank new tabs or unsupported engines", async () => {
+    const newTab = { engine: "claude", sessionId: null, workspacePath: WS };
+    useChatStore.setState({ activeEngine: "claude", openTabs: [newTab], active: newTab });
+    await useChatStore.getState().compactContext();
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+
+    const unsupportedTab = { engine: "cursor", sessionId: "sess-cursor", workspacePath: WS };
+    useChatStore.setState({
+      activeEngine: "cursor",
+      openTabs: [unsupportedTab],
+      active: unsupportedTab,
+    });
+    await useChatStore.getState().compactContext("cursor/sess-cursor");
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+
+    const ompTab = { engine: "omp", sessionId: "sess-omp", workspacePath: WS };
+    const ompKey = "omp/sess-omp";
+    useChatStore.setState({
+      activeEngine: "omp",
+      openTabs: [ompTab],
+      active: ompTab,
+      bySession: { [ompKey]: { ...EMPTY_SESSION } },
+    });
+    const compactPromise = useChatStore.getState().compactContext(ompKey, "保留核心决策");
+    expect(ipc.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: "/compact 保留核心决策" }),
+    );
+    useChatStore.setState({
+      streamingByKey: {},
+      bySession: {
+        ...useChatStore.getState().bySession,
+        [ompKey]: { ...useChatStore.getState().bySession[ompKey]!, streaming: false },
+      },
+    });
+    await compactPromise;
   });
 });
 

@@ -24,11 +24,11 @@ export function startLeaderRuntime() {
     removeReclaimed([...reclaimed.values()]);
   });
   const refresh = () => { if (!disposed) void useLeaderStore.getState().refresh(); };
-  for (const event of ["leader://changed", "transport://connected"]) {
+  for (const event of ["task://changed", "transport://connected"]) {
     void listen(event, refresh)
       .then((off) => {
         if (disposed) off();
-        else { offEvents.push(off); if (event === "leader://changed") refresh(); }
+        else { offEvents.push(off); if (event === "task://changed") refresh(); }
       })
       .catch((error) => { if (!disposed) useLeaderStore.setState({ error: String(error) }); });
   }

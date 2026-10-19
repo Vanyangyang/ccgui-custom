@@ -58,20 +58,21 @@ pub(crate) fn list_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>,
     crate::engine::sidechat::ensure_hidden_loaded(db);
     let rows = query_rows(
         db,
-        "SELECT s.engine, s.session_id, s.workspace_path, s.file_path, s.file_size, s.file_mtime_ms,
+        &format!("SELECT s.engine, s.session_id, s.workspace_path, s.file_path, s.file_size, s.file_mtime_ms,
                 COALESCE(at.title, s.title), s.preview, s.created_at, s.updated_at, s.message_count, s.pinned, s.custom_title,
-                m.model, e.effort, p.provider_id, c.ultracode
+                m.model, e.effort, p.provider_id, c.ultracode, aux.value
          FROM sessions s
          LEFT JOIN session_auto_titles at ON at.engine = s.engine AND at.session_id = s.session_id
          LEFT JOIN session_models m ON m.engine = s.engine AND m.session_id = s.session_id
          LEFT JOIN session_efforts e ON e.engine = s.engine AND e.session_id = s.session_id
          LEFT JOIN session_providers p ON p.engine = s.engine AND p.session_id = s.session_id
          LEFT JOIN session_claude_options c ON s.engine = 'claude' AND c.session_id = s.session_id
+         LEFT JOIN plugin_kv aux ON aux.plugin_id='{namespace}' AND aux.key=s.engine || ':' || s.session_id
          WHERE NOT EXISTS (
              SELECT 1 FROM session_archives a
              WHERE a.engine = s.engine AND a.session_id = s.session_id
          )
-         ORDER BY COALESCE(s.updated_at, 0) DESC",
+         ORDER BY COALESCE(s.updated_at, 0) DESC", namespace=crate::db::session_auxiliary::NAMESPACE),
         |r| {
             let engine: String = r.get(0)?;
             let model: Option<String> = r.get(13)?;
@@ -82,7 +83,9 @@ pub(crate) fn list_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>,
                         .is_some_and(crate::engine::agy::model_encodes_effort))
             });
             Ok(SessionMeta {
+                prompt_cache: None,
                 engine,
+                auxiliary_kind: crate::db::session_auxiliary::decode(r.get(17)?)?,
                 session_id: r.get(1)?,
                 workspace_path: r.get(2)?,
                 file_path: r.get(3)?,
@@ -104,9 +107,14 @@ pub(crate) fn list_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>,
             })
         },
     )?;
+    let mut cache = super::prompt_cache::load_all(&db.0.lock()).map_err(|e| e.to_string())?;
     Ok(rows
         .into_iter()
         .filter(|s| !crate::engine::sidechat::is_hidden_session(&s.engine, &s.session_id))
+        .map(|mut s| {
+            s.prompt_cache = cache.remove(&format!("{}:{}", s.engine, s.session_id));
+            s
+        })
         .collect())
 }
 
@@ -371,7 +379,10 @@ pub(crate) fn find_session_file_path(
         |r| r.get::<_, String>(0),
     )
     .optional()
-    .map(|path| path.map(PathBuf::from))
+    .map(|path| path.map(|path| {
+        let path = PathBuf::from(path);
+        if engine == "codex" { super::codex_rollout::resolve_path(&path) } else { path }
+    }))
     .map_err(|e| format!("lookup session {engine}/{session_id}: {e}"))
 }
 
@@ -447,6 +458,11 @@ fn cached_session(
     path: &Path,
     handed: HashSet<String>,
 ) -> Result<Arc<CachedSession>, String> {
+    let resolved;
+    let path = if engine == "codex" {
+        resolved = super::codex_rollout::resolve_path(path);
+        resolved.as_path()
+    } else { path };
     let Some((size, mtime_ms)) = super::stat_signature(path) else {
         // Unstattable file: let the parse produce the real error.
         let parsed = parse_session_file_with_handoffs(engine, path, handed)?;
@@ -466,6 +482,14 @@ fn cached_session(
             .map(|(_, row)| message_footprint(row))
             .sum::<usize>();
     let cached = Arc::new(CachedSession { parsed, fold });
+    // A compressor/resumed writer can switch representations while parsing.
+    // Do not cache the new content under the old physical file's stat key.
+    if engine == "codex"
+        && (super::codex_rollout::resolve_path(path) != path
+            || super::stat_signature(path) != Some((size, mtime_ms)))
+    {
+        return Ok(cached);
+    }
     let mut cache = PARSED_CACHE.lock().map_err(|e| e.to_string())?;
     let mut bytes = PARSED_CACHE_BYTES.lock().map_err(|e| e.to_string())?;
     // Over budget or capacity: drop everything rather than evicting entries
@@ -702,7 +726,7 @@ fn page_from_cached(
 
 /// Sync body of `load_session_page` (parsing multi-MB session files must not
 /// run on the IPC main thread).
-fn load_session_page_blocking(
+pub(crate) fn load_session_page_blocking(
     db: &crate::db::Db,
     engine: &str,
     session_id: &str,
@@ -716,7 +740,19 @@ fn load_session_page_blocking(
         HashSet::new()
     };
     let cached = cached_session(engine, &path, handed)?;
-    Ok(page_from_cached(&cached, limit, before_seq))
+    let mut page = page_from_cached(&cached, limit, before_seq);
+    // 【cursor上下文】最新一页带上本机会话状态里的当前占用，刷新和重开不用等下一轮合计。
+    if engine == "cursor" && before_seq.is_none() {
+        if let Some(context) = crate::engine::cursor_context::read_cursor_context_usage(session_id) {
+            if let Some(message) = page.messages.last_mut() {
+                message.usage = Some(crate::engine::cursor_context::merge_context_usage(
+                    message.usage.take(),
+                    context,
+                ));
+            }
+        }
+    }
+    Ok(page)
 }
 
 #[tauri::command]
@@ -833,7 +869,9 @@ pub async fn load_remote_session_page(
 /// so a session cannot "delete then resurrect" on the next scan.
 fn delete_session_disk(engine: &str, path: &Path) -> Result<(), String> {
     match engine {
-        "claude" | "codex" | "pi" | "omp" | "agy" | "qoder" | "qoder-cn" | "cursor" => {
+        "codex" => super::codex_rollout::remove_files(path)
+            .map_err(|e| format!("remove {}: {e}", path.display())),
+        "claude" | "pi" | "omp" | "agy" | "qoder" | "qoder-cn" | "cursor" => {
             match std::fs::remove_file(path) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1026,6 +1064,12 @@ fn delete_session_blocking_owned(
         check(&db.0.lock())?;
         delete_session_disk(engine, &path)?;
     }
+    if engine == "cursor" {
+        crate::engine::sidechat::cleanup_cursor_session_in(
+            &crate::engine::cursor::cursor_home(),
+            session_id,
+        );
+    }
     // No indexed transcript after the scan is a valid empty/failed session.
     // Model and effort can already exist even when no transcript was created.
     let mut conn = db.0.lock();
@@ -1048,6 +1092,8 @@ fn delete_session_blocking_owned(
         tx.execute("DELETE FROM session_claude_options WHERE session_id=?1", [session_id])
             .map_err(|e| e.to_string())?;
     }
+    crate::db::session_auxiliary::set(&tx, engine, session_id, None).map_err(|e| e.to_string())?;
+    super::prompt_cache::set(&tx, engine, session_id, None).map_err(|e| e.to_string())?;
     crate::engine::plan_review::delete_reviews_for_session(&tx, engine, session_id)?;
     tx.commit().map_err(|e| e.to_string())
 }
@@ -1362,25 +1408,29 @@ pub fn remove_workspace(
     state: tauri::State<'_, crate::AppState>,
     id: String,
 ) -> Result<(), String> {
-    let conn = state.db.0.lock();
-    let path: Option<String> = conn
+    let mut conn = state.db.0.lock();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let path: Option<String> = tx
         .query_row(
             "SELECT path FROM workspaces WHERE id=?1",
             rusqlite::params![id],
             |r| r.get(0),
         )
         .ok();
-    conn.execute("DELETE FROM workspaces WHERE id=?1", rusqlite::params![id])
+    tx.execute("DELETE FROM workspaces WHERE id=?1", rusqlite::params![id])
         .map_err(|e| e.to_string())?;
     if let Some(path) = path {
-        conn.execute(
+        crate::db::session_auxiliary::delete_for_workspace(&tx, &path).map_err(|e| e.to_string())?;
+        super::prompt_cache::delete_for_workspace(&tx, &path).map_err(|e| e.to_string())?;
+        tx.execute(
             "DELETE FROM sessions WHERE workspace_path=?1",
             rusqlite::params![path],
         )
         .map_err(|e| e.to_string())?;
         // 审批记录不声明 FK(sessions 行可能晚于计划到达),由清理路径级联。
-        crate::engine::plan_review::delete_reviews_for_workspace(&conn, &path)?;
+        crate::engine::plan_review::delete_reviews_for_workspace(&tx, &path)?;
     }
+    tx.commit().map_err(|e| e.to_string())?;
     drop(conn);
     state.sink.emit_sessions_changed();
     Ok(())
@@ -1390,6 +1440,23 @@ pub fn remove_workspace(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn compressed_rollout_cache_invalidates_when_plain_reappears() {
+        let scratch = Scratch::new();
+        let plain = scratch.0.join("rollout-cache.jsonl");
+        let compressed = plain.with_extension("jsonl.zst");
+        let record = |text: &str| json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}}).to_string();
+        std::fs::write(&compressed, zstd::encode_all(record("archived").as_bytes(), 1).unwrap()).unwrap();
+        let first = cached_session("codex", &plain, HashSet::new()).unwrap();
+        assert_eq!(first.parsed.messages[0].text, "archived");
+        let same = cached_session("codex", &compressed, HashSet::new()).unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+        std::fs::write(&plain, record("live 中文🙂")).unwrap();
+        let live = cached_session("codex", &compressed, HashSet::new()).unwrap();
+        assert!(!Arc::ptr_eq(&first, &live));
+        assert_eq!(live.parsed.messages[0].text, "live 中文🙂");
+    }
 
     struct Scratch(PathBuf);
     impl Scratch {
@@ -1507,8 +1574,50 @@ mod tests {
         assert!(usage.get("output_tokens").is_none());
     }
 
+    #[test]
+    fn legacy_archive_without_auxiliary_kind_still_deserializes() {
+        let mut value = serde_json::to_value(archived_fixture()).unwrap();
+        value.as_object_mut().unwrap().remove("auxiliaryKind");
+        let meta: SessionMeta = serde_json::from_value(value).unwrap();
+        assert_eq!(meta.auxiliary_kind, None);
+    }
+
+    #[test]
+    fn auxiliary_kind_survives_archive_restore_and_is_removed_on_delete() {
+        let scratch = Scratch::new();
+        let _home = super::super::scanner::tests::HomeGuard::set(&scratch.0);
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let mut session = archived_fixture();
+        session.engine = "cursor".into();
+        session.auxiliary_kind = Some("cursor_do".into());
+        // A missing transcript still permits deleting the durable session metadata.
+        session.file_path = scratch.0.join("missing.jsonl").to_string_lossy().into_owned();
+        {
+            let conn = db.0.lock();
+            conn.execute(
+                "INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms)
+                 VALUES('cursor',?1,?2,?3,0,0)",
+                rusqlite::params![session.session_id, session.workspace_path, session.file_path],
+            ).unwrap();
+            crate::db::session_auxiliary::set(&conn, "cursor", &session.session_id, Some("cursor_do")).unwrap();
+            crate::db::session_auxiliary::set(&conn, "codex", &session.session_id, Some("other-engine")).unwrap();
+        }
+        let listed = list_sessions_from(&db).unwrap();
+        assert_eq!(listed[0].auxiliary_kind.as_deref(), Some("cursor_do"));
+        archive_session_in(&db, &session).unwrap();
+        assert!(list_sessions_from(&db).unwrap().is_empty());
+        assert_eq!(list_archived_sessions_from(&db).unwrap()[0].auxiliary_kind.as_deref(), Some("cursor_do"));
+        restore_session_in(&db, "cursor", &session.session_id).unwrap();
+        assert_eq!(list_sessions_from(&db).unwrap()[0].auxiliary_kind.as_deref(), Some("cursor_do"));
+        delete_session_blocking(&db, "cursor", &session.session_id).unwrap();
+        assert_eq!(db.plugin_kv_get(crate::db::session_auxiliary::NAMESPACE, "cursor:archived-1").unwrap(), None);
+        assert_eq!(db.plugin_kv_get(crate::db::session_auxiliary::NAMESPACE, "codex:archived-1").unwrap(), Some(json!("other-engine")));
+    }
+
     fn archived_fixture() -> SessionMeta {
         SessionMeta {
+            prompt_cache: None,
+            auxiliary_kind: None,
             engine: "codex".into(),
             session_id: "archived-1".into(),
             workspace_path: "/ws/demo".into(),
@@ -1649,7 +1758,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_enabled_leader_uses_group_actions_while_disabled_and_unmanaged_sessions_work() {
+    fn managed_task_branches_use_group_actions_while_legacy_empty_roles_and_unmanaged_sessions_work() {
         let scratch = Scratch::new();
         let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
         let mut session = archived_fixture();
@@ -1666,12 +1775,28 @@ mod tests {
             ).unwrap();
         };
         save(&session);
-        // Install the ownership schema, then enable an otherwise empty root.
+        // Install the ownership schema; a legacy leader_roles row alone (enabled or disabled)
+        // with no child branches must not block standalone archive/restore/delete.
         crate::leader::ensure_unmanaged(&db, &session.engine, &session.session_id).unwrap();
         db.0.lock().execute("INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES(?1,?2,?3,1)",
             rusqlite::params![session.engine,session.session_id,session.workspace_path]).unwrap();
+        crate::leader::ensure_unmanaged(&db, &session.engine, &session.session_id).unwrap();
+        archive_session_in(&db, &session).unwrap();
+        restore_session_in(&db, &session.engine, &session.session_id).unwrap();
+
+        // An actual unreclaimed branch protects both parent and child until reclaimed.
+        db.0.lock().execute(
+            "INSERT INTO leader_branches(id,parent_engine,parent_session_id,workspace_path,engine,session_id,state,record_json,permission)
+             VALUES('branch-1',?1,?2,?3,'codex','child-1','completed','{}','manual')",
+            rusqlite::params![session.engine, session.session_id, session.workspace_path],
+        ).unwrap();
         assert!(
             crate::leader::ensure_unmanaged(&db, &session.engine, &session.session_id)
+                .unwrap_err()
+                .contains("whole-group archive or deletion")
+        );
+        assert!(
+            crate::leader::ensure_unmanaged(&db, "codex", "child-1")
                 .unwrap_err()
                 .contains("whole-group archive or deletion")
         );
@@ -1688,18 +1813,11 @@ mod tests {
         assert!(list_archived_sessions_from(&db).unwrap().is_empty());
 
         db.0.lock()
-            .execute("UPDATE leader_roles SET enabled=0", [])
+            .execute("UPDATE leader_branches SET state='reclaimed' WHERE id='branch-1'", [])
             .unwrap();
         crate::leader::ensure_unmanaged(&db, &session.engine, &session.session_id).unwrap();
         archive_session_in(&db, &session).unwrap();
-        // Restore legacy standalone archives even if Leader was later enabled.
-        db.0.lock()
-            .execute("UPDATE leader_roles SET enabled=1", [])
-            .unwrap();
         restore_session_in(&db, &session.engine, &session.session_id).unwrap();
-        db.0.lock()
-            .execute("UPDATE leader_roles SET enabled=0", [])
-            .unwrap();
         delete_session_blocking(&db, &session.engine, &session.session_id).unwrap();
         assert!(!Path::new(&session.file_path).exists());
 

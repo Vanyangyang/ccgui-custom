@@ -4,7 +4,6 @@ import Check from "lucide-react/dist/esm/icons/check";
 import Copy from "lucide-react/dist/esm/icons/copy";
 import CornerDownLeft from "lucide-react/dist/esm/icons/corner-down-left";
 import GitBranch from "lucide-react/dist/esm/icons/git-branch";
-import LoaderCircle from "lucide-react/dist/esm/icons/loader-circle";
 import Square from "lucide-react/dist/esm/icons/square";
 import X from "lucide-react/dist/esm/icons/x";
 import { Button } from "@/components/base/buttons/button";
@@ -12,6 +11,8 @@ import { useCopied } from "@/hooks/use-copied";
 import { useSidechatStore } from "./store";
 import { CacheHitBadge, SideMarkdown, SideThinking, SideToolPills } from "./side-parts";
 import { insertSideAnswer } from "./insert-answer";
+import { MessageImages } from "@/features/chat/components/MessageImages";
+import { SideRunStatus } from "./SideRunStatus";
 
 /**
  * `/btw` ephemeral side-question card, docked directly above the composer.
@@ -83,7 +84,6 @@ export function BtwOverlayCard({ sessionKey }: { sessionKey: string }) {
           <div className="flex shrink-0 items-center gap-1">
             {btw.streaming ? (
               <>
-                <LoaderCircle aria-hidden className="size-4 animate-spin text-text-tertiary" />
                 <Button
                   variant="ghost"
                   size="xs"
@@ -116,6 +116,7 @@ export function BtwOverlayCard({ sessionKey }: { sessionKey: string }) {
         </div>
 
         <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-contain">
+          {btw.images && btw.images.length > 0 && <MessageImages images={btw.images} />}
           <SideThinking text={btw.thinking} streaming={btw.streaming && !hasAnswer} />
           <SideToolPills tools={btw.tools} />
           {btw.error ? (
@@ -127,11 +128,10 @@ export function BtwOverlayCard({ sessionKey }: { sessionKey: string }) {
             </div>
           ) : hasAnswer ? (
             <SideMarkdown text={btw.answer} workspacePath={btw.workspacePath} streaming={btw.streaming} />
-          ) : btw.streaming ? (
-            <p className="text-body-regular text-text-tertiary">{t("sidechat.answering")}</p>
-          ) : (
+          ) : !btw.streaming ? (
             <p className="text-body-regular text-text-tertiary">{t("sidechat.noAnswer")}</p>
-          )}
+          ) : null}
+          {btw.streaming && <SideRunStatus key={btw.runId} startedAt={btw.startedAt} progress={btw.progress} />}
         </div>
 
         {!btw.streaming && (

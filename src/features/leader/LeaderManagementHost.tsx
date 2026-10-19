@@ -4,7 +4,7 @@ import { ModalShell, ConfirmDialog } from "@/components/dialogs";
 import { Button } from "@/components/base/buttons/button";
 import { useChatStore, sessionKey } from "@/features/chat/store";
 import { errorText } from "@/lib/errors";
-import { useLeaderStore } from "./store";
+import { branchDeletionState, useLeaderStore } from "./store";
 import { isDirectChild, leaderGroupRoot, leaderGroupBranches, sameIdentity, type LeaderBranch, type LeaderIdentity } from "./types";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import { ActionFeedbackIcon, useActionFeedback } from "@/components/base/action-feedback";
@@ -14,7 +14,34 @@ import { useBranchUsage } from "./use-branch-usage";
 
 export function LeaderManagementHost() {
   const parent = useLeaderStore((s) => s.managing);
-  return parent ? <LeaderManagement key={`${parent.engine}/${parent.sessionId}/${parent.workspacePath}`} parent={parent} /> : null;
+  const deleting = useLeaderStore((s) => s.deletingBranch);
+  return <>{parent && <LeaderManagement key={`${parent.engine}/${parent.sessionId}/${parent.workspacePath}`} parent={parent} />}{deleting && <BranchDeleteConfirmation parent={deleting.parent} branchId={deleting.branchId} />}</>;
+}
+
+function BranchDeleteConfirmation({ parent, branchId }: { parent: LeaderIdentity; branchId: string }) {
+  const { t } = useTranslation();
+  const snapshot = useLeaderStore((s) => s.snapshot);
+  const busy = useLeaderStore((s) => s.busy);
+  const error = useLeaderStore((s) => s.error);
+  const chat = useChatStore();
+  const { branches, available, active } = branchDeletionState(snapshot, branchId, chat);
+  const branch = branches[0];
+  const session = branch?.sessionId ? chat.sessions.find((candidate) => sameIdentity(candidate, {
+    engine: branch.engine, sessionId: branch.sessionId!, workspacePath: branch.workspacePath,
+  })) : undefined;
+  const title = session?.customTitle || session?.title || branch?.title || branchId;
+  const close = () => { if (!useLeaderStore.getState().busy) useLeaderStore.setState({ deletingBranch: null, error: null }); };
+  const label = t(branches.length > 1 ? "leader.deleteSubtree" : "leader.deleteBranch");
+  return <ModalShell label={label} onClose={close}>
+    <h2 className="text-body-medium text-text-primary">{label}</h2>
+    <p className="mt-3 text-body-2-medium text-text-secondary">{t("leader.deleteBranchConfirm", { title, count: branches.length })}</p>
+    {(!available || active) && <p role="alert" className="mt-2 text-body-2-medium text-text-error">{t(active ? "leader.deleteBranchIdle" : "leader.deleteBranchUnavailable")}</p>}
+    {error && <p role="alert" className="mt-2 text-body-2-medium text-text-error">{error}</p>}
+    <div className="mt-4 flex justify-end gap-2">
+      <Button variant="secondary" size="small" disabled={busy} onClick={close}>{t("common.cancel")}</Button>
+      <Button variant="danger" size="small" disabled={busy || !available || active} onClick={() => { void useLeaderStore.getState().deleteBranch(parent, branchId, branches.map((b) => b.id)).catch(() => {}); }}>{label}</Button>
+    </div>
+  </ModalShell>;
 }
 
 function LeaderManagement({ parent }: { parent: LeaderIdentity }) {

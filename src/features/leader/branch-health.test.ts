@@ -12,6 +12,22 @@ const sample = (total: number, window?: number) => ({ usage: { input_tokens: tot
 beforeEach(() => localStorage.clear());
 
 describe("Leader TTL and context guidance", () => {
+  it("keeps AGY billing and last-prompt tokens separate from current occupancy", () => {
+    const agy = { ...child, engine: "agy" };
+    for (const usage of [
+      { input_tokens: 900_000, model_context_window: 1_000_000 },
+      { context_usage_kind: "last_prompt", context_usage: { input_tokens: 900_000 }, model_context_window: 1_000_000 },
+    ]) {
+      const context = leaderContextInfo({ branch: agy, cachedUsage: usage });
+      expect(context.tokens).toBeUndefined(); expect(context.percent).toBeUndefined();
+      expect(context.max).toBe(1_000_000); expect(context.suggestCompact).toBe(false);
+    }
+    const context = leaderContextInfo({ branch: agy, cachedUsage: {
+      context_usage_kind: "current_context", context_usage: { input_tokens: 750_000 }, model_context_window: 1_000_000,
+    } });
+    expect(context.tokens).toBe(750_000); expect(context.percent).toBe(75);
+    expect(context.suggestCompact).toBe(false);
+  });
   it.each([
     [false, 10_000, 80, false],
     [true, 100, 49, false],

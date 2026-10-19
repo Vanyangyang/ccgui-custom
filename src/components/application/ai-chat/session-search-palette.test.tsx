@@ -408,3 +408,39 @@ it("drops a stale content response that lands after a newer one", async () => {
     vi.useRealTimers();
   }
 });
+
+it("matches sessions by short session ID or engine/sessionId prefix and shows a matched ID badge", async () => {
+  const list: AiChatRepo[] = [
+    {
+      id: "ws-ccgui",
+      label: "ccgui-custom",
+      threads: [
+        {
+          id: "agy/17139666-576b-4710-893b-88e62faee1a8",
+          label: "缓存渐变与会话交接",
+          engine: "agy",
+          time: "5m",
+        },
+        {
+          id: "claude/50aa42aa-9e78-4ce8-8bbf-d62ef9a24c72",
+          label: "Vertex 赠金同步",
+          engine: "claude",
+          time: "10m",
+        },
+      ],
+    },
+  ];
+  const { onThreadSelect } = await render(true, vi.fn(), list);
+
+  await type("17139666");
+  expect(options()).toHaveLength(1);
+  expect(options()[0]?.querySelector("[data-testid='search-matched-id']")?.textContent).toBe("17139666");
+
+  await type("agy/17139666");
+  expect(options()).toHaveLength(1);
+  expect(options()[0]?.querySelector("[data-testid='search-matched-id']")?.textContent).toBe("agy/17139666");
+
+  await act(async () => options()[0].click());
+  expect(onThreadSelect).toHaveBeenCalledWith("agy/17139666-576b-4710-893b-88e62faee1a8");
+});
+

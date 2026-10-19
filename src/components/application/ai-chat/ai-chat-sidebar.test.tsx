@@ -2,8 +2,11 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { sessionMenuRegistry } from "@ccgui/plugin-sdk";
+import { ipc, type AppSettings } from "@/lib/ipc";
+
 import { AiChatSidebar } from "./ai-chat-sidebar";
 import type { AiChatRepo } from "./ai-chat-sidebar";
+import { useCrossSessionActivityStore } from "@/features/chat/cross-session";
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (key: string) => key }),
@@ -24,6 +27,7 @@ let root: Root;
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   localStorage.clear();
+  useCrossSessionActivityStore.getState().reset();
   node = document.createElement("div");
   document.body.append(node);
   root = createRoot(node);
@@ -47,6 +51,54 @@ async function render(repos: AiChatRepo[]) {
     root.render(<AiChatSidebar repos={repos} />);
   });
 }
+
+it("shows AGY reference evidence, opens the gradient-synced cache hover card, and keeps Cursor cache styling disabled", async () => {
+  const cache = { startedAt: Date.now() - 120_000, observedAt: Date.now() - 60_000, ttlSeconds: 900,
+    source: "agy-vertex-reference" as const, reference: { maxTtlSeconds: 1200, cacheReadTokens: 900, promptTokens: 1000 } };
+  const expiringCache = { startedAt: Date.now() - 55 * 60_000, observedAt: Date.now() - 55 * 60_000 + 10_000, ttlSeconds: 3600,
+    source: "anthropic-usage" as const };
+  await render([{ ...repo("cache", true), threads: [
+    { id: "agy/reference", engine: "agy", label: "AGY reference", time: "agy-age", promptCache: cache },
+    { id: "claude/expiring", engine: "claude", label: "Claude expiring", time: "expiring-age", promptCache: expiringCache },
+    { id: "cursor/disabled", engine: "cursor", label: "Cursor disabled", time: "cursor-age", updatedAt: Date.now(), streaming: true, promptCache: cache },
+  ] }]);
+  const age = (text: string) => [...node.querySelectorAll<HTMLElement>("[data-cache-heat], span")].find(
+    (el) => el.textContent === text && (el.hasAttribute("data-cache-heat") || el.tagName === "SPAN"),
+  )!;
+  const agyChip = age("agy-age");
+  expect(agyChip.getAttribute("data-cache-heat")).toBe("hot");
+  expect(agyChip.hasAttribute("data-cache-expiring-soon")).toBe(false);
+  expect(agyChip.querySelector('[data-testid="cache-expiring-hourglass"]')).toBeNull();
+  expect(agyChip.title).toBe("chat.cacheReferenceExpiry\nchat.cacheReferenceWindow");
+  expect(agyChip.classList.contains("group-hover:hidden")).toBe(false);
+
+  await act(async () => {
+    agyChip.focus();
+  });
+  const card = document.body.querySelector<HTMLElement>("[data-testid=\"cache-window-hover-card\"]");
+  expect(card).not.toBeNull();
+  expect(card!.querySelector('[data-testid="cache-card-expiring-hourglass"]')).toBeNull();
+  const bar = card!.querySelector<HTMLElement>("[data-testid=\"cache-window-progress-bar\"]");
+  expect(bar).not.toBeNull();
+  expect(bar!.style.width).toBe("90%");
+  expect(bar!.style.backgroundColor).toContain("color-mix");
+  expect(agyChip.hasAttribute("title")).toBe(false);
+
+  const expiringChip = [...node.querySelectorAll<HTMLElement>("[data-cache-heat]")].find(
+    (el) => el.textContent === "expiring-age",
+  )!;
+  expect(expiringChip.getAttribute("data-cache-expiring-soon")).toBe("true");
+  expect(expiringChip.querySelector('[data-testid="cache-expiring-hourglass"]')).not.toBeNull();
+  await act(async () => {
+    expiringChip.focus();
+  });
+  const expiringCard = document.body.querySelector<HTMLElement>("[data-testid=\"cache-window-hover-card\"]");
+  expect(expiringCard?.querySelector('[data-testid="cache-card-expiring-hourglass"]')).not.toBeNull();
+
+  expect(age("cursor-age").hasAttribute("data-cache-heat")).toBe(false);
+  expect(age("cursor-age").hasAttribute("data-cache-heat-ratio")).toBe(false);
+  expect(age("cursor-age").hasAttribute("title")).toBe(false);
+});
 
 it("remembers which workspaces the user expanded", async () => {
   // The bug: expansion lived in component state, so every restart reopened
@@ -628,3 +680,152 @@ function worktreeDisclosure(): HTMLElement {
   if (!region) throw new Error("no worktree group disclosure");
   return region;
 }
+
+it("全部会话按最后对话时间跨工作区排序，并记住这次选择", async () => {
+  await act(async () => {
+    root.render(
+      <AiChatSidebar
+        repos={[
+          {
+            id: "old",
+            label: "旧仓库",
+            threads: [{ id: "a", label: "较早", time: "5天", updatedAt: 1, pinned: true }],
+          },
+          {
+            id: "new",
+            label: "新仓库",
+            threads: [{ id: "b", label: "最新", time: "1天", updatedAt: 100 }],
+          },
+        ]}
+      />,
+    );
+  });
+  expect(node.textContent).toContain("旧仓库");
+  const toggle = node.querySelector<HTMLButtonElement>("button[aria-label='chat.sortByRecent']");
+  if (!toggle) throw new Error("no recent-sort toggle");
+  await act(async () => toggle.click());
+
+  const text = node.textContent ?? "";
+  expect(text.indexOf("最新")).toBeLessThan(text.indexOf("较早"));
+  expect(text).toContain("新仓库");
+  expect(node.querySelector('button[aria-expanded]:not([data-testid="sidebar-cross-session-btn"])')).toBeNull();
+  expect(localStorage.getItem("ccgui-next.sidebarChatListMode:v1")).toBe("recent");
+
+  await act(async () => root.unmount());
+  root = createRoot(node);
+  await act(async () => {
+    root.render(
+      <AiChatSidebar
+        repos={[
+          {
+            id: "old",
+            label: "旧仓库",
+            threads: [{ id: "a", label: "较早", time: "5天", updatedAt: 1, pinned: true }],
+          },
+          {
+            id: "new",
+            label: "新仓库",
+            threads: [{ id: "b", label: "最新", time: "1天", updatedAt: 100 }],
+          },
+        ]}
+      />,
+    );
+  });
+  expect(node.textContent?.indexOf("最新")).toBeLessThan(node.textContent?.indexOf("较早") ?? -1);
+});
+
+it("侧栏分类模式同步写入 settings.json，且在 localStorage 丢失时从后端设置恢复", async () => {
+  let persistedSettings = { sidebarThreadLimit: 5 } as AppSettings;
+  const getSettingsSpy = vi
+    .spyOn(ipc, "getAppSettings")
+    .mockImplementation(async () => ({ ...persistedSettings }));
+  const updateSettingsSpy = vi
+    .spyOn(ipc, "updateAppSettings")
+    .mockImplementation(async (next) => {
+      persistedSettings = { ...next };
+    });
+
+  try {
+    const sampleRepos: AiChatRepo[] = [
+      {
+        id: "old",
+        label: "旧仓库",
+        threads: [{ id: "a", label: "较早", time: "5天", updatedAt: 1, pinned: true }],
+      },
+      {
+        id: "new",
+        label: "新仓库",
+        threads: [{ id: "b", label: "最新", time: "1天", updatedAt: 100 }],
+      },
+    ];
+
+    await act(async () => {
+      root.render(<AiChatSidebar repos={sampleRepos} />);
+    });
+    const toggle = node.querySelector<HTMLButtonElement>("button[aria-label='chat.sortByRecent']");
+    if (!toggle) throw new Error("no recent-sort toggle");
+    await act(async () => {
+      toggle.click();
+    });
+    expect(persistedSettings.sidebarChatListMode).toBe("recent");
+    expect(updateSettingsSpy).toHaveBeenCalled();
+
+    // Simulate WebView2 Local Storage reset or cross-host launch with empty localStorage.
+    await act(async () => root.unmount());
+    localStorage.clear();
+    expect(localStorage.getItem("ccgui-next.sidebarChatListMode:v1")).toBeNull();
+
+    root = createRoot(node);
+    await act(async () => {
+      root.render(<AiChatSidebar repos={sampleRepos} />);
+    });
+    expect(getSettingsSpy).toHaveBeenCalled();
+    expect(node.querySelector('button[aria-expanded]:not([data-testid="sidebar-cross-session-btn"])')).toBeNull();
+    expect(node.textContent?.indexOf("最新")).toBeLessThan(node.textContent?.indexOf("较早") ?? -1);
+    expect(localStorage.getItem("ccgui-next.sidebarChatListMode:v1")).toBe("recent");
+  } finally {
+    getSettingsSpy.mockRestore();
+    updateSettingsSpy.mockRestore();
+  }
+});
+
+it("adds communication indicators to real rows and opens the overview only on request", async () => {
+  useCrossSessionActivityStore.getState().reset();
+  await render([
+    {
+      ...repo("ws", true),
+      threads: [
+        { id: "codex/sender-1", engine: "codex", workspacePath: "/ws", label: "发起会话 A", time: "1m" },
+        { id: "claude/target-2", engine: "claude", workspacePath: "/ws", label: "目标会话 B", time: "2m" },
+      ],
+    },
+  ]);
+
+  expect(node.querySelector('[data-testid="thread-cross-session-btn"]')).toBeNull();
+  expect(document.querySelector('[data-testid="cross-session-details"]')).toBeNull();
+
+  await act(async () => {
+    useCrossSessionActivityStore.getState().upsertRecord({
+      scopedId: "msg-live-1",
+      requestId: "msg-live-1",
+      sender: { engine: "codex", sessionId: "sender-1", workspacePath: "/ws", title: "发起会话 A" },
+      target: { engine: "claude", sessionId: "target-2", workspacePath: "/ws", title: "目标会话 B" },
+      message: "请核对接口契约",
+      status: "executing",
+      replyText: "正在检查返回值...",
+      acceptedAt: Date.now() - 2000,
+      updatedAt: Date.now(),
+    });
+  });
+
+  expect(node.querySelectorAll('[data-testid="thread-cross-session-btn"]')).toHaveLength(2);
+  expect(document.querySelector('[data-testid="cross-session-details"]')).toBeNull();
+  const overview = node.querySelector<HTMLButtonElement>('[data-testid="sidebar-cross-session-btn"]')!;
+  expect(overview.querySelector('[data-testid="cross-session-count"]')?.textContent).toBe("1");
+  await act(async () => overview.click());
+  const details = document.querySelector('[data-testid="cross-session-details"]');
+  expect(details?.textContent).toContain("发起会话 A");
+  expect(details?.textContent).toContain("目标会话 B");
+  expect(details?.textContent).toContain("crossSession.status.executing");
+  expect(details?.textContent).toContain("正在检查返回值...");
+});

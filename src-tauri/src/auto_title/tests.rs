@@ -193,6 +193,39 @@ fn input_carries_the_excerpt_alias_and_structured_sibling_titles() {
 }
 
 #[test]
+fn compressed_codex_title_input_can_commit_and_rejects_a_newer_plain_rollout() {
+    let fx = Fixture::new();
+    let input = [
+        serde_json::json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "修复登录表单的报错提示样式"}]}}),
+        serde_json::json!({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "已调整报错提示的颜色和间距"}]}}),
+    ].iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
+    let compressed = fx.transcript.with_extension("jsonl.zst");
+    std::fs::write(&compressed, zstd::stream::encode_all(input.as_bytes(), 1).unwrap()).unwrap();
+    std::fs::remove_file(&fx.transcript).unwrap();
+    let stat = crate::history::stat_signature(&compressed).unwrap();
+    fx.db.0.lock().execute(
+        "UPDATE sessions SET engine = 'codex', file_size = ?1, file_mtime_ms = ?2 WHERE session_id = 's1'",
+        rusqlite::params![stat.0, stat.1],
+    ).unwrap();
+    // The persisted path still names the absent .jsonl.
+    let prepared = prepare(&fx.db, &fx.sink, "codex", "s1", Mode::Auto, &HashMap::new()).unwrap();
+    let naming_input: Value = serde_json::from_str(&prepared.input).unwrap();
+    assert_eq!(naming_input["recent_turns"][0]["user"], "修复登录表单的报错提示样式");
+    assert_eq!(naming_input["recent_turns"][0]["assistant"], "已调整报错提示的颜色和间距");
+    commit_with_enabled(&fx.db, &fx.sink, "codex", "s1", &prepared, None, || true).unwrap();
+    assert_eq!(fx.auto_row(), (None, 1, 0));
+
+    // A resumed writer can materialize raw while the old .zst still exists.
+    let newer = serde_json::json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "接着修复支付回调的重复发货问题"}]}});
+    std::fs::write(&fx.transcript, input + &newer.to_string() + "\n").unwrap();
+    assert!(matches!(
+        commit_with_enabled(&fx.db, &fx.sink, "codex", "s1", &prepared, Some("🎨 登录表单｜报错提示样式"), || true),
+        Err(Stop::Skipped("stale"))
+    ));
+    assert_eq!(fx.auto_row().0, None);
+}
+
+#[test]
 fn a_committed_title_displays_and_an_unchanged_conversation_is_not_resent() {
     let fx = Fixture::new();
     let prepared = fx.prepare(Mode::Auto).unwrap();

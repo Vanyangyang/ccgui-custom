@@ -1,7 +1,7 @@
 "use client";
 
 import type { MouseEvent as ReactMouseEvent } from "react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ThreadMenuState } from "@/components/application/ai-chat/thread-context-menu";
 import type {
   BlankMenuState,
@@ -9,8 +9,10 @@ import type {
 } from "@/components/application/ai-chat/workspace-context-menu";
 import type { AiChatRepo } from "./ai-chat-sidebar";
 import type { ThreadAction } from "./sidebar-types";
+import { persistSettings } from "@/features/chat/store/settings-persist";
 import { registerShortcutHandler } from "@/features/shortcuts/runtime";
 import { threadContains } from "@/features/leader/tree";
+import { ipc } from "@/lib/ipc";
 
 /**
  * AiChatSidebar state hooks: search palette (⌘L), persisted workspace
@@ -188,15 +190,16 @@ export function useBlankMenu() {
 export function useThreadMenu(
   onThreadAction?: (id: string, action: ThreadAction) => void,
   onCopyThreadId?: (id: string) => void,
+  hasDisplayActions = false,
 ) {
   const [threadMenu, setThreadMenu] = useState<ThreadMenuState | null>(null);
   const openThreadMenu = useCallback(
     (event: ReactMouseEvent<HTMLElement>, threadId: string) => {
-      if (!onThreadAction && !onCopyThreadId) return;
+      if (!onThreadAction && !onCopyThreadId && !hasDisplayActions) return;
       event.preventDefault();
       setThreadMenu({ x: event.clientX, y: event.clientY, threadId });
     },
-    [onThreadAction, onCopyThreadId],
+    [onThreadAction, onCopyThreadId, hasDisplayActions],
   );
   const closeThreadMenu = useCallback(() => setThreadMenu(null), []);
   return { threadMenu, openThreadMenu, closeThreadMenu };
@@ -213,4 +216,72 @@ export function useSearchPalette() {
   useEffect(() => registerShortcutHandler("sidebarSearch", () => setSearchOpen((v) => !v)), []);
 
   return { searchOpen, openSearch, closeSearch };
+}
+
+/** 【全部会话】侧栏列表模式：按工作区分组，或合成一张按最后对话时间排序的表。 */
+const CHAT_LIST_MODE_KEY = "ccgui-next.sidebarChatListMode:v1";
+export type SidebarChatListMode = "workspace" | "recent";
+let chatListModeWriteVersion = 0;
+
+function parseChatListMode(raw: unknown): SidebarChatListMode | null {
+  return raw === "recent" || raw === "workspace" ? raw : null;
+}
+
+function readStoredChatListMode(): SidebarChatListMode | null {
+  try {
+    return parseChatListMode(localStorage.getItem(CHAT_LIST_MODE_KEY));
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredChatListMode(mode: SidebarChatListMode): void {
+  try {
+    localStorage.setItem(CHAT_LIST_MODE_KEY, mode);
+  } catch {
+    // 存不下就只在这次打开里生效。
+  }
+}
+
+function readChatListMode(): SidebarChatListMode {
+  return readStoredChatListMode() ?? "workspace";
+}
+
+export function useSidebarChatListMode() {
+  const [listMode, setListMode] = useState<SidebarChatListMode>(readChatListMode);
+  const modeRef = useRef(listMode);
+  modeRef.current = listMode;
+
+  useEffect(() => {
+    let cancelled = false;
+    const versionAtStart = chatListModeWriteVersion;
+    void ipc
+      .getAppSettings?.()
+      ?.then((settings) => {
+        if (cancelled || chatListModeWriteVersion !== versionAtStart) return;
+        const persisted = parseChatListMode(settings?.sidebarChatListMode);
+        const stored = readStoredChatListMode();
+        if (persisted) {
+          modeRef.current = persisted;
+          writeStoredChatListMode(persisted);
+          setListMode(persisted);
+        } else if (stored) {
+          void persistSettings(() => ({ sidebarChatListMode: stored }));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const toggleListMode = useCallback(() => {
+    const next: SidebarChatListMode = modeRef.current === "recent" ? "workspace" : "recent";
+    modeRef.current = next;
+    chatListModeWriteVersion += 1;
+    setListMode(next);
+    writeStoredChatListMode(next);
+    void persistSettings(() => ({ sidebarChatListMode: next }));
+  }, []);
+  return { listMode, toggleListMode };
 }

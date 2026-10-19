@@ -1,5 +1,5 @@
 import {
-  memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   useSyncExternalStore, type CSSProperties, type RefObject,
 } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -14,6 +14,7 @@ import { Tooltip, TooltipContent } from "@/components/base/tooltip/tooltip";
 import { ConfirmDialog } from "@/components/dialogs";
 import { type GitFileEntry, type GitStatus } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
+import { registerRuntimeCheckpointBlocker } from "@/lib/runtime-checkpoint";
 import { cx } from "@/utils/cx";
 import { useFilesStore } from "@/features/files/store";
 import { resolveWorkspaceRepository } from "@/features/files/repositorySelection";
@@ -80,7 +81,19 @@ export function ChangesPanel({
 
   const [actionError, setActionError] = useState<string | null>(null);
   const [pending, setPending] = useState<Record<string, true>>({});
-  const [commitMsg, setCommitMsg] = useState("");
+  const [commitMsg, setCommitMsgState] = useState("");
+  const checkpointId = useId();
+  const checkpointState = useRef({ pending, commitMsg });
+  checkpointState.current = { pending, commitMsg };
+  const pendingOperations = useRef(0);
+  const setCommitMsg = useCallback((value: string) => {
+    checkpointState.current.commitMsg = value;
+    setCommitMsgState(value);
+  }, []);
+  useEffect(() => registerRuntimeCheckpointBlocker(`git-changes:${checkpointId}`, () => [
+    ...(checkpointState.current.commitMsg.length ? ["unsaved-git-commit-message"] : []),
+    ...(pendingOperations.current || Object.keys(checkpointState.current.pending).length ? ["git-operation-pending"] : []),
+  ]), [checkpointId]);
   /** Paths awaiting discard confirmation (one row or a whole group). */
   const [discardTarget, setDiscardTarget] = useState<string[] | null>(null);
 
@@ -92,11 +105,13 @@ export function ChangesPanel({
 
   /** Runs a mutating action: tracks busy state, surfaces errors inline. */
   const run = useCallback((key: string, action: () => Promise<unknown>) => {
+    pendingOperations.current++;
     setPending((p) => ({ ...p, [key]: true }));
     setActionError(null);
     void action()
       .catch((err: unknown) => setActionError(errorText(err)))
       .finally(() => {
+        pendingOperations.current--;
         setPending((p) => {
           const next = { ...p };
           delete next[key];
@@ -158,7 +173,7 @@ export function ChangesPanel({
           : undefined
       }
       notRepo={notRepo ?? false}
-      branch={status?.branch}
+      branch={status?.branch ?? branches?.find((b) => b.isCurrent)?.name}
       ahead={status?.ahead}
       behind={status?.behind}
       branches={branches}

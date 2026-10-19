@@ -1,4 +1,4 @@
-import { patchSession } from "./stream";
+import { patchSession, resolveLiveSessionKey } from "./stream";
 import type { ChatStore } from "./types";
 import type { StoreSet } from "./context";
 
@@ -26,7 +26,12 @@ export function createComposerActions(
 
   return {
     setDraft: (key, text) => {
-      set((s) => ({ drafts: { ...s.drafts, [key]: text } }));
+      set((s) => {
+        const targetKey = resolveLiveSessionKey(key, s.openTabs);
+        const drafts = { ...s.drafts, [targetKey]: text };
+        if (targetKey !== key && key in drafts) delete drafts[key];
+        return { drafts };
+      });
     },
     requestMention: (path) => {
       set((s) => ({

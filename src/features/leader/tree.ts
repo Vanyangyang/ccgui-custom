@@ -8,7 +8,7 @@ export function groupLeaderThreads(threads: AiChatThread[], snapshot: LeaderSnap
   const hiddenBranches = new Set(archived.flatMap((g) => g.branchIds));
   const branches = snapshot.branches.filter((b) => sameLeaderWorkspace(b.workspacePath, workspacePath) && b.state !== "reclaimed" && !hiddenBranches.has(b.id)
     && !hiddenIds.has(`${b.parentEngine}/${b.parentSessionId}`) && (!b.sessionId || !hiddenIds.has(`${b.engine}/${b.sessionId}`)));
-  if (!archived.length && !branches.length && !snapshot.leaders.some((p) => sameLeaderWorkspace(p.workspacePath, workspacePath))) return threads;
+  if (!archived.length && !branches.length) return threads;
   const rows = new Map(threads.filter((t) => t.id && !hiddenIds.has(t.id) && !hiddenBranches.has(t.id.replace(/^leader-branch:/, ""))).map((t) => [t.id!, { ...t }]));
   const childIds = new Set<string>();
   for (const branch of branches) {
@@ -19,14 +19,10 @@ export function groupLeaderThreads(threads: AiChatThread[], snapshot: LeaderSnap
     const parentId = `${branch.parentEngine}/${branch.parentSessionId}`;
     if (!rows.has(parentId)) rows.set(parentId, { id: parentId, label: branch.parentSessionId.slice(0, 8), engine: branch.parentEngine, time: "", leaderParentFallback: true });
   }
-  for (const parent of snapshot.leaders) {
-    if (!sameLeaderWorkspace(parent.workspacePath, workspacePath)) continue;
-    const row = rows.get(`${parent.engine}/${parent.sessionId}`);
-    if (row) { row.isLeader = true; row.protectedFromDeletion = true; }
-  }
   for (const branch of branches) {
     const id = branch.sessionId ? `${branch.engine}/${branch.sessionId}` : `leader-branch:${branch.id}`;
     const parent = rows.get(`${branch.parentEngine}/${branch.parentSessionId}`)!;
+    parent.isLeader = true;
     parent.protectedFromDeletion = true;
     (parent.children ??= []).push(rows.get(id)!);
   }

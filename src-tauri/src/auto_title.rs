@@ -19,6 +19,7 @@ pub(crate) mod config;
 mod excerpt;
 pub(crate) mod origin;
 mod validate;
+mod permit;
 
 #[cfg(feature = "test-harness")]
 pub use origin::test_support;
@@ -33,7 +34,7 @@ use rusqlite::OptionalExtension;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
@@ -53,6 +54,17 @@ const EXISTING_TITLES: usize = 30;
 /// suggestions.
 static PERMITS: LazyLock<tokio::sync::Semaphore> = LazyLock::new(|| tokio::sync::Semaphore::new(2));
 static TITLER: OnceLock<Arc<Titler>> = OnceLock::new();
+static EVALUATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn has_pending() -> bool {
+    EVALUATIONS.load(std::sync::atomic::Ordering::SeqCst) != 0
+        || TITLER.get().is_some_and(|titler| !titler.slots.lock().0.is_empty())
+}
+
+struct EvaluationLifetime;
+impl Drop for EvaluationLifetime {
+    fn drop(&mut self) { EVALUATIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst); }
+}
 
 pub fn init(db: Arc<Db>, sink: Arc<EventSink>) {
     let _ = TITLER.set(Arc::new(Titler {
@@ -329,6 +341,8 @@ async fn evaluate_inner(
     config: &NamingConfig,
     origin: Option<&origin::SettledOrigin>,
 ) -> Result<Evaluation, Stop> {
+    EVALUATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _lifetime = EvaluationLifetime;
     check_origin_cancelled(origin)?;
     let prepared = {
         let (db, sink) = (Arc::clone(db), Arc::clone(sink));
@@ -357,6 +371,9 @@ async fn evaluate_inner(
         .acquire()
         .await
         .map_err(|_| Stop::Failed("failed"))?;
+    // Task workers have independent Rust statics. Keep the existing two-namer
+    // ceiling across all of them, with OS-released file ownership on crashes.
+    let global_permit = permit::acquire(&crate::paths::app_home()).await.map_err(|_| Stop::Failed("failed"))?;
     check_prepared_origin(&prepared, origin)?;
     // The switch may have been turned off while this waited for a permit.
     if mode == Mode::Auto
@@ -371,6 +388,7 @@ async fn evaluate_inner(
     check_prepared_origin(&prepared, origin)?;
     let answer = side_call::structured(&config.engine, config.request(&prepared.input, &schema)).await;
     drop(_permit);
+    drop(global_permit);
     check_prepared_origin(&prepared, origin)?;
     let answer = answer.map_err(|error| {
         Stop::Failed(match error {
@@ -507,7 +525,7 @@ fn load_row(db: &Db, engine: &str, session_id: &str) -> Result<Option<Row>, Stop
 /// a first turn's session row exists.
 fn fresh_row(db: &Db, sink: &Arc<EventSink>, engine: &str, session_id: &str) -> Result<Row, Stop> {
     if let Some(row) = load_row(db, engine, session_id)? {
-        if crate::history::stat_signature(Path::new(&row.file_path)) == Some(row.stat) {
+        if crate::history::stat_signature(&transcript_path(engine, &row.file_path)) == Some(row.stat) {
             return Ok(row);
         }
     }
@@ -526,6 +544,15 @@ fn prepare(
     aliases: &HashMap<String, String>,
 ) -> Result<Prepared, Stop> {
     prepare_with_origin(db, sink, engine, session_id, mode, aliases, None)
+}
+
+fn transcript_path(engine: &str, file_path: &str) -> PathBuf {
+    let path = Path::new(file_path);
+    if engine == "codex" {
+        crate::history::codex_rollout::resolve_path(path)
+    } else {
+        path.to_path_buf()
+    }
 }
 
 fn prepare_with_origin(
@@ -548,13 +575,13 @@ fn prepare_with_origin(
             return Err(Stop::Skipped("locked"));
         }
     }
-    let path = Path::new(&row.file_path);
-    let stat = crate::history::stat_signature(path).ok_or(Stop::Failed("not_found"))?;
-    let parsed = crate::history::parse_session_file(engine, path).map_err(|e| {
+    let path = transcript_path(engine, &row.file_path);
+    let stat = crate::history::stat_signature(&path).ok_or(Stop::Failed("not_found"))?;
+    let parsed = crate::history::parse_session_file(engine, &path).map_err(|e| {
         eprintln!("[auto-title] parse transcript: {e}");
         Stop::Failed("not_found")
     })?;
-    if crate::history::stat_signature(path) != Some(stat) {
+    if crate::history::stat_signature(&transcript_path(engine, &row.file_path)) != Some(stat) {
         return Err(Stop::Skipped("stale"));
     }
     let turns = excerpt::turns(&parsed.messages);
@@ -696,17 +723,17 @@ fn record_ack_skip(
 /// Bookkeeping appends are harmless when the naming input remains identical.
 /// A stat around the parse guards against consuming a file while it changes.
 fn still_current(engine: &str, prepared: &Prepared, cached_stat: (i64, i64)) -> Option<(i64, i64)> {
-    let path = Path::new(&prepared.file_path);
-    let stat = crate::history::stat_signature(path)?;
+    let path = transcript_path(engine, &prepared.file_path);
+    let stat = crate::history::stat_signature(&path)?;
     // A cache hit alone is insufficient. The actual file must also retain
     // the metadata of the stable parse captured at prepare.
     if stat == prepared.stat && cached_stat == prepared.stat {
         return Some(stat);
     }
-    let parsed = crate::history::parse_session_file(engine, path).ok()?;
+    let parsed = crate::history::parse_session_file(engine, &path).ok()?;
     let fingerprint = excerpt::build(&excerpt::turns(&parsed.messages), POLICY_VERSION).fingerprint;
     (fingerprint == prepared.excerpt.fingerprint
-        && crate::history::stat_signature(path) == Some(stat))
+        && crate::history::stat_signature(&transcript_path(engine, &prepared.file_path)) == Some(stat))
     .then_some(stat)
 }
 
@@ -857,7 +884,7 @@ fn commit_with_checks(
         ],
     )
     .map_err(failed)?;
-    if crate::history::stat_signature(Path::new(&file_path)) != Some(stat) {
+    if crate::history::stat_signature(&transcript_path(engine, &file_path)) != Some(stat) {
         return Err(Stop::Skipped("stale"));
     }
     if !enabled() {

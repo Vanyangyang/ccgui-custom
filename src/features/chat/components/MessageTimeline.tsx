@@ -59,7 +59,7 @@ const TimelineRowView = memo(function TimelineRowView({
   sessionIdentity?: string;
   row: TimelineRow;
   workspacePath: string;
-  /** True while the current turn is still streaming; suppresses the footer. */
+  /** True only for rows in the currently streaming turn; suppresses its footer. */
   turnLive: boolean;
   /** True on the timeline's last process row: it rides open until a newer
    * one appears, and stays open once the turn settles. */
@@ -121,11 +121,12 @@ function Markdown({ text, workspacePath, streaming, interactive, interactiveIden
   interactive?: boolean;
   interactiveIdentity?: string;
 }) {
+  const { t } = useTranslation();
   return (
     <Suspense
       fallback={
         <div className="prose-chat text-body-regular whitespace-pre-wrap text-text-primary">
-          {text}
+          {text.replace(/data:image\/[^\s)]+/gi, t("chat.imageName"))}
         </div>
       }
     >
@@ -248,7 +249,7 @@ function UserMessageCopy({ text }: { text: string }) {
 /** User bubble. The agent block sendPrompt appended stays in history (the
  *  CLI transcript owns it), but the bubble strips it and carries the agent
  *  identity as a small badge above, mirroring the meta row's caption type. */
-function UserMessageRow({ message }: { message: Message }) {
+function UserMessageRow({ message, workspacePath }: { message: Message; workspacePath: string }) {
   const { t } = useTranslation();
   const stripped = useMemo(() => stripAgentBlock(message.text), [message.text]);
   return (
@@ -265,7 +266,7 @@ function UserMessageRow({ message }: { message: Message }) {
       <div className="flex w-fit min-w-0 max-w-[72%] flex-col rounded-xl bg-bubble-user px-3.5 py-2.5 text-left text-body-regular whitespace-pre-wrap [overflow-wrap:anywhere] text-text-white max-md:max-w-[85%]">
         <CollapsibleMessage>
           {message.images && message.images.length > 0 && (
-            <MessageImages images={message.images} />
+            <MessageImages images={message.images} workspacePath={workspacePath} />
           )}
           {stripped.text}
         </CollapsibleMessage>
@@ -314,10 +315,11 @@ export const MessageRow = memo(function MessageRow({
     return <PlanReviewCard message={message} workspacePath={workspacePath} />;
   }
   if (message.role === "user") {
-    return <UserMessageRow message={message} />;
+    return <UserMessageRow message={message} workspacePath={workspacePath} />;
   }
   return (
     <div className="group flex flex-col text-left">
+      {message.images && message.images.length > 0 && <MessageImages images={message.images} workspacePath={workspacePath} />}
       <Markdown text={text} workspacePath={workspacePath} streaming={message.live} interactive={engine === "codex"}
         interactiveIdentity={sessionIdentity ? JSON.stringify([sessionIdentity, message.seq]) : undefined} />
       {turnFinal && (
@@ -491,6 +493,15 @@ export const MessageTimeline = memo(function MessageTimeline({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const items = session.messages;
   const rows = useMemo(() => buildRows(items), [items]);
+  // Match buildRows' turn boundaries: steering prompts continue the same
+  // turn. Starting a new turn must not hide earlier replies' settled facts.
+  const currentTurnStart = useMemo(() => {
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i];
+      if (row.kind === "msg" && row.message.role === "user" && !row.message.steer) return i;
+    }
+    return 0;
+  }, [rows]);
   // Anchor rail: one dash per user message (reference: messageAnchors).
   const buildAnchorRows = useMemo(createAnchorRowsBuilder, []);
   const anchors = useMemo(() => buildAnchorRows(rows), [buildAnchorRows, rows]);
@@ -519,10 +530,9 @@ export const MessageTimeline = memo(function MessageTimeline({
   // constant status anchor below the growing rows. Hiding it while content
   // grew made every idle ↔ growing transition read as disconnect/reconnect:
   // the status line kept popping in and out at each tool call and pause.
-  // The reply footer (copy + time + usage) only makes sense once the turn
-  // settles: while streaming, mid-turn segments (kimi multi-message replies)
-  // are not the final word.
-  const turnLive = streaming;
+  // Only the current turn's footer waits for settlement: mid-turn segments
+  // (kimi multi-message replies) are not the final word. Earlier turns keep
+  // their copy actions, metadata and summaries visible while this one runs.
   const count = rows.length + (streaming ? 1 : 0);
 
   const virtualizer = useVirtualizer({
@@ -725,7 +735,7 @@ export const MessageTimeline = memo(function MessageTimeline({
                     sessionIdentity={sessionIdentity}
                     row={rows[item.index]}
                     workspacePath={workspacePath}
-                    turnLive={turnLive}
+                    turnLive={streaming && item.index >= currentTurnStart}
                     autoExpand={
                       rowKey(rows[item.index]) === lastProcessKey ||
                       item.index === currentSearchRow

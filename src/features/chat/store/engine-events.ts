@@ -368,15 +368,21 @@ function onMessage(
   const data = event.data as {
     role: string;
     text: string;
+    images?: string[];
   };
   if (data.role !== "assistant") return;
   resumeThroughput(event, key, deps);
   responseCompletedRuns.delete(event.runId);
   // Full-snapshot assistant lines (kimi/codex non-delta) append as settled
   // messages; any live row above is finished growing.
+  const pending = drainPending(key);
   deps.set((s) => {
     const prev = s.bySession[key] ?? EMPTY_SESSION;
-    const settled = settleLiveRows(prev.messages);
+    const settled = settleLiveRows(pending
+      ? applyStreamParts(prev.messages, pending.parts,
+          pending.model ?? flushModel(deps, event.engine, key),
+          pending.effort ?? stampedEffort(deps, event.engine, key))
+      : prev.messages);
     const seq = settled.length ? settled[settled.length - 1].seq + 1 : 1;
     const durationMs = prev.turnStartedAt
       ? Math.max(0, Date.now() - prev.turnStartedAt)
@@ -391,6 +397,7 @@ function onMessage(
             {
               role: "assistant",
               text: data.text,
+              ...(data.images?.length ? { images: data.images } : {}),
               ts: new Date().toISOString(),
               model: stampedModel(deps, event.engine, key),
               effort: stampedEffort(deps, event.engine, key),
@@ -579,7 +586,6 @@ function onSession(
       [newKey]: {
         ...cur,
         ...prev,
-        leaderOnStart: undefined,
         draftLaunching: undefined,
         messages,
         usage: cur?.usage ?? prev.usage,
@@ -773,9 +779,21 @@ function addTurnUsage(runId: string, parsed: ParsedUsage): ParsedUsage {
     // A later report may omit the window; the last one that reported it wins.
     contextWindow: parsed.contextWindow ?? prev?.contextWindow,
   };
-  totals.total = totals.input + totals.output + totals.cacheRead + totals.cacheWrite;
+  const componentSum = totals.input + totals.output + totals.cacheRead + totals.cacheWrite;
+  totals.total = componentSum > 0 ? componentSum : (prev?.total ?? 0) + parsed.total;
   turnUsageTotals.set(runId, totals);
   return totals;
+}
+
+/** 【cursor上下文】回复花费不带当前占用，避免整段被当成上下文快照而不显示本轮用量。 */
+function usageForTurnRow(usage: unknown): unknown {
+  if (!usage || typeof usage !== "object") return usage;
+  const raw = usage as Record<string, unknown>;
+  if (raw.context_usage_kind !== "current_context") return usage;
+  const rest = { ...raw };
+  delete rest.context_usage_kind;
+  delete rest.context_usage;
+  return rest;
 }
 
 /** Engine-shaped snapshot of a running total: parseUsage reads it back, and
@@ -787,6 +805,9 @@ function usageSnapshot(totals: ParsedUsage): Record<string, number> {
     cache_read_input_tokens: totals.cacheRead,
     cache_creation_input_tokens: totals.cacheWrite,
     ...(totals.reasoning != null ? { reasoning_output_tokens: totals.reasoning } : {}),
+    ...(totals.input + totals.output + totals.cacheRead + totals.cacheWrite === 0 && totals.total > 0
+      ? { total_tokens: totals.total }
+      : {}),
     ...(totals.contextWindow ? { model_context_window: totals.contextWindow } : {}),
   };
 }
@@ -811,6 +832,9 @@ function writeUsageRow(
   parsed: ParsedUsage,
   reports: number,
 ) {
+  if (parsed.input + parsed.output + parsed.cacheRead + parsed.cacheWrite === 0) {
+    return;
+  }
   const state = deps.get();
   const tab = state.openTabs.find(
     (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
@@ -1462,7 +1486,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
           ...messages.slice(0, i),
           {
             ...messages[i],
-            ...(tokensReported && finalUsage ? { usage: finalUsage } : {}),
+            ...(tokensReported && finalUsage ? { usage: usageForTurnRow(finalUsage) } : {}),
             ...(durationMs != null ? { durationMs } : {}),
             ...(effort ? { effort } : model && encodedModelEffort(event.engine, model) ? { effort: null } : {}),
             ...(model ? { model } : {}),

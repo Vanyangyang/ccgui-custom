@@ -26,6 +26,7 @@ export interface LiveLaunch {
   model: string | null;
   effort: string | null;
   claudeUltracode?: boolean;
+  claudeHaikuAssist?: boolean;
   provider: string | null;
   permission: string | null;
   /** What the CLI itself reported for the model / effort it runs (the full
@@ -86,8 +87,9 @@ export function resolveLaunchSettings(
   const engine = tab.engine;
   return {
     model: resolveSessionModel(tab, session, state.models[engine]) || null,
-    effort: resolveSessionEffort(tab, session, state.efforts[engine]) ?? null,
+    effort: resolveSessionEffort(tab, session, state.efforts[engine], state.models[engine]) ?? null,
     claudeUltracode: resolveClaudeUltracode(tab, session, state.defaultClaudeUltracode),
+    claudeHaikuAssist: tab.engine === "claude" && tab.claudeHaikuAssist === true,
     provider: resolveSessionProvider(tab, session, state.providers[engine]) ?? null,
     permission: effectivePermission(state.engines, engine, state.permission),
   };
@@ -151,6 +153,7 @@ export function liveFollowUpBlocker(
     !runsModel(launched, now.model) ||
     !runsEffort(launched, now.effort) ||
     now.claudeUltracode !== (launched.claudeUltracode ?? false) ||
+    now.claudeHaikuAssist !== (launched.claudeHaikuAssist ?? false) ||
     now.provider !== launched.provider ||
     now.permission !== launched.permission
   ) {

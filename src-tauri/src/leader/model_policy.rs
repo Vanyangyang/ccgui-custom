@@ -12,6 +12,8 @@ pub(super) struct EngineModelPolicy {
 pub(super) struct ModelPolicy {
     claude: EngineModelPolicy,
     codex: EngineModelPolicy,
+    agy: EngineModelPolicy,
+    cursor: EngineModelPolicy,
 }
 
 impl EngineModelPolicy {
@@ -24,13 +26,13 @@ impl EngineModelPolicy {
         let choices = serde_json::to_string(allowed).map_err(|e| e.to_string())?;
         if allowed.is_empty() {
             return Err(format!(
-                "Leader child spawning is disabled for {engine}; allowed models: {choices}. Inspect leader_list modelPolicy for available choices"
+                "Child task spawning is disabled for {engine}; allowed models: {choices}. Inspect task_list modelPolicy for available choices"
             ));
         }
         if let Some(model) = requested {
             if !allowed.iter().any(|id| id == model) {
                 return Err(format!(
-                    "Leader model is not allowed for {engine}; allowed models: {choices}. Choose an exact ID from leader_list modelPolicy"
+                    "Child task model is not allowed for {engine}; allowed models: {choices}. Choose an exact ID from task_list modelPolicy"
                 ));
             }
             return Ok(Some(model.to_owned()));
@@ -63,6 +65,8 @@ pub(super) fn snapshot(settings: &AppSettings) -> Result<ModelPolicy, String> {
     Ok(ModelPolicy {
         claude: engine("claude"),
         codex: engine("codex"),
+        agy: engine("agy"),
+        cursor: engine("cursor"),
     })
 }
 
@@ -75,7 +79,9 @@ pub(super) fn resolve(
     match engine {
         "claude" => policy.claude.resolve(engine, requested),
         "codex" => policy.codex.resolve(engine, requested),
-        _ => Err("Leader supports local Claude and Codex chats only".into()),
+        "agy" => policy.agy.resolve(engine, requested),
+        "cursor" => policy.cursor.resolve(engine, requested),
+        _ => Err("Child tasks support local Claude, Codex, AGY and Cursor chats only".into()),
     }
 }
 
@@ -107,7 +113,9 @@ mod tests {
             serde_json::to_value(snapshot(&settings).unwrap()).unwrap(),
             json!({
                 "claude":{"allowedModels":null,"defaultModel":"sonnet"},
-                "codex":{"allowedModels":null,"defaultModel":null}
+                "codex":{"allowedModels":null,"defaultModel":null},
+                "agy":{"allowedModels":null,"defaultModel":null},
+                "cursor":{"allowedModels":null,"defaultModel":null}
             })
         );
     }
@@ -174,6 +182,24 @@ mod tests {
     }
 
     #[test]
+    fn agy_policy_preserves_exact_variants_defaults_and_disable() {
+        let mut settings = settings(
+            json!({"agy":["gemini-3.8-flash-high","claude-opus-4-6"]}),
+            json!({"agy":"claude-opus-4-6"}),
+        );
+        assert_eq!(resolve(&settings, "agy", None).unwrap().as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(resolve(&settings, "agy", Some("gemini-3.8-flash-high")).unwrap().as_deref(), Some("gemini-3.8-flash-high"));
+        assert!(resolve(&settings, "agy", Some("gemini-3.8-flash")).unwrap_err().contains("not allowed"));
+        settings.default_models.insert("agy".into(), "outside-policy".into());
+        assert_eq!(resolve(&settings, "agy", None).unwrap().as_deref(), Some("gemini-3.8-flash-high"));
+        settings.leader_allowed_models.insert("agy".into(), vec![]);
+        assert!(resolve(&settings, "agy", None).unwrap_err().contains("disabled for agy"));
+        assert!(resolve(&settings, "agy", Some("claude-opus-4-6")).is_err());
+        settings.leader_allowed_models.remove("agy");
+        assert_eq!(resolve(&settings, "agy", Some("custom-model")).unwrap().as_deref(), Some("custom-model"));
+    }
+
+    #[test]
     fn response_defaults_match_resolver_and_fail_closed_on_invalid_policy() {
         for (models, app_default) in [
             (json!({}), json!({})),
@@ -186,7 +212,7 @@ mod tests {
         ] {
             let settings = settings(models, app_default);
             let response = serde_json::to_value(snapshot(&settings).unwrap()).unwrap();
-            for engine in ["claude", "codex"] {
+            for engine in ["claude", "codex", "agy", "cursor"] {
                 let expected = resolve(&settings, engine, None).ok().flatten();
                 assert_eq!(response[engine]["defaultModel"], json!(expected));
             }

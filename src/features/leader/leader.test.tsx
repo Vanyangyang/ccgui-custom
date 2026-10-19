@@ -9,7 +9,7 @@ import { handleEngineEvents, settledRuns, upsertSessionMetaInto, type EngineEven
 import { EMPTY_SESSION, runRouting } from "@/features/chat/store/stream";
 import { createSessionActions } from "@/features/chat/store/sessions";
 import type { ChatStore } from "@/features/chat/store/types";
-import type { SessionPage } from "@/lib/ipc";
+import type { SessionMeta, SessionPage } from "@/lib/ipc";
 import { ipc } from "@/lib/ipc";
 import { pluginBus, resetPluginBusForTests, SESSION_ACTIVATED_TOPIC } from "@/features/plugins/runtime/events";
 import { leaderHistoryLoaded, leaderEventAllowed, isReclaimedLeaderSession } from "./event-state";
@@ -56,44 +56,44 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); node.remove(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe("Leader sidebar tree", () => {
-  it("shows and manages an enabled Windows root whose native paths use backslashes", async () => {
+  it("manages a Windows parent from its branches without an enabled mode", async () => {
     const identity = { ...parent, workspacePath: "G:/project" };
     const child = { ...branch("child"), workspacePath: "G:\\project" };
-    const native: LeaderSnapshot = { leaders: [{ ...identity, workspacePath: "G:\\project" }], branches: [child] };
+    const native: LeaderSnapshot = { leaders: [], branches: [child] };
     useLeaderStore.setState({ snapshot: native, managing: identity });
-    vi.mocked(invoke).mockImplementation(async (command) => command === "leader_branch_action" ? child : native);
+    vi.mocked(invoke).mockImplementation(async (command) => command === "task_branch_action" ? child : native);
     useChatStore.setState({ sessions: [{ ...identity, title: "Windows root", customTitle: null, filePath: "", fileSize: 0, fileMtimeMs: 0,
       preview: "", createdAt: 1, updatedAt: 1, messageCount: 0, pinned: false }] });
     await act(async () => root.render(<><ThreadContextMenu menu={{ x: 0, y: 0, threadId: "claude/root" }} onClose={() => {}} onThreadAction={vi.fn()} /><LeaderManagementHost /></>));
     const menu = document.body.querySelector('[role="menu"]')!;
-    expect(menu.textContent).toContain("leader.disable");
+    expect(menu.textContent).toContain("leader.manage");
+    expect(menu.textContent).not.toContain("leader.disable");
     expect(menu.textContent).not.toContain("chat.deleteSession");
     const dialog = document.body.querySelector('[role="dialog"]')!;
     expect(dialog.textContent).toContain(child.title);
     await act(async () => { await useLeaderStore.getState().act(identity, child.id, "renew"); });
-    expect(invoke).toHaveBeenCalledWith("leader_branch_action", { parentEngine: "claude", parentSessionId: "root", workspacePath: "G:/project", branchId: child.id, action: "renew" });
+    expect(invoke).toHaveBeenCalledWith("task_branch_action", { parentEngine: "claude", parentSessionId: "root", workspacePath: "G:/project", branchId: child.id, action: "renew" });
     for (const workspacePath of ["G:/other", "G:/project/child", "/project\\name"]) {
       await act(async () => { await expect(useLeaderStore.getState().act({ ...identity, workspacePath }, child.id, "renew")).rejects.toThrow(); });
     }
-    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "leader_branch_action")).toHaveLength(1);
+    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "task_branch_action")).toHaveLength(1);
   });
-  it("protects an enabled zero-child root from ordinary menu and hover archive/delete while keeping group management", async () => {
+  it("ignores a legacy zero-child leader marker and keeps ordinary archive/delete available", async () => {
     const empty: LeaderSnapshot = { leaders: [parent], branches: [] };
     useLeaderStore.setState({ snapshot: empty }); vi.mocked(invoke).mockResolvedValue(empty);
     useChatStore.setState({ sessions: [{ ...parent, title: "Empty Leader root", customTitle: null, filePath: "", fileSize: 0, fileMtimeMs: 0,
       preview: "", createdAt: 1, updatedAt: 1, messageCount: 0, pinned: false }] });
     const grouped = groupLeaderThreads([rows()[0]], empty, "/branches");
-    expect(grouped[0]).toMatchObject({ isLeader: true, protectedFromDeletion: true });
+    expect(grouped[0].isLeader).not.toBe(true);
+    expect(grouped[0].protectedFromDeletion).not.toBe(true);
     const actions = vi.fn();
-    await act(async () => root.render(<AiChatSidebar repos={[{ id: "ws", label: "workspace", threads: grouped }]} onThreadAction={actions} />));
-    expect(node.querySelector('button[aria-label="chat.deleteSession"]')).toBeNull();
+    await act(async () => root.render(<AiChatSidebar repos={[{ id: "ws", label: "workspace", defaultOpen: true, threads: grouped }]} activeThreadId="claude/root" onThreadAction={actions} />));
+    expect(node.querySelector('button[aria-label="chat.deleteSession"]')).not.toBeNull();
     await act(async () => root.render(<ThreadContextMenu menu={{ x: 0, y: 0, threadId: "claude/root" }} onClose={() => {}} onThreadAction={actions} />));
     const menu = document.body.querySelector('[role="menu"]')!;
-    expect(menu.textContent).not.toContain("chat.archiveSession"); expect(menu.textContent).not.toContain("chat.deleteSession");
-    const groupArchive = [...menu.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "leader.archiveGroup")!;
-    expect(groupArchive).toBeTruthy();
-    await act(async () => groupArchive.click());
-    expect(useLeaderStore.getState().managing).toEqual(parent); expect(actions).not.toHaveBeenCalled();
+    expect(menu.textContent).toContain("chat.archiveSession"); expect(menu.textContent).toContain("chat.deleteSession");
+    for (const label of ["leader.enable", "leader.disable", "leader.manage", "leader.archiveGroup", "leader.deleteGroup"]) expect(menu.textContent).not.toContain(label);
+    expect(useLeaderStore.getState().managing).toBeNull(); expect(actions).not.toHaveBeenCalled();
     const disabled = groupLeaderThreads([rows()[0]], { leaders: [], branches: [] }, "/branches");
     expect(disabled[0].protectedFromDeletion).not.toBe(true);
   });
@@ -126,16 +126,16 @@ describe("Leader sidebar tree", () => {
     await act(async () => remove.click());
     expect(useLeaderStore.getState().managing).toEqual(parent);
     expect(actions).not.toHaveBeenCalled();
-    expect(invoke).not.toHaveBeenCalledWith("leader_group_action", expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith("task_group_action", expect.anything());
     const management = document.body.querySelector('[role="dialog"]')!;
     const confirmEntry = [...management.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "leader.deleteGroup")!;
     await act(async () => confirmEntry.click());
     const confirmation = [...document.body.querySelectorAll('[role="dialog"]')].find((d) => d.textContent?.includes("leader.deleteGroupConfirm"))!;
     expect(confirmation.textContent).toContain("leader.deleteGroupConfirm:root:2");
-    expect(invoke).not.toHaveBeenCalledWith("leader_group_action", expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith("task_group_action", expect.anything());
     await act(async () => [...confirmation.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "common.cancel")!.click());
     expect(document.body.textContent).not.toContain("leader.deleteGroupConfirm");
-    expect(invoke).not.toHaveBeenCalledWith("leader_group_action", expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith("task_group_action", expect.anything());
     await act(async () => useLeaderStore.setState({ busy: true }));
     expect(remove.disabled).toBe(true);
   });
@@ -245,7 +245,7 @@ describe("Leader TTL and context management display", () => {
     useLeaderStore.setState({ managing: parent, snapshot: currentSnapshot });
     vi.mocked(ipc.loadSessionPage).mockResolvedValue({ messages: [{ seq: 1, role: "assistant", text: "history", ts: null, usage: { input_tokens: 600_000, model_context_window: 1_000_000 } }], subagentHistory: [], nextBefore: null });
     vi.mocked(invoke).mockImplementation(async (command, args) => {
-      if (command !== "leader_branch_action") return currentSnapshot;
+      if (command !== "task_branch_action") return currentSnapshot;
       const renewed = { ...currentSnapshot.branches.find((child) => child.id === (args as { branchId: string }).branchId)!, expired: false, deadlineAt: Date.now() + 3600_000 };
       currentSnapshot = { ...currentSnapshot, branches: currentSnapshot.branches.map((child) => child.id === renewed.id ? renewed : child) };
       return renewed;
@@ -257,11 +257,11 @@ describe("Leader TTL and context management display", () => {
     await act(async () => renew("renew-codex").click());
     expect(dialog.querySelector('[data-leader-branch="renew-codex"]')?.textContent).not.toContain("leader.compactSuggestion");
     await act(async () => renew("renew-claude").click());
-    const defaultCalls = vi.mocked(invoke).mock.calls.filter(([command]) => command === "leader_branch_action");
+    const defaultCalls = vi.mocked(invoke).mock.calls.filter(([command]) => command === "task_branch_action");
     expect(defaultCalls).toHaveLength(2); expect(defaultCalls.every(([, args]) => !("ttlSeconds" in (args as object)))).toBe(true);
     await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "45"); input.dispatchEvent(new Event("input", { bubbles: true })); });
     await act(async () => renew("renew-codex").click());
-    expect(invoke).toHaveBeenCalledWith("leader_branch_action", { parentEngine: "claude", parentSessionId: "root", workspacePath: "/branches", branchId: "renew-codex", action: "renew", ttlSeconds: 2700 });
+    expect(invoke).toHaveBeenCalledWith("task_branch_action", { parentEngine: "claude", parentSessionId: "root", workspacePath: "/branches", branchId: "renew-codex", action: "renew", ttlSeconds: 2700 });
   });
   it.each(["0", "0.5"])("shows invalid renewal input %s and prevents IPC until the input is cleared", async (value) => {
     useLeaderStore.setState({ managing: parent });
@@ -323,10 +323,29 @@ function deps(): EngineEventDeps {
 describe("Leader over the remote browser transport", () => {
   beforeEach(() => { runtime.web = true; });
 
-  it("offers mode, child management and group actions for host-local sessions", async () => {
+  it("offers AGY root controls and direct-child management without ordinary deletion", async () => {
+    const agyParent = { ...parent, engine: "agy" };
+    const child = branch("agy-child", "agy", "root", "agy");
+    useLeaderStore.setState({ snapshot: { leaders: [agyParent], branches: [child] } });
+    useChatStore.setState({ sessions: [{ engine: "agy", sessionId: "root", workspacePath: parent.workspacePath } as SessionMeta] });
+    await act(async () => root.render(<ThreadContextMenu menu={{ x: 0, y: 0, threadId: "agy/root" }} onClose={() => {}} />));
+    let menu = document.body.querySelector('[role="menu"]')!;
+    for (const label of ["leader.manage", "leader.archiveGroup", "leader.deleteGroup"]) expect(menu.textContent).toContain(label);
+    expect(menu.textContent).not.toContain("leader.disable");
+    expect(menu.textContent).not.toContain("chat.deleteSession");
+    await act(async () => root.render(<ThreadContextMenu menu={{ x: 0, y: 0, threadId: "agy/agy-child" }} onClose={() => {}} />));
+    menu = document.body.querySelector('[role="menu"]')!;
+    expect(menu.textContent).toContain("leader.goParent");
+    expect(menu.textContent).toContain("leader.manage");
+    expect(menu.textContent).not.toContain("leader.enable");
+    expect(menu.textContent).not.toContain("chat.deleteSession");
+  });
+
+  it("offers child management and group actions for host-local sessions without a mode switch", async () => {
     await act(async () => root.render(<ThreadContextMenu menu={{ x: 0, y: 0, threadId: "claude/root" }} onClose={() => {}} />));
     const menu = document.body.querySelector('[role="menu"]')!;
-    for (const label of ["leader.disable", "leader.manage", "leader.archiveGroup", "leader.deleteGroup"]) expect(menu.textContent).toContain(label);
+    for (const label of ["leader.manage", "leader.archiveGroup", "leader.deleteGroup"]) expect(menu.textContent).toContain(label);
+    expect(menu.textContent).not.toContain("leader.disable");
     await act(async () => root.render(<ThreadContextMenu menu={{ x: 0, y: 0, threadId: "codex/child" }} onClose={() => {}} />));
     expect(document.body.querySelector('[role="menu"]')!.textContent).toContain("leader.manage");
     await act(async () => useLeaderStore.setState({ managing: parent }));
@@ -337,7 +356,7 @@ describe("Leader over the remote browser transport", () => {
     const renew = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "leader.renew")!;
     vi.mocked(invoke).mockResolvedValueOnce(branch("child")).mockResolvedValueOnce(snapshot());
     await act(async () => renew.click());
-    expect(invoke).toHaveBeenCalledWith("leader_branch_action", { parentEngine: "claude", parentSessionId: "root", workspacePath: "/branches", branchId: "child", action: "renew" });
+    expect(invoke).toHaveBeenCalledWith("task_branch_action", { parentEngine: "claude", parentSessionId: "root", workspacePath: "/branches", branchId: "child", action: "renew" });
   });
 
   it.each(["remote", "unsupported"])("keeps mode unavailable for %s sessions", async (kind) => {
@@ -349,16 +368,17 @@ describe("Leader over the remote browser transport", () => {
     expect(document.body.querySelector('[role="menu"]')?.textContent).not.toContain("leader.enable");
   });
 
-  it("refreshes and changes mode through IPC, retaining server authority errors", async () => {
+  it("refreshes the authoritative branch snapshot and preserves it on read failure", async () => {
     await useLeaderStore.getState().refresh();
-    expect(invoke).toHaveBeenCalledExactlyOnceWith("leader_snapshot", {});
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("task_snapshot", {});
     const next = { leaders: [], branches: [] };
     vi.mocked(invoke).mockResolvedValueOnce(next);
-    await useLeaderStore.getState().setMode(parent, false);
-    expect(invoke).toHaveBeenLastCalledWith("leader_set_mode", { ...parent, enabled: false });
+    await useLeaderStore.getState().refresh();
+    expect(invoke).toHaveBeenLastCalledWith("task_snapshot", {});
     expect(useLeaderStore.getState().snapshot).toBe(next);
     vi.mocked(invoke).mockRejectedValueOnce(new Error("Leader workspace authority rejected"));
-    await expect(useLeaderStore.getState().setMode(parent, true)).rejects.toThrow("workspace authority rejected");
+    await useLeaderStore.getState().refresh();
+    expect(useLeaderStore.getState().snapshot).toBe(next);
     expect(useLeaderStore.getState()).toMatchObject({ error: "Leader workspace authority rejected", busy: false });
   });
 
@@ -366,8 +386,8 @@ describe("Leader over the remote browser transport", () => {
     const result = { ...branch("child"), state: action === "reclaim" ? "reclaimed" as const : "stopped" as const };
     vi.mocked(invoke).mockResolvedValueOnce(result).mockResolvedValueOnce(snapshot());
     await useLeaderStore.getState().act(parent, "child", action);
-    expect(invoke).toHaveBeenNthCalledWith(1, "leader_branch_action", { parentEngine: "claude", parentSessionId: "root", workspacePath: "/branches", branchId: "child", action });
-    expect(invoke).toHaveBeenNthCalledWith(2, "leader_snapshot", {});
+    expect(invoke).toHaveBeenNthCalledWith(1, "task_branch_action", { parentEngine: "claude", parentSessionId: "root", workspacePath: "/branches", branchId: "child", action });
+    expect(invoke).toHaveBeenNthCalledWith(2, "task_snapshot", {});
     vi.mocked(invoke).mockClear();
     await expect(useLeaderStore.getState().act({ ...parent, sessionId: "sibling" }, "child", action)).rejects.toThrow();
     expect(invoke).not.toHaveBeenCalled();
@@ -378,7 +398,7 @@ describe("Leader over the remote browser transport", () => {
     const next: LeaderSnapshot = { leaders: [parent], branches: [] };
     vi.mocked(invoke).mockResolvedValueOnce(next);
     await useLeaderStore.getState().groupAction(parent, action);
-    expect(invoke).toHaveBeenCalledExactlyOnceWith("leader_group_action", { ...parent, action });
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("task_group_action", { ...parent, action });
     expect(useLeaderStore.getState().snapshot).toBe(next);
     expect(refreshSessions).toHaveBeenCalledTimes(action === "restore" ? 1 : 0);
   });
@@ -398,14 +418,14 @@ describe("Leader runtime connection lifecycle", () => {
     const off = startLeaderRuntime();
     try {
       await vi.waitFor(() => expect(useLeaderStore.getState().snapshot).toBe(initial));
-      expect([...callbacks.keys()]).toEqual(["leader://changed", "transport://connected"]);
-      expect(invoke).toHaveBeenCalledExactlyOnceWith("leader_snapshot", {});
+      expect([...callbacks.keys()]).toEqual(["task://changed", "transport://connected"]);
+      expect(invoke).toHaveBeenCalledExactlyOnceWith("task_snapshot", {});
       const changed = snapshot();
       vi.mocked(invoke).mockResolvedValueOnce(changed);
-      callbacks.get("leader://changed")!({ payload: null });
+      callbacks.get("task://changed")!({ payload: null });
       await vi.waitFor(() => expect(useLeaderStore.getState().snapshot).toBe(changed));
       vi.mocked(invoke).mockRejectedValueOnce(new Error("web bridge disconnected"));
-      callbacks.get("leader://changed")!({ payload: null });
+      callbacks.get("task://changed")!({ payload: null });
       await vi.waitFor(() => expect(useLeaderStore.getState().error).toBe("web bridge disconnected"));
       const reconnected: LeaderSnapshot = { ...changed, branches: [...changed.branches, branch("reconnected")] };
       vi.mocked(invoke).mockResolvedValueOnce(reconnected);
@@ -524,7 +544,7 @@ describe("parent management and lifecycle", () => {
     try {
       vi.mocked(invoke).mockResolvedValueOnce(archived);
       await useLeaderStore.getState().groupAction(groupRoot, "archive");
-      expect(invoke).toHaveBeenLastCalledWith("leader_group_action", { ...groupRoot, action: "archive" });
+      expect(invoke).toHaveBeenLastCalledWith("task_group_action", { ...groupRoot, action: "archive" });
       expect(useChatStore.getState().openTabs).toEqual([survivor]); expect(useChatStore.getState().active).toMatchObject(survivor);
       expect(activated).toHaveBeenCalledExactlyOnceWith({ engine: survivor.engine, sessionId: survivor.sessionId });
       for (const key of keys) { expect(useChatStore.getState().bySession[key]).toBeUndefined(); expect(useChatStore.getState().drafts[key]).toBeUndefined(); expect(isReclaimedLeaderSession(key)).toBe(false); }
@@ -557,8 +577,8 @@ describe("parent management and lifecycle", () => {
       members: [parent, { engine: "codex", sessionId: "child", workspacePath: "/branches" }], branchIds: before.branches.map((b) => b.id), deletionStarted: true }] };
     vi.mocked(invoke).mockRejectedValueOnce(new Error("Second transcript deletion failed")).mockResolvedValueOnce(partial);
     await expect(useLeaderStore.getState().groupAction(parent, "delete")).rejects.toThrow("Second transcript deletion failed");
-    expect(invoke).toHaveBeenNthCalledWith(1, "leader_group_action", { ...parent, action: "delete" });
-    expect(invoke).toHaveBeenNthCalledWith(2, "leader_snapshot", {});
+    expect(invoke).toHaveBeenNthCalledWith(1, "task_group_action", { ...parent, action: "delete" });
+    expect(invoke).toHaveBeenNthCalledWith(2, "task_snapshot", {});
     expect(invoke).toHaveBeenCalledTimes(2); expect(ipc.rescanSessions).not.toHaveBeenCalled();
     expect(useLeaderStore.getState().snapshot).toBe(partial);
     expect(useLeaderStore.getState().snapshot.archivedGroups?.[0].deletionStarted).toBe(true);
@@ -652,7 +672,7 @@ describe("parent management and lifecycle", () => {
     expect(confirmation.textContent).toContain("leader.deleteGroupConfirm:Retained archived title:2");
     vi.mocked(invoke).mockResolvedValueOnce({ leaders: [], branches: [], archivedGroups: [] });
     await act(async () => [...confirmation.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "leader.deleteGroup")!.click());
-    expect(invoke).toHaveBeenCalledWith("leader_group_action", { ...parent, action: "delete" });
+    expect(invoke).toHaveBeenCalledWith("task_group_action", { ...parent, action: "delete" });
   });
   it("shows whole-group controls only at the root, blocks archive for active descendants, and confirms deletion", async () => {
     useLeaderStore.setState({ managing: { engine: "codex", sessionId: "child", workspacePath: "/branches" } });
@@ -677,7 +697,7 @@ describe("parent management and lifecycle", () => {
     expect(confirmation).toBeTruthy();
     vi.mocked(invoke).mockResolvedValueOnce({ leaders: [], branches: [], archivedGroups: [] });
     const confirm = [...confirmation.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "leader.deleteGroup")!;
-    await act(async () => confirm.click()); expect(invoke).toHaveBeenCalledWith("leader_group_action", { ...parent, action: "delete" });
+    await act(async () => confirm.click()); expect(invoke).toHaveBeenCalledWith("task_group_action", { ...parent, action: "delete" });
     expect(useLeaderStore.getState().managing).toBeNull();
   });
   it("preserves pending fallback drafts and composer overrides through normal activation", async () => {
@@ -842,7 +862,7 @@ describe("parent management and lifecycle", () => {
     vi.mocked(invoke).mockResolvedValueOnce(branch("child")).mockResolvedValueOnce(snapshot());
     const renew = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("leader.renew"))!;
     await act(async () => renew.click());
-    expect(invoke).toHaveBeenCalledWith("leader_branch_action", { parentEngine: "claude", parentSessionId: "root", workspacePath: "/branches", branchId: "child", action: "renew" });
+    expect(invoke).toHaveBeenCalledWith("task_branch_action", { parentEngine: "claude", parentSessionId: "root", workspacePath: "/branches", branchId: "child", action: "renew" });
   });
   it("rejects sibling/self branch actions before invoking IPC", async () => {
     await expect(useLeaderStore.getState().act({ engine: "codex", sessionId: "child", workspacePath: "/branches" }, "child", "reclaim")).rejects.toThrow();
@@ -851,7 +871,7 @@ describe("parent management and lifecycle", () => {
   it("sends the chosen direct parent identity and configurable renewal", async () => {
     vi.mocked(invoke).mockResolvedValueOnce(branch("child")).mockResolvedValueOnce(snapshot());
     await useLeaderStore.getState().act(parent, "child", "renew", 2400);
-    expect(invoke).toHaveBeenNthCalledWith(1, "leader_branch_action", { parentEngine: "claude", parentSessionId: "root", workspacePath: "/branches", branchId: "child", action: "renew", ttlSeconds: 2400 });
+    expect(invoke).toHaveBeenNthCalledWith(1, "task_branch_action", { parentEngine: "claude", parentSessionId: "root", workspacePath: "/branches", branchId: "child", action: "renew", ttlSeconds: 2400 });
   });
   it("keeps branch outcome and error after failed reclaim for retry", async () => {
     const before = useLeaderStore.getState().snapshot;

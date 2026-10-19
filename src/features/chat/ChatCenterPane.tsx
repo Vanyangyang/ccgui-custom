@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, type ReactNode } from "react";
 import { centerTabRegistry, pluginIdFromRegistryKey, useRegistry } from "@ccgui/plugin-sdk";
 import { PluginBoundary } from "@/features/plugins/boundary/PluginBoundary";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
@@ -14,6 +14,7 @@ import { ReleaseNotesPane } from "@/features/update/ReleaseNotesPane";
 import { focusComposerWhenVisible } from "@/features/chat/focus-composer";
 import { SplitLayout } from "./split/SplitLayout";
 import type { ActiveSession } from "./store";
+import { publishChatHostPresence } from "@/features/assistant-notices/host-presence";
 
 // CodeMirror + react-markdown are heavy; split them out of the startup chunk.
 const EditorPane = lazy(() => import("@/features/files/EditorPane"));
@@ -207,6 +208,7 @@ export function ChatCenterPane({
     notesActive,
     diffOpen: diffView !== null,
   });
+  useEffect(() => publishChatHostPresence(surfaces.chat), [surfaces.chat]);
   return (
     <>
       <Surface visible={surfaces.chat}>

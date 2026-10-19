@@ -5,15 +5,22 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
 import FolderPlus from "lucide-react/dist/esm/icons/folder-plus";
+import Folders from "lucide-react/dist/esm/icons/folders";
 import FolderSymlink from "lucide-react/dist/esm/icons/folder-symlink";
+import History from "lucide-react/dist/esm/icons/history";
+import ListChecks from "lucide-react/dist/esm/icons/list-checks";
 import {
   WORKSPACE_DROP_TARGET_ATTR,
   WorkspaceSortableList,
 } from "@/components/application/ai-chat/workspace-sortable-list";
 import { ARCHIVED_SECTION_ID } from "@/components/application/ai-chat/use-sidebar-state";
 import { Input } from "@/components/base/input/input";
-import { RepoItem } from "@/components/application/ai-chat/repo-tree";
-import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
+import { RecentThreadList, RepoItem } from "@/components/application/ai-chat/repo-tree";
+import type { AiChatRepo, AiChatRepoSection, AiChatThread, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
+import type { SidebarChatListMode } from "@/components/application/ai-chat/use-sidebar-state";
+import {
+  CrossSessionCommsToggleButton,
+} from "@/features/chat/components/CrossSessionCommsPanel";
 import { cx } from "@/utils/cx";
 
 /** Drop-target container chrome: the drag layer marks the hovered section
@@ -197,6 +204,10 @@ export function WorkspaceSection({
   creatingGroup = false,
   onCreateGroup,
   onCreateGroupCancel,
+  listMode = "workspace",
+  onToggleListMode,
+  onOpenCleanup,
+  recentThreads,
 }: {
   repos: AiChatRepo[];
   /** Grouped repo tree; absent/empty = legacy flat list. */
@@ -230,6 +241,11 @@ export function WorkspaceSection({
    *  open, or null when the name was accepted. */
   onCreateGroup?: (name: string) => string | null;
   onCreateGroupCancel?: () => void;
+  /** 【全部会话】workspace = 按工作区分组；recent = 按最后对话时间合成一张表。 */
+  listMode?: SidebarChatListMode;
+  onToggleListMode?: () => void;
+  onOpenCleanup?: () => void;
+  recentThreads?: AiChatThread[];
 }) {
   const { t } = useTranslation();
   const hasGroups = Boolean(sections?.some((section) => section.id !== null));
@@ -291,20 +307,61 @@ export function WorkspaceSection({
         className="flex w-full items-center justify-between rounded-2lg transition-colors duration-150 data-[drop-hover=true]:bg-background-secondary-hover data-[drop-hover=true]:ring-1 data-[drop-hover=true]:ring-border-button-active"
       >
         <span className="text-body-2-medium text-text-secondary">
-          {t("chat.workspaces")}
+          {listMode === "recent" ? t("chat.allSessions") : t("chat.workspaces")}
         </span>
-        <button
-          type="button"
-          aria-label={t("chat.addWorkspace")}
-          title={t("chat.addWorkspace")}
-          onClick={onAddWorkspace}
-          className="flex size-7 cursor-pointer items-center justify-center rounded-full text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary"
-        >
-          <FolderPlus className="size-4" aria-hidden />
-        </button>
+        <span className="flex items-center gap-0.5">
+          <CrossSessionCommsToggleButton />
+          {onOpenCleanup && (
+            <button
+              type="button"
+              data-testid="sidebar-cleanup-btn"
+              aria-label={t("chat.cleanupOpen")}
+              title={t("chat.cleanupOpen")}
+              onClick={onOpenCleanup}
+              className="flex size-7 cursor-pointer items-center justify-center rounded-full text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary"
+            >
+              <ListChecks className="size-4" aria-hidden />
+            </button>
+          )}
+          {onToggleListMode && (
+            <button
+              type="button"
+              aria-pressed={listMode === "recent"}
+              aria-label={listMode === "recent" ? t("chat.sortByWorkspace") : t("chat.sortByRecent")}
+              title={listMode === "recent" ? t("chat.sortByWorkspace") : t("chat.sortByRecent")}
+              onClick={onToggleListMode}
+              className="flex size-7 cursor-pointer items-center justify-center rounded-full text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary aria-pressed:bg-background-secondary-hover aria-pressed:text-foreground-icon-primary"
+            >
+              {listMode === "recent" ? (
+                <Folders className="size-4" aria-hidden />
+              ) : (
+                <History className="size-4" aria-hidden />
+              )}
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label={t("chat.addWorkspace")}
+            title={t("chat.addWorkspace")}
+            onClick={onAddWorkspace}
+            className="flex size-7 cursor-pointer items-center justify-center rounded-full text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary"
+          >
+            <FolderPlus className="size-4" aria-hidden />
+          </button>
+        </span>
       </div>
-      {!hasGroups && renderRepoList(repos, null)}
-      {hasGroups &&
+      {listMode === "recent" && (
+        <RecentThreadList
+          threads={recentThreads ?? []}
+          threadLimit={repos[0]?.threadLimit}
+          activeThreadId={activeThreadId}
+          onThreadSelect={onThreadSelect}
+          onThreadAction={onThreadAction}
+          onThreadContextMenu={onThreadContextMenu}
+        />
+      )}
+      {listMode !== "recent" && !hasGroups && renderRepoList(repos, null)}
+      {listMode !== "recent" && hasGroups &&
         sections!.map((section) =>
           section.id === null ? (
             <div key="ungrouped" {...{ [WORKSPACE_DROP_TARGET_ATTR]: "" }} className={dropTargetClasses}>

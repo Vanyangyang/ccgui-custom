@@ -18,10 +18,8 @@ pub fn parse_session_file(engine: &str, path: &Path) -> Result<ParsedSession, St
         return Ok(parse_opencode_session(path));
     }
     let reader = open_line_reader(engine, path)?;
-    Ok(collect_session(
-        reader,
-        &extractor_for(engine, ImageMode::Collect, None),
-    ))
+    collect_session(reader, &extractor_for(engine, ImageMode::Collect, None))
+        .map_err(|e| format!("read {}: {e}", path.display()))
 }
 
 /// The message view of a Codex rollout, where the prompts this app handed to
@@ -41,16 +39,16 @@ pub fn parse_session_file_with_handoffs(
         return parse_session_file(engine, path);
     }
     let reader = open_line_reader(engine, path)?;
-    Ok(collect_session(
-        reader,
-        &extractor_for(engine, ImageMode::Collect, handed),
-    ))
+    collect_session(reader, &extractor_for(engine, ImageMode::Collect, handed))
+        .map_err(|e| format!("read {}: {e}", path.display()))
 }
 
 /// Everything the sidebar needs from a scan: title/preview/timestamps/count.
 /// Derived in one streaming pass without materializing the message list or
 /// any image data URLs.
 pub struct ScanSummary {
+    pub prompt_cache: Option<super::prompt_cache::CacheWindow>,
+    pub auxiliary_kind: Option<String>,
     pub title: String,
     pub preview: String,
     pub first_ts: Option<i64>,
@@ -59,9 +57,8 @@ pub struct ScanSummary {
 }
 
 /// The scan-time parse: same line walk as `parse_session_file`, but folds
-/// each row into a bounded accumulator instead of a Vec<Message>. Image-only
-/// user turns (whose data URLs are skipped here) fall out of the count —
-/// the sidebar counts text, and the reader path stays authoritative.
+/// each row into a bounded accumulator instead of a Vec<Message>. Codex image
+/// rows retain empty attachment markers so skipping payloads preserves counts.
 pub fn scan_summary_file(engine: &str, path: &Path) -> Result<ScanSummary, String> {
     if engine == "agy" {
         return Ok(super::agy::scan_agy_summary(path));
@@ -70,19 +67,29 @@ pub fn scan_summary_file(engine: &str, path: &Path) -> Result<ScanSummary, Strin
         return Ok(scan_opencode_summary(path));
     }
     let reader = open_line_reader(engine, path)?;
-    let mut acc = ScanAcc::default();
-    walk_lines(
-        reader,
-        &extractor_for(engine, ImageMode::SkipDataUrls, None),
-        |row| {
-            acc.accept(row);
-        },
-    );
-    Ok(acc.finish())
+    let mut acc = ScanAcc { cursor: engine == "cursor", ..ScanAcc::default() };
+    let cache = std::cell::RefCell::new(super::prompt_cache::Tracker::new(engine));
+    let extract = extractor_for(engine, ImageMode::SkipDataUrls, None);
+    let observed: LineExtractor<'_> = Box::new(|value| {
+        cache.borrow_mut().observe(value);
+        extract(value)
+    });
+    walk_lines(reader, &observed, |row| {
+        acc.accept(row);
+    })
+    .map_err(|e| format!("read {}: {e}", path.display()))?;
+    drop(observed);
+    let mut summary = acc.finish();
+    summary.prompt_cache = cache.into_inner().finish();
+    Ok(summary)
 }
 
-/// dsh session files are zstd-compressed NDJSON; everything else is plain.
+/// DSH and compressed Codex sessions use streaming zstd decoding.
 fn open_line_reader(engine: &str, path: &Path) -> Result<Box<dyn BufRead>, String> {
+    if engine == "codex" {
+        return super::codex_rollout::open_reader(path)
+            .map_err(|e| format!("open {}: {e}", path.display()));
+    }
     let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     if engine == "dsh" {
         let decoder = zstd::stream::read::Decoder::new(std::io::BufReader::new(file))
@@ -129,11 +136,24 @@ fn extractor_for(
 
 /// Line-loop skeleton shared by the full parse and the scan summary: decode
 /// one NDJSON line, extract rows, normalize, hand each to `consume`.
-fn walk_lines(reader: impl BufRead, extract: &LineExtractor<'_>, mut consume: impl FnMut(LineRow)) {
-    for line in reader.lines() {
-        let Ok(line) = line else { continue };
+fn walk_lines(
+    mut reader: impl BufRead,
+    extract: &LineExtractor<'_>,
+    mut consume: impl FnMut(LineRow),
+) -> std::io::Result<()> {
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        if reader.read_until(b'\n', &mut buffer)? == 0 {
+            break;
+        }
+        // An active writer can leave an incomplete UTF-8 line. Keep skipping
+        // malformed payload lines, but propagate actual I/O/decoder failures.
+        let Ok(line) = std::str::from_utf8(&buffer) else {
+            continue;
+        };
         let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.contains("\"type\"") {
+        if trimmed.is_empty() || (!trimmed.contains("\"type\"") && !trimmed.contains("\"role\"")) {
             continue;
         }
         let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
@@ -146,12 +166,122 @@ fn walk_lines(reader: impl BufRead, extract: &LineExtractor<'_>, mut consume: im
             consume(row);
         }
     }
+    Ok(())
 }
 
-fn collect_session(reader: impl BufRead, extract: &LineExtractor<'_>) -> ParsedSession {
+fn collect_session(
+    reader: impl BufRead,
+    extract: &LineExtractor<'_>,
+) -> std::io::Result<ParsedSession> {
     let mut rows = Vec::new();
-    walk_lines(reader, extract, |row| rows.push(row));
-    fold_rows(rows)
+    walk_lines(reader, extract, |row| rows.push(row))?;
+    Ok(fold_rows(rows))
+}
+
+#[derive(Default)]
+struct GeneratedScan {
+    failed: bool,
+    tool_counted: bool,
+    image_counted: bool,
+}
+
+/// Native completion records and raw response items can arrive in either
+/// order. Reconcile only image-producing calls, keeping their first position,
+/// unioning distinct images/text, and letting a terminal failure win.
+fn coalesce_generated_rows(rows: Vec<LineRow>) -> Vec<LineRow> {
+    if !rows.iter().any(|row| row.generated_key.is_some()) { return rows; }
+    #[derive(Default)]
+    struct Seen { tool: Option<usize>, image: Option<usize>, failed: bool }
+    let mut seen = HashMap::<String, Seen>::new();
+    let failures: HashMap<_, _> = rows.iter().filter(|row| row.role == "__generated_failure__")
+        .filter_map(|row| Some((row.generated_key.clone()?, (row.text.clone(), row.result.clone()?))))
+        .collect();
+    let mut out = Vec::<LineRow>::with_capacity(rows.len());
+    for mut row in rows {
+        if row.role == "__generated_failure__" { continue; }
+        let Some(key) = row.generated_key.as_ref() else { out.push(row); continue; };
+        if let Some((name, result)) = failures.get(key) {
+            row.generated_failed = true;
+            if row.role == "tool" {
+                row.result = Some(merge_generated_result(result.clone(), row.result.as_ref().unwrap_or(&Value::Null)));
+                row.text = name.clone();
+            }
+        }
+        let entry = seen.entry(key.clone()).or_default();
+        entry.failed |= row.generated_failed;
+        if entry.failed {
+            row.images.clear();
+            if let Some(index) = entry.image { out[index].images.clear(); }
+        }
+        if row.role == "tool" {
+            if let Some(index) = entry.tool {
+                let current = &mut out[index];
+                let previous = current.result.take().unwrap_or(Value::Null);
+                let incoming = row.result.take().unwrap_or(Value::Null);
+                current.result = Some(if row.generated_failed && !current.generated_failed {
+                    merge_generated_result(incoming, &previous)
+                } else { merge_generated_result(previous, &incoming) });
+                current.generated_failed |= row.generated_failed;
+                if current.text == "tool_result" { current.text = row.text; }
+                continue;
+            }
+            entry.tool = Some(out.len());
+        } else if row.role == "assistant" {
+            if let Some(index) = entry.image {
+                let current = &mut out[index];
+                // A native call produces one image. Prefer its inline history
+                // copy so reload still works after the original file is removed.
+                if row.generated_native {
+                    if current.images.is_empty() || (row.images.iter().any(|image| image.starts_with("data:"))
+                        && !current.images.iter().any(|image| image.starts_with("data:"))) {
+                        current.images = row.images;
+                    }
+                } else {
+                    if crate::engine::generated_images::append_images(&mut current.images, row.images) {
+                        if let Some(tool) = entry.tool {
+                            if let Some(result) = out[tool].result.as_mut() {
+                                result["imageOmitted"] = Value::from("Combined output exceeds 16 images or 32 MiB");
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            entry.image = Some(out.len());
+        }
+        out.push(row);
+    }
+    out
+}
+
+fn merge_generated_result(mut preferred: Value, other: &Value) -> Value {
+    fn texts(value: &Value, out: &mut Vec<String>) {
+        if matches!(type_str(value), "text" | "input_text" | "inputText") {
+            if let Some(text) = value.get("text").and_then(Value::as_str) {
+                if !out.iter().any(|old| old == text) { out.push(text.to_string()); }
+            }
+        }
+        if let Some(parts) = value.as_array() {
+            for part in parts { texts(part, out); }
+        } else {
+            for key in ["output", "result", "content", "contentItems", "additionalOutput"] {
+                if let Some(child) = value.get(key) { texts(child, out); }
+            }
+        }
+    }
+    let mut existing = Vec::new();
+    let mut incoming = Vec::new();
+    texts(&preferred, &mut existing);
+    texts(other, &mut incoming);
+    let additions: Vec<_> = incoming.into_iter().filter(|text| !existing.contains(text))
+        .map(|text| serde_json::json!({"type":"text","text":text})).collect();
+    if !additions.is_empty() {
+        if let Some(fields) = preferred.as_object_mut() {
+            let extra = fields.entry("additionalOutput").or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(parts) = extra.as_array_mut() { parts.extend(additions); }
+        }
+    }
+    preferred
 }
 
 /// Shared fold over extracted rows (usage markers, tool-result pairing,
@@ -167,7 +297,7 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
     // so pairing them back up by the latest row still missing one mislabels
     // parallel calls; the id is what actually names the call.
     let mut call_rows: HashMap<String, usize> = HashMap::new();
-    for row in rows {
+    for row in coalesce_generated_rows(rows) {
         // Window metadata can precede the latest output row (for example,
         // text with usage followed by a tool). Remember only real capacity
         // reports from model output; an explicit model change invalidates it.
@@ -275,9 +405,12 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
     ParsedSession { messages }
 }
 
-/// Bounded scan accumulator: keeps only what the sessions table stores.
+/// Scan accumulator: small generated-call identities, never image payloads.
 #[derive(Default)]
 struct ScanAcc {
+    generated: HashMap<String, GeneratedScan>,
+    cursor: bool,
+    auxiliary_kind: Option<String>,
     count: i64,
     first_ts: Option<String>,
     last_ts: Option<String>,
@@ -288,6 +421,21 @@ struct ScanAcc {
 
 impl ScanAcc {
     fn accept(&mut self, row: LineRow) {
+        if let Some(key) = row.generated_key.as_ref() {
+            let previous = self.generated.entry(key.clone()).or_default();
+            if row.generated_failed && !previous.failed {
+                previous.failed = true;
+                if previous.image_counted { self.count -= 1; previous.image_counted = false; }
+            }
+            if row.role == "tool" {
+                if previous.tool_counted { return; }
+                previous.tool_counted = true;
+            } else if row.role == "assistant" {
+                if previous.failed || previous.image_counted || row.images.is_empty() { return; }
+                previous.image_counted = true;
+            }
+        }
+        if row.role == "__generated_failure__" { return; }
         if row.role == "__usage__" {
             return;
         }
@@ -301,6 +449,12 @@ impl ScanAcc {
         self.last_ts = row.ts.clone();
         match row.role.as_str() {
             "user" => {
+                if self.cursor && self.first_user_text.is_none() {
+                    if let Some((kind, task)) = super::cursor_auxiliary::classify(&row.text) {
+                        self.auxiliary_kind = Some(kind.to_string());
+                        self.title = Some(super::truncate_chars(&super::strip_title_noise(task), 80));
+                    }
+                }
                 // Mirrors strip_title_noise: first non-noise user body wins, the
                 // first user row (even noise) is the fallback.
                 if self.title.is_none() {
@@ -313,7 +467,7 @@ impl ScanAcc {
                     self.first_user_text = Some(row.text);
                 }
             }
-            "assistant" => self.last_assistant_text = Some(row.text),
+            "assistant" if !row.text.trim().is_empty() => self.last_assistant_text = Some(row.text),
             _ => {}
         }
     }
@@ -324,6 +478,8 @@ impl ScanAcc {
             .or_else(|| self.first_user_text.map(|t| super::truncate_chars(&t, 80)))
             .unwrap_or_default();
         ScanSummary {
+            prompt_cache: None,
+            auxiliary_kind: self.auxiliary_kind,
             title,
             preview: self
                 .last_assistant_text
@@ -379,7 +535,7 @@ fn extract_dsh_line(value: &Value) -> LineRows {
 
 /// Paths embedded by `kimi_prompt_with_images` after the marker block, one
 /// `<image path="...">` tag per attachment.
-fn kimi_image_paths(block: &str) -> Vec<String> {
+pub(super) fn kimi_image_paths(block: &str) -> Vec<String> {
     const TAG: &str = "<image path=\"";
     let mut out = Vec::new();
     let mut rest = block;
@@ -446,7 +602,7 @@ fn usage_from_codex_token_info(info: Option<&Value>) -> Option<Value> {
 }
 
 /// Codex `input_image` content part -> its `image_url` (data URL or path).
-fn codex_image_part(part: &Value) -> Option<String> {
+fn codex_image_part(part: &Value, collect: bool) -> Option<String> {
     if part.get("type").and_then(Value::as_str) != Some("input_image") {
         return None;
     }
@@ -454,7 +610,7 @@ fn codex_image_part(part: &Value) -> Option<String> {
     if url.is_empty() {
         None
     } else {
-        Some(url.to_string())
+        Some(if collect { url.to_string() } else { String::new() })
     }
 }
 
@@ -500,6 +656,11 @@ struct LineRow {
     effort: Option<String>,
     duration_ms: Option<i64>,
     images: Vec<String>,
+    /// Same native call can be persisted both as item_completed and as a raw
+    /// response output. Only these generated-image projections are deduplicated.
+    generated_key: Option<String>,
+    generated_failed: bool,
+    generated_native: bool,
 }
 
 impl LineRow {
@@ -520,6 +681,9 @@ impl LineRow {
             effort: None,
             duration_ms: None,
             images: Vec::new(),
+            generated_key: None,
+            generated_failed: false,
+            generated_native: false,
         }
     }
 }
@@ -552,6 +716,115 @@ fn extract_line_messages(engine: &str, value: &Value, images: ImageMode) -> Line
         "codex" => extract_codex_line(value, images),
         "pi" | "omp" => extract_pi_family_line(value, images),
         "qoder" | "qoder-cn" => extract_qoder_line(value, images),
+        "cursor" => extract_cursor_line(value),
+        _ => Vec::new(),
+    }
+}
+
+/// Strip Cursor's `[REDACTED]` thinking placeholder when it appears as a
+/// standalone block or as a leading/trailing paragraph on an assistant turn.
+fn strip_cursor_redacted(text: &str) -> String {
+    let mut s = text.trim();
+    while let Some(before) = s.strip_suffix("[REDACTED]") {
+        s = before.trim_end();
+    }
+    while let Some(after) = s.strip_prefix("[REDACTED]") {
+        s = after.trim_start();
+    }
+    if s.is_empty() {
+        String::new()
+    } else if s.len() == text.trim().len() {
+        text.to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Cursor agent-transcripts lines: `{"role","message":{"content":[..]}}`; the
+/// trailing `{"type":"turn_ended"}` marker carries no message.
+fn extract_cursor_line(value: &Value) -> LineRows {
+    let role = match value.get("role").and_then(Value::as_str) {
+        Some(role @ ("user" | "assistant")) => role,
+        _ => return Vec::new(),
+    };
+    if role == "user" {
+        let text = match value.pointer("/message/content") {
+            Some(Value::Array(parts)) => text_of_parts(parts, true, "\n"),
+            Some(Value::String(text)) => text.clone(),
+            _ => String::new(),
+        };
+        let (display, images) = match text.find(crate::engine::cursor::CURSOR_IMAGE_MARKER) {
+            Some(idx) => (
+                text[..idx].trim_end().to_string(),
+                kimi_image_paths(&text[idx..]),
+            ),
+            None => (text, Vec::new()),
+        };
+        if display.trim().is_empty() && images.is_empty() {
+            return Vec::new();
+        }
+        return vec![LineRow {
+            images,
+            ..LineRow::new("user", display, None)
+        }];
+    }
+
+    match value.pointer("/message/content") {
+        Some(Value::Array(parts)) => {
+            let mut out = Vec::new();
+            let mut text_parts: Vec<String> = Vec::new();
+            let flush_text = |out: &mut LineRows, text_parts: &mut Vec<String>| {
+                if !text_parts.is_empty() {
+                    let joined = text_parts.join("\n");
+                    text_parts.clear();
+                    if !joined.trim().is_empty() {
+                        out.push(LineRow::new("assistant", joined, None));
+                    }
+                }
+            };
+            for part in parts {
+                match type_str(part) {
+                    "text" => {
+                        if let Some(raw) = part.get("text").and_then(Value::as_str) {
+                            let cleaned = strip_cursor_redacted(raw);
+                            if !cleaned.trim().is_empty() {
+                                text_parts.push(cleaned);
+                            }
+                        }
+                    }
+                    "tool_use" => {
+                        flush_text(&mut out, &mut text_parts);
+                        let name = part
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool")
+                            .to_string();
+                        let input = part.get("input");
+                        out.push(LineRow {
+                            path: input.and_then(crate::engine::tool_path_arg),
+                            args: input.and_then(crate::engine::parse_tool_args_value),
+                            todos: input.and_then(crate::engine::parse_todo_args),
+                            tool_call_id: part
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            ..LineRow::new("tool", name, None)
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            flush_text(&mut out, &mut text_parts);
+            out
+        }
+        Some(Value::String(text)) => {
+            let cleaned = strip_cursor_redacted(text);
+            if cleaned.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![LineRow::new("assistant", cleaned, None)]
+            }
+        }
         _ => Vec::new(),
     }
 }
@@ -566,6 +839,13 @@ fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
             let Some(payload) = value.get("payload") else {
                 return Vec::new();
             };
+            match type_str(payload) {
+                "image_generation_call" => return codex_generated_rows(payload, images, ts, true),
+                "function_call_output" | "custom_tool_call_output" => {
+                    return codex_generated_rows(payload, images, ts, false);
+                }
+                _ => {}
+            }
             // Reasoning items persist the visible summary; encrypted
             // content is skipped.
             if payload.get("type").and_then(Value::as_str) == Some("reasoning") {
@@ -596,9 +876,9 @@ fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
                 Some(Value::Array(parts)) => text_of_parts(parts, false, ""),
                 other => content_text(other),
             };
-            let collected = match (images, content) {
-                (ImageMode::Collect, Some(Value::Array(parts))) => {
-                    parts.iter().filter_map(codex_image_part).collect()
+            let collected = match content {
+                Some(Value::Array(parts)) => {
+                    parts.iter().filter_map(|part| codex_image_part(part, images == ImageMode::Collect)).collect()
                 }
                 _ => Vec::new(),
             };
@@ -615,6 +895,17 @@ fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
             let Some(payload) = value.get("payload") else {
                 return Vec::new();
             };
+            if type_str(payload) == "item_completed" {
+                if let Some(item) = payload.get("item") {
+                    match type_str(item) {
+                        "ImageGeneration" | "imageGeneration" => return codex_generated_rows(item, images, ts, true),
+                        "McpToolCall" | "mcpToolCall" | "DynamicToolCall" | "dynamicToolCall" => {
+                            return codex_generated_rows(item, images, ts, false);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if type_str(payload) == "guardian_assessment" {
                 return codex_guardian_assessment(payload, ts).into_iter().collect();
             }
@@ -630,6 +921,49 @@ fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
         }
         _ => Vec::new(),
     }
+}
+
+fn codex_generated_rows(item: &Value, mode: ImageMode, ts: Option<String>, native: bool) -> LineRows {
+    use crate::engine::generated_images;
+    let collect = mode == ImageMode::Collect;
+    let failed = generated_images::failed(item);
+    let images = if native { generated_images::native_history_images(item, collect) }
+        else if failed { Vec::new() }
+        else { generated_images::output_images(item, collect) };
+    let key = item.get("call_id").or_else(|| item.get("id"))
+        .and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_string);
+    let result = if native {
+        // `result` is native base64; only status/path/failure belong in details.
+        generated_images::native_display_result(item)
+    } else {
+        let mut fields = serde_json::Map::new();
+        for field in ["output", "result", "contentItems", "status", "success", "error"] {
+            if let Some(value) = item.get(field) { fields.insert(field.to_string(), generated_images::display_result(value)); }
+        }
+        Value::Object(fields)
+    };
+    let name = if native { "image_generation" }
+        else { item.get("tool").or_else(|| item.get("name")).and_then(Value::as_str).unwrap_or("tool_result") };
+    if !native && !generated_images::contains_images(item) {
+        // A failed item can have no result at all, while its raw response copy
+        // still contains an image. Correlate the failure without adding rows
+        // for unrelated ordinary failed tools.
+        return if failed && key.is_some() { vec![LineRow {
+            result: Some(result), generated_key: key, generated_failed: true,
+            ..LineRow::new("__generated_failure__", name.to_string(), ts)
+        }] } else { Vec::new() };
+    }
+    let mut rows = vec![LineRow {
+        result: Some(result), generated_key: key.clone(), generated_failed: failed, generated_native: native,
+        ..LineRow::new("tool", name.to_string(), ts.clone())
+    }];
+    if !images.is_empty() || failed {
+        // A failed completion can have a raw response copy without status.
+        // Record its identity too; the empty blocker is never rendered/countable.
+        rows.push(LineRow { images, generated_key: key, generated_failed: failed, generated_native: native,
+            ..LineRow::new("assistant", String::new(), ts) });
+    }
+    rows
 }
 
 /// Only terminal, schema-valid assessments are historical rows. Start events
@@ -831,7 +1165,8 @@ fn codex_guardian_action(action: &Value) -> Option<Value> {
 
 /// The thread a rollout belongs to: `rollout-<timestamp>-<thread id>.jsonl`.
 fn codex_rollout_thread(path: &Path) -> Option<String> {
-    let stem = path.file_stem()?.to_str()?;
+    let plain = super::codex_rollout::plain_path(path);
+    let stem = plain.file_stem()?.to_str()?;
     let id = stem.get(stem.len().checked_sub(36)?..)?;
     uuid::Uuid::parse_str(id).ok().map(|_| id.to_string())
 }
@@ -929,6 +1264,15 @@ fn pi_assistant_part(part: &Value, out: &mut LineRows, text: &mut String, ts: &O
 
 /// pi/omp session lines: {type:"message", timestamp, message:{role, content, usage?}}
 fn extract_pi_family_line(value: &Value, images: ImageMode) -> LineRows {
+    if value.get("type").and_then(Value::as_str) == Some("compaction") {
+        if let Some(usage) = crate::engine::pi_family::pi_compaction_usage(value) {
+            return vec![LineRow {
+                usage: Some(usage),
+                ..LineRow::new("__usage__", String::new(), ts_string(value, &["timestamp"]))
+            }];
+        }
+        return Vec::new();
+    }
     if value.get("type").and_then(Value::as_str) != Some("message") {
         return Vec::new();
     }
@@ -1770,6 +2114,216 @@ mod guardian_tests;
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn generated_images_history_recovers_structured_outputs_and_deduplicates_native_copies() {
+        let image = "data:image/png;base64,AA==";
+        let event = serde_json::json!({"type":"event_msg","payload":{"type":"item_completed",
+            "item":{"id":"call-1","type":"McpToolCall","tool":"imagegen","status":"completed",
+                "result":{"content":[{"type":"text","text":"retain before"},{"type":"image","mimeType":"image/png","data":"AA=="},{"type":"text","text":"retain after"}]}}}});
+        let raw = serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"call-1",
+            "output":[{"type":"input_text","text":"retain before"},{"type":"input_image","image_url":image},{"type":"input_text","text":"retain after"}]}});
+        let independent = serde_json::json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call-2",
+            "output":[{"type":"input_image","image_url":image}]}});
+        let text = format!("{event}\n{raw}\n{raw}\n{independent}\n");
+        for input in [&text, &format!("{raw}\n{event}\n{independent}\n")] {
+            let parsed = collect_session(std::io::Cursor::new(input.as_bytes()), &extractor_for("codex", ImageMode::Collect, None)).unwrap();
+            assert_eq!(parsed.messages.len(), 4);
+            assert_eq!(parsed.messages.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(), ["tool","assistant","tool","assistant"]);
+            assert_eq!(parsed.messages[1].images, [image]);
+            assert_eq!(parsed.messages[3].images, [image]);
+            let result = parsed.messages[0].result.as_ref().unwrap().to_string();
+            assert!(result.contains("retain before") && result.contains("retain after"));
+            assert!(!result.contains("base64") && !result.contains("AA=="));
+            let mut acc = ScanAcc::default();
+            walk_lines(std::io::Cursor::new(input.as_bytes()), &extractor_for("codex", ImageMode::SkipDataUrls, None), |row| {
+                assert!(row.images.iter().all(String::is_empty));
+                acc.accept(row);
+            }).unwrap();
+            assert_eq!(acc.finish().message_count, parsed.messages.len() as i64);
+        }
+    }
+
+    #[test]
+    fn generated_images_history_native_result_and_failure_do_not_create_false_success() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let native = serde_json::json!({"type":"response_item","payload":{"type":"image_generation_call","id":"native","status":"completed","result":png}});
+        let failed = serde_json::json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"ImageGeneration","id":"bad","status":"failed","result":png,"failure":{"type":"usageLimitExceeded"}}}});
+        let failed_copy = serde_json::json!({"type":"response_item","payload":{"type":"image_generation_call","id":"bad","status":"completed","result":png}});
+        for text in [format!("{native}\n{native}\n{failed}\n{failed_copy}\n"), format!("{native}\n{failed_copy}\n{failed}\n")] {
+            let parsed = collect_session(std::io::Cursor::new(text.as_bytes()), &extractor_for("codex", ImageMode::Collect, None)).unwrap();
+            assert_eq!(parsed.messages.len(), 3);
+            assert_eq!(parsed.messages[1].images, [format!("data:image/png;base64,{png}")]);
+            assert_eq!(parsed.messages[2].result.as_ref().unwrap()["status"], "failed");
+            assert!(parsed.messages[2].images.is_empty());
+            assert!(!parsed.messages[0].result.as_ref().unwrap().to_string().contains(png));
+            let mut acc = ScanAcc::default();
+            walk_lines(std::io::Cursor::new(text.as_bytes()), &extractor_for("codex", ImageMode::SkipDataUrls, None), |row| acc.accept(row)).unwrap();
+            assert_eq!(acc.finish().message_count, 3);
+        }
+    }
+
+    #[test]
+    fn generated_images_history_merges_additional_output_and_preserves_rejection_diagnostics() {
+        let line = |output: Value| serde_json::json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call","output":output}});
+        let first = line(serde_json::json!([{"type":"input_text","text":"first text"},{"type":"input_image","image_url":"data:image/png;base64,AA=="}]));
+        let second = line(serde_json::json!([{"type":"input_text","text":"first text"},{"type":"input_text","text":"additional text"},
+            {"type":"input_image","image_url":"data:image/png;base64,AA=="},{"type":"input_image","image_url":"data:image/png;base64,AQ=="}]));
+        let invalid = serde_json::json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"invalid",
+            "output":[{"type":"input_image","image_url":"javascript:bad"},{"type":"input_text","text":"retained despite invalid image"}]}});
+        let text = format!("{first}\n{second}\n{second}\n{invalid}\n");
+        let parsed = collect_session(std::io::Cursor::new(text.as_bytes()), &extractor_for("codex", ImageMode::Collect, None)).unwrap();
+        assert_eq!(parsed.messages.len(), 3);
+        assert_eq!(parsed.messages[1].images.len(), 2);
+        let result = parsed.messages[0].result.as_ref().unwrap().to_string();
+        assert_eq!(result.matches("first text").count(), 1);
+        assert_eq!(result.matches("additional text").count(), 1);
+        let rejected = parsed.messages[2].result.as_ref().unwrap().to_string();
+        assert!(rejected.contains("invalid or unsupported") && rejected.contains("retained despite invalid image"));
+        let mut acc = ScanAcc::default();
+        walk_lines(std::io::Cursor::new(text.as_bytes()), &extractor_for("codex", ImageMode::SkipDataUrls, None), |row| acc.accept(row)).unwrap();
+        assert_eq!(acc.finish().message_count, 3);
+    }
+
+    #[test]
+    fn generated_images_history_empty_failed_mcp_result_wins_in_either_order() {
+        let raw = serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"call",
+            "output":[{"type":"input_text","text":"preserve tool text"},{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}});
+        let failure = |id: &str| serde_json::json!({"type":"event_msg","payload":{"type":"item_completed",
+            "item":{"type":"McpToolCall","id":id,"tool":"imagegen","status":"failed","result":null,"error":{"message":"generation failed"}}}});
+        let failed = failure("call");
+        let unrelated = failure("unrelated");
+        for text in [format!("{raw}\n{failed}\n{unrelated}\n"), format!("{failed}\n{raw}\n{unrelated}\n")] {
+            let parsed = collect_session(std::io::Cursor::new(text.as_bytes()), &extractor_for("codex", ImageMode::Collect, None)).unwrap();
+            assert_eq!(parsed.messages.len(), 1);
+            assert_eq!(parsed.messages[0].text, "imagegen");
+            let result = parsed.messages[0].result.as_ref().unwrap();
+            assert_eq!(result["status"], "failed");
+            assert!(result.to_string().contains("preserve tool text"));
+            assert!(parsed.messages[0].images.is_empty());
+            let mut acc = ScanAcc::default();
+            walk_lines(std::io::Cursor::new(text.as_bytes()), &extractor_for("codex", ImageMode::SkipDataUrls, None), |row| acc.accept(row)).unwrap();
+            assert_eq!(acc.finish().message_count, 1);
+        }
+    }
+
+    #[test]
+    fn generated_images_history_prefers_inline_native_copy_when_original_is_missing() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let path = std::env::temp_dir().join(format!("missing-generated-{}.png", uuid::Uuid::new_v4()));
+        assert!(!path.exists());
+        let event = serde_json::json!({"type":"event_msg","payload":{"type":"item_completed","item":{
+            "type":"ImageGeneration","id":"native","status":"completed","savedPath":path}}});
+        let raw = serde_json::json!({"type":"response_item","payload":{"type":"image_generation_call","id":"native","status":"completed","result":png}});
+        let mut both = event.clone();
+        both["payload"]["item"]["result"] = Value::from(png);
+        for text in [format!("{event}\n{raw}\n"), format!("{raw}\n{event}\n"), format!("{both}\n")] {
+            let parsed = collect_session(std::io::Cursor::new(text.as_bytes()), &extractor_for("codex", ImageMode::Collect, None)).unwrap();
+            assert_eq!(parsed.messages.len(), 2);
+            assert_eq!(parsed.messages[1].images, [format!("data:image/png;base64,{png}")]);
+            let mut acc = ScanAcc::default();
+            walk_lines(std::io::Cursor::new(text.as_bytes()), &extractor_for("codex", ImageMode::SkipDataUrls, None), |row| acc.accept(row)).unwrap();
+            assert_eq!(acc.finish().message_count, 2);
+        }
+    }
+
+    #[test]
+    fn generated_images_scan_keeps_readable_preview_after_images_replays_and_failure() {
+        let message = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"Readable preview 中文🙂"}]}});
+        let image = serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"call",
+            "output":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}});
+        let failure = serde_json::json!({"type":"event_msg","payload":{"type":"item_completed","item":{
+            "type":"McpToolCall","id":"call","tool":"imagegen","status":"failed","result":null}}});
+        for (text, count) in [(format!("{message}\n{image}\n{image}\n"), 3),
+            (format!("{message}\n{image}\n{failure}\n{image}\n"), 2)] {
+            let mut acc = ScanAcc::default();
+            walk_lines(std::io::Cursor::new(text.as_bytes()), &extractor_for("codex", ImageMode::SkipDataUrls, None), |row| acc.accept(row)).unwrap();
+            let summary = acc.finish();
+            assert_eq!(summary.preview, "Readable preview 中文🙂");
+            assert_eq!(summary.message_count, count);
+        }
+    }
+
+    #[test]
+    fn compressed_rollout_parse_preserves_messages_and_reports_corruption() {
+        let dir = std::env::temp_dir().join(format!("ccgui-compressed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let thread = "12345678-1234-1234-1234-123456789abc";
+        let plain = dir.join(format!("rollout-2026-10-18-{thread}.jsonl"));
+        let compressed = plain.with_extension("jsonl.zst");
+        let text = "原消息🙂\n第二行";
+        let image = "data:image/png;base64,AA==";
+        let row = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text},{"type":"input_image","image_url":image}]}});
+        let content = format!("bad JSON\n{row}\n");
+        std::fs::write(&compressed, zstd::encode_all(content.as_bytes(), 1).unwrap()).unwrap();
+        for path in [&plain, &compressed] {
+            let parsed = parse_session_file("codex", path).unwrap();
+            assert_eq!(parsed.messages.len(), 1);
+            assert_eq!(parsed.messages[0].text, text);
+            assert_eq!(parsed.messages[0].images, vec![image.to_string()]);
+            assert_eq!(scan_summary_file("codex", path).unwrap().message_count, 1);
+            assert_eq!(codex_rollout_thread(path).as_deref(), Some(thread));
+        }
+        std::fs::write(&compressed, b"not a zstd frame").unwrap();
+        assert!(parse_session_file("codex", &plain).is_err());
+        assert!(scan_summary_file("codex", &compressed).is_err());
+        let mut truncated = zstd::encode_all(content.as_bytes(), 1).unwrap();
+        truncated.pop();
+        std::fs::write(&compressed, truncated).unwrap();
+        assert!(parse_session_file("codex", &plain).is_err());
+        assert!(scan_summary_file("codex", &compressed).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn plain_and_compressed_rollouts_still_skip_malformed_utf8_lines() {
+        let dir = std::env::temp_dir().join(format!("ccgui-rollout-utf8-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join("rollout.jsonl");
+        let compressed = raw.with_extension("jsonl.zst");
+        let row = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"保留完整消息🙂"}]}});
+        let mut content = format!("{row}\n").into_bytes();
+        content.extend_from_slice(b"\xff\n{bad JSON}\n");
+        content.extend_from_slice(format!("{row}\n").as_bytes());
+        // The last character has only its first UTF-8 byte on disk so far.
+        content.extend_from_slice(b"\xe4");
+        std::fs::write(&raw, &content).unwrap();
+        let parsed = parse_session_file("codex", &raw).unwrap();
+        assert_eq!(parsed.messages.len(), 2);
+        std::fs::write(&compressed, zstd::encode_all(content.as_slice(), 1).unwrap()).unwrap();
+        std::fs::remove_file(&raw).unwrap();
+        let parsed = parse_session_file("codex", &raw).unwrap();
+        assert_eq!(parsed.messages.len(), 2);
+        assert_eq!(parsed.messages[1].text, "保留完整消息🙂");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cursor_auxiliary_classification_is_first_user_only_and_preserves_text() {
+        let task = "查找历史扫描入口 🧭\n说明中文与 emoji 🚀";
+        for kind in ["cursor_cce", "cursor_do"] {
+            let prompt = super::super::cursor_auxiliary::fixture(kind, task);
+            let input = serde_json::json!({"role":"user","message":{"content":prompt}}).to_string();
+            let parsed = collect_session(std::io::Cursor::new(&input), &extractor_for("cursor", ImageMode::Collect, None)).unwrap();
+            assert_eq!(parsed.messages[0].text, prompt);
+            let mut acc = ScanAcc { cursor: true, ..ScanAcc::default() };
+            walk_lines(std::io::Cursor::new(&input), &extractor_for("cursor", ImageMode::SkipDataUrls, None), |row| acc.accept(row)).unwrap();
+            let summary = acc.finish();
+            assert_eq!(summary.auxiliary_kind.as_deref(), Some(kind));
+            assert_eq!(summary.title, super::super::truncate_chars(&super::super::strip_title_noise(task), 80));
+
+            let mut acc = ScanAcc { cursor: true, ..ScanAcc::default() };
+            acc.accept(LineRow::new("user", "普通首轮".into(), None));
+            acc.accept(LineRow::new("user", prompt.clone(), None));
+            let summary = acc.finish();
+            assert_eq!(summary.auxiliary_kind, None);
+            assert_eq!(summary.title, "普通首轮");
+            let mut other_engine = ScanAcc::default();
+            other_engine.accept(LineRow::new("user", prompt, None));
+            assert_eq!(other_engine.finish().auxiliary_kind, None);
+        }
+    }
     use super::*;
 
     #[test]
@@ -1848,7 +2402,7 @@ mod tests {
             .join("\n");
         let extractor: LineExtractor<'_> =
             Box::new(|value: &Value| extract_pi_family_line(value, ImageMode::Collect));
-        let parsed = collect_session(std::io::Cursor::new(input), &extractor);
+        let parsed = collect_session(std::io::Cursor::new(input), &extractor).unwrap();
 
         let (first, second) = (&parsed.messages[0], &parsed.messages[1]);
         assert_eq!(
@@ -1892,7 +2446,7 @@ mod tests {
         let input = format!("{}\n{}", call, result);
         let extractor: LineExtractor<'_> =
             Box::new(|value: &Value| extract_pi_family_line(value, ImageMode::Collect));
-        let parsed = collect_session(std::io::Cursor::new(input), &extractor);
+        let parsed = collect_session(std::io::Cursor::new(input), &extractor).unwrap();
         assert_eq!(parsed.messages.len(), 1);
         let todos = parsed.messages[0].todos.as_ref().expect("todos must be populated");
         assert_eq!(todos.items.len(), 1);
@@ -2420,6 +2974,45 @@ mod tests {
     }
 
     #[test]
+    fn cursor_transcript_lines_unwrap_the_timestamp_and_query_envelope() {
+        let user = serde_json::json!({"role":"user","message":{"content":[{"type":"text","text":"<image_files>\n1. /tmp/a.png\n</image_files>\n<timestamp>Wednesday, Oct 14, 2026, 4:07 PM (UTC+8)</timestamp>\n<user_query>\nReply with exactly: PONG! 100%\n</user_query>"}]}});
+        let rows = extract_cursor_line(&user);
+        assert_eq!(rows.len(), 1);
+        let row = normalize_extracted_row(rows.into_iter().next().unwrap()).unwrap();
+        assert_eq!((row.role.as_str(), row.text.as_str()), ("user", "Reply with exactly: PONG! 100%"));
+        let reply = serde_json::json!({"role":"assistant","message":{"content":[{"type":"text","text":"PONG! 100%"}]}});
+        assert_eq!(extract_cursor_line(&reply)[0].text, "PONG! 100%");
+        assert!(extract_cursor_line(&serde_json::json!({"type":"turn_ended","status":"success"})).is_empty());
+
+        // Redacted thinking blocks, tool_use blocks, injected git_status, and plain-string content lines:
+        let lines = [
+            serde_json::json!({"role":"user","message":{"content":[{"type":"text","text":"<git_status>\nclean\n</git_status>"}]}}),
+            serde_json::json!({"role":"user","message":{"content":"<timestamp>t</timestamp>\n<user_query>\nCheck files\n</user_query>"}}),
+            serde_json::json!({"role":"assistant","message":{"content":[{"type":"text","text":"[REDACTED]"},{"type":"tool_use","id":"call_1","name":"Grep","input":{"path":"src/main.rs","pattern":"fn main"}}]}}),
+            serde_json::json!({"role":"assistant","message":{"content":[{"type":"text","text":"Found it.\n\n[REDACTED]"}]}}),
+        ];
+        let input = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        let parsed = collect_session(
+            std::io::Cursor::new(input),
+            &extractor_for("cursor", ImageMode::Collect, None),
+        ).unwrap();
+        let summary: Vec<(&str, &str)> = parsed
+            .messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.text.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("user", "Check files"),
+                ("tool", "Grep"),
+                ("assistant", "Found it."),
+            ]
+        );
+        assert_eq!(parsed.messages[1].path.as_deref(), Some("src/main.rs"));
+    }
+
+    #[test]
     fn qoder_line_skips_sidechains_and_reads_user_prompt() {
         let sidechain = serde_json::json!({
             "type": "user", "uuid": "hidden", "isSidechain": true,
@@ -2464,7 +3057,7 @@ mod tests {
             .join("\n");
         let extractor: LineExtractor<'_> =
             Box::new(|value: &Value| extract_claude_line(value, ImageMode::Collect));
-        collect_session(std::io::Cursor::new(input), &extractor)
+        collect_session(std::io::Cursor::new(input), &extractor).unwrap()
     }
 
     fn claude_usage_line(content: Value, input_tokens: u64, model: &str) -> Value {
@@ -2946,7 +3539,7 @@ mod tests {
             .join("\n");
         let extractor: LineExtractor<'_> =
             Box::new(|value: &Value| extract_qoder_line(value, ImageMode::Collect));
-        let parsed = collect_session(std::io::Cursor::new(input), &extractor);
+        let parsed = collect_session(std::io::Cursor::new(input), &extractor).unwrap();
         assert_eq!(parsed.messages.len(), 2);
         assert_eq!(parsed.messages[0].result, Some(serde_json::json!("body a")));
         assert_eq!(parsed.messages[1].result, Some(serde_json::json!("body b")));
@@ -3049,6 +3642,22 @@ mod tests {
         assert_eq!(summary.first_ts, Some(1_700_000_000_000));
         assert_eq!(summary.last_ts, Some(1_700_000_001_000));
         assert_eq!(summary.message_count, 4);
+        let rows = extract_pi_family_line(
+            &serde_json::json!({
+                "type": "compaction",
+                "timestamp": "2026-10-17T10:00:00Z",
+                "summary": "Compacted summary text",
+                "tokensBefore": 64_000,
+                "usage": { "input": 64_000, "output": 1_850 },
+            }),
+            ImageMode::SkipDataUrls,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].role, "__usage__");
+        assert_eq!(
+            rows[0].usage.as_ref().and_then(|u| u.get("input_tokens")).and_then(Value::as_i64),
+            Some(1_850)
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -14,7 +14,7 @@ use std::sync::Arc;
 pub(super) static SCAN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// Bump when title derivation changes so unchanged files still re-title.
-const TITLE_VERSION: &str = "8";
+const TITLE_VERSION: &str = "13";
 
 /// Titles matching these prefixes were derived before envelope stripping
 /// existed; one migration pass re-derives them even when files are unchanged.
@@ -29,7 +29,8 @@ const NOISE_TITLE_WHERE: &str = "title LIKE '<file %' ESCAPE '\\'
      OR title LIKE '<recommended\\_plugins%' ESCAPE '\\'
      OR title LIKE '<command-message%'
      OR title LIKE '<command-name%'
-     OR title LIKE '<INSTRUCTIONS>%'";
+     OR title LIKE '<INSTRUCTIONS>%'
+     OR title LIKE '[Message from CC GUI %'";
 
 // ==================== Scan ====================
 
@@ -192,12 +193,15 @@ fn tier1_gate(db: &crate::db::Db, signature: String) -> Result<Option<Tier1>, St
         .ok();
     // One-time migration: titles derived before envelope stripping
     // (`<file …` / `[Image #…` / `<user_info>`) or rows with no timestamps
-    // force a single re-derivation even when files are unchanged.
+    // force a single re-derivation even when files are unchanged. Version 10
+    // also rebuilds Cursor classification in KV, including version 9 caches.
+    // Version 11 derives provider cache evidence from Claude/Codex transcripts.
+    // Version 12 adds AGY request-based advisory windows and observed hits.
     let retitle_pending = title_version.as_deref() != Some(TITLE_VERSION)
         && conn
             .query_row(
                 &format!(
-                    "SELECT COUNT(*) FROM sessions WHERE {NOISE_TITLE_WHERE} OR updated_at IS NULL"
+                    "SELECT COUNT(*) FROM sessions WHERE {NOISE_TITLE_WHERE} OR updated_at IS NULL OR engine IN ('cursor','claude','codex','agy')"
                 ),
                 [],
                 |r| r.get::<_, i64>(0),
@@ -252,7 +256,7 @@ fn prefetch_stat_keys(
     if retitle_pending {
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT file_path FROM sessions WHERE {NOISE_TITLE_WHERE} OR updated_at IS NULL"
+                "SELECT file_path FROM sessions WHERE {NOISE_TITLE_WHERE} OR updated_at IS NULL OR engine IN ('cursor','claude','codex','agy')"
             ))
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -369,15 +373,19 @@ fn prune_engine_subagent_sessions(
     if dead.is_empty() {
         return Ok(false);
     }
-    let conn = db.0.lock();
+    let mut conn = db.0.lock();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
     for id in &dead {
-        conn.execute(
+        tx.execute(
             "DELETE FROM sessions WHERE engine=?1 AND session_id=?2",
             rusqlite::params![engine, id],
         )
         .map_err(|e| e.to_string())?;
-        crate::engine::plan_review::delete_reviews_for_session(&conn, engine, id)?;
+        crate::db::session_auxiliary::set(&tx, engine, id, None).map_err(|e| e.to_string())?;
+        super::prompt_cache::set(&tx, engine, id, None).map_err(|e| e.to_string())?;
+        crate::engine::plan_review::delete_reviews_for_session(&tx, engine, id)?;
     }
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(true)
 }
 
@@ -435,6 +443,8 @@ fn prune_codex_sessions_outside_home(db: &crate::db::Db) -> Result<bool, String>
             rusqlite::params![id],
         )
         .map_err(|e| e.to_string())?;
+        crate::db::session_auxiliary::set(&tx, "codex", id, None).map_err(|e| e.to_string())?;
+        super::prompt_cache::set(&tx, "codex", id, None).map_err(|e| e.to_string())?;
         crate::engine::plan_review::delete_reviews_for_session(&tx, "codex", id)?;
     }
     tx.commit().map_err(|e| e.to_string())?;
@@ -453,6 +463,13 @@ fn upsert_rows(db: &crate::db::Db, rows: &[PreparedUpsert], tier1: &Tier1) -> Re
     let mut conn = db.0.lock();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     for row in rows {
+        if row.summary.auxiliary_kind.is_some() {
+            tx.execute(
+                "UPDATE session_auto_titles SET title=NULL WHERE engine=?1 AND session_id=?2 AND title=?3",
+                rusqlite::params![row.engine, row.session_id,
+                    super::truncate_chars("Request provenance (declared by the upstream caller, not independently authenticated):", 80)],
+            ).map_err(|e| e.to_string())?;
+        }
         // Engines whose jsonl has no per-line timestamps would otherwise land
         // at updated_at=0 and fall off the sidebar's recent list. File mtime
         // is the fallback for every engine, not a grok-only special case.
@@ -486,6 +503,13 @@ fn upsert_rows(db: &crate::db::Db, rows: &[PreparedUpsert], tier1: &Tier1) -> Re
             ],
         )
         .map_err(|e| e.to_string())?;
+        crate::db::session_auxiliary::set(
+            &tx,
+            row.engine,
+            &row.session_id,
+            row.summary.auxiliary_kind.as_deref(),
+        ).map_err(|e| e.to_string())?;
+        super::prompt_cache::set(&tx, row.engine, &row.session_id, row.summary.prompt_cache.as_ref()).map_err(|e| e.to_string())?;
     }
     tx.execute(
         "INSERT INTO meta(key, value) VALUES('stat_signature', ?1)
@@ -615,6 +639,101 @@ pub fn spawn_scan(db: Arc<crate::db::Db>, sink: Arc<crate::event_sink::EventSink
 
 #[cfg(test)]
 pub(super) mod tests {
+
+    #[test]
+    fn prompt_cache_backfills_unchanged_history_and_ignores_late_activity() -> Result<(), String> {
+        let home = scratch_dir("prompt-cache-migration");
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("session.jsonl");
+        let lines = [
+            serde_json::json!({"type":"user","timestamp":"2026-10-17T10:00:00Z","message":{"role":"user","content":"hello"}}),
+            serde_json::json!({"type":"assistant","timestamp":"2026-10-17T10:01:00Z","message":{"role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"response"}],"usage":{"cache_creation":{"ephemeral_1h_input_tokens":2048}}}}),
+            serde_json::json!({"type":"user","timestamp":"2026-10-17T11:00:00Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"long-tool","content":"done"}]}}),
+        ];
+        std::fs::write(&path, lines.iter().map(serde_json::Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let sig = stat_signature(&path).unwrap();
+        let path_str = path.to_string_lossy().to_string();
+        {
+            let conn = db.0.lock();
+            conn.execute("INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms,title,updated_at,pinned,custom_title) VALUES('claude','cache','/ws',?1,?2,?3,'existing',1,1,'用户标题')", rusqlite::params![path_str,sig.0,sig.1]).unwrap();
+            conn.execute("INSERT INTO meta(key,value) VALUES('title_version','10'),('stat_signature','same')", []).unwrap();
+        }
+        let tier = tier1_gate(&db, "same".into())?.expect("unchanged Claude file needs cache backfill");
+        let (stats, stale) = prefetch_stat_keys(&db, tier.retitle_pending)?;
+        let candidate = Candidate { engine: "claude", path: path.clone(), known_id: Some("cache".into()), known_workspace: Some("/ws".into()) };
+        let row = prepare_candidate(&candidate, sig, &stats, &stale, &["/ws".into()]).unwrap();
+        upsert_rows(&db, &[row], &tier)?;
+        let rows = super::super::reader::list_sessions_from(&db)?;
+        let w = rows[0].prompt_cache.as_ref().unwrap();
+        assert_eq!(w.ttl_seconds, 3600);
+        assert_eq!(w.started_at, super::super::parse_ts_ms_str("2026-10-17T10:00:00Z").unwrap());
+        assert_eq!(w.observed_at, super::super::parse_ts_ms_str("2026-10-17T10:01:00Z").unwrap());
+        assert!(rows[0].pinned);
+        assert_eq!(rows[0].custom_title.as_deref(), Some("用户标题"));
+        assert!(tier1_gate(&db, "same".into())?.is_none());
+        std::fs::remove_dir_all(home).unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_auxiliary_migration_reparses_unchanged_files_and_preserves_user_state() -> Result<(), String> {
+        for old_version in ["8", "9"] {
+        let home = scratch_dir("cursor-auxiliary-migration");
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("session.jsonl");
+        let prompt = super::super::cursor_auxiliary::fixture("cursor_do", "修复标题 🚀");
+        std::fs::write(&path, serde_json::json!({"role":"user","message":{"content":prompt}}).to_string()).unwrap();
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let sig = stat_signature(&path).unwrap();
+        let path_str = path.to_string_lossy().to_string();
+        {
+            let conn = db.0.lock();
+            conn.execute("INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms,title,updated_at,pinned,custom_title) VALUES('cursor','aux','/ws',?1,?2,?3,'manual cached scanner title',1,1,'用户标题')", rusqlite::params![path_str,sig.0,sig.1]).unwrap();
+            conn.execute("INSERT INTO meta(key,value) VALUES('title_version',?1),('stat_signature','same')", [old_version]).unwrap();
+            conn.execute("INSERT INTO session_auto_titles(engine,session_id,title,fingerprint,user_turns,policy_version,updated_at) VALUES('cursor','aux',?1,'keep-fingerprint',1,1,1)", [super::super::truncate_chars("Request provenance (declared by the upstream caller, not independently authenticated):",80)]).unwrap();
+            conn.execute("INSERT INTO session_archives(engine,session_id,workspace_path,snapshot_json,archived_at) VALUES('cursor','aux','/ws','original snapshot',1)", []).unwrap();
+        }
+        let tier = tier1_gate(&db, "same".into())?.expect("old Cursor cache must migrate despite unchanged stats");
+        let (stats, stale) = prefetch_stat_keys(&db, tier.retitle_pending)?;
+        assert!(stale.contains(&path_str));
+        let candidate = Candidate { engine: "cursor", path: path.clone(), known_id: Some("aux".into()), known_workspace: Some("/ws".into()) };
+        let row = prepare_candidate(&candidate, sig, &stats, &stale, &["/ws".into()]).unwrap();
+        upsert_rows(&db, &[row], &tier)?;
+        {
+            let conn = db.0.lock();
+            let saved: (String, i64, String) = conn.query_row("SELECT title,pinned,custom_title FROM sessions", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            assert_eq!(saved, ("修复标题 🚀".into(), 1, "用户标题".into()));
+            let auto: (Option<String>, String) = conn.query_row("SELECT title,fingerprint FROM session_auto_titles", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert_eq!(auto, (None,"keep-fingerprint".into()));
+            assert_eq!(conn.query_row("SELECT snapshot_json FROM session_archives", [], |r| r.get::<_,String>(0)).unwrap(), "original snapshot");
+        }
+        assert!(tier1_gate(&db, "same".into())?.is_none());
+        let (stats, stale) = prefetch_stat_keys(&db, false)?;
+        assert!(prepare_candidate(&candidate, sig, &stats, &stale, &["/ws".into()]).is_none());
+        // A meaningful automatic title is also user-visible state: keep it.
+        db.0.lock().execute("UPDATE session_auto_titles SET title='合理自动标题'", []).unwrap();
+        let row = prepare_candidate(&candidate, sig, &stats, &std::collections::HashSet::from([path_str]), &["/ws".into()]).unwrap();
+        upsert_rows(&db, &[row], &tier)?;
+        assert_eq!(db.0.lock().query_row("SELECT title FROM session_auto_titles", [], |r| r.get::<_,String>(0)).unwrap(), "合理自动标题");
+        db.0.lock().execute("DELETE FROM session_archives", []).unwrap();
+        let sessions = super::super::reader::list_sessions_from(&db)?;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].auxiliary_kind.as_deref(), Some("cursor_do"));
+        assert_eq!(sessions[0].custom_title.as_deref(), Some("用户标题"));
+        assert_eq!(sessions[0].title, "合理自动标题");
+        assert!(sessions[0].pinned);
+        assert_eq!(db.plugin_kv_get(crate::db::session_auxiliary::NAMESPACE, "cursor:aux")?, Some(serde_json::json!("cursor_do")));
+        // Reclassification must clear persisted metadata, not retain the old mark.
+        let mut ordinary = prepare_candidate(&candidate, sig, &stats, &std::collections::HashSet::from([path.to_string_lossy().to_string()]), &["/ws".into()]).unwrap();
+        ordinary.summary.auxiliary_kind = None;
+        upsert_rows(&db, &[ordinary], &tier)?;
+        assert_eq!(super::super::reader::list_sessions_from(&db)?[0].auxiliary_kind, None);
+        assert_eq!(db.plugin_kv_get(crate::db::session_auxiliary::NAMESPACE, "cursor:aux")?, None);
+        std::fs::remove_dir_all(home).unwrap();
+        }
+        Ok(())
+    }
     use super::*;
 
     /// Point HOME at a scratch dir for the duration of a test.

@@ -161,6 +161,7 @@ pub(super) fn is_dir(path: &Path) -> bool {
 /// `$OMP_CODING_AGENT_DIR`，缺省 `~/.pi/agent`、`~/.omp/agent`），不在配置根；
 /// omp 是 pi 的 fork，两个变量它都认。
 fn coding_agent_home(env_keys: &[&str], home_dir_name: &str) -> PathBuf {
+    if let Some(home) = crate::development_profile::home() { return home.join(home_dir_name).join("agent"); }
     for key in env_keys {
         if let Some(dir) = std::env::var_os(key).filter(|value| !value.is_empty()) {
             return PathBuf::from(dir);
@@ -188,6 +189,7 @@ fn antigravity_homes() -> Vec<PathBuf> {
 pub(super) enum TargetKind {
     Claude,
     Codex,
+    Cursor,
     Kimi,
     Grok,
     Pi,
@@ -211,7 +213,7 @@ pub(super) struct Target {
 
 /// 支持全部已接入 CLI 的用户级 skills 根；顺序与设置页引擎列表一致
 /// （`config.rs` 的 ENGINE_IDS），Gemini CLI / Hermes 追加在末尾。
-pub(super) static TARGETS: [Target; 14] = [
+pub(super) static TARGETS: [Target; 15] = [
     Target {
         id: "claude",
         label: "Claude",
@@ -223,6 +225,12 @@ pub(super) static TARGETS: [Target; 14] = [
         label: "Codex",
         visible: true,
         kind: TargetKind::Codex,
+    },
+    Target {
+        id: "cursor",
+        label: "Cursor",
+        visible: true,
+        kind: TargetKind::Cursor,
     },
     Target {
         id: "kimi",
@@ -311,6 +319,7 @@ pub(super) fn target_home_dirs(target: &Target) -> Vec<PathBuf> {
     match target.kind {
         TargetKind::Claude => vec![crate::engine::engine_home(Some("CLAUDE_CONFIG_DIR"), ".claude")],
         TargetKind::Codex => vec![crate::engine::codex_home()],
+        TargetKind::Cursor => vec![crate::engine::cursor::cursor_home()],
         TargetKind::Kimi => vec![crate::engine::engine_home(Some("KIMI_CODE_HOME"), ".kimi-code")],
         TargetKind::Grok => vec![crate::engine::engine_home(Some("GROK_HOME"), ".grok")],
         TargetKind::Pi => vec![coding_agent_home(&["PI_CODING_AGENT_DIR"], ".pi")],
@@ -413,11 +422,11 @@ pub(super) struct ReadonlySource {
     pub(super) dir: PathBuf,
 }
 
-/// 内置 skill 的目录名（= `creator_skill::SKILL_ID`）。这些目录即使出现在
+/// 内置 skill 的保留目录名（来自 `creator_skill::BUNDLED_SKILL_IDS`）。这些目录即使出现在
 /// 引擎的托管目标根里也按“内置”处理：只读、禁止删除/导入。
 pub(super) fn bundled_skill_names() -> HashSet<String> {
-    [crate::creator_skill::SKILL_ID.to_string()]
-        .into_iter()
+    crate::creator_skill::BUNDLED_SKILL_IDS.iter()
+        .map(|id| (*id).to_string())
         .collect()
 }
 

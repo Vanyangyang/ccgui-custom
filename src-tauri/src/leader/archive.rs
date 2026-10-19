@@ -118,21 +118,24 @@ pub(super) fn load_groups(conn: &Connection, inner: &mut Inner) -> Result<(), St
     Ok(())
 }
 
-fn session_meta(
+pub(super) fn session_meta(
     conn: &Connection,
     member: &LeaderIdentity,
     fallback: Option<&LeaderBranch>,
 ) -> Result<SessionMeta, String> {
     let saved: Option<SessionMeta> = conn.query_row(
-        "SELECT s.workspace_path,s.file_path,s.file_size,s.file_mtime_ms,COALESCE(at.title,s.title),s.preview,s.created_at,s.updated_at,s.message_count,s.pinned,s.custom_title,
-          m.model,e.effort,p.provider_id,c.ultracode FROM sessions s
+        &format!("SELECT s.workspace_path,s.file_path,s.file_size,s.file_mtime_ms,COALESCE(at.title,s.title),s.preview,s.created_at,s.updated_at,s.message_count,s.pinned,s.custom_title,
+          m.model,e.effort,p.provider_id,c.ultracode,aux.value FROM sessions s
           LEFT JOIN session_auto_titles at ON at.engine=s.engine AND at.session_id=s.session_id
           LEFT JOIN session_models m ON m.engine=s.engine AND m.session_id=s.session_id
           LEFT JOIN session_efforts e ON e.engine=s.engine AND e.session_id=s.session_id
           LEFT JOIN session_providers p ON p.engine=s.engine AND p.session_id=s.session_id
           LEFT JOIN session_claude_options c ON s.engine='claude' AND c.session_id=s.session_id
-          WHERE s.engine=?1 AND s.session_id=?2",
+          LEFT JOIN plugin_kv aux ON aux.plugin_id='{namespace}' AND aux.key=s.engine || ':' || s.session_id
+          WHERE s.engine=?1 AND s.session_id=?2", namespace=crate::db::session_auxiliary::NAMESPACE),
         params![member.engine,member.session_id], |r| Ok(SessionMeta {
+            prompt_cache: None,
+            auxiliary_kind: crate::db::session_auxiliary::decode(r.get(15)?)?,
             engine: member.engine.clone(), session_id: member.session_id.clone(), workspace_path:r.get(0)?,
             file_path:r.get(1)?,file_size:r.get(2)?,file_mtime_ms:r.get(3)?,title:r.get(4)?,preview:r.get(5)?,
             created_at:r.get(6)?,updated_at:r.get(7)?,message_count:r.get(8)?,pinned:r.get(9)?,custom_title:r.get(10)?,
@@ -167,6 +170,8 @@ fn session_meta(
     // A managed native identity can predate the history scan. Never invent an id.
     let branch = fallback.ok_or("Leader root is not a saved chat in this exact workspace")?;
     Ok(SessionMeta {
+        prompt_cache: None,
+        auxiliary_kind: None,
         engine: member.engine.clone(),
         session_id: member.session_id.clone(),
         workspace_path: member.workspace_path.clone(),
@@ -190,6 +195,32 @@ fn session_meta(
         remote: None,
         remote_path: None,
     })
+}
+
+#[cfg(test)]
+mod auxiliary_tests {
+    use super::*;
+
+    #[test]
+    fn auxiliary_kind_is_preserved_in_leader_archive_metadata() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let conn = db.0.lock();
+        conn.execute(
+            "INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms)
+             VALUES('cursor','aux','/ws','/missing.jsonl',0,0)", [],
+        ).unwrap();
+        crate::db::session_auxiliary::set(&conn, "cursor", "aux", Some("cursor_cce")).unwrap();
+        let member = identity("cursor", "aux", "/ws");
+        let saved = session_meta(&conn, &member, None).unwrap();
+        assert_eq!(saved.auxiliary_kind.as_deref(), Some("cursor_cce"));
+        // Leader's archive fallback must also preserve the serialized field.
+        conn.execute(
+            "INSERT INTO session_archives(engine,session_id,workspace_path,snapshot_json,archived_at)
+             VALUES('cursor','aux','/ws',?1,1)", [serde_json::to_string(&saved).unwrap()],
+        ).unwrap();
+        conn.execute("DELETE FROM sessions WHERE engine='cursor' AND session_id='aux'", []).unwrap();
+        assert_eq!(session_meta(&conn, &member, None).unwrap().auxiliary_kind.as_deref(), Some("cursor_cce"));
+    }
 }
 
 impl LeaderManager {
@@ -233,8 +264,22 @@ impl LeaderManager {
         root: &LeaderIdentity,
         ids: &[String],
     ) -> Result<Vec<LeaderIdentity>, String> {
-        let mut members = vec![root.clone()];
-        let mut seen = HashSet::from([(root.engine.clone(), root.session_id.clone())]);
+        self.subtree_members(inner, root, ids, true)
+    }
+
+    pub(super) fn subtree_members(
+        &self,
+        inner: &Inner,
+        root: &LeaderIdentity,
+        ids: &[String],
+        include_root: bool,
+    ) -> Result<Vec<LeaderIdentity>, String> {
+        let mut members = Vec::new();
+        let mut seen = HashSet::new();
+        if include_root {
+            members.push(root.clone());
+            seen.insert((root.engine.clone(), root.session_id.clone()));
+        }
         for id in ids {
             let branch = &inner
                 .branches
@@ -272,11 +317,11 @@ impl LeaderManager {
         {
             return Err("Leader ledger contains a conflicting native identity or workspace".into());
         }
-        members[1..].sort_by_key(key);
+        members[usize::from(include_root)..].sort_by_key(key);
         Ok(members)
     }
 
-    fn group_idle(
+    pub(super) fn group_idle(
         &self,
         inner: &Inner,
         members: &[LeaderIdentity],
@@ -521,7 +566,7 @@ impl LeaderManager {
             .collect();
         direct.sort();
         for id in direct {
-            self.reclaim_owned(root, &id, Some(root)).await?;
+            self.reclaim_owned(root, &id, Some(root), None).await?;
         }
         let db = self.db.clone();
         let delete = self.delete.clone();

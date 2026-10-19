@@ -749,6 +749,7 @@ pub async fn git_worktree_create(
     creation_id: String,
     args: WorktreeCreateArgs,
 ) -> Result<(), String> {
+    let _handoff = crate::handoff::activity("worktree-creation")?;
     let id = creation_id.trim().to_string();
     if id.is_empty() {
         return Err("empty creation_id".to_string());

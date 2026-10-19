@@ -406,7 +406,7 @@ fn build_app(
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
-async fn isolated_agents_cannot_resume_leader_owned_sessions() {
+async fn isolated_agents_cannot_resume_managed_task_sessions() {
     let fixture = TestHarness::new().unwrap();
     write_fake_cli(&fixture, "claude", false);
     let workspace = fixture.root().join("ws").to_string_lossy().to_string();
@@ -414,7 +414,8 @@ async fn isolated_agents_cannot_resume_leader_owned_sessions() {
     let state = app.state::<AppState>();
     ccgui_next_lib::leader::prepare_run(&state.db, "schema-only", "pi", None, &workspace, None).unwrap();
     state.db.0.lock().execute(
-        "INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES('claude','managed-root',?1,1)",
+        "INSERT INTO leader_branches(id,parent_engine,parent_session_id,workspace_path,engine,session_id,state,record_json,permission)
+         VALUES('root-owned-child','claude','managed-root',?1,'claude','another-managed-child','completed','{}','manual')",
         [&workspace],
     ).unwrap();
     state.db.0.lock().execute(
@@ -424,7 +425,7 @@ async fn isolated_agents_cannot_resume_leader_owned_sessions() {
     ).unwrap();
     for source in [Source::Plugin, Source::Mission, Source::ConstrainedChat] {
         for branch_state in ["completed", "running", "waiting", "reclaiming", "reclaimed"] {
-            state.db.0.lock().execute("UPDATE leader_branches SET state=?1", [branch_state]).unwrap();
+            state.db.0.lock().execute("UPDATE leader_branches SET state=?1 WHERE id='fixture-child'", [branch_state]).unwrap();
             for session in ["managed-root", "managed-child", "root-with-children"] {
                 if session == "root-with-children" && branch_state == "reclaimed" { continue; }
                 let result = engine::isolated_send_test_support::send(
@@ -443,7 +444,7 @@ async fn isolated_agents_cannot_resume_leader_owned_sessions() {
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
-async fn ordinary_isolated_agents_keep_their_own_events_and_can_resume_disabled_roots() {
+async fn ordinary_isolated_agents_keep_their_own_events_and_ignore_legacy_role_markers() {
     let fixture = TestHarness::new().unwrap();
     write_fake_cli(&fixture, "claude", false);
     let workspace = fixture.root().join("ws").to_string_lossy().to_string();
@@ -452,6 +453,9 @@ async fn ordinary_isolated_agents_keep_their_own_events_and_can_resume_disabled_
     ccgui_next_lib::leader::prepare_run(&state.db, "schema-only", "pi", None, &workspace, None).unwrap();
     state.db.0.lock().execute(
         "INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES('claude','disabled-root',?1,0)", [&workspace],
+    ).unwrap();
+    state.db.0.lock().execute(
+        "INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES('claude','legacy-enabled-root',?1,1)", [&workspace],
     ).unwrap();
     for (source, event_name) in [(Source::Plugin, ccgui_next_lib::event_sink::PLUGIN_AGENT_EVENT_NAME),
         (Source::Mission, ccgui_next_lib::event_sink::MISSION_AGENT_EVENT_NAME)] {
@@ -462,8 +466,8 @@ async fn ordinary_isolated_agents_keep_their_own_events_and_can_resume_disabled_
                 captured.lock().unwrap().extend(batch);
             }
         });
-        for session in [None, Some("disabled-root".into())] {
-            let run = format!("isolated-normal-{source:?}-{}", session.is_some());
+        for session in [None, Some("disabled-root".into()), Some("legacy-enabled-root".into())] {
+            let run = format!("isolated-normal-{source:?}-{}", session.as_deref().unwrap_or("fresh"));
             engine::isolated_send_test_support::send(state.inner(), source, "claude".into(), workspace.clone(), session, run.clone()).await
                 .unwrap_or_else(|error| panic!("normal isolated send failed: {error}"));
             wait_for_settlement(&app, &events).await;
@@ -831,6 +835,15 @@ async fn codex_steer_cancel_wakes_pending_acknowledgement() {
     assert_eq!(requests.iter().filter(|frame| frame["method"] == "turn/interrupt").count(), 1);
 }
 
+const ORDINARY_TASK_GUIDANCE: &str = concat!(
+    "Collaboration is available for this task without a separate mode. You retain responsibility for decisions, integration and acceptance. ",
+    "Delegate within the user's task when useful and verify deliverables before reporting completion. ",
+    "Each child sees only its task and shares workspace files: specify scope and coordinate edits. ",
+    "Operate only direct children you created. Existing chats contacted with send_message remain independent. ",
+    "Inspect task_list modelPolicy before choosing a model; omitted model and effort use user defaults. ",
+    "Use task_wait when results are needed. TTL expiry prompts inspection, not termination. Completion preserves conversations.",
+);
+
 async fn first_root_live_case(name: &str, root_engine: &str) {
     if !in_coordinator_child(name) { return; }
     let fixture = TestHarness::new().unwrap();
@@ -846,32 +859,29 @@ async fn first_root_live_case(name: &str, root_engine: &str) {
     let state = app.state::<AppState>();
     register_root_workspace(state.inner(), &workspace);
     install_recording_coordinator(state.inner());
-    let run = "enabled-first-root";
+    // Ordinary first sends must not write a mode marker, even when the legacy
+    // table remains present for stored-data migration.
+    state.db.0.lock().execute_batch("CREATE TRIGGER reject_legacy_role_write BEFORE INSERT ON leader_roles BEGIN SELECT RAISE(ABORT, 'ordinary task must not write a role'); END;").unwrap();
+    let run = "ordinary-first-root";
     let session = if root_engine == "claude" { "fake-hang-1" } else { "fake-codex-thread" };
-    let sent = engine::first_root_test_send(state.inner(), "main", root_engine.into(), workspace.clone(), None, run.into()).await.unwrap();
+    let sent = engine::ordinary_task_test_send(state.inner(), "main", root_engine.into(), workspace.clone(), None, run.into()).await.unwrap();
     assert!(sent.session_id.is_none());
     wait_until("first genuine root identity", || count(&events, run, &["session"]) == 1).await;
     assert_eq!(count(&events, run, &["error", "done"]), 0);
     let caller = ccgui_next_lib::leader::Caller {
         run_id: run.into(), engine: root_engine.into(), session_id: session.into(), workspace_path: workspace.clone(),
     };
-    let list = ccgui_next_lib::leader::dispatch(state.inner(), caller.clone(), "leader_list", serde_json::json!({})).await.unwrap();
+    let list = ccgui_next_lib::leader::dispatch(state.inner(), caller.clone(), "task_list", serde_json::json!({})).await.unwrap();
     assert_eq!(list["branches"].as_array().unwrap().len(), 0);
     assert_eq!(state.db.0.lock().query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(state.db.0.lock().query_row("SELECT COUNT(*) FROM leader_roles", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
     // Assert the full root contract, not merely a role label. The fake Claude
     // CLI captures its prompt file before reading the first task from stdin.
-    let root_guidance = concat!(
-        "Leader mode is enabled for this task. You retain responsibility for decisions, integration and acceptance. ",
-        "Delegate when useful and verify deliverables before reporting completion. ",
-        "Each child sees only its task and shares workspace files: specify scope and coordinate edits. ",
-        "Operate only direct children. Inspect leader_list modelPolicy before choosing a model; omitted model and effort use user defaults. ",
-        "Use leader_wait when results are needed. TTL expiry prompts inspection, not termination. Completion preserves conversations.",
-    );
     if root_engine == "claude" {
         let args = claude_args(&fixture);
         let instructions = std::fs::read_to_string(fixture.root().join("ws/claude-system.txt")).unwrap();
         assert!(args.contains("--append-system-prompt-file"), "missing initial root prompt file: {args}");
-        assert_eq!(instructions, root_guidance, "incomplete initial root system guidance");
+        assert_eq!(instructions, ORDINARY_TASK_GUIDANCE, "incomplete initial root system guidance");
         let tasks = std::fs::read_to_string(fixture.root().join("ws/claude-tasks.ndjson")).unwrap();
         assert_eq!(tasks.lines().count(), 1);
         assert!(tasks.contains("first root task"));
@@ -879,14 +889,17 @@ async fn first_root_live_case(name: &str, root_engine: &str) {
         wait_until("Codex first task", || fake_requests(&fixture).iter().any(|frame| frame["method"] == "turn/start")).await;
         let requests = fake_requests(&fixture);
         let thread = requests.iter().find(|frame| frame["method"] == "thread/start").unwrap();
-        assert_eq!(thread["params"]["developerInstructions"].as_str().unwrap(), root_guidance);
+        let expected_instructions = format!("{ORDINARY_TASK_GUIDANCE}\n\n{}",
+            include_str!("../../src/features/interactive-answer/capability-instructions.txt"));
+        assert_eq!(thread["params"]["developerInstructions"].as_str().unwrap(), expected_instructions,
+            "Codex must preserve the complete task role followed by the presentation capability text");
         let configured = requests.iter().position(|frame| frame["method"] == "thread/start").unwrap();
         let first_turn = requests.iter().position(|frame| frame["method"] == "turn/start").unwrap();
         assert!(configured < first_turn, "root guidance must precede the first model turn");
         assert_eq!(requests.iter().filter(|frame| frame["method"] == "turn/start").count(), 1);
         assert!(requests.iter().find(|frame| frame["method"] == "turn/start").unwrap().to_string().contains("first root task"));
     }
-    let child = ccgui_next_lib::leader::dispatch(state.inner(), caller.clone(), "leader_spawn", serde_json::json!({
+    let child = ccgui_next_lib::leader::dispatch(state.inner(), caller.clone(), "task_spawn", serde_json::json!({
         "request_id":"first-child", "engine":if root_engine == "claude" { "codex" } else { "claude" },
         "title":"Child on first turn", "task":"Report a bounded result", "ttl_seconds":60,
     })).await.unwrap();
@@ -895,8 +908,8 @@ async fn first_root_live_case(name: &str, root_engine: &str) {
     let processes = Arc::clone(&state.processes);
     assert!(tokio::task::spawn_blocking(move || processes.kill(run)).await.unwrap());
     wait_until("first root retirement", || retired(run) == Some(true)).await;
-    // The genuine role survives, and memory provenance supports the next
-    // trusted active turn even while the fake CLI has not created history.
+    // Verified identity provenance supports the next trusted active turn even
+    // while the fake CLI has not created history; no persisted mode is needed.
     let followup = "root-followup-before-index";
     engine::send_message_inner(state.inner(), root_engine.into(), workspace.clone(), Some(session.into()),
         "follow-up".into(), None, None, None, None, None, Some(followup.into()), None, None,
@@ -910,7 +923,8 @@ async fn first_root_live_case(name: &str, root_engine: &str) {
         }
     }).await;
     let next_caller = ccgui_next_lib::leader::Caller { run_id: followup.into(), ..caller };
-    ccgui_next_lib::leader::dispatch(state.inner(), next_caller, "leader_list", serde_json::json!({})).await.unwrap();
+    ccgui_next_lib::leader::dispatch(state.inner(), next_caller, "task_list", serde_json::json!({})).await.unwrap();
+    assert_eq!(state.db.0.lock().query_row("SELECT COUNT(*) FROM leader_roles", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
     let processes = Arc::clone(&state.processes);
     tokio::task::spawn_blocking(move || processes.kill(followup)).await.unwrap();
     wait_until("follow-up retirement", || retired(followup) == Some(true)).await;
@@ -938,12 +952,15 @@ async fn first_root_rejection_case(name: &str, engine_name: &str, failure: &str)
     install_recording_coordinator(state.inner());
     let session = if engine_name == "claude" { "fake-hang-1" } else { "fake-codex-thread" };
     if failure == "storage" {
-        state.db.0.lock().execute_batch("CREATE TRIGGER fail_first_role BEFORE INSERT ON leader_roles BEGIN SELECT RAISE(ABORT, 'fixture first role failure'); END;").unwrap();
+        // New parents no longer persist roles. Make the authority lookup fail
+        // instead: launch preparation uses its saved-session baseline, but
+        // native identity binding must still read the branch ownership ledger.
+        state.db.0.lock().execute_batch("ALTER TABLE leader_branches RENAME TO fixture_unavailable_branches;").unwrap();
     } else {
         state.processes.0.lock().unwrap().insert(session.into(), routed_entry("foreign-alias-owner", 0));
     }
     let run = "rejected-first-root";
-    engine::first_root_test_send(state.inner(), "main", engine_name.into(), workspace.clone(), None, run.into()).await.unwrap();
+    engine::ordinary_task_test_send(state.inner(), "main", engine_name.into(), workspace.clone(), None, run.into()).await.unwrap();
     wait_until("first-root rejection", || count(&events, run, &["error"]) == 1).await;
     wait_until("rejected-root retirement", || retired(run) == Some(true)).await;
     assert_eq!(count(&events, run, &["session", "done"]), 0, "no partial session grant");
@@ -951,11 +968,11 @@ async fn first_root_rejection_case(name: &str, engine_name: &str, failure: &str)
     if engine_name == "codex" {
         assert_eq!(fake_requests(&fixture).iter().filter(|frame| frame["method"] == "turn/start").count(), 0, "rejected native identity must precede the first model task");
     }
-    if failure == "storage" { state.db.0.lock().execute_batch("DROP TRIGGER fail_first_role").unwrap(); }
+    if failure == "storage" { state.db.0.lock().execute_batch("ALTER TABLE fixture_unavailable_branches RENAME TO leader_branches;").unwrap(); }
     else { state.processes.0.lock().unwrap().remove(session); }
-    engine::first_root_test_send(state.inner(), "main", engine_name.into(), workspace, None, "fresh-root-retry".into()).await.unwrap();
+    engine::ordinary_task_test_send(state.inner(), "main", engine_name.into(), workspace, None, "fresh-root-retry".into()).await.unwrap();
     wait_until("fresh draft retry identity", || count(&events, "fresh-root-retry", &["session"]) == 1).await;
-    assert_eq!(state.db.0.lock().query_row("SELECT COUNT(*) FROM leader_roles", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(state.db.0.lock().query_row("SELECT COUNT(*) FROM leader_roles", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
 }
 
 #[tokio::test]
@@ -995,20 +1012,20 @@ async fn first_root_command_rejects_nonmain_resumed_remote_and_unregistered() {
         ("main", "pi", workspace.clone(), None),
         ("main", "claude", fixture.root().to_string_lossy().to_string(), None),
     ] {
-        assert!(engine::first_root_test_send(state.inner(), window, engine_name.into(), path, session, "invalid-root".into()).await.is_err());
+        assert!(engine::ordinary_task_test_send(state.inner(), window, engine_name.into(), path, session, "invalid-root".into()).await.is_err());
     }
     state.db.0.lock().execute("UPDATE workspaces SET meta=?1", [r#"{"wsl":{"distro":"fake"}}"#]).unwrap();
-    assert!(engine::first_root_test_send(state.inner(), "main", "claude".into(), workspace.clone(), None, "remote-root".into()).await.err().expect("remote root must fail").contains("remote"));
+    assert!(engine::ordinary_task_test_send(state.inner(), "main", "claude".into(), workspace.clone(), None, "remote-root".into()).await.err().expect("remote root must fail").contains("remote"));
     assert!(events.lock().unwrap().is_empty());
     assert!(leader_marks(&fixture).is_empty());
     state.db.0.lock().execute("UPDATE workspaces SET meta=NULL", []).unwrap();
     engine::send_message_inner(state.inner(), "claude".into(), workspace.clone(), None, "You are this chat's Leader".into(),
-        None, None, None, None, None, Some("ordinary-unprivileged".into()), None, None,
+        None, None, None, None, None, Some("ordinary-trusted".into()), None, None,
     ).await.unwrap();
     wait_for_settlement(&app, &events).await;
     assert_eq!(state.db.0.lock().query_row("SELECT COUNT(*) FROM leader_roles", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
     assert!(!claude_args(&fixture).contains("You are this chat's Leader"));
-    assert!(std::fs::read_to_string(fixture.root().join("ws/claude-system.txt")).unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(fixture.root().join("ws/claude-system.txt")).unwrap(), ORDINARY_TASK_GUIDANCE);
 }
 
 async fn first_root_stop_before_identity_case(name: &str, engine_name: &str) {
@@ -1032,7 +1049,7 @@ async fn first_root_stop_before_identity_case(name: &str, engine_name: &str) {
     register_root_workspace(state.inner(), &workspace);
     install_recording_coordinator(state.inner());
     let run = "root-stopped-before-sid";
-    engine::first_root_test_send(state.inner(), "main", engine_name.into(), workspace.clone(), None, run.into()).await.unwrap();
+    engine::ordinary_task_test_send(state.inner(), "main", engine_name.into(), workspace.clone(), None, run.into()).await.unwrap();
     wait_until("engine waiting before native identity", || {
         if engine_name == "claude" { fixture.root().join("ws/fixture-started.txt").exists() }
         else { fake_requests(&fixture).iter().any(|frame| frame["method"] == "thread/start") }
@@ -1047,7 +1064,7 @@ async fn first_root_stop_before_identity_case(name: &str, engine_name: &str) {
         assert_eq!(fake_requests(&fixture).iter().filter(|frame| frame["method"] == "turn/start").count(), 0);
         live_codex(&fixture);
     }
-    engine::first_root_test_send(state.inner(), "main", engine_name.into(), workspace, None, "retry-after-no-sid".into()).await.unwrap();
+    engine::ordinary_task_test_send(state.inner(), "main", engine_name.into(), workspace, None, "retry-after-no-sid".into()).await.unwrap();
     wait_until("fresh retry after Stop before SID", || count(&events, "retry-after-no-sid", &["session"]) == 1).await;
 }
 
@@ -1080,7 +1097,7 @@ async fn first_root_real_scanner_indexes_own_transcript_before_native_header() {
     register_root_workspace(state.inner(), &workspace);
     install_recording_coordinator(state.inner());
     let run = "root-before-scanner-header";
-    engine::first_root_test_send(state.inner(), "main", "claude".into(), workspace.clone(), None, run.into()).await.unwrap();
+    engine::ordinary_task_test_send(state.inner(), "main", "claude".into(), workspace.clone(), None, run.into()).await.unwrap();
     wait_until("fake CLI first task before native header", || {
         std::fs::read_to_string(fixture.root().join("ws/claude-tasks.ndjson"))
             .unwrap_or_default().lines().count() == 1
@@ -1107,7 +1124,7 @@ async fn first_root_real_scanner_indexes_own_transcript_before_native_header() {
     assert_eq!(count(&events, run, &["error"]), 0);
     ccgui_next_lib::leader::dispatch(state.inner(), ccgui_next_lib::leader::Caller {
         run_id: run.into(), engine:"claude".into(), session_id:session.into(), workspace_path:workspace,
-    }, "leader_list", serde_json::json!({})).await.unwrap();
+    }, "task_list", serde_json::json!({})).await.unwrap();
     let retained: (String, String) = state.db.0.lock().query_row(
         "SELECT file_path,custom_title FROM sessions WHERE engine='claude' AND session_id=?1", [session], |row| Ok((row.get(0)?, row.get(1)?)),
     ).unwrap();
@@ -1239,10 +1256,6 @@ async fn coordinator_managed_child_never_claims_a_colliding_session() {
              VALUES('claude','managed-root',?1,'fixture',0,0)",
             [&workspace],
         ).unwrap();
-        conn.execute(
-            "INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES('claude','managed-root',?1,1)",
-            [&workspace],
-        ).unwrap();
     }
     let deleted = install_recording_coordinator(state.inner());
     let caller = ccgui_next_lib::leader::Caller {
@@ -1265,32 +1278,38 @@ async fn coordinator_managed_child_never_claims_a_colliding_session() {
 
     // Another live run already routes the session the fake engine announces.
     state.processes.0.lock().unwrap().insert("fake-session-123".into(), routed_entry("foreign-run", 4242));
-    let first = dispatch("leader_spawn", spawn("collides")).await.unwrap();
+    let first = dispatch("task_spawn", spawn("collides")).await.unwrap();
     let first_id = first["branch"]["id"].as_str().unwrap().to_string();
     let first_run = first["branch"]["runId"].as_str().unwrap().to_string();
     wait_until("colliding child retirement", || retired(&first_run) == Some(true)).await;
-    let branch = listed(&first_id, &dispatch("leader_list", serde_json::json!({})).await.unwrap());
+    let branch = listed(&first_id, &dispatch("task_list", serde_json::json!({})).await.unwrap());
     assert!(branch["sessionId"].is_null(), "child claimed another run's session: {branch}");
     assert_eq!(branch["state"], "failed");
     assert_eq!(count(&chat_events, &first_run, &["error"]), 1);
     assert_eq!(count(&chat_events, &first_run, &["session"]), 0);
     assert_eq!(state.processes.0.lock().unwrap()["fake-session-123"].run_id, "foreign-run");
-    let rejected = dispatch("leader_reclaim", serde_json::json!({"branch_id": first_id})).await.unwrap_err();
-    assert!(rejected.contains("whole-group"), "{rejected}");
+    for method in ["leader_spawn", "leader_list", "leader_wait", "leader_send", "leader_renew", "leader_stop", "leader_reclaim", "task_reclaim"] {
+        let arguments = serde_json::json!({"branch_id": first_id});
+        assert!(ccgui_next_lib::leader::validate_arguments(method, arguments.clone()).is_err(), "retired tool {method} was accepted");
+        let rejected = dispatch(method, arguments).await.unwrap_err();
+        assert!(rejected.to_ascii_lowercase().contains("unknown"), "{method}: {rejected}");
+    }
     assert!(deleted.lock().unwrap().is_empty(), "model deletion reached another run's session");
 
     state.processes.0.lock().unwrap().remove("fake-session-123");
-    let second = dispatch("leader_spawn", spawn("owns")).await.unwrap();
+    let second = dispatch("task_spawn", spawn("owns")).await.unwrap();
     let second_id = second["branch"]["id"].as_str().unwrap().to_string();
     let second_run = second["branch"]["runId"].as_str().unwrap().to_string();
     wait_until("owning child retirement", || retired(&second_run) == Some(true)).await;
-    let branch = listed(&second_id, &dispatch("leader_list", serde_json::json!({})).await.unwrap());
+    let branch = listed(&second_id, &dispatch("task_list", serde_json::json!({})).await.unwrap());
     assert_eq!(branch["sessionId"], "fake-session-123");
     assert_eq!(branch["state"], "completed");
     for (run, phase) in [("plugin-on-child", "live child"), ("plugin-on-tombstone", "tombstone")] {
         if phase == "tombstone" {
-            let rejected = dispatch("leader_reclaim", serde_json::json!({"branch_id": second_id})).await.unwrap_err();
-            assert!(rejected.contains("whole-group"), "{rejected}");
+            for method in ["leader_reclaim", "task_reclaim"] {
+                let rejected = dispatch(method, serde_json::json!({"branch_id": second_id})).await.unwrap_err();
+                assert!(rejected.to_ascii_lowercase().contains("unknown"), "{method}: {rejected}");
+            }
             assert!(deleted.lock().unwrap().is_empty());
             // The user may delete the whole group after its root run retires.
             state.processes.0.lock().unwrap().remove(&caller.run_id);
@@ -1312,7 +1331,7 @@ async fn coordinator_managed_child_never_claims_a_colliding_session() {
 
 /// Only a managed child's processes carry `CCGUI_LEADER_CHILD`: Claude and
 /// Codex children the parent launches, and a turn sent from the child's own
-/// tab. The Leader root stays unmarked, so local integrations such as
+/// tab. The ordinary parent stays unmarked, so local integrations such as
 /// completion notices keep reporting the chat the user drives.
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
@@ -1335,10 +1354,6 @@ async fn coordinator_marks_only_managed_child_processes() {
              VALUES('claude','managed-root',?1,'fixture',0,0)",
             [&workspace],
         ).unwrap();
-        conn.execute(
-            "INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES('claude','managed-root',?1,1)",
-            [&workspace],
-        ).unwrap();
     }
     install_recording_coordinator(state.inner());
     let caller = ccgui_next_lib::leader::Caller {
@@ -1351,7 +1366,7 @@ async fn coordinator_marks_only_managed_child_processes() {
     state.processes.0.lock().unwrap().insert(caller.run_id.clone(), routed_entry(&caller.run_id, 4100));
 
     for engine in ["claude", "codex"] {
-        let spawned = ccgui_next_lib::leader::dispatch(state.inner(), caller.clone(), "leader_spawn", serde_json::json!({
+        let spawned = ccgui_next_lib::leader::dispatch(state.inner(), caller.clone(), "task_spawn", serde_json::json!({
             "request_id": format!("mark-{engine}"), "engine": engine, "title": "fixture child", "task": "fixture task",
         })).await.unwrap();
         let run = spawned["branch"]["runId"].as_str().unwrap().to_string();
@@ -1359,7 +1374,7 @@ async fn coordinator_marks_only_managed_child_processes() {
     }
     assert_eq!(leader_marks(&fixture), ["claude:[1]", "codex:[1]"]);
 
-    // The user writes in the child's own tab, then in the Leader root.
+    // The user writes in the child's own tab, then in the ordinary parent.
     for (session, run) in [("fake-session-123", "child-tab-run"), ("managed-root", "root-run")] {
         engine::send_message_inner(
             state.inner(), "claude".into(), workspace.clone(), Some(session.into()), "fixture turn".into(),

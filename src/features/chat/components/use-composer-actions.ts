@@ -14,7 +14,7 @@ import {
 } from "../store/stream";
 import { cursorLaunchModel } from "@/components/application/ai-chat/cursor-models";
 import { isSidechatSupportedEngine, useSidechatStore } from "@/features/sidechat/store";
-import { parseAppCommand } from "@/components/application/ai-chat/app-commands";
+import { engineSupportsCompact, parseAppCommand } from "@/components/application/ai-chat/app-commands";
 import {
   COMPUTER_USE_SETTINGS_HASH,
   engineSupportsComputerUse,
@@ -23,6 +23,7 @@ import { useMcpPanel } from "@/features/mcp/panel";
 import { recordPrompt } from "../prompt-history";
 import { IMAGE_EXTENSIONS } from "./use-composer-images";
 import { buildInteractiveAnswerPrompt } from "@/features/interactive-answer/prompt";
+import { isHandoffDraft, useHandoffStore } from "../session-cleanup";
 
 /** Composer submit/draft/attach/stop handlers plus the pending-@mention
  * bridge, so ChatConversation stays a composition layer. */
@@ -97,7 +98,18 @@ export function useComposerActions({
       const dispatch = (prompt: string, computerUse = false) => {
         if (liveActive.sessionId === null && !isStreaming) {
           const clearSubmittedImages = captureImageSubmission(images);
-          void send(prompt, images, { computerUse, onCommitted: () => {
+          const pending = useHandoffStore.getState().byWorkspace[liveActive.workspacePath];
+          const handoff = pending && isHandoffDraft(prompt, pending) ? pending : undefined;
+          if (handoff) useHandoffStore.getState().setSending(liveActive.workspacePath, handoff.id, true);
+          const finishSubmission = () => {
+            if (handoff) {
+              // A dismissed or replaced handoff no longer owns this draft,
+              // even if a newer draft happens to contain identical text.
+              if (useHandoffStore.getState().byWorkspace[liveActive.workspacePath]?.id !== handoff.id) return;
+              useHandoffStore.getState().completeHandoffOnSend(liveActive.workspacePath, handoff.id);
+            }
+            const nextHandoff = useHandoffStore.getState().byWorkspace[liveActive.workspacePath];
+            if (nextHandoff && nextHandoff.id !== handoff?.id) return;
             const stateNow = useChatStore.getState();
             const targetKey = resolveLiveSessionKey(liveKey, stateNow.openTabs);
             if (!stateNow.openTabs.some((tab) => toSessionKey(tab.engine, tab.sessionId, tab.workspacePath) === targetKey)) return;
@@ -107,7 +119,14 @@ export function useComposerActions({
             const mountedKey = resolveLiveSessionKey(source.current.key, stateNow.openTabs);
             if (!source.current.mounted || mountedKey !== targetKey) return;
             clearSubmittedImages();
-          } }, liveActive);
+          };
+          void send(prompt, images, {
+            computerUse,
+            onCommitted: handoff ? undefined : finishSubmission,
+            onRunStarted: handoff ? finishSubmission : undefined,
+          }, liveActive).finally(() => {
+            if (handoff) useHandoffStore.getState().setSending(liveActive.workspacePath, handoff.id, false);
+          });
           return;
         }
         setDraft(liveKey, ""); clearImages();
@@ -119,7 +138,7 @@ export function useComposerActions({
       // send this session cannot honor leaves the user's text and
       // attachments in place to fix.
       const parsedCommand = parseAppCommand(value, liveActive.workspacePath);
-      const appCommand = images.length === 0 || parsedCommand?.command === "ui" ? parsedCommand : null;
+      const appCommand = images.length === 0 || ["ui", "btw", "sidechat"].includes(parsedCommand?.command ?? "") ? parsedCommand : null;
       if (appCommand?.command === "ui") {
         if (liveActive.engine !== "codex") {
           setSessionError(liveKey, t("interactiveAnswer.codexOnly"));
@@ -138,6 +157,17 @@ export function useComposerActions({
           setSessionError(liveKey, t("sidechat.unsupportedEngine"));
           return;
         }
+        if (images.length > 0 && !supportsImages) {
+          setSessionError(liveKey, t("chat.imagesUnsupported"));
+          return;
+        }
+        const clearSubmittedImages = captureImageSubmission(images);
+        const onAccepted = () => {
+          const now = useChatStore.getState();
+          const targetKey = resolveLiveSessionKey(liveKey, now.openTabs);
+          if ((now.drafts[targetKey] ?? now.drafts[liveKey]) === value) setDraft(targetKey, "");
+          if (source.current.mounted && resolveLiveSessionKey(source.current.key, now.openTabs) === targetKey) clearSubmittedImages();
+        };
         const sessionState = current.bySession[liveKey];
         const storedModel =
           resolveSessionModel(
@@ -165,19 +195,19 @@ export function useComposerActions({
         const parentMessages = sessionState?.messages ?? [];
 
         if (appCommand.command === "btw") {
-          if (!appCommand.arg) {
+          if (!appCommand.arg && images.length === 0) {
             setSessionError(liveKey, t("sidechat.btwNeedsQuestion"));
             return;
           }
           recordPrompt(value);
-          setDraft(liveKey, "");
-          clearImages();
           void useSidechatStore.getState().askBtw({
             sessionKey: liveKey,
             engine: liveActive.engine,
             workspacePath: liveActive.workspacePath,
             parentSessionId: liveActive.sessionId,
             question: appCommand.arg,
+            images,
+            onAccepted,
             parentMessages,
             model: launchModel,
             effort,
@@ -187,14 +217,14 @@ export function useComposerActions({
         }
 
         recordPrompt(value);
-        setDraft(liveKey, "");
-        clearImages();
         void useSidechatStore.getState().openSidechat({
           sessionKey: liveKey,
           engine: liveActive.engine,
           workspacePath: liveActive.workspacePath,
           parentSessionId: liveActive.sessionId,
           initialQuestion: appCommand.arg || undefined,
+          images,
+          onAccepted,
           parentMessages,
           model: launchModel,
           effort,
@@ -225,13 +255,53 @@ export function useComposerActions({
       // user-defined catalog command of the same name takes precedence
       // (parseAppCommand).
       if (appCommand?.command === "new") {
+        useHandoffStore.getState().dismissHandoff(liveActive.workspacePath);
         setDraft(liveKey, ""); clearImages();
         startNewChat(liveActive.workspacePath);
         return;
       }
-      if (appCommand?.command === "compact" && liveActive.sessionId && !isStreaming) {
+      if (appCommand?.command === "compact") {
+        if (!engineSupportsCompact(engines, liveActive.engine)) {
+          setSessionError(liveKey, t("chat.compactUnsupportedEngine"));
+          return;
+        }
+        if (!liveActive.sessionId) {
+          setSessionError(liveKey, t("chat.compactNeedsSession"));
+          return;
+        }
+        if (isStreaming) {
+          setSessionError(liveKey, t("chat.compactWhileStreaming"));
+          return;
+        }
         setDraft(liveKey, ""); clearImages();
-        void compactContext(liveKey);
+        void compactContext(liveKey, appCommand.arg || undefined);
+        return;
+      }
+      if (appCommand?.command === "handoff") {
+        if (!liveActive.sessionId) {
+          setSessionError(liveKey, t("chat.handoffNeedsSession"));
+          return;
+        }
+        if (isStreaming) {
+          setSessionError(liveKey, t("chat.handoffWhileStreaming"));
+          return;
+        }
+        setDraft(liveKey, ""); clearImages();
+        const stateNow = useChatStore.getState();
+        const activeMeta = stateNow.sessions.find(
+          (item) => item.engine === liveActive.engine && item.sessionId === liveActive.sessionId,
+        );
+        const title = activeMeta?.customTitle || activeMeta?.title || liveActive.sessionId.slice(0, 8);
+        useHandoffStore.getState().startHandoff({
+          workspacePath: liveActive.workspacePath,
+          sourceEngine: liveActive.engine,
+          sourceSessionId: liveActive.sessionId,
+          sourceTitle: title,
+          sourceMeta: activeMeta,
+          sourceState: stateNow.bySession[liveKey],
+          nextTask: appCommand.arg || undefined,
+          archiveSourceOnSend: false,
+        });
         return;
       }
       if (appCommand?.command === "mcp") {
@@ -243,7 +313,7 @@ export function useComposerActions({
       // always waits for the next turn and preserves FIFO order.
       dispatch(value);
     },
-    [active, images, streaming, sessionKey, setDraft, clearImages, captureImageSubmission, send, sendWhileBusy, queueMessage, startNewChat, compactContext, engines, setSessionError, t],
+    [active, images, streaming, sessionKey, setDraft, clearImages, captureImageSubmission, send, sendWhileBusy, queueMessage, startNewChat, compactContext, engines, supportsImages, setSessionError, t],
   );
   const submit = useCallback((value: string) => submitWithMode(value, "send"), [submitWithMode]);
   const queue = useCallback((value: string) => submitWithMode(value, "queue"), [submitWithMode]);

@@ -249,9 +249,17 @@ fn commands_dirs(workspace_root: &Path) -> Vec<(PathBuf, &'static str)> {
 /// follows symlinks, so cc-switch-managed links inside these roots resolve.
 fn skills_dirs(workspace_root: &Path) -> Vec<(PathBuf, &'static str)> {
     let mut dirs: Vec<(PathBuf, &'static str)> = Vec::new();
-    let workspace_dir = workspace_root.join(".claude").join("skills");
-    if workspace_dir.is_dir() {
-        dirs.push((workspace_dir, "workspace"));
+    let _ = crate::creator_skill::sync_self_update_skill_for_workspace(None, workspace_root);
+    for workspace_dir in [
+        workspace_root.join(".claude").join("skills"),
+        workspace_root.join(".agents").join("skills"),
+    ]
+    .into_iter()
+    .chain(crate::creator_skill::workspace_self_update_skill_roots(workspace_root))
+    {
+        if workspace_dir.is_dir() && !dirs.iter().any(|(existing, _)| existing == &workspace_dir) {
+            dirs.push((workspace_dir, "workspace"));
+        }
     }
     let claude_global =
         crate::engine::engine_home(Some("CLAUDE_CONFIG_DIR"), ".claude").join("skills");
@@ -270,6 +278,10 @@ fn skills_dirs(workspace_root: &Path) -> Vec<(PathBuf, &'static str)> {
     let agents_dir = crate::engine::engine_home(None, ".agents").join("skills");
     if agents_dir.is_dir() {
         dirs.push((agents_dir, "global"));
+    }
+    let cursor_dir = crate::engine::cursor::cursor_home().join("skills");
+    if cursor_dir.is_dir() {
+        dirs.push((cursor_dir, "global"));
     }
     dirs.extend(codex_plugin_skills_dirs(&codex_home));
     dirs

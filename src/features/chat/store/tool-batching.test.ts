@@ -63,6 +63,23 @@ afterEach(() => {
 });
 
 describe("ordered tool batches", () => {
+  it("keeps generated images between pending prose and later prose through completion", () => {
+    const { store, deps } = setup();
+    const images = ["C:/fixture/generated.png"];
+    handleEngineEvents([
+      event("delta", "生成前 中文🙂"),
+      event("message", { role: "assistant", text: "", images }),
+      event("delta", "生成后"),
+      event("done", { usage: null }),
+    ], deps);
+    vi.runAllTimers();
+    const messages = store.getState().bySession[KEY].messages;
+    expect(messages.map(row => row.text)).toEqual(["生成前 中文🙂", "", "生成后"]);
+    expect(messages[1].images).toEqual(images);
+    expect(messages.map(row => row.seq)).toEqual([1, 2, 3]);
+    expect(messages.every(row => !row.live)).toBe(true);
+    expect(store.getState().bySession[OTHER].messages).toHaveLength(0);
+  });
   it("commits 128 starts, args and results once with bounded history work", () => {
     let reads = 0;
     const history = Array.from({ length: 256 }, (_, index): Message => new Proxy({

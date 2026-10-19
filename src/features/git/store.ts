@@ -100,6 +100,7 @@ export const useGitStore = create<GitStore>((set, get) => {
       })),
 
     refresh: (workspacePath, force = false) => {
+      if (typeof ipc.gitStatus !== "function") return Promise.resolve();
       const last = get().fetchedAtByWorkspace[workspacePath];
       if (!force && last && Date.now() - last < TTL_MS) return Promise.resolve();
       const pending = inflight.get(workspacePath);
@@ -143,6 +144,7 @@ export const useGitStore = create<GitStore>((set, get) => {
     },
 
     loadBranches: async (workspacePath) => {
+      if (typeof ipc.gitBranches !== "function") return;
       if (get().notRepoByWorkspace[workspacePath]) return;
       try {
         const branches = await ipc.gitBranches(workspacePath);

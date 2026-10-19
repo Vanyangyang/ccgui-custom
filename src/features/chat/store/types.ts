@@ -139,11 +139,11 @@ export interface ChatStore {
     toIndex: number,
   ) => void;
   startNewChat: (workspacePath: string) => void;
-  setDraftLeader: (engine: string, workspacePath: string, enabled: boolean) => void;
   setActiveEngine: (engine: string) => void;
   setPermission: (permission: ComposerPermission) => void;
   setEffort: (engine: string, effort: EffortLevel) => Promise<void>;
   setClaudeUltracode: (enabled: boolean) => Promise<void>;
+  setClaudeHaikuAssist: (enabled: boolean, target?: ActiveSession) => void;
   setOmpServiceTier: (tier: OmpServiceTier) => Promise<void>;
   setCodexServiceTier: (tier: OmpServiceTier) => Promise<void>;
   setModel: (engine: string, model: string) => Promise<void>;
@@ -257,6 +257,7 @@ export interface ChatStore {
    *  and the tasks survive; otherwise the run and its tasks are killed. */
   interrupt: (target?: ActiveSession | null) => Promise<void>;
   archiveSession: (session: SessionMeta) => Promise<void>;
+  restoreSession: (session: SessionMeta) => Promise<void>;
   deleteSession: (engine: string, sessionId: string) => Promise<void>;
   pinSession: (
     engine: string,
@@ -269,7 +270,7 @@ export interface ChatStore {
     title: string,
   ) => Promise<void>;
   /** Send /compact to compress conversation context. */
-  compactContext: (key?: string) => Promise<void>;
+  compactContext: (key?: string, instructions?: string) => Promise<void>;
   /** Re-fetch the latest token usage from session history for the current session. */
   refreshSessionUsage: (key?: string) => Promise<void>;
 }

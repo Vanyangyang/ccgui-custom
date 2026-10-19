@@ -4,8 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useComposerFileDrop } from "./use-composer-file-drop";
 
-// Desktop branch: force native mode and capture the window drag-drop
-// listener the hook registers through @tauri-apps/api/window.
+// Desktop branch: force native mode and capture the webview drag-drop
+// listener. Tauri 2 emits tauri://drag-* only to the Webview target;
+// a Window listener never receives the drop.
 vi.mock("@/lib/transport", () => ({ isWeb: false }));
 
 type DragDropPayload = {
@@ -14,8 +15,8 @@ type DragDropPayload = {
   paths?: string[];
 };
 const dragDropListeners: Array<(e: { payload: DragDropPayload }) => void> = [];
-vi.mock("@tauri-apps/api/window", () => ({
-  getCurrentWindow: () => ({
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({
     onDragDropEvent: (cb: (e: { payload: DragDropPayload }) => void) => {
       dragDropListeners.push(cb);
       return Promise.resolve(() => {});
@@ -30,14 +31,22 @@ let latest: { isDragOver: boolean };
 
 function Harness({
   disabled = false,
+  wideZone = false,
   onDropPaths,
 }: {
   disabled?: boolean;
+  /** 包一层对话栏标记，用来断言落在消息区（底栏矩形之外）仍然收下。 */
+  wideZone?: boolean;
   onDropPaths?: (paths: string[]) => void;
 }) {
   const { dropRef, isDragOver } = useComposerFileDrop({ disabled, onDropPaths });
   latest = { isDragOver };
-  return <div ref={dropRef} />;
+  if (!wideZone) return <div ref={dropRef} />;
+  return (
+    <div data-conversation-file-drop="">
+      <div ref={dropRef} data-footer="" />
+    </div>
+  );
 }
 
 function emit(payload: DragDropPayload) {
@@ -140,6 +149,26 @@ describe("useComposerFileDrop (desktop/Tauri branch)", () => {
       emit({ type: "drop", position: { x: 150, y: 60 }, paths: ["/a.png"] });
     });
     expect(onDropPaths).toHaveBeenCalledWith(["/a.png"]);
+  });
+
+  it("accepts a drop on the conversation column outside the footer rect", async () => {
+    const onDropPaths = vi.fn();
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.hasAttribute("data-conversation-file-drop")) {
+        return { left: 0, top: 0, right: 400, bottom: 800, width: 400, height: 800, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+      }
+      return { left: 0, top: 700, right: 400, bottom: 800, width: 400, height: 100, x: 0, y: 700, toJSON: () => ({}) } as DOMRect;
+    });
+    await render({ onDropPaths, wideZone: true });
+    await act(async () => {
+      emit({ type: "drop", position: { x: 20, y: 20 }, paths: ["/notes.md"] });
+    });
+    expect(onDropPaths).toHaveBeenCalledWith(["/notes.md"]);
+
+    await act(async () => {
+      emit({ type: "drop", position: { x: 20, y: 900 }, paths: ["/outside.md"] });
+    });
+    expect(onDropPaths).toHaveBeenCalledTimes(1);
   });
 
   it("never subscribes when disabled", async () => {

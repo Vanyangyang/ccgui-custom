@@ -13,6 +13,16 @@ const PANEL_COLLAPSED_KEY = "ccgui-next.panelCollapsed";
 const SIDEBAR_COLLAPSED_KEY = "ccgui-next.sidebarCollapsed";
 const PANEL_WIDTH_KEY = "ccgui-next.panelWidth";
 const SIDEBAR_WIDTH_KEY = "ccgui-next.sidebarWidth";
+let checkpointPanelTab = "files";
+let checkpointDragging = false;
+
+export function captureLayoutPanelRuntime() { return { panelTab: checkpointPanelTab }; }
+export function layoutPanelCheckpointBlockers(): string[] { return checkpointDragging ? ["layout-resize-in-progress"] : []; }
+export function restoreLayoutPanelRuntime(value: unknown): void {
+  const state = value as { panelTab?: unknown } | null;
+  if (!state || typeof state.panelTab !== "string") throw new Error("Invalid layout panel checkpoint");
+  checkpointPanelTab = state.panelTab;
+}
 
 /** Stored width, validated against the live min/max before use. */
 function readStoredWidth(key: string, min: number, max: number, fallback: number): number {
@@ -56,7 +66,12 @@ export function useLayoutPanels() {
   }, []);
   const [dragging, setDragging] = useState<"sidebar" | "panel" | null>(null);
   const [sidebarWidth, setSidebarWidth] = useState(() => readStoredWidth(SIDEBAR_WIDTH_KEY, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH));
-  const [panelTab, setPanelTab] = useState("files");
+  const [panelTab, setPanelTabState] = useState(() => checkpointPanelTab);
+  const setPanelTab = useCallback((value: string | ((previous: string) => string)) => {
+    checkpointPanelTab = typeof value === "function" ? value(checkpointPanelTab) : value;
+    setPanelTabState(checkpointPanelTab);
+  }, []);
+  useEffect(() => () => { checkpointDragging = false; }, []);
   const widthAtDragStart = useRef(PANEL_DEFAULT_WIDTH);
   const dragStartX = useRef(0);
   const dragWidth = useRef(PANEL_DEFAULT_WIDTH);
@@ -72,6 +87,7 @@ export function useLayoutPanels() {
       widthAtDragStart.current = target === "panel" ? panelWidth : sidebarWidth;
       dragWidth.current = widthAtDragStart.current;
       dragStartX.current = e.clientX;
+      checkpointDragging = true;
       setDragging(target);
     },
     [panelWidth, sidebarWidth],
@@ -99,6 +115,7 @@ export function useLayoutPanels() {
       if (header) header.style.width = `${next}px`;
     };
     const onUp = () => {
+      checkpointDragging = false;
       setDragging(null);
       // Persist once on release; mid-drag writes would thrash storage.
       if (isPanel) {

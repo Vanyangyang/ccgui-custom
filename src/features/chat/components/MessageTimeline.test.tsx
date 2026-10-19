@@ -159,6 +159,57 @@ describe("timeline search within bounded process history", () => {
     expect(container.textContent).toContain("Background work started");
   });
 
+  it.each(["complete", "interrupted", "error"] as const)("keeps earlier turn summaries visible through sending, streaming and %s", async (outcome) => {
+    const completed: Message[] = [
+      { seq: 1, role: "user", text: "第一轮", ts: null },
+      { seq: 2, role: "tool", text: "读取文件", ts: null },
+      { seq: 3, role: "assistant", text: "第一轮回答🙂", ts: null, durationMs: 10_000,
+        usage: { input_tokens: 100, cache_read_input_tokens: 900, output_tokens: 200 } },
+    ];
+    const summaries = () => [...container.querySelectorAll(`[role="group"][aria-label="${i18n.t("chat.turnSummaryLabel")}"]`)];
+    const render = async (messages: Message[], streaming: boolean) => {
+      await act(async () => root.render(<MessageTimeline
+        session={{ ...EMPTY_SESSION, messages, streaming,
+          interrupted: !streaming && outcome === "interrupted",
+          error: !streaming && outcome === "error" ? "运行失败" : null,
+        }} streaming={streaming} onLoadEarlier={() => {}} workspacePath="/ws"
+      />));
+    };
+    await render(completed, false);
+    const summary = summaries()[0];
+    expect(summary.textContent).toContain("↑1k ↓200");
+    expect(summary.textContent).toContain("90%");
+    expect(summary.textContent).toContain("均速 20 tok/s");
+    const content = summary.textContent;
+
+    // A new prompt makes the timeline live before any assistant row arrives.
+    const nextTurn: Message[] = [...completed, { seq: 4, role: "user", text: "下一轮", ts: null }];
+    await render(nextTurn, true);
+    expect(summaries()).toEqual([summary]);
+    expect(summary.textContent).toBe(content);
+
+    // A sealed segment and a steering message still belong to
+    // the active turn; none of them should expose its provisional footer.
+    const inFlight: Message[] = [...nextTurn,
+      { seq: 5, role: "assistant", text: "处理中", ts: null, live: false },
+      { seq: 6, role: "user", text: "补充要求", ts: null, steer: true },
+      { seq: 7, role: "tool", text: "继续读取", ts: null, live: true },
+      { seq: 8, role: "assistant", text: "正在生成🙂", ts: null, live: true },
+    ];
+    await render(inFlight, true);
+    expect(summaries()).toEqual([summary]);
+    expect(summary.textContent).toBe(content);
+    await render(inFlight.map((message) => message.seq === 8 ? { ...message, live: false } : message), true);
+    expect(summaries()).toEqual([summary]);
+
+    await render(inFlight.map((message) => message.seq === 8
+      ? { ...message, live: false, durationMs: 2_000 }
+      : message.live ? { ...message, live: false } : message), false);
+    expect(summaries()).toHaveLength(2);
+    expect(summaries()[0]).toBe(summary);
+    expect(summary.textContent).toBe(content);
+  });
+
   it.each(["waiting", "running"] as const)("shows an unconfirmed stop and restores native %s without losing the reply", async (nativeActivity) => {
     const messages: Message[] = [
       { seq: 1, role: "user", text: "Build", ts: null },

@@ -1,6 +1,7 @@
 import { resolveContextMaxInfo } from "@/features/chat/context-window-memory";
 import { contextDisplayMax } from "@/features/chat/claude-context-window";
 import { mergeUsage, parseUsage, reportedContextWindow } from "@/features/chat/usage";
+import { selectAgyContext } from "@/features/chat/components/agy-context";
 import type { LeaderBranch } from "./types";
 
 export const LEADER_HIGH_CONTEXT_PERCENT = 50;
@@ -33,6 +34,17 @@ export function leaderContextInfo(options: {
   now?: number;
 }) {
   const { branch, sample } = options;
+  if (branch.engine === "agy") {
+    const context = selectAgyContext(sample?.usage ?? options.cachedUsage);
+    return {
+      tokens: context.occupancyKnown ? context.total : undefined,
+      max: context.max,
+      percent: context.pct,
+      source: sample ? "history" as const : undefined,
+      fetchedAt: sample?.fetchedAt,
+      suggestCompact: false,
+    };
+  }
   // Live result events and stamped assistant rows can contain the whole
   // turn's bill. Only the transcript's latest single-message usage is used.
   // cachedUsage supplies window metadata, never an occupancy numerator.

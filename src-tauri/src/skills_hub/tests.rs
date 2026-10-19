@@ -140,6 +140,7 @@ impl Sandbox {
             // CLAUDE_CONFIG_DIR、GROK_HOME 等不能把测试写入引到 sandbox 之外。
             ("CLAUDE_CONFIG_DIR", &PathBuf::new()),
             ("CODEX_HOME", &PathBuf::new()),
+            ("CURSOR_CONFIG_DIR", &PathBuf::new()),
             ("KIMI_CODE_HOME", &PathBuf::new()),
             ("GROK_HOME", &PathBuf::new()),
             ("PI_CODING_AGENT_DIR", &PathBuf::new()),
@@ -656,6 +657,7 @@ fn target_list_covers_every_cli_and_reports_availability() {
         vec![
             "claude",
             "codex",
+            "cursor",
             "kimi",
             "grok",
             "pi",

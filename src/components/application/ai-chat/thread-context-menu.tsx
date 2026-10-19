@@ -15,12 +15,11 @@ import {
 import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import type { ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 import { openSessionBeside, sessionFromThreadId } from "@/features/chat/split/store";
-import { parseDraftSessionKey, useChatStore } from "@/features/chat/store";
-import { canStartDraftLeader } from "@/features/leader/draft";
-import { useLeaderStore, manageLeader } from "@/features/leader/store";
-import { isDirectChild, sameIdentity } from "@/features/leader/types";
-import { parentOfBranch } from "@/features/leader/tree";
+import { useChatStore } from "@/features/chat/store";
+import { useLeaderStore, manageLeader, branchDeletionState } from "@/features/leader/store";
+import { isLeaderGroupMember } from "@/features/leader/types";
 import { isManagedLeaderSession } from "@/features/leader/event-state";
+import { parentOfBranch } from "@/features/leader/tree";
 
 export interface ThreadMenuState {
   x: number;
@@ -155,44 +154,43 @@ export function ThreadContextMenu({
   onClose,
   onThreadAction,
   onCopyId,
+  auxiliary,
+  onSetAuxiliary,
 }: {
   menu: ThreadMenuState;
   onClose: () => void;
   onThreadAction?: (id: string, action: ThreadAction) => void;
   onCopyId?: (id: string) => void;
+  auxiliary?: boolean;
+  onSetAuxiliary?: (id: string, auxiliary: boolean) => void;
 }) {
   const { t } = useTranslation();
   const pluginDefs = useRegistry(sessionMenuRegistry);
   const isDraft = menu.threadId.startsWith("new:") || menu.threadId.startsWith("leader-branch:");
-  const draft = parseDraftSessionKey(menu.threadId);
-  const draftState = useChatStore((s) => s.bySession[menu.threadId]);
-  const draftEligible = useChatStore((s) => !!draft && canStartDraftLeader(draft.engine, draft.workspacePath, s.workspaces) &&
-    s.openTabs.some((tab) => tab.sessionId === null && tab.engine === draft.engine && tab.workspacePath === draft.workspacePath));
   const snapshot = useLeaderStore((s) => s.snapshot);
   const busy = useLeaderStore((s) => s.busy);
+  const chat = useChatStore();
   const meta = useChatStore((s) => s.sessions.find((m) => `${m.engine}/${m.sessionId}` === menu.threadId));
-  const branch = snapshot.branches.find((b) => (b.sessionId ? `${b.engine}/${b.sessionId}` : `leader-branch:${b.id}`) === menu.threadId);
+  const branch = snapshot.branches.find((b) => b.state !== "reclaimed" && (b.sessionId ? `${b.engine}/${b.sessionId}` : `leader-branch:${b.id}`) === menu.threadId);
   const target = parseThreadTarget(menu.threadId);
   const workspacePath = meta?.workspacePath ?? branch?.workspacePath ?? snapshot.branches.find((b) => `${b.parentEngine}/${b.parentSessionId}` === menu.threadId)?.workspacePath;
   const identity = target && workspacePath != null ? { ...target, workspacePath } : null;
-  const children = identity ? snapshot.branches.filter((b) => isDirectChild(b, identity)) : [];
-  const isLeader = identity ? snapshot.leaders.some((p) => sameIdentity(p, identity)) : false;
+  const managed = !!identity && isLeaderGroupMember(snapshot, identity);
   const leaderEntries: MenuEntry[] = [];
-  if (draft && draftEligible) leaderEntries.push({ id: "leader-mode", icon: null,
-    label: t(draftState?.leaderOnStart ? "leader.disable" : "leader.enable"),
-    disabled: !!(draftState?.loading || draftState?.streaming || draftState?.draftLaunching),
-    onSelect: () => useChatStore.getState().setDraftLeader(draft.engine, draft.workspacePath, !draftState?.leaderOnStart),
-  });
   if (branch) leaderEntries.push({ id: "leader-parent", icon: null, label: t("leader.goParent"), onSelect: () => {
     const parent = parentOfBranch(branch);
     void useChatStore.getState().selectSession(parent.engine, parent.sessionId, parent.workspacePath);
   } });
-  if (identity && !meta?.remote && !isDraft && ["claude", "codex"].includes(identity.engine)) {
-    if (!branch) leaderEntries.push({ id: "leader-mode", icon: null, label: t(isLeader ? "leader.disable" : "leader.enable"), disabled: busy || (isLeader && children.length > 0),
-      title: isLeader && children.length ? t("leader.disableBlocked") : undefined,
-      onSelect: () => { void useLeaderStore.getState().setMode(identity, !isLeader).catch(() => useLeaderStore.setState({ managing: identity })); } });
-    if (isLeader || children.length || branch) leaderEntries.push({ id: "leader-manage", icon: null, label: t("leader.manage"), onSelect: () => manageLeader(identity) });
-    if (!branch && (isLeader || children.length)) {
+  const deletion = branch ? branchDeletionState(snapshot, branch.id, chat) : null;
+  if (branch && deletion?.available) leaderEntries.push({
+    id: "leader-delete-branch", icon: <Trash2 className="size-4" aria-hidden />, danger: true,
+    label: t(deletion.branches.length > 1 ? "leader.deleteSubtree" : "leader.deleteBranch"),
+    disabled: busy || deletion.active, title: deletion.active ? t("leader.deleteBranchIdle") : undefined,
+    onSelect: () => useLeaderStore.setState({ deletingBranch: { parent: parentOfBranch(branch), branchId: branch.id }, error: null }),
+  });
+  if (identity && !meta?.remote && !isDraft && ["claude", "codex", "agy", "cursor"].includes(identity.engine)) {
+    if (managed) leaderEntries.push({ id: "leader-manage", icon: null, label: t("leader.manage"), onSelect: () => manageLeader(identity) });
+    if (!branch && managed) {
       leaderEntries.push({ id: "leader-archive-group", icon: <Archive className="size-4" aria-hidden />, label: t("leader.archiveGroup"), disabled: busy, onSelect: () => manageLeader(identity) });
       // Whole-group actions share the management view, where activity checks
       // and an explicit permanent-delete confirmation protect the task tree.
@@ -206,7 +204,7 @@ export function ThreadContextMenu({
     t,
     onThreadAction,
     onCopyId,
-    protectedFromDeletion: isLeader || !!branch || children.length > 0 || isManagedLeaderSession(menu.threadId),
+    protectedFromDeletion: managed || !!branch || isManagedLeaderSession(menu.threadId),
   });
   const pluginSection =
     pluginDefs.length > 0 && !isDraft
@@ -214,6 +212,11 @@ export function ThreadContextMenu({
       : [];
   const entries = joinSections([
     buildSplitEntries(menu.threadId, t),
+    auxiliary !== undefined && onSetAuxiliary ? [{
+      id: "auxiliary-classification", icon: null,
+      label: t(auxiliary ? "chat.moveToOrdinarySessions" : "chat.moveToAuxiliaryTasks"),
+      onSelect: () => onSetAuxiliary(menu.threadId, !auxiliary),
+    }] : [],
     ...hostSections,
     leaderEntries,
     pluginSection,

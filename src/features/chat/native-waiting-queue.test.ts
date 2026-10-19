@@ -12,6 +12,7 @@ import {
 } from "./store/live-follow-up";
 import { hasAgentBlock } from "./components/agent-block";
 import { clearSelectedAgent, selectSelectedAgent } from "@/features/agents/selected-agent";
+import { publishCursorCatalog, writeCursorModelParams } from "@/components/application/ai-chat/cursor-models";
 
 /** Pins the interaction rules written in docs/ui-ux-spec.zh-CN.md (「Claude 原生
  *  后台任务」): while a native run idles with background tasks still running, a
@@ -206,6 +207,7 @@ describe("native run waiting for background tasks", () => {
         model: "claude-sonnet-4",
         effort: null,
         claudeUltracode: false,
+        claudeHaikuAssist: false,
         provider: null,
         permission: "auto",
       });
@@ -730,6 +732,27 @@ describe("native run waiting for background tasks", () => {
   });
 
   describe("when the live CLI cannot take the message", () => {
+    it.each([false, true])("keeps an accepted follow-up out of retries when its outcome is unknown (done first: %s)", async (doneFirst) => {
+      await launch();
+      enterWaiting();
+      let reject!: (error: unknown) => void;
+      vi.mocked(ipc.sendFollowUp).mockImplementationOnce(() => new Promise<boolean>((_resolve, fail) => { reject = fail; }));
+      const sending = state().sendWhileBusy("already applied 中文😀", [], undefined, TAB);
+      if (!doneFirst) state().queueMessage("later", [], undefined, TAB);
+      emit(event("delta", "applied upstream"));
+      if (doneFirst) emit(event("tasks", { tasks: [{ ...task, status: "completed" }] }), event("done", { usage: null }));
+      reject(JSON.stringify({ code: "transport_timeout", message: "response unavailable", outcomeUnknown: true }));
+      await sending;
+      expect(session().error).toContain("response unavailable");
+      if (!doneFirst) emit(event("tasks", { tasks: [{ ...task, status: "completed" }] }), event("done", { usage: null }));
+      await flush();
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(ipc.sendFollowUp).toHaveBeenCalledTimes(1);
+      expect(userTexts().filter((text) => text === "already applied 中文😀")).toHaveLength(1);
+      expect(queueTexts()).toEqual(doneFirst ? [] : ["later"]);
+      expect(session().streaming).toBe(false);
+    });
+
     it("falls back to one ordinary send, with no duplicate user row, when the run ended meanwhile", async () => {
       await launch();
       enterWaiting();
@@ -1087,6 +1110,28 @@ describe("native run waiting for background tasks", () => {
   });
 
   describe("send now", () => {
+    it.each([false, true])("restarts a queued Cursor message with a base id and persisted parameters after a CLI label report (streaming=%s)", async (streaming) => {
+      const tab = { engine: "cursor", sessionId: "cursor-1", workspacePath: WS };
+      const key = sessionKey(tab.engine, tab.sessionId, WS);
+      const original = { ...EMPTY_SESSION, streaming, activeModel: "Grok 4.7 256K High Fast" };
+      publishCursorCatalog([{ id: "grok-4.7", name: "Grok 4.7", parameters: [
+        { id: "context", name: "Context", current: "256k", options: [{ value: "256k", name: "256K" }, { value: "500k", name: "500K" }] },
+        { id: "fast", name: "Fast", current: "true", options: [{ value: "false", name: "Off" }, { value: "true", name: "Fast" }] },
+        { id: "reasoning_effort", name: "Effort", current: "high", options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }] },
+      ] }]);
+      writeCursorModelParams("grok-4.7", { context: "500k", fast: "false", reasoning_effort: "low" });
+      useChatStore.setState({ active: tab, openTabs: [tab], models: { cursor: "grok-4.7" }, bySession: { [key]: original }, streamingByKey: streaming ? { [key]: true } : {} });
+      state().queueMessage("jump ahead", [], undefined, tab);
+      const id = state().bySession[key].queue[0].id;
+      try {
+        await state().sendQueuedNow(id, key);
+        await flush();
+        expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ engine: "cursor", prompt: "jump ahead",
+          model: 'grok-4.7\u001e{"context":"500k","fast":"false","reasoning_effort":"low"}' }));
+        expect(ipc.rememberSessionModel).toHaveBeenCalledWith("cursor", "cursor-1", "grok-4.7");
+      } finally { publishCursorCatalog([]); }
+    });
+
     it("takes the row into an idle live CLI without killing the run", async () => {
       await launch();
       state().queueMessage("then deploy", [], undefined, TAB);
@@ -1578,6 +1623,31 @@ describe("native run waiting for background tasks", () => {
   });
 
   describe("interrupt while send_message is registering the child", () => {
+    it("preserves the original run and Stop route after an uncertain launch response", async () => {
+      let reject!: (error: unknown) => void;
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }));
+      const sending = state().send("accepted start", [], undefined, TAB);
+      RUN = vi.mocked(ipc.sendMessage).mock.calls.at(-1)![0].runId!;
+      state().queueMessage("later", [], undefined, TAB);
+      reject(Object.assign(new Error("response unavailable"), { code: "request-uncertain" }));
+      await sending;
+      expect(runRouting.get(RUN)).toBe(KEY);
+      expect(session().nativeTaskRunId).toBe(RUN);
+      expect(session().streaming).toBe(true);
+      expect(session().queueParked).toBe(true);
+      expect(userTexts().filter((text) => text === "accepted start")).toHaveLength(1);
+      expect(queueTexts()).toEqual(["later"]);
+      await state().interrupt(TAB);
+      expect(ipc.interruptTurn).toHaveBeenCalledWith(RUN);
+      expect(runRouting.get(RUN)).toBe(KEY);
+      emit(event("done", { usage: null }));
+      await flush();
+      expect(session().streaming).toBe(false);
+      expect(runRouting.has(RUN)).toBe(false);
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      expect(queueTexts()).toEqual(["later"]);
+    });
+
     it("does not let an idle Stop settle a new run started in the same tick", async () => {
       await launch();
       emit(event("done", { usage: null }));
@@ -1834,7 +1904,26 @@ describe("native run waiting for background tasks", () => {
       expect(texts()).toEqual(accepted ? ["after"] : ["queued", "after"]);
     });
 
-    it("holds uncertain/rejected input for manual retry even after completion", async () => {
+    it.each([false, true])("does not queue an explicitly uncertain steer for duplicate submission (done first: %s)", async (doneFirst) => {
+      let reject!: (error: unknown) => void;
+      vi.mocked(ipc.sendFollowUp).mockImplementationOnce(() => new Promise<boolean>((_resolve, fail) => { reject = fail; }));
+      const sending = state().sendWhileBusy("accepted steer", [], undefined, tab);
+      state().queueMessage("later", [], undefined, tab);
+      emit(native("delta", "upstream applied steer"));
+      if (doneFirst) emit(native("done", { usage: null }));
+      reject({ code: "transport_timeout", message: "response unavailable", outcomeUnknown: true });
+      await sending;
+      expect(current().error).toContain("response unavailable");
+      if (!doneFirst) emit(native("done", { usage: null }));
+      await flush();
+      expect(current().messages.filter((message) => message.role === "user" && message.text === "accepted steer")).toHaveLength(1);
+      expect(texts()).toEqual(["later"]);
+      expect(current().streaming).toBe(false);
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(ipc.sendFollowUp).toHaveBeenCalledTimes(1);
+    });
+
+    it("holds rejected input for manual retry even after completion", async () => {
       let reject!: (reason: Error) => void;
       vi.mocked(ipc.sendFollowUp).mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }));
       const sending = state().sendWhileBusy("retry me", [], undefined, tab);

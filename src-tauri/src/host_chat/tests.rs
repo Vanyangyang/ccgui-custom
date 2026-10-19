@@ -32,12 +32,260 @@ fn send_args(id: &str) -> Value {
     json!({ "session_id": "target-session-id", "message": "authorized test message", "request_id": id })
 }
 
+fn self_update_args() -> Value {
+    json!({"packageDir": std::env::temp_dir().join("ccgui-update-package"), "manifestSha256": "a".repeat(64)})
+}
+
+fn self_update_fixture(timeout: Duration) -> (Arc<Relay>, mpsc::UnboundedReceiver<RelayEvent>, String) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let relay = Arc::new(Relay::new(
+        0,
+        timeout,
+        Box::new(move |event| tx.send(event).map_err(|_| "Test emitter closed".into())),
+    ));
+    let token = relay
+        .register("trusted-run", "claude", Some("source-session-id"), "G:\\ccgui-custom")
+        .unwrap();
+    (relay, rx, token)
+}
+
+fn worker_fixture() -> (Arc<Relay>, mpsc::UnboundedReceiver<RelayEvent>, String) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let relay = Arc::new(Relay::new(0, REQUEST_TIMEOUT,
+        Box::new(move |event| tx.send(event).map_err(|_| "Test emitter closed".into()))));
+    let token = relay.register_kind("worker-run", "claude", None, "G:\\ccgui-custom", true).unwrap();
+    relay.set_ready(true).unwrap();
+    (relay, rx, token)
+}
+
+fn update_owner() -> crate::live_update::channel::Owner {
+    crate::live_update::channel::Owner { run_id: "trusted-run".into(), engine: "claude".into(),
+        session_id: Some("source-session-id".into()), workspace_path: "G:\\ccgui-custom".into() }
+}
+
 #[tokio::test]
-async fn leader_requests_keep_verified_sender_and_expire_with_its_capability() {
+async fn update_channel_binds_identity_to_admission_and_rejects_forged_owner() {
+    let (relay, mut events, token) = self_update_fixture(REQUEST_TIMEOUT); relay.set_ready(true).unwrap();
+    let args = json!({"action":"begin", "requestId":"build-1", "sourceRoot":std::env::temp_dir()});
+    assert!(validate_arguments("coordinate_self_update", args.clone()).is_ok());
+    let mut forged = args.clone(); forged["owner"] = json!("another-chat");
+    assert!(validate_arguments("coordinate_self_update", forged).is_err());
+    let call = dispatch(&relay, &token, "coordinate_self_update", args);
+    let mut event = request(events.recv().await.unwrap()); event.sender.run_id = "forged".into();
+    assert_eq!(relay.self_update_origin(&event.request_id).unwrap().0, update_owner());
+    relay.respond(&event.request_id, Some(json!({"startBuild":false})), None).unwrap();
+    assert_eq!(call.await.unwrap().unwrap()["startBuild"], false);
+    assert!(relay.self_update_origin(&event.request_id).is_err());
+}
+
+#[tokio::test]
+async fn startup_capabilities_are_authenticated_internal_and_need_no_saved_session() {
+    for worker in [false, true] {
+        let (relay, mut events, _) = fixture(REQUEST_TIMEOUT);
+        let token = relay.register_kind("ordinary-capability-run", "claude", None,
+            "G:\\trusted-workspace", worker).unwrap();
+        let ccgui_token = relay.register_kind("ccgui-capability-run", "claude", Some("saved-session"),
+            "G:\\ccgui-custom\\src-tauri", worker).unwrap();
+        // Startup does not depend on the frontend being ready or session adoption.
+        let server = HttpServer::start(relay.clone()).await;
+        assert_eq!(server.client(&token).call("get_host_capabilities", json!({})).await.unwrap(),
+            json!({"taskTools":false, "selfUpdate":false}));
+        assert_eq!(server.client(&ccgui_token).call("get_host_capabilities", json!({})).await.unwrap(),
+            json!({"taskTools":false, "selfUpdate":true}));
+        assert!(events.try_recv().is_err());
+        assert!(relay.inner.lock().transport.is_empty());
+        assert_eq!(relay.dispatch("forged-token", "get_host_capabilities".into(), json!({})).await.unwrap_err().status,
+            StatusCode::UNAUTHORIZED);
+        assert!(validate_arguments("get_host_capabilities", json!({"taskTools":true})).is_err());
+        relay.set_ready(true).unwrap();
+        let denied = relay.dispatch(&token, "get_self_update_status".into(), json!({})).await.unwrap_err();
+        assert_eq!(denied.status, StatusCode::FORBIDDEN);
+        assert_eq!(denied.message, SELF_UPDATE_WORKSPACE_UNAVAILABLE);
+        relay.retire_process("ordinary-capability-run");
+        assert_eq!(relay.dispatch(&token, "get_host_capabilities".into(), json!({})).await.unwrap_err().status,
+            StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[test]
+fn tool_publication_and_guidance_follow_trusted_capabilities() {
+    use rmcp::ServerHandler;
+    for task_tools in [false, true] {
+        for self_update in [false, true] {
+            let server = mcp::HostChatServer { task_tools, self_update,
+                relay: RelayClient::new("http://127.0.0.1:12345/host-chat", uuid::Uuid::new_v4().to_string()).unwrap() };
+            let tools = server.visible_tools().list_all();
+            assert_eq!(tools.iter().filter(|tool| tool.name.starts_with("task_")).count(), if task_tools { 6 } else { 0 });
+            assert!(!tools.iter().any(|tool| tool.name.starts_with("leader_")));
+            assert_eq!(tools.iter().filter(|tool| is_self_update_method(&tool.name)).count(), if self_update { 3 } else { 0 });
+            assert!(!tools.iter().any(|tool| tool.name == "get_host_capabilities"));
+            assert_eq!(server.get_tool("task_spawn").is_some(), task_tools);
+            assert!(server.get_tool("leader_spawn").is_none());
+            assert_eq!(server.get_tool("coordinate_self_update").is_some(), self_update);
+            assert_eq!(server.get_tool("prepare_self_update").is_some(), self_update);
+            assert_eq!(server.get_tool("get_self_update_status").is_some(), self_update);
+            let instructions = server.get_info().instructions.unwrap();
+            assert_eq!(instructions.contains("task_spawn"), task_tools);
+            assert!(!instructions.contains("Leader mode"));
+            assert_eq!(instructions.contains("ccgui-self-update"), self_update);
+            assert_eq!(instructions.contains("coordinate_self_update"), self_update);
+            if !task_tools {
+                for tool in tools {
+                    let text = tool.description.as_deref().unwrap_or_default();
+                    assert!(!text.contains("Leader") && !text.contains("parent") && !text.contains("child"), "{}: {text}", tool.name);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn startup_capabilities_require_the_current_authenticated_contract() {
+    assert!(mcp::startup_capabilities(Err("Unsupported host chat method".into())).is_err());
+    assert!(mcp::startup_capabilities(Err("Host chat token is missing or expired".into())).is_err());
+    assert!(mcp::startup_capabilities(Err("transport outcome is unknown".into())).is_err());
+    assert!(mcp::startup_capabilities(Ok(json!({"leaderMode":true, "selfUpdate":true}))).is_err());
+    assert_eq!(mcp::startup_capabilities(Ok(json!({"taskTools":true, "selfUpdate":true}))).unwrap(), (true, true));
+    assert_eq!(mcp::startup_capabilities(Ok(json!({"taskTools":true, "selfUpdate":false}))).unwrap(), (true, false));
+}
+
+#[test]
+fn self_update_tools_publish_camel_case_schema_and_reject_unsafe_arguments() {
+    use rmcp::ServerHandler;
+    let args = self_update_args();
+    assert!(validate_arguments("prepare_self_update", args.clone()).is_ok());
+    for name in ["sender", "runId", "workerOwned", "url", "activate", "permission"] {
+        let mut forged = args.clone(); forged[name] = json!("forged");
+        assert!(validate_arguments("prepare_self_update", forged).is_err());
+    }
+    for path in ["relative/package", "https://host/package", "file:///C:/package", "", "C:\\bad\npath"] {
+        let mut invalid = args.clone(); invalid["packageDir"] = json!(path);
+        assert!(validate_arguments("prepare_self_update", invalid).is_err(), "accepted {path}");
+    }
+    for hash in ["a".repeat(63), "a".repeat(65), "A".repeat(64), "g".repeat(64), "https://host/hash".into()] {
+        let mut invalid = args.clone(); invalid["manifestSha256"] = json!(hash);
+        assert!(validate_arguments("prepare_self_update", invalid).is_err());
+        assert!(validate_arguments("get_self_update_status", json!({"manifestSha256":hash})).is_err());
+    }
+    assert_eq!(validate_arguments("get_self_update_status", json!({})).unwrap(), json!({}));
+    assert!(validate_arguments("get_self_update_status", json!({"runId":"forged"})).is_err());
+    let tools = mcp::HostChatServer::tool_router().list_all();
+    let prepare = tools.iter().find(|tool| tool.name == "prepare_self_update").unwrap();
+    assert_eq!(prepare.input_schema["additionalProperties"], false);
+    assert_eq!(prepare.input_schema["properties"]["manifestSha256"]["pattern"], "^[0-9a-f]{64}$");
+    assert_eq!(prepare.input_schema["properties"]["packageDir"]["maxLength"], 4096);
+    assert!(tools.iter().any(|tool| tool.name == "get_self_update_status"));
+    let server = mcp::HostChatServer { task_tools: false, self_update: true, relay: RelayClient::new("http://127.0.0.1:12345/host-chat", uuid::Uuid::new_v4().to_string()).unwrap() };
+    assert!(server.get_info().instructions.unwrap().contains("ccgui-self-update"));
+}
+
+#[tokio::test]
+async fn self_update_prepare_admits_desktop_owned_origin_but_never_freezes_under_it() {
+    let (relay, mut events, token) = self_update_fixture(REQUEST_TIMEOUT);
+    relay.set_ready(true).unwrap();
+    // A non-worker (managed-child / computer-use style) origin may stage a package.
+    let pending = dispatch(&relay, &token, "prepare_self_update", self_update_args());
+    let event = request(events.recv().await.unwrap());
+    assert_eq!(event.method, "prepare_self_update");
+    assert!(!relay.self_update_worker_owned(&event.request_id).unwrap());
+    relay.respond(&event.request_id, Some(json!({"accepted":true})), None).unwrap();
+    assert_eq!(pending.await.unwrap().unwrap()["accepted"], true);
+    // A forged event sender cannot turn that admission into a worker capability.
+    let pending = dispatch(&relay, &token, "get_self_update_status", json!({}));
+    let mut event = request(events.recv().await.unwrap());
+    event.sender.run_id = "worker-run".into();
+    assert!(!relay.self_update_worker_owned(&event.request_id).unwrap());
+    relay.respond(&event.request_id, Some(json!({"supported":true,"prepareSupported":true,"originWorkerOwned":false})), None).unwrap();
+    assert_eq!(pending.await.unwrap().unwrap()["originWorkerOwned"], false);
+    // Staging is allowed, but activation cannot freeze while the origin is alive:
+    // it would be killed by the switch, so the update waits instead.
+    let error = prepare_relay_update(&relay, Duration::from_secs(1)).await.err().expect("must refuse to freeze under a desktop-owned run");
+    assert!(error.contains("still belongs to the desktop process"), "{error}");
+    assert!(relay.inner.lock().frozen.is_none());
+}
+
+#[tokio::test]
+async fn self_update_status_retries_frozen_transport_without_new_authority() {
+    let (relay, mut events, token) = worker_fixture();
+    let ticket = prepare_relay_update(&relay, Duration::from_secs(1)).await.unwrap();
+    let server = HttpServer::start(relay.clone()).await;
+    let client = server.client(&token);
+    let call = tokio::spawn(async move { client.call("get_self_update_status", json!({"manifestSha256":"a".repeat(64)})).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(events.try_recv().is_err());
+    assert!(relay.inner.lock().transport.is_empty());
+    {
+        let mut inner = relay.inner.lock();
+        assert_eq!(inner.frozen.as_deref(), Some(ticket.nonce.as_str()));
+        inner.frozen = None;
+    }
+    let event = request(tokio::time::timeout(Duration::from_secs(2), events.recv()).await.unwrap().unwrap());
+    assert_eq!(event.method, "get_self_update_status");
+    assert!(relay.self_update_worker_owned(&event.request_id).unwrap());
+    relay.respond(&event.request_id, Some(json!({"matchesTransaction":true,"state":{"transaction":{"phase":"Failed"}}})), None).unwrap();
+    let result = call.await.unwrap().unwrap();
+    assert_eq!(result["state"]["transaction"]["phase"], "Failed");
+    assert!(events.try_recv().is_err());
+    assert_eq!(relay.inner.lock().transport.len(), 1);
+}
+
+#[cfg(feature = "test-harness")]
+#[tokio::test]
+async fn self_update_prepare_returns_before_its_own_pending_handoff_drain() {
+    let _harness = crate::test_harness::TestHarness::new().unwrap();
+    let (update, transaction) = crate::handoff::tests::prepared_update(&crate::paths::app_home());
+    let (relay, mut events, token) = worker_fixture();
+    let args = json!({"packageDir":crate::paths::app_home().join("missing-package"),
+        "manifestSha256":transaction.candidate.manifest_sha256});
+    let transport_id = uuid::Uuid::new_v4().to_string();
+    let call = {
+        let relay = relay.clone(); let token = token.clone(); let id = transport_id.clone();
+        tokio::spawn(async move { relay.dispatch_stable(&token, id, "prepare_self_update".into(), args).await })
+    };
+    let event = request(events.recv().await.unwrap());
+    let result = tokio::time::timeout(Duration::from_secs(1), prepare_self_update_request(&relay, &event)).await
+        .expect("preparation must not wait for its own admitted request to drain").unwrap();
+    assert_eq!(result["accepted"], true);
+    assert_eq!(result["transactionId"], transaction.id);
+    assert_eq!(result["phase"], "Preparing");
+    assert!(relay.inner.lock().pending.contains_key(&event.request_id));
+    assert!(relay.inner.lock().frozen.is_none());
+    assert_eq!(update.read_state().unwrap().transaction.unwrap().phase, crate::live_update::TransactionPhase::Preparing);
+    // Begin may now freeze admission, but only resolves after the stable reply
+    // enters the ledger. No claim is made about client-side ACK delivery.
+    let draining = {
+        let relay = relay.clone();
+        tokio::spawn(async move { prepare_relay_update(&relay, Duration::from_secs(2)).await })
+    };
+    tokio::task::yield_now().await;
+    assert!(!draining.is_finished());
+    relay.respond(&event.request_id, Some(result.clone()), None).unwrap();
+    assert_eq!(call.await.unwrap().unwrap(), result);
+    let ticket = draining.await.unwrap().unwrap();
+    let checkpoint = relay_checkpoint(&relay, &ticket, crate::paths::app_home()).unwrap();
+    assert!(checkpoint.receipts.iter().any(|receipt| receipt.id == transport_id && receipt.reply.result.as_ref() == Some(&result)));
+    assert_eq!(relay.dispatch_stable(&token, transport_id, "prepare_self_update".into(), event.arguments).await.unwrap(), result);
+    assert!(events.try_recv().is_err());
+    update.fail(&transaction.id).unwrap();
+    let failed = crate::handoff::prepare_self_update(crate::paths::app_home().join("missing-package").to_string_lossy().into_owned(),
+        transaction.candidate.manifest_sha256.clone(), update_owner(), None).await.unwrap();
+    assert_eq!(failed["accepted"], false);
+    assert_eq!(failed["phase"], "Failed");
+    assert_eq!(failed["transactionId"], transaction.id);
+    update.rollback(&transaction.id).unwrap();
+    let rolled_back = crate::handoff::prepare_self_update(crate::paths::app_home().join("missing-package").to_string_lossy().into_owned(),
+        transaction.candidate.manifest_sha256, update_owner(), None).await.unwrap();
+    assert_eq!(rolled_back["accepted"], false);
+    assert_eq!(rolled_back["phase"], "RolledBack");
+    assert_eq!(rolled_back["transactionId"], transaction.id);
+}
+
+#[tokio::test]
+async fn task_requests_keep_verified_sender_and_expire_with_its_capability() {
     let (relay, mut rx, token) = fixture(REQUEST_TIMEOUT);
     relay.set_ready(true).unwrap();
     let args = json!({"request_id":"child-one","engine":"codex","title":"Review","task":"Inspect only"});
-    let pending = dispatch(&relay, &token, "leader_spawn", args);
+    let pending = dispatch(&relay, &token, "task_spawn", args);
     let event = request(rx.recv().await.unwrap());
     assert_eq!(event.sender.run_id, "trusted-run");
     assert_eq!(event.sender.session_id.as_deref(), Some("source-session-id"));
@@ -46,11 +294,81 @@ async fn leader_requests_keep_verified_sender_and_expire_with_its_capability() {
     relay.retire_process("trusted-run");
     assert!(!relay.request_is_live(&event.request_id));
     assert!(pending.await.unwrap().is_err());
-    assert!(validate_arguments("leader_spawn", json!({
+    assert!(validate_arguments("task_spawn", json!({
         "request_id":"child-two","engine":"claude","title":"Work","task":"Work",
         "parent_session_id":"forged", "permission":"bypass",
     })).is_err());
-    assert!(validate_arguments("leader_reclaim", json!({"branch_id":"a","sender":{"session_id":"forged"}})).is_err());
+    assert!(validate_arguments("task_reclaim", json!({"branch_id":"a","sender":{"session_id":"forged"}})).is_err());
+}
+
+#[tokio::test]
+async fn unregistered_worker_tasks_fail_without_upgrading_authority() {
+    for engine in ["claude", "codex", "agy"] {
+        let (relay, mut events, _) = fixture(Duration::from_millis(100));
+        let token = relay.register_kind("ordinary-worker", engine, Some("worker-session"),
+            "G:\\trusted-workspace", true).unwrap();
+        relay.set_ready(true).unwrap();
+        let error = relay.dispatch(&token, "task_list".into(), json!({})).await.unwrap_err();
+        assert_eq!(error.status, StatusCode::FORBIDDEN);
+        assert!(error.message.contains("no trusted task registration"));
+        assert!(events.try_recv().is_err(), "unregistered worker requests must not enter the task ledger");
+        assert!(relay.inner.lock().pending.is_empty());
+
+        // Ordinary peer communication still uses the same authenticated sender.
+        let pending = dispatch(&relay, &token, "list_chats", json!({}));
+        let event = request(events.recv().await.unwrap());
+        assert_eq!(event.sender.run_id, "ordinary-worker");
+        assert_eq!(event.sender.engine, engine);
+        relay.respond(&event.request_id, Some(json!({"chats":[]})), None).unwrap();
+        assert_eq!(pending.await.unwrap().unwrap(), json!({"chats":[]}));
+    }
+}
+
+#[tokio::test]
+async fn worker_task_actions_fail_before_any_child_or_control_dispatch() {
+    let (relay, mut events, token) = worker_fixture();
+    relay.adopt("worker-run", "worker-session");
+    for (method, args) in [
+        ("task_spawn", json!({"request_id":"child-one","engine":"agy","title":"Review","task":"Inspect only"})),
+        ("task_send", json!({"request_id":"followup-one","branch_id":"branch-one","message":"Continue"})),
+        ("task_wait", json!({"timeout_seconds":1})),
+        ("task_renew", json!({"branch_id":"branch-one","ttl_seconds":60})),
+        ("task_stop", json!({"branch_id":"branch-one"})),
+    ] {
+        let error = tokio::time::timeout(Duration::from_secs(1),
+            relay.dispatch(&token, method.into(), args)).await
+            .expect("an unregistered task call must not wait for a desktop dispatch").unwrap_err();
+        assert_eq!(error.status, StatusCode::FORBIDDEN);
+        assert!(error.message.contains("no trusted task registration"));
+        assert!(!error.message.contains("outcome is unknown"));
+        assert!(events.try_recv().is_err());
+        assert!(relay.inner.lock().pending.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn worker_task_rejection_keeps_http_receipts_and_authentication_boundaries() {
+    let (relay, mut events, token) = worker_fixture();
+    relay.adopt("worker-run", "worker-session");
+    let server = HttpServer::start(relay.clone()).await;
+    let error = tokio::time::timeout(Duration::from_secs(1),
+        server.client(&token).call("task_list", json!({}))).await.unwrap().unwrap_err();
+    assert!(error.contains("no trusted task registration"));
+    assert_eq!(relay.inner.lock().transport.len(), 1);
+    assert!(events.try_recv().is_err());
+
+    let error = relay.dispatch(&token, "task_list".into(), json!({"worker":false})).await.unwrap_err();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert!(events.try_recv().is_err());
+    let error = relay.dispatch("forged-token", "task_list".into(), json!({})).await.unwrap_err();
+    assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+    relay.set_ready(false).unwrap();
+    let error = relay.dispatch(&token, "task_list".into(), json!({})).await.unwrap_err();
+    assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+    relay.set_ready(true).unwrap();
+    relay.retire_process("worker-run");
+    let error = relay.dispatch(&token, "task_list".into(), json!({})).await.unwrap_err();
+    assert_eq!(error.status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -62,6 +380,148 @@ async fn process_retirement_wakes_queues_without_granting_a_chat_capability() {
     assert_eq!(relay.inner.lock().runs.len(), count);
     assert!(relay.authenticate(&token).is_ok());
     assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn removed_leader_methods_are_rejected_before_dispatch() {
+    let (relay, mut events, token) = fixture(REQUEST_TIMEOUT);
+    relay.set_ready(true).unwrap();
+    for (method, args) in [
+        ("leader_list", json!({})),
+        ("leader_spawn", json!({"request_id":"old-spawn","engine":"claude","title":"Review","task":"Inspect only"})),
+        ("leader_send", json!({"request_id":"old-send","branch_id":"child-one","message":"Continue"})),
+        ("leader_wait", json!({"timeout_seconds":1})),
+        ("leader_renew", json!({"branch_id":"child-one","ttl_seconds":60})),
+        ("leader_stop", json!({"branch_id":"child-one"})),
+    ] {
+        assert!(!crate::leader::is_method(method), "removed method still routed: {method}");
+        assert!(crate::leader::validate_arguments(method, args.clone()).is_err());
+        assert!(validate_arguments(method, args.clone()).is_err());
+        let error = relay.dispatch(&token, method.into(), args).await.unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST, "{method}");
+        assert!(events.try_recv().is_err(), "removed method emitted an event: {method}");
+        assert!(relay.inner.lock().pending.is_empty());
+    }
+}
+
+fn task_capsule(run: &str, session: Option<&str>) -> crate::leader::WorkerTaskRegistration {
+    serde_json::from_value(json!({
+        "runId":run,"engine":"claude","sessionId":session,"workspacePath":"G:\\ccgui-custom",
+        "permission":"manual","rootOnStart":session.is_none(),"rootIdentityBound":session.is_some(),
+        "rootSavedBaseline":session.is_none().then(Vec::<String>::new),
+        "rootForeignClaims":session.is_none().then(Vec::<String>::new),"verifiedNewRoot":false,
+    })).unwrap()
+}
+
+#[tokio::test]
+async fn registered_worker_task_dispatch_keeps_its_sender_and_expires_on_stop() {
+    let (relay, mut events, token) = worker_fixture();
+    relay.adopt("worker-run", "worker-session");
+    relay.inner.lock().runs.get_mut("worker-run").unwrap().tasks = Some(task_capsule("worker-run", Some("worker-session")));
+    let pending = dispatch(&relay, &token, "task_list", json!({}));
+    let event = request(events.recv().await.unwrap());
+    assert_eq!(event.sender.run_id, "worker-run");
+    assert_eq!(event.sender.session_id.as_deref(), Some("worker-session"));
+    relay.finish("worker-run");
+    assert!(pending.await.unwrap().is_err());
+    assert_eq!(relay.dispatch(&token, "task_list".into(), json!({})).await.unwrap_err().status, StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn worker_recovery_requires_existing_capsule_and_exact_origin() {
+    let (relay, _events, _) = worker_fixture();
+    assert!(relay.worker_task_registration("unknown", Some("claude"), Some("G:\\ccgui-custom"), None).unwrap().is_none());
+    assert!(relay.worker_task_registration("worker-run", Some("claude"), Some("G:\\ccgui-custom"), None).unwrap().is_none());
+    relay.inner.lock().runs.get_mut("worker-run").unwrap().tasks = Some(task_capsule("worker-run", None));
+    // A first native identity may arrive after the checkpoint; binding still
+    // goes through the coordinator after restoring this unchanged capsule.
+    let recovered = relay.worker_task_registration("worker-run", Some("claude"), Some("G:\\ccgui-custom"), Some("new-session")).unwrap().unwrap();
+    assert_eq!(serde_json::to_value(recovered).unwrap()["permission"], "manual");
+    assert!(relay.worker_task_registration("worker-run", Some("codex"), Some("G:\\ccgui-custom"), None).is_err());
+    assert!(relay.worker_task_registration("worker-run", Some("claude"), Some("G:\\foreign"), None).is_err());
+    relay.adopt("worker-run", "worker-session");
+    relay.inner.lock().runs.get_mut("worker-run").unwrap().tasks = Some(task_capsule("worker-run", Some("worker-session")));
+    assert!(relay.worker_task_registration("worker-run", Some("claude"), Some("G:\\ccgui-custom"), Some("foreign-session")).is_err());
+    relay.inner.lock().runs.get_mut("worker-run").unwrap().tasks = Some(task_capsule("foreign-run", Some("worker-session")));
+    assert!(relay.worker_task_registration("worker-run", Some("claude"), Some("G:\\ccgui-custom"), Some("worker-session")).is_err());
+}
+
+#[tokio::test]
+async fn checkpoint_drops_retired_task_authority_and_old_records_default_to_none() {
+    let (relay, _events, _) = worker_fixture();
+    let raw = serde_json::to_value(&relay.inner.lock().runs["worker-run"]).unwrap();
+    let mut legacy = raw;
+    legacy.as_object_mut().unwrap().remove("tasks");
+    assert!(serde_json::from_value::<Run>(legacy).unwrap().tasks.is_none());
+    relay.inner.lock().runs.get_mut("worker-run").unwrap().tasks = Some(task_capsule("worker-run", None));
+    // This fixture has no live coordinator registration to refresh.
+    let ticket = prepare_relay_update(&relay, Duration::from_millis(100)).await.unwrap();
+    let saved = relay_checkpoint(&relay, &ticket, PathBuf::from("fixture-profile")).unwrap();
+    assert!(saved.runs.iter().all(|run| run.tasks.is_none()));
+}
+
+#[test]
+fn checkpoint_worker_identity_handles_both_sides_of_first_adopt() {
+    let (relay, _events, _) = worker_fixture();
+    {
+        let mut inner = relay.inner.lock();
+        let run = inner.runs.get_mut("worker-run").unwrap();
+        run.tasks = Some(task_capsule("worker-run", None));
+        // Before the coordinator commits, neither half may claim an identity.
+        refresh_worker_checkpoint_run(run, Some(task_capsule("worker-run", None))).unwrap();
+        assert!(run.sender.session_id.is_none());
+        assert!(run.tasks.as_ref().unwrap().session_id.is_none());
+        // The coordinator has committed, but poll is blocked on the relay lock.
+        refresh_worker_checkpoint_run(run, Some(task_capsule("worker-run", Some("first-session")))).unwrap();
+        assert_eq!(run.sender.session_id.as_deref(), Some("first-session"));
+        let restored: Run = serde_json::from_value(serde_json::to_value(&*run).unwrap()).unwrap();
+        assert!(restored.tasks.as_ref().unwrap().matches_origin(
+            &restored.sender.run_id, &restored.sender.engine,
+            &restored.sender.workspace_path, restored.sender.session_id.as_deref()));
+    }
+    // The delayed poll adoption is idempotent and keeps the original token.
+    relay.adopt("worker-run", "first-session");
+    let restored = relay.worker_task_registration("worker-run", Some("claude"), Some("G:\\ccgui-custom"), Some("first-session")).unwrap().unwrap();
+    assert_eq!(serde_json::to_value(restored).unwrap()["permission"], "manual");
+}
+
+#[test]
+fn checkpoint_worker_identity_rejects_changed_or_regressed_origin_without_mutation() {
+    let (relay, _events, _) = worker_fixture();
+    relay.adopt("worker-run", "owned-session");
+    let mut run = relay.inner.lock().runs["worker-run"].clone();
+    run.tasks = Some(task_capsule("worker-run", Some("owned-session")));
+    let before = serde_json::to_value(&run).unwrap();
+    let valid = task_capsule("worker-run", Some("owned-session"));
+    let mut wrong_engine = valid.clone();
+    wrong_engine.engine = "codex".into();
+    let mut wrong_workspace = valid.clone();
+    wrong_workspace.workspace_path = "G:\\foreign".into();
+    for latest in [
+        task_capsule("foreign-run", Some("owned-session")),
+        task_capsule("worker-run", Some("foreign-session")),
+        task_capsule("worker-run", None), wrong_engine, wrong_workspace,
+    ] {
+        assert!(refresh_worker_checkpoint_run(&mut run, Some(latest)).is_err());
+        assert_eq!(serde_json::to_value(&run).unwrap(), before);
+    }
+    refresh_worker_checkpoint_run(&mut run, Some(valid)).unwrap();
+    assert_eq!(serde_json::to_value(&run).unwrap(), before);
+}
+
+#[test]
+fn checkpoint_worker_identity_clears_retired_authority_without_upgrading_legacy_runs() {
+    let (relay, _events, _) = worker_fixture();
+    let mut run = relay.inner.lock().runs["worker-run"].clone();
+    // Discovery or an unrelated live registration cannot upgrade a legacy run.
+    refresh_worker_checkpoint_run(&mut run, Some(task_capsule("worker-run", Some("foreign-session")))).unwrap();
+    assert!(run.tasks.is_none());
+    assert!(run.sender.session_id.is_none());
+    run.sender.session_id = Some("owned-session".into());
+    run.tasks = Some(task_capsule("worker-run", Some("owned-session")));
+    refresh_worker_checkpoint_run(&mut run, None).unwrap();
+    assert!(run.tasks.is_none());
+    assert_eq!(run.sender.session_id.as_deref(), Some("owned-session"));
 }
 
 fn dispatch(
@@ -146,6 +606,11 @@ fn argument_bounds_and_schema_reject_overrides_and_forged_source() {
         MAX_MESSAGE_CHARS
     );
     assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["properties"]["wait_seconds"]["maximum"], 20);
+    assert!(validate_arguments("send_message", json!({"session_id":"target-session-id","message":"hi","request_id":"r1","wait_seconds":20})).is_ok());
+    assert!(validate_arguments("send_message", json!({"session_id":"target-session-id","message":"hi","request_id":"r1","wait_seconds":21})).is_err());
+    assert!(validate_arguments("get_message_status", json!({"request_id":"r1","wait_seconds":20})).is_ok());
+    assert!(validate_arguments("get_message_status", json!({"request_id":"r1","wait_seconds":21})).is_err());
 }
 
 #[test]
@@ -604,6 +1069,8 @@ fn ledger_window_key_and_serialized_bounds_and_plugin_namespace_isolation() {
 fn rmcp_handler_and_tool_schema_compile() {
     use rmcp::ServerHandler;
     let server = mcp::HostChatServer {
+        task_tools: false,
+        self_update: false,
         relay: RelayClient::new(
             "http://127.0.0.1:12345/host-chat",
             uuid::Uuid::new_v4().to_string(),
@@ -620,29 +1087,31 @@ fn rmcp_handler_and_tool_schema_compile() {
 }
 
 #[test]
-fn published_leader_tools_preserve_delegation_without_model_deletion() {
+fn published_task_tools_preserve_delegation_without_model_deletion() {
     let tools = mcp::HostChatServer::tool_router().list_all();
-    let mut leader_names: Vec<_> = tools
+    let mut task_names: Vec<_> = tools
         .iter()
-        .filter(|tool| tool.name.starts_with("leader_"))
+        .filter(|tool| tool.name.starts_with("task_"))
         .map(|tool| tool.name.as_ref())
         .collect();
-    leader_names.sort_unstable();
+    task_names.sort_unstable();
     assert_eq!(
-        leader_names,
-        ["leader_list", "leader_renew", "leader_send", "leader_spawn", "leader_stop", "leader_wait"],
+        task_names,
+        ["task_list", "task_renew", "task_send", "task_spawn", "task_stop", "task_wait"],
         "models may manage child execution but must not archive or delete conversations"
     );
 
-    let spawn = tools.iter().find(|tool| tool.name == "leader_spawn").unwrap();
+    assert!(!tools.iter().any(|tool| tool.name.starts_with("leader_")));
+    let spawn = tools.iter().find(|tool| tool.name == "task_spawn").unwrap();
     let description = spawn.description.as_deref().unwrap();
     assert!(description.contains("same workspace files"));
+    assert!(!description.contains("enabled Leader mode"));
     assert!(description.contains("Completed children retain their conversation and results"));
     let properties = spawn.input_schema.get("properties").unwrap();
     assert!(properties["task"]["description"]
         .as_str().unwrap().contains("cannot see this conversation"));
     let model_description = properties["model"]["description"].as_str().unwrap();
-    assert!(model_description.contains("leader_list modelPolicy"));
+    assert!(model_description.contains("task_list modelPolicy"));
     assert!(model_description.contains("denied ID"));
     assert!(model_description.contains("Omit to use the effective default"));
     assert!(
@@ -651,12 +1120,12 @@ fn published_leader_tools_preserve_delegation_without_model_deletion() {
         "effort omission must preserve the user's engine default"
     );
     assert!(description.contains("empty list disables new children"));
-    let list = tools.iter().find(|tool| tool.name == "leader_list").unwrap();
+    let list = tools.iter().find(|tool| tool.name == "task_list").unwrap();
     let list_description = list.description.as_deref().unwrap();
     assert!(list_description.contains("allowedModels (null is unrestricted, [] disables NEW children"));
     assert!(list_description.contains("defaultModel (the effective model when omitted)"));
 
-    let wait = tools.iter().find(|tool| tool.name == "leader_wait").unwrap();
+    let wait = tools.iter().find(|tool| tool.name == "task_wait").unwrap();
     let description = wait.description.as_deref().unwrap();
     assert!(description.contains("during this call (listed in changedBranchIds)"));
     assert!(description.contains("children already finished when the call starts do not end the wait"));

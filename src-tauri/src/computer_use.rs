@@ -259,7 +259,7 @@ pub fn inject_workspace_mcp(workspace: &Path) -> Result<Option<McpRestore>, Stri
         let mut server = serde_json::json!({
             "type": "stdio",
             "command": exe.to_string_lossy(),
-            "args": ["--computer-use-mcp"],
+            "args": crate::paths::service_args("--computer-use-mcp"),
         });
         // Same overlay control channel as the claude --mcp-config path.
         if let (Some(base), Some(token)) = (

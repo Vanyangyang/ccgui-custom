@@ -1,6 +1,4 @@
 import { describe, expect, it } from "vitest";
-import type { Workspace } from "@/lib/ipc";
-import { canStartDraftLeader } from "./draft";
 import { leaderWorkspacePathKey, sameLeaderWorkspace } from "./workspace-path";
 import { isDirectChild, leaderGroupBranches, leaderGroupRoot, sameIdentity, type LeaderBranch } from "./types";
 import { groupLeaderThreads } from "./tree";
@@ -9,11 +7,12 @@ describe("Leader workspace path identity", () => {
   it.each([
     ["G:\\VibeProj\\ccgui-custom", "G:/VibeProj/ccgui-custom"],
     ["G:\\", "G:/"],
+    [String.raw`G:\\VibeProj\\ccgui-custom`, "G:/VibeProj/ccgui-custom"],
+    ["G://VibeProj///ccgui-custom", "G:/VibeProj/ccgui-custom"],
+    [String.raw`G:\/VibeProj/\ccgui-custom`, "G:/VibeProj/ccgui-custom"],
+    ["G:////", "G:/"],
   ])("recognizes Windows separators in %s", (a, b) => {
     expect(sameLeaderWorkspace(a, b)).toBe(true);
-    const workspace = { path: a } as Workspace;
-    expect(canStartDraftLeader("claude", b, [workspace])).toBe(true);
-    expect(canStartDraftLeader("codex", b, [workspace])).toBe(true);
   });
 
   it.each([
@@ -23,9 +22,13 @@ describe("Leader workspace path identity", () => {
     ["G:/project", "G:/project/"], ["\\\\server\\share", "//server/share"],
     ["/project/name", "/project\\name"], ["project/name", "project\\name"],
     ["/project", "/project/child"],
+    ["/project/name", "/project//name"], ["/project", "/PROJECT"],
+    ["//server/share", "/server/share"],
+    [String.raw`\\server\share`, String.raw`\\server\\share`],
+    ["ssh://host/project", "ssh:/host/project"],
+    [String.raw`G:project\\name`, String.raw`G:project\name`],
   ])("keeps distinct directories isolated: %s vs %s", (a, b) => {
     expect(sameLeaderWorkspace(a, b)).toBe(false);
-    expect(canStartDraftLeader("claude", b, [{ path: a } as Workspace])).toBe(false);
   });
 
   it("preserves POSIX paths and Windows root separators", () => {

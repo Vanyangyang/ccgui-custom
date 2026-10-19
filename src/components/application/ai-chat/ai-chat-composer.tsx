@@ -11,7 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
-import GitMerge from "lucide-react/dist/esm/icons/git-merge";
+import GitBranch from "lucide-react/dist/esm/icons/git-branch";
 import {
   Button as AriaButton,
   Dialog as AriaDialog,
@@ -59,6 +59,7 @@ import {
   useRegistry,
 } from "@ccgui/plugin-sdk";
 import { PluginBoundary } from "@/features/plugins/boundary/PluginBoundary";
+import { cacheHeatRingStroke, cacheHeatTextColor } from "@/features/chat/session-cleanup";
 
 /**
  * Board UI → "ai_chat" composer + status bar, adapted to live data. The pill
@@ -383,9 +384,23 @@ const EMPTY_LIMITS: UsageLimit[] = [];
 const EMPTY_PLAN = "";
 
 /** 16px circular context meter at `pct` percent. */
-function ContextRing({ pct }: { pct: number }) {
+function ContextRing({
+  pct,
+  heat,
+  heatRatio,
+}: {
+  pct: number;
+  heat?: "hot" | "cold" | "unknown";
+  heatRatio?: number;
+}) {
   const r = 6;
   const c = 2 * Math.PI * r;
+  const effectiveRatio =
+    typeof heatRatio === "number" && Number.isFinite(heatRatio)
+      ? heatRatio
+      : heat === "hot"
+        ? 1
+        : 0;
   return (
     <svg aria-hidden width="16" height="16" viewBox="0 0 16 16" className="shrink-0 -rotate-90">
       <circle cx="8" cy="8" r={r} fill="none" stroke="var(--color-agent-progress-ring)" strokeWidth="2.5" />
@@ -394,7 +409,7 @@ function ContextRing({ pct }: { pct: number }) {
         cy="8"
         r={r}
         fill="none"
-        stroke="var(--color-foreground-icon-tertiary)"
+        stroke={cacheHeatRingStroke(effectiveRatio)}
         strokeWidth="2.5"
         strokeLinecap="round"
         strokeDasharray={`${(pct / 100) * c} ${c}`}
@@ -407,6 +422,7 @@ export function StatusBar({
   branch,
   branches,
   branchRepoName,
+  onBranchOpen,
   onBranchSelect,
   folders,
   selectedFolder,
@@ -431,6 +447,10 @@ export function StatusBar({
   compacting,
   refreshing,
   canCompact,
+  cacheHeat,
+  cacheHeatRatio,
+  cacheNote,
+  onArchiveAndHandoff,
 }: {
   branch?: string;
   /** Local and remote-tracking branches for the switcher; empty until the
@@ -439,6 +459,7 @@ export function StatusBar({
   /** Repository display name when the chip tracks a nested repo (file-tree
    *  selection inside a subfolder repository); prefixes the branch label. */
   branchRepoName?: string;
+  onBranchOpen?: () => void;
   /** Present → the branch label becomes a switcher dropdown. */
   onBranchSelect?: (name: string) => void;
   /** Workspace folder display names. */
@@ -473,6 +494,13 @@ export function StatusBar({
   compacting?: boolean;
   refreshing?: boolean;
   canCompact?: boolean;
+  /** Provider retention estimate; unknown is not evidence of a cold cache. */
+  cacheHeat?: "hot" | "cold" | "unknown";
+  /** Continuous [0, 1] heat ratio for smooth warm-amber ⇄ cool-gray gradient interpolation. */
+  cacheHeatRatio?: number;
+  cacheNote?: string;
+  /** Zero-token archive and handoff into a fresh session when cold. */
+  onArchiveAndHandoff?: () => void;
 }) {
   const { t } = useTranslation();
   // `isNonModal` popovers don't dismiss on outside press (react-aria couples
@@ -508,9 +536,17 @@ export function StatusBar({
     }),
     [t, autoCompactWindow, contextLabel],
   );
+  const effectiveRatio =
+    typeof cacheHeatRatio === "number" && Number.isFinite(cacheHeatRatio)
+      ? cacheHeatRatio
+      : cacheHeat === "hot"
+        ? 1
+        : cacheHeat === "cold"
+          ? 0
+          : undefined;
   return (
-    <div className="flex min-h-[26px] w-full flex-wrap items-center justify-between gap-x-3 gap-y-1 select-none">
-      <div className="flex min-w-0 flex-wrap items-center gap-x-3">
+    <div className="flex min-h-[26px] w-full flex-wrap items-center justify-between gap-x-2 gap-y-1.5 select-none">
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
         {folders && folders.length > 0 && (
           <ProjectFolderMenu
             folders={folders}
@@ -524,15 +560,16 @@ export function StatusBar({
               branches={branches ?? []}
               currentName={branch}
               repoName={branchRepoName}
+              onOpen={onBranchOpen}
               onSelect={onBranchSelect}
             />
           ) : (
-            <span className="flex items-center gap-1">
-              <GitMerge
-                className="size-3.5 shrink-0 -scale-y-100 text-foreground-icon-tertiary"
+            <span className="flex max-w-[260px] items-center gap-1.5 rounded-full border border-border-button-default bg-background-secondary-default px-2.5 py-1">
+              <GitBranch
+                className="size-3.5 shrink-0 text-foreground-icon-secondary"
                 aria-hidden
               />
-              <span className="text-caption-1-regular whitespace-nowrap text-text-tertiary">
+              <span className="truncate text-caption-1-medium whitespace-nowrap text-text-primary">
                 {branch}
               </span>
             </span>
@@ -547,7 +584,7 @@ export function StatusBar({
           );
         })}
       </div>
-      <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-x-2 gap-y-1">
+      <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
         {throughputStatus}
         {quotaStatus}
         {/* Keep capacity visible independently of measured occupancy. */}
@@ -562,11 +599,25 @@ export function StatusBar({
           <AriaButton
             ref={contextTriggerRef}
             aria-label={limitsText.contextWindow}
-            className="flex cursor-pointer items-center gap-1.5 rounded-full bg-background-secondary-default px-2 py-1 outline-none transition-colors duration-150 ease hover:bg-background-tertiary-default focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+            data-cache-heat={cacheHeat}
+            data-cache-heat-ratio={effectiveRatio}
+            className="flex cursor-pointer items-center gap-1.5 rounded-full bg-background-secondary-default px-2.5 py-1 outline-none transition-colors duration-150 ease hover:bg-background-tertiary-default focus-visible:ring-2 focus-visible:ring-border-focus-ring"
           >
             <span className="text-caption-1-regular text-text-tertiary">{t("chat.contextWindow")}</span>
-            {contextMaxKnown && contextOccupancyKnown && <ContextRing pct={usagePct ?? 0} />}
-            <span className="text-caption-1-medium whitespace-nowrap tabular-nums text-text-secondary">
+            {contextMaxKnown && contextOccupancyKnown && (
+              <ContextRing pct={usagePct ?? 0} heat={cacheHeat} heatRatio={effectiveRatio} />
+            )}
+            <span
+              style={effectiveRatio !== undefined ? { color: cacheHeatTextColor(effectiveRatio) } : undefined}
+              className={cx(
+                "text-caption-1-medium whitespace-nowrap tabular-nums transition-colors duration-300",
+                cacheHeat === "hot" || (effectiveRatio !== undefined && effectiveRatio >= 0.35)
+                  ? "text-text-error-primary"
+                  : cacheHeat === "cold" || effectiveRatio === 0
+                    ? "text-text-tertiary"
+                    : "text-text-secondary",
+              )}
+            >
               {contextMaxKnown && contextOccupancyKnown ? `${usagePct ?? 0}%` : contextMaxKnown && contextShowCapacity && contextMax ? formatTokens(contextMax) : t("chat.contextUnknown")}
             </span>
           </AriaButton>
@@ -590,10 +641,29 @@ export function StatusBar({
                 canCompact={canCompact}
               />
               {contextNote && <p className="px-4 pb-3 text-caption-1-regular text-text-tertiary">{contextNote}</p>}
+              {cacheNote && <p className="px-4 pb-3 text-caption-1-regular text-text-tertiary">{cacheNote}</p>}
               {modelContextMax && (
                 <p className="px-4 pb-3 text-caption-1-regular text-text-tertiary">
                   {t("chat.modelContextCapacity", { tokens: formatTokens(modelContextMax) })}
                 </p>
+              )}
+              {cacheHeat === "cold" && onArchiveAndHandoff && (
+                <div className="mx-2 mt-1 mb-2 flex flex-col gap-2 rounded-xl border border-border-button-default bg-background-secondary-default px-3 py-2.5">
+                  <p className="text-caption-1-regular text-text-secondary">
+                    {t("chat.cacheColdHandoffHint")}
+                  </p>
+                  <button
+                    type="button"
+                    data-testid="archive-handoff-btn"
+                    onClick={() => {
+                      setContextOpen(false);
+                      onArchiveAndHandoff();
+                    }}
+                    className="inline-flex h-7 w-full cursor-pointer items-center justify-center rounded-lg border border-border-button-default bg-background-primary-default px-2.5 text-caption-1-medium text-text-primary transition-colors duration-150 hover:bg-background-secondary-hover"
+                  >
+                    {t("chat.archiveAndHandoff")}
+                  </button>
+                </div>
               )}
               {contextSettings}
             </AriaDialog>

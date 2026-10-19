@@ -18,6 +18,8 @@ export interface ActiveSession {
   effort?: EffortLevel;
   /** Pending Claude starting choice; native sessions own this in SessionState. */
   claudeUltracode?: boolean;
+  /** Opt-in helper for this open conversation only; never an engine default. */
+  claudeHaikuAssist?: boolean;
   /** Per-tab channel override; undefined => follow the engine's `current`.
    *  Only a pending (sessionId === null) tab may carry this; native sessions
    *  own the channel in SessionState / session_providers. */
@@ -114,6 +116,7 @@ function isActiveSession(t: unknown): t is ActiveSession {
     (tab.model === undefined || typeof tab.model === "string") &&
     (tab.effort === undefined || typeof tab.effort === "string") &&
     (tab.claudeUltracode === undefined || typeof tab.claudeUltracode === "boolean") &&
+    (tab.claudeHaikuAssist === undefined || typeof tab.claudeHaikuAssist === "boolean") &&
     (tab.provider === undefined || typeof tab.provider === "string")
   );
 }

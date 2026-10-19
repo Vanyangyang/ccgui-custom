@@ -11,6 +11,7 @@ use std::path::Path;
 /// `steps.step_type` values observed on agy 1.2.x.
 const STEP_USER: i64 = 14;
 const STEP_ASSISTANT: i64 = 15;
+const STEP_CHECKPOINT: i64 = 23;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -179,7 +180,127 @@ pub(crate) fn read_native_context(path: &Path) -> Option<AgyNativeContext> {
     let context = rows.flatten()
         .filter_map(|data| parse_gen_metadata(&data))
         .next();
+    apply_compaction_override(&conn, context)
+}
+
+fn apply_compaction_override(
+    conn: &rusqlite::Connection,
+    mut context: Option<AgyNativeContext>,
+) -> Option<AgyNativeContext> {
+    let Some(summary_tokens) = latest_compaction_summary_tokens(conn) else {
+        return context;
+    };
+    let overhead = read_gen_metadata_overhead(conn).unwrap_or(0);
+    let compacted = overhead.saturating_add(summary_tokens).max(1);
+    if let Some(ctx) = context.as_mut() {
+        if ctx.estimated_tokens.is_some() || ctx.max_tokens.is_some() {
+            ctx.estimated_tokens = Some(compacted);
+        } else {
+            ctx.input_tokens = Some(compacted);
+            ctx.output_tokens = Some(0);
+            ctx.cache_read_tokens = Some(0);
+        }
+    } else {
+        context = Some(AgyNativeContext {
+            input_tokens: Some(compacted),
+            output_tokens: Some(0),
+            cache_read_tokens: Some(0),
+            ..AgyNativeContext::default()
+        });
+    }
     context
+}
+
+fn read_gen_metadata_overhead(conn: &rusqlite::Connection) -> Option<u64> {
+    let mut stmt = conn
+        .prepare("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 8")
+        .ok()?;
+    let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0)).ok()?;
+    let overhead = rows
+        .flatten()
+        .find_map(|data| parse_gen_metadata_overhead(&data));
+    overhead
+}
+
+/// Sum non-conversation overhead groups (`type != 7`, i.e. System Prompt,
+/// Tools, Rules, etc.) from `ContextWindowMetadata.token_breakdown` (`field 3`).
+fn parse_gen_metadata_overhead(data: &[u8]) -> Option<u64> {
+    let meta = find_length_delimited_field(data, 1)?;
+    let window = find_length_delimited_field(meta, 9)
+        .and_then(|start| find_length_delimited_field(start, 10))?;
+    let breakdown = find_length_delimited_field(window, 3)?;
+    let mut i = 0;
+    let mut sum = 0u64;
+    let mut seen = false;
+    while i < breakdown.len() {
+        let (tag, i2) = read_varint(breakdown, i)?;
+        let field = tag >> 3;
+        match (tag & 7) as u32 {
+            0 => {
+                let (_, n) = read_varint(breakdown, i2)?;
+                i = n;
+            }
+            1 if i2 + 8 <= breakdown.len() => i = i2 + 8,
+            5 if i2 + 4 <= breakdown.len() => i = i2 + 4,
+            2 => {
+                let (len, i3) = read_varint(breakdown, i2)?;
+                let end = i3.checked_add(len as usize)?;
+                if end > breakdown.len() {
+                    return None;
+                }
+                if field == 1 {
+                    let group = &breakdown[i3..end];
+                    seen = true;
+                    let group_type = find_varint_field(group, 2);
+                    let group_name = find_length_delimited_field(group, 1)
+                        .and_then(|b| std::str::from_utf8(b).ok());
+                    if group_type != Some(7) && group_name != Some("Chat Messages") {
+                        if let Some(tokens) =
+                            find_varint_field(group, 4).filter(|n| *n <= 1_000_000_000_000)
+                        {
+                            sum = sum.saturating_add(tokens);
+                        }
+                    }
+                }
+                i = end;
+            }
+            _ => return None,
+        }
+    }
+    seen.then_some(sum)
+}
+
+fn latest_compaction_summary_tokens(conn: &rusqlite::Connection) -> Option<u64> {
+    let (step_type, payload): (i64, Vec<u8>) = conn
+        .query_row(
+            "SELECT step_type, step_payload FROM steps WHERE step_type IN (?1, ?2) ORDER BY idx DESC LIMIT 1",
+            rusqlite::params![STEP_ASSISTANT, STEP_CHECKPOINT],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()?;
+    if step_type != STEP_CHECKPOINT {
+        return None;
+    }
+    checkpoint_summary_tokens(&payload)
+}
+
+fn checkpoint_summary_tokens(payload: &[u8]) -> Option<u64> {
+    if let Some(meta) = find_length_delimited_field(payload, 5) {
+        let usage = find_length_delimited_field(meta, 9).or_else(|| {
+            find_length_delimited_field(meta, 28)
+                .and_then(|retry| find_length_delimited_field(retry, 2))
+        });
+        if let Some(output) = usage
+            .and_then(|u| find_varint_field(u, 3))
+            .filter(|n| *n > 0 && *n <= 1_000_000_000_000)
+        {
+            return Some(output);
+        }
+    }
+    let summary = find_length_delimited_field(payload, 30)
+        .and_then(|cp| find_length_delimited_field(cp, 5))
+        .filter(|b| !b.is_empty())?;
+    Some(((summary.len() as u64).div_ceil(4)).max(1))
 }
 
 fn parse_gen_metadata(data: &[u8]) -> Option<AgyNativeContext> {
@@ -297,12 +418,67 @@ pub(super) fn scan_agy_summary(path: &Path) -> ScanSummary {
         .count() as i64;
 
     ScanSummary {
+        prompt_cache: read_cache_reference(path),
+        auxiliary_kind: None,
         title,
         preview,
         first_ts,
         last_ts,
         message_count,
     }
+}
+
+/// The latest completed model step supplies request timing and actual cache
+/// reads. Provider ids/field numbers match the installed AGY 1.4.0 descriptors.
+/// Later user/tool steps never refresh this clock; a cache miss is retained as
+/// evidence and displayed neutrally rather than presumed to create a hot cache.
+fn read_cache_reference(path: &Path) -> Option<super::prompt_cache::CacheWindow> {
+    let conn = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let mut stmt = conn.prepare("SELECT step_payload FROM steps WHERE step_type=15 ORDER BY idx DESC LIMIT 8").ok()?;
+    let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0)).ok()?;
+    let bridge = session_home(path).and_then(Path::file_name).is_some_and(|name| name == "antigravity-cli-vertex");
+    for payload in rows.flatten() {
+        let Some(meta) = find_length_delimited_field(&payload, 5) else { continue };
+        if metadata_timestamp_ms(meta, 8).is_none() || find_length_delimited_field(meta, 9).is_none() { continue; }
+        // A completed unsupported/missing-policy step invalidates an older hint.
+        return cache_reference_from_step(&payload, bridge);
+    }
+    None
+}
+
+fn cache_reference_from_step(payload: &[u8], vertex_bridge: bool) -> Option<super::prompt_cache::CacheWindow> {
+    use super::prompt_cache::{CacheReference, CacheWindow};
+    let meta = find_length_delimited_field(payload, 5)?;
+    let usage = find_length_delimited_field(meta, 9)?;
+    let provider = find_varint_field(usage, 6).unwrap_or(0);
+    let model = find_varint_field(usage, 1).or_else(|| find_varint_field(meta, 11));
+    let (ttl_seconds, max_ttl_seconds, source) = match provider {
+        // Anthropic served through AGY's Vertex route: upstream default only,
+        // never Claude Code subscription's one-hour policy.
+        26 => (300, 300, "agy-anthropic-reference"),
+        3 | 24 => (900, 900, "agy-gemini-reference"),
+        // CCGUI's dedicated Gemini bridge reports BYOM without api_provider.
+        0 if vertex_bridge && model == Some(326) => (900, 1200, "agy-vertex-reference"),
+        _ => return None,
+    };
+    let input = find_varint_field(usage, 2).unwrap_or(0);
+    let cache = find_varint_field(usage, 5).unwrap_or(0);
+    let prompt = input.checked_add(cache).filter(|n| *n > 0 && *n <= 1_000_000_000_000)?;
+    let started_at = metadata_timestamp_ms(meta, 32).or_else(|| metadata_timestamp_ms(meta, 1))?;
+    let observed_at = metadata_timestamp_ms(meta, 8)?;
+    if observed_at < started_at { return None; }
+    Some(CacheWindow {
+        ttl_seconds, started_at, observed_at, source: source.into(),
+        reference: Some(CacheReference { max_ttl_seconds, cache_read_tokens: cache, prompt_tokens: prompt }),
+    })
+}
+
+fn metadata_timestamp_ms(meta: &[u8], field: u64) -> Option<i64> {
+    let ts = find_length_delimited_field(meta, field)?;
+    let seconds = find_varint_field(ts, 1).filter(|n| *n > 0)?;
+    let nanos = find_varint_field(ts, 2).unwrap_or(0);
+    if nanos >= 1_000_000_000 { return None; }
+    i64::try_from(seconds).ok()?.checked_mul(1000)?.checked_add((nanos / 1_000_000) as i64)
 }
 
 fn conversation_id(path: &Path) -> Option<String> {
@@ -1057,6 +1233,63 @@ mod tests {
         payload
     }
 
+    fn cache_step(provider: u64, model: u64, cache: u64, start: u64) -> Vec<u8> {
+        let mut usage = encode_varint_field(1, model);
+        usage.extend(encode_varint_field(2, 100));
+        usage.extend(encode_varint_field(5, cache));
+        usage.extend(encode_varint_field(6, provider));
+        let mut meta = encode_bytes_field(9, &usage);
+        meta.extend(encode_bytes_field(32, &encode_varint_field(1, start)));
+        meta.extend(encode_bytes_field(8, &encode_varint_field(1, start + 10)));
+        encode_bytes_field(5, &meta)
+    }
+
+    #[test]
+    fn prompt_cache_agy_references_are_provider_scoped_and_require_request_evidence() {
+        let start = 1_800_000_000;
+        for (provider, model, bridge, ttl, max, source) in [
+            (24, 1417, false, 900, 900, "agy-gemini-reference"),
+            (26, 1404, false, 300, 300, "agy-anthropic-reference"),
+            (0, 326, true, 900, 1200, "agy-vertex-reference"),
+        ] {
+            let w = cache_reference_from_step(&cache_step(provider, model, 900, start), bridge).unwrap();
+            assert_eq!((w.ttl_seconds, w.max_ttl_seconds()), (ttl, max));
+            assert_eq!(w.source, source);
+            assert_eq!(w.reference.as_ref().unwrap().prompt_tokens, 1000);
+            assert_eq!(w.heat((start as i64 + 60) * 1000), "hot");
+            assert_eq!(w.heat((start as i64 + max + 10) * 1000), "cold");
+            let missed = cache_reference_from_step(&cache_step(provider, model, 0, start), bridge).unwrap();
+            assert_eq!(missed.heat((start as i64 + 60) * 1000), "unknown");
+        }
+        assert!(cache_reference_from_step(&cache_step(0, 326, 900, start), false).is_none());
+        assert!(cache_reference_from_step(&cache_step(31, 1417, 900, start), false).is_none());
+        assert!(cache_reference_from_step(&assistant_with_usage("reply", 100, 10, Some(900)), true).is_none());
+        let w = cache_reference_from_step(&cache_step(0, 326, 900, start), true).unwrap();
+        assert_eq!(w.heat((start as i64 + 17*60) * 1000), "unknown");
+    }
+
+    #[test]
+    fn prompt_cache_agy_summary_uses_last_completed_model_step_not_late_activity() {
+        let root = std::env::temp_dir().join(format!("agy-cache-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("antigravity-cli-vertex/conversations");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)").unwrap();
+        conn.execute("INSERT INTO steps VALUES(0,15,?1)", [cache_step(0,326,900,1_800_000_000)]).unwrap();
+        // A later user/tool activity, and an unfinished assistant response,
+        // do not reset the preceding model request's reference clock.
+        conn.execute("INSERT INTO steps VALUES(1,14,?1)", [encode_bytes_field(5, &encode_bytes_field(1, &encode_varint_field(1, 1_800_010_000)))]).unwrap();
+        conn.execute("INSERT INTO steps VALUES(2,15,?1)", [encode_bytes_field(5, &encode_bytes_field(1, &encode_varint_field(1, 1_800_010_001)))]).unwrap();
+        let w = scan_agy_summary(&path).prompt_cache.unwrap();
+        assert_eq!(w.started_at, 1_800_000_000_000);
+        assert_eq!(w.observed_at, 1_800_000_010_000);
+        conn.execute("INSERT INTO steps VALUES(3,15,?1)", [cache_step(31,326,900,1_800_010_002)]).unwrap();
+        assert!(read_cache_reference(&path).is_none());
+        drop(conn);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn history_turn_billing_accumulates_steps_and_context_never_overwrites_it() {
         let root = std::env::temp_dir().join(format!("agy-billing-{}", uuid::Uuid::new_v4()));
@@ -1202,4 +1435,76 @@ mod tests {
         assert!(usage.get("model_context_window").is_none());
         assert!(parse_gen_metadata(&[]).is_none());
     }
+
+    #[test]
+    fn checkpoint_step_replaces_chat_messages_in_native_context_until_next_assistant_turn() {
+        let root = std::env::temp_dir().join(format!("agy-compact-ctx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("session.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB);
+             CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+
+        let group = |name: &str, kind: u64, tokens: u64| {
+            let mut g = encode_string_field(1, name);
+            g.extend(encode_varint_field(2, kind));
+            g.extend(encode_varint_field(4, tokens));
+            encode_bytes_field(1, &g)
+        };
+        let mut breakdown = group("System Prompt", 1, 7_467);
+        breakdown.extend(group("Tools", 2, 11_760));
+        breakdown.extend(group("Chat Messages", 7, 150_000));
+        let mut window = encode_varint_field(1, 169_227);
+        window.extend(encode_bytes_field(3, &breakdown));
+        window.extend(encode_varint_field(4, 200_000));
+        let meta = encode_bytes_field(9, &encode_bytes_field(10, &window));
+        conn.execute(
+            "INSERT INTO gen_metadata VALUES (0, ?1)",
+            [encode_bytes_field(1, &meta)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps VALUES (0, ?1, ?2)",
+            rusqlite::params![STEP_ASSISTANT, assistant_with_usage("reply", 100, 20, Some(0))],
+        )
+        .unwrap();
+
+        let before = read_native_context(&path).unwrap();
+        assert_eq!(before.estimated_tokens, Some(169_227));
+        assert_eq!(before.max_tokens, Some(200_000));
+
+        let mut checkpoint_usage = encode_varint_field(2, 150_000);
+        checkpoint_usage.extend(encode_varint_field(3, 350));
+        let retry_info = encode_bytes_field(2, &checkpoint_usage);
+        let step_meta = encode_bytes_field(28, &retry_info);
+        let mut checkpoint_payload = encode_bytes_field(5, &step_meta);
+        checkpoint_payload.extend(encode_bytes_field(
+            30,
+            &encode_string_field(5, "<summary>compacted</summary>"),
+        ));
+        conn.execute(
+            "INSERT INTO steps VALUES (1, ?1, ?2)",
+            rusqlite::params![STEP_CHECKPOINT, checkpoint_payload],
+        )
+        .unwrap();
+
+        let compacted = read_native_context(&path).unwrap();
+        assert_eq!(compacted.estimated_tokens, Some(7_467 + 11_760 + 350));
+        assert_eq!(compacted.max_tokens, Some(200_000));
+
+        conn.execute(
+            "INSERT INTO steps VALUES (2, ?1, ?2)",
+            rusqlite::params![STEP_ASSISTANT, assistant_with_usage("next", 50, 10, Some(0))],
+        )
+        .unwrap();
+        let after_next = read_native_context(&path).unwrap();
+        assert_eq!(after_next.estimated_tokens, Some(169_227));
+
+        drop(conn);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
 }

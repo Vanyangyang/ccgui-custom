@@ -606,6 +606,86 @@ fn like_search(
     Ok(rows)
 }
 
+fn is_session_id_query<'a>(tokens: &[&'a str]) -> Option<&'a str> {
+    if tokens.len() != 1 {
+        return None;
+    }
+    let token = tokens[0];
+    if token.len() < 4 || token.len() > 256 {
+        return None;
+    }
+    if token
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | ':'))
+    {
+        Some(token)
+    } else {
+        None
+    }
+}
+
+fn like_prefix_pattern(token: &str) -> String {
+    let mut out = String::with_capacity(token.len() + 1);
+    for ch in token.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
+fn id_search(db: &crate::db::Db, token: &str, limit: u32) -> Result<Vec<RawHit>, String> {
+    let sql = "SELECT s.engine, s.session_id,
+                      s.workspace_path, w.name, COALESCE(at.title, s.title), s.custom_title, s.updated_at
+               FROM sessions s
+               LEFT JOIN session_auto_titles at ON at.engine = s.engine AND at.session_id = s.session_id
+               LEFT JOIN workspaces w ON w.path = s.workspace_path
+               WHERE s.session_id LIKE ?1 ESCAPE '\\'
+                  OR (s.engine || '/' || s.session_id) LIKE ?1 ESCAPE '\\'
+               ORDER BY
+                  CASE
+                    WHEN LOWER(s.session_id) = LOWER(?2) OR LOWER(s.engine || '/' || s.session_id) = LOWER(?2) THEN 0
+                    WHEN s.session_id LIKE ?3 ESCAPE '\\' OR (s.engine || '/' || s.session_id) LIKE ?3 ESCAPE '\\' THEN 1
+                    ELSE 2
+                  END ASC,
+                  s.updated_at DESC, s.engine, s.session_id
+               LIMIT ?4";
+    let conn = db.0.lock();
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![
+                like_pattern(token),
+                token,
+                like_prefix_pattern(token),
+                limit as i64
+            ],
+            |r| {
+                let engine: String = r.get(0)?;
+                let session_id: String = r.get(1)?;
+                let text = format!("ID: {engine}/{session_id}");
+                Ok(RawHit {
+                    engine,
+                    session_id,
+                    role: "system".to_string(),
+                    text: Some(text),
+                    snippet_sql: None,
+                    workspace_path: r.get(2)?,
+                    workspace_name: r.get(3)?,
+                    title: r.get(4)?,
+                    custom_title: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            },
+        )
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(rows)
+}
+
 /// Blocking search body (spawn_blocking in the command): FTS with bm25 +
 /// snippet() for 3+-char tokens, LIKE with a Rust-side snippet otherwise.
 /// Order is fixed: bm25 relevance (recency as the tie-break) on the FTS
@@ -634,12 +714,29 @@ pub fn search(
     let started = std::time::Instant::now();
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
     let needles: Vec<Vec<char>> = tokens.iter().map(|t| lower_chars(t)).collect();
-    let raw = if fts_safe(&tokens) {
+    let mut raw = if offset == 0 {
+        if let Some(id_token) = is_session_id_query(&tokens) {
+            id_search(db, id_token, limit)?
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let content_raw = if fts_safe(&tokens) {
         fts_search(db, &tokens, limit, offset)?
     } else {
         // Short tokens have no ranking signal; recency is the honest order.
         like_search(db, &tokens, limit, offset)?
     };
+    for hit in content_raw {
+        if !raw
+            .iter()
+            .any(|existing| existing.engine == hit.engine && existing.session_id == hit.session_id)
+        {
+            raw.push(hit);
+        }
+    }
     let has_more = raw.len() as u32 > limit;
     let hits = raw
         .into_iter()
@@ -689,6 +786,30 @@ pub async fn search_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compressed_rollout_search_indexes_old_plain_path() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let plain = scratch.0.join("rollout-search.jsonl");
+        let record = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"压缩历史中文🙂"}]}}).to_string();
+        std::fs::write(plain.with_extension("jsonl.zst"), zstd::encode_all(record.as_bytes(), 1).unwrap()).unwrap();
+        db.0.lock().execute(
+            "INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms,message_count) VALUES('codex','compressed','/ws',?1,1,1,1)",
+            [plain.to_string_lossy().as_ref()],
+        ).unwrap();
+        let row = PendingSession {
+            engine: "codex".into(), session_id: "compressed".into(),
+            file_path: plain.to_string_lossy().into_owned(),
+            file_size: 1, file_mtime_ms: 1, message_count: 1,
+        };
+        assert!(index_one(&db, &row).unwrap());
+        let text: String = db.0.lock().query_row(
+            "SELECT text FROM session_messages WHERE engine='codex' AND session_id='compressed'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(text, "压缩历史中文🙂");
+    }
 
     struct Scratch(std::path::PathBuf);
     impl Scratch {
@@ -988,5 +1109,31 @@ mod tests {
         assert!(marked.contains("Error"), "{marked}");
         assert!(marked.contains("超时"), "{marked}");
         assert!(marked.contains("error"), "{marked}");
+    }
+
+    #[test]
+    fn search_matches_session_id_and_engine_prefixed_id() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        insert_session(&db, "17139666-576b-4710-893b-88e62faee1a8", 200);
+        insert_session(&db, "50aa42aa-9e78-4ce8-8bbf-d62ef9a24c72", 100);
+
+        // Short 8-char prefix match (even when session has 0 indexed messages)
+        let by_prefix = search(&db, "17139666", None, None).unwrap();
+        assert_eq!(by_prefix.hits.len(), 1);
+        assert_eq!(
+            by_prefix.hits[0].session_id,
+            "17139666-576b-4710-893b-88e62faee1a8"
+        );
+        assert!(marked_text(&by_prefix.hits[0]).contains("17139666"));
+
+        // Composite engine/sessionId prefix match (as used in /handoff notes)
+        let by_composite = search(&db, "claude/50aa42aa", None, None).unwrap();
+        assert_eq!(by_composite.hits.len(), 1);
+        assert_eq!(
+            by_composite.hits[0].session_id,
+            "50aa42aa-9e78-4ce8-8bbf-d62ef9a24c72"
+        );
+        assert!(marked_text(&by_composite.hits[0]).contains("claude/50aa42aa"));
     }
 }

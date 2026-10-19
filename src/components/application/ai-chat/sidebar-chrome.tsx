@@ -271,6 +271,8 @@ export function SidebarContextMenus({
   onCreateGroup,
   onThreadAction,
   onCopyThreadId,
+  auxiliary,
+  onSetAuxiliary,
 }: {
   workspaceMenu: WorkspaceMenuState | null;
   threadMenu: ThreadMenuState | null;
@@ -287,6 +289,8 @@ export function SidebarContextMenus({
   onCreateGroup?: () => void;
   onThreadAction?: (id: string, action: ThreadAction) => void;
   onCopyThreadId?: (id: string) => void;
+  auxiliary?: boolean;
+  onSetAuxiliary?: (id: string, auxiliary: boolean) => void;
 }) {
   return (
     <>
@@ -307,12 +311,14 @@ export function SidebarContextMenus({
           onCreateGroup={onCreateGroup}
         />
       )}
-      {threadMenu && (onThreadAction || onCopyThreadId) && (
+      {threadMenu && (onThreadAction || onCopyThreadId || auxiliary !== undefined) && (
         <ThreadContextMenu
           menu={threadMenu}
           onClose={onCloseThreadMenu}
           onThreadAction={onThreadAction}
           onCopyId={onCopyThreadId}
+          auxiliary={auxiliary}
+          onSetAuxiliary={onSetAuxiliary}
         />
       )}
     </>

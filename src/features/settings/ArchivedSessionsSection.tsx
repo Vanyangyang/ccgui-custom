@@ -34,6 +34,7 @@ export function ArchivedSessionsSection() {
   const workspaces = useChatStore((s) => s.workspaces);
   const [sessions, setSessions] = useState<SessionMeta[]>([]);
   const [workspacePath, setWorkspacePath] = useState(ALL_WORKSPACES);
+  const [searchQuery, setSearchQuery] = useState("");
   const [loading, setLoading] = useState(true);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -96,6 +97,7 @@ export function ArchivedSessionsSection() {
   );
   const grouped = useMemo(() => {
     const archivedGroups = snapshot.archivedGroups ?? [];
+    const normalizedQuery = searchQuery.trim().toLocaleLowerCase();
     const memberKeys = new Set(archivedGroups.flatMap((group) => [group.root, ...group.members].map((member) => JSON.stringify([member.engine, member.sessionId, member.workspacePath]))));
     const filtered =
       workspacePath === ALL_WORKSPACES
@@ -104,17 +106,36 @@ export function ArchivedSessionsSection() {
     const groups = new Map<string, { sessions: SessionMeta[]; taskGroups: LeaderArchivedGroup[] }>();
     for (const session of filtered) {
       if (memberKeys.has(JSON.stringify([session.engine, session.sessionId, session.workspacePath]))) continue;
+      if (
+        normalizedQuery &&
+        !sessionTitle(session).toLocaleLowerCase().includes(normalizedQuery) &&
+        !session.sessionId.toLocaleLowerCase().includes(normalizedQuery) &&
+        !`${session.engine}/${session.sessionId}`.toLocaleLowerCase().includes(normalizedQuery)
+      ) {
+        continue;
+      }
       const list = groups.get(session.workspacePath) ?? { sessions: [], taskGroups: [] };
       list.sessions.push(session);
       groups.set(session.workspacePath, list);
     }
     for (const group of archivedGroups) {
       if (workspacePath !== ALL_WORKSPACES && group.root.workspacePath !== workspacePath) continue;
+      if (
+        normalizedQuery &&
+        !group.title.toLocaleLowerCase().includes(normalizedQuery) &&
+        ![group.root, ...group.members].some(
+          (m) =>
+            m.sessionId.toLocaleLowerCase().includes(normalizedQuery) ||
+            `${m.engine}/${m.sessionId}`.toLocaleLowerCase().includes(normalizedQuery),
+        )
+      ) {
+        continue;
+      }
       const list = groups.get(group.root.workspacePath) ?? { sessions: [], taskGroups: [] };
       list.taskGroups.push(group); groups.set(group.root.workspacePath, list);
     }
     return [...groups.entries()];
-  }, [sessions, workspacePath, snapshot.archivedGroups]);
+  }, [sessions, workspacePath, searchQuery, snapshot.archivedGroups]);
 
   const run = async (key: string, action: () => Promise<void>) => {
     if (actionPending.current || useLeaderStore.getState().busy) return;
@@ -156,7 +177,7 @@ export function ArchivedSessionsSection() {
 
   return (
     <div className="flex w-full flex-col gap-4">
-      <div className="flex items-end justify-between gap-3">
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="flex min-w-0 flex-col gap-1">
           <SettingsSectionLabel className="px-0">
             {t("settings.archivedSessions")}
@@ -165,24 +186,35 @@ export function ArchivedSessionsSection() {
             {t("settings.archivedSessionsDesc")}
           </p>
         </div>
-        <Select
-          aria-label={t("settings.archivedWorkspaceFilter")}
-          size="sm"
-          selectedKey={workspacePath}
-          onSelectionChange={(key: Key | null) =>
-            key != null && setWorkspacePath(String(key))
-          }
-          triggerClassName="min-w-44"
-        >
-          <SelectItem id={ALL_WORKSPACES}>
-            {t("settings.archivedAllWorkspaces")}
-          </SelectItem>
-          {workspacePaths.map((path) => (
-            <SelectItem key={path} id={path}>
-              {workspaceLabels.get(path) || pathName(path)}
+        <div className="flex items-center gap-2">
+          <input
+            type="search"
+            data-testid="archived-session-search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder={t("chat.searchSessions")}
+            aria-label={t("chat.searchSessions")}
+            className="h-8 w-44 rounded-lg border border-border-button-default bg-background-primary-default px-2.5 text-body-2-regular text-text-primary outline-none placeholder:text-text-placeholder focus:border-border-brand"
+          />
+          <Select
+            aria-label={t("settings.archivedWorkspaceFilter")}
+            size="sm"
+            selectedKey={workspacePath}
+            onSelectionChange={(key: Key | null) =>
+              key != null && setWorkspacePath(String(key))
+            }
+            triggerClassName="min-w-44"
+          >
+            <SelectItem id={ALL_WORKSPACES}>
+              {t("settings.archivedAllWorkspaces")}
             </SelectItem>
-          ))}
-        </Select>
+            {workspacePaths.map((path) => (
+              <SelectItem key={path} id={path}>
+                {workspaceLabels.get(path) || pathName(path)}
+              </SelectItem>
+            ))}
+          </Select>
+        </div>
       </div>
 
       {error && (
@@ -228,8 +260,11 @@ export function ArchivedSessionsSection() {
                       >
                         {sessionTitle(session)}
                       </p>
-                      <p className="truncate text-body-2-regular text-text-secondary">
-                        {session.engine}{when ? ` · ${when}` : ""}
+                      <p
+                        className="truncate text-body-2-regular text-text-secondary"
+                        title={`${session.engine}/${session.sessionId}`}
+                      >
+                        {session.engine}/{session.sessionId.slice(0, 8)}{when ? ` · ${when}` : ""}
                       </p>
                     </div>
                     <div className="flex shrink-0 items-center gap-2">

@@ -18,8 +18,10 @@ function baseName(path: string): string {
  * through the files store's discovered repository roots; anything else (no
  * selection, plain folder, workspace root itself) falls back to the
  * workspace, matching the previous behavior exactly. */
-export function useBranchSwitcher(active: ActiveSession | null) {
-  const workspacePath = active?.workspacePath;
+export function useBranchSwitcher(
+  active: Pick<ActiveSession, "workspacePath"> | { workspacePath?: string | null } | null | undefined,
+) {
+  const workspacePath = active?.workspacePath ?? undefined;
   const selectedPath = useFilesStore((s) => s.selectedPath);
   const repositories = useFilesStore((s) => s.repositories);
   const branchRepo = useMemo(() => {
@@ -32,12 +34,22 @@ export function useBranchSwitcher(active: ActiveSession | null) {
       }) ?? workspacePath
     );
   }, [workspacePath, selectedPath, repositories]);
-  const branch = useGitStore((s) =>
+  const statusBranch = useGitStore((s) =>
     branchRepo ? s.statusByWorkspace[branchRepo]?.branch : undefined,
+  );
+  const notRepo = useGitStore((s) =>
+    branchRepo ? s.notRepoByWorkspace[branchRepo] === true : false,
   );
   const branches = useGitStore((s) =>
     branchRepo ? s.branchesByWorkspace[branchRepo] : undefined,
   );
+  // Prefer the live status branch; while `git_status` is still walking the
+  // worktree, fall back to the fast ref-only `isCurrent` branch from
+  // `git_branches` so the branch badge renders immediately.
+  const branch = useMemo(() => {
+    if (notRepo) return undefined;
+    return statusBranch ?? branches?.find((b) => b.isCurrent)?.name;
+  }, [notRepo, statusBranch, branches]);
   /** Display name of the followed repo when it's a nested one; the status bar
    * prefixes it to the branch so the chip never mislabels the repo. */
   const branchRepoName =
@@ -47,6 +59,12 @@ export function useBranchSwitcher(active: ActiveSession | null) {
   // Branch list + status feed the status-bar switcher; refresh whenever the
   // followed repository changes (30s TTL dedup lives in the git store).
   useEffect(() => {
+    if (!branchRepo) return;
+    const git = useGitStore.getState();
+    void git.loadBranches(branchRepo);
+    void git.refresh(branchRepo).catch(() => undefined);
+  }, [branchRepo]);
+  const reloadBranches = useCallback(() => {
     if (!branchRepo) return;
     const git = useGitStore.getState();
     void git.loadBranches(branchRepo);
@@ -66,5 +84,13 @@ export function useBranchSwitcher(active: ActiveSession | null) {
     },
     [branchRepo],
   );
-  return { branch, branches, branchRepoName, branchError, handleBranchSelect, dismissBranchError };
+  return {
+    branch,
+    branches,
+    branchRepoName,
+    branchError,
+    handleBranchSelect,
+    dismissBranchError,
+    reloadBranches,
+  };
 }

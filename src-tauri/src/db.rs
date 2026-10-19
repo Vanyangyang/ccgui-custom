@@ -1,6 +1,8 @@
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension};
 
+pub(crate) mod session_auxiliary;
+
 /// Folded into the scanner's stat signature so a schema/derivation change
 /// still invalidates cached parse results.
 pub const CACHE_VERSION: &str = "2";
@@ -8,6 +10,25 @@ pub const CACHE_VERSION: &str = "2";
 pub struct Db(pub Mutex<Connection>);
 
 impl Db {
+    /// A task worker joins the owning host's database. It must neither create
+    /// an empty profile nor run migrations while an older task still writes.
+    pub(crate) fn open_existing(path: &std::path::Path) -> rusqlite::Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        Ok(Self(Mutex::new(conn)))
+    }
+
+    pub(crate) fn open_in_memory() -> rusqlite::Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        migrate(&conn)?;
+        Ok(Self(Mutex::new(conn)))
+    }
+
     pub fn open() -> rusqlite::Result<Self> {
         Self::open_at(&crate::paths::db_path())
     }
@@ -624,6 +645,27 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             approved_at INTEGER,
             name TEXT
         );
+        -- Independent host observations; never backfilled from usage/history.
+        CREATE TABLE IF NOT EXISTS throughput_stats_meta(
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            started_at INTEGER NOT NULL
+        );
+        INSERT OR IGNORE INTO throughput_stats_meta(id, started_at)
+            VALUES(1, CAST(strftime('%s','now') AS INTEGER) * 1000);
+        CREATE TABLE IF NOT EXISTS throughput_turns(
+            run_id TEXT NOT NULL,
+            terminal_seq INTEGER NOT NULL,
+            source_run_id TEXT NOT NULL,
+            engine TEXT NOT NULL,
+            session_id TEXT,
+            completed INTEGER NOT NULL CHECK(completed IN (0,1)),
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            elapsed_ms REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY(run_id, terminal_seq)
+        );
+        CREATE INDEX IF NOT EXISTS idx_throughput_session ON throughput_turns(engine, session_id);
+        CREATE INDEX IF NOT EXISTS idx_throughput_source ON throughput_turns(engine, source_run_id);
+
         CREATE TABLE IF NOT EXISTS usage_ledger(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ts INTEGER NOT NULL,
@@ -792,6 +834,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             ON plan_reviews(engine, session_id);
         ",
     )?;
+    session_auxiliary::migrate_legacy(conn)?;
     // NB: no `cache_version` meta row — it was written but never read; cache
     // freshness is carried by the scanner's stat signature (see CACHE_VERSION).
     // Additive migration: usage rows gained a per-turn request count.
@@ -885,6 +928,43 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn auxiliary_kind_storage_keeps_v1_schema() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.0.lock();
+        conn.execute("INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms,title,pinned,custom_title) VALUES('cursor','old','/ws','/old.jsonl',1,2,'old title',1,'用户标题')", []).unwrap();
+        session_auxiliary::set(&conn, "cursor", "old", Some("cursor_do")).unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let row: (String, i64, String) = conn.query_row("SELECT title,pinned,custom_title FROM sessions", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(row, ("old title".into(), 1, "用户标题".into()));
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name='auxiliary_kind'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        drop(conn);
+        assert_eq!(db.plugin_kv_get(session_auxiliary::NAMESPACE, "cursor:old").unwrap(), Some(serde_json::json!("cursor_do")));
+    }
+
+    #[test]
+    fn auxiliary_kind_legacy_column_migrates_once_without_overwriting_kv() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.0.lock();
+        conn.execute("ALTER TABLE sessions ADD COLUMN auxiliary_kind TEXT", []).unwrap();
+        for id in ["old", "newer"] {
+            conn.execute("INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms,title,pinned,custom_title,auxiliary_kind) VALUES('cursor',?1,'/ws',?1,1,2,'old title',1,'用户标题','cursor_do')", [id]).unwrap();
+        }
+        session_auxiliary::set(&conn, "cursor", "newer", Some("cursor_cce")).unwrap();
+        migrate(&conn).unwrap();
+        drop(conn);
+        assert_eq!(db.plugin_kv_get(session_auxiliary::NAMESPACE, "cursor:old").unwrap(), Some(serde_json::json!("cursor_do")));
+        assert_eq!(db.plugin_kv_get(session_auxiliary::NAMESPACE, "cursor:newer").unwrap(), Some(serde_json::json!("cursor_cce")));
+        let conn = db.0.lock();
+        session_auxiliary::set(&conn, "cursor", "old", None).unwrap();
+        migrate(&conn).unwrap();
+        let old: (String, String, i64, String) = conn.query_row("SELECT auxiliary_kind,title,pinned,custom_title FROM sessions WHERE session_id='old'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        assert_eq!(old, ("cursor_do".into(), "old title".into(), 1, "用户标题".into()));
+        drop(conn);
+        assert_eq!(db.plugin_kv_get(session_auxiliary::NAMESPACE, "cursor:old").unwrap(), None, "cleared metadata must not resurrect from the retained legacy column");
+    }
     use super::*;
 
     #[test]

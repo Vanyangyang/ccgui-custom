@@ -1,7 +1,9 @@
 import { ipc } from "@/lib/ipc";
+import { cursorLaunchModel, cursorRememberedModel } from "@/components/application/ai-chat/cursor-models";
+import { engineSupportsCompact } from "@/components/application/ai-chat/app-commands";
 import { abortAutoReviews } from "./auto-review";
-import { canStartDraftLeader } from "@/features/leader/draft";
 import { errorText } from "@/lib/errors";
+import { isDeliveryOutcomeUnknown } from "@/lib/delivery-outcome";
 import { newId } from "@/lib/id";
 import i18n from "@/lib/i18n";
 import {
@@ -12,6 +14,9 @@ import {
 } from "./persistence";
 import {
   EMPTY_SESSION,
+  adoptedDraftKeys,
+  resolveLiveSessionKey,
+  resolveLiveSessionTab,
   applyStreamParts,
   drainPending,
   moveStreamingFlag,
@@ -20,7 +25,6 @@ import {
   resolveSessionEffort,
   resolveClaudeUltracode,
   resolveSessionProvider,
-  routeRun,
   rememberSettledRun,
   runRouting,
   setRetryingFlag,
@@ -33,6 +37,7 @@ import {
 import { mergeUsage, parseUsage } from "../usage";
 import { settleThroughput } from "../throughput";
 import { persistClaudeUltracode } from "./claude-ultracode";
+import { beginRuntimeOperation, guardRuntimeActions, isRuntimeSubmissionPaused } from "@/lib/runtime-checkpoint";
 import {
   dropRunUsage,
   startThroughput,
@@ -43,7 +48,7 @@ import {
   rememberEffortForRun,
   patchQuestionByRequestId,
   rememberProviderForRun,
-  settleOrphanedRuns,
+  routeAndReconcileRun,
   upsertSessionMetaInto,
 } from "./engine-events";
 import { ASK_OTHER_OPTION, askLoops, beginAskSubmit, revertAskSubmit } from "./ask-loop";
@@ -108,7 +113,7 @@ function keyOfTarget(
 
 /** 已经算好 key 的调用点直接用 key，没给就回退到激活会话。 */
 function resolveKey(key: string | undefined, active: ActiveSession | null): string {
-  return key ?? keyOfTarget(null, active);
+  return resolveLiveSessionKey(key ?? keyOfTarget(null, active));
 }
 
 /** The one answer value a question card sends. A multi-select pick arrives as
@@ -179,8 +184,23 @@ export function createMessagingActions(
     options?: SendOptions,
     live?: LiveDelivery,
   ) {
+    const done = beginRuntimeOperation("chat:send-prompt");
+    try { return await sendPromptUntracked(tab, prompt, images, options, live); }
+    finally { done(); }
+  }
+
+  async function sendPromptUntracked(
+    tab: ActiveSession,
+    prompt: string,
+    images: string[],
+    options?: SendOptions,
+    live?: LiveDelivery,
+  ) {
     if (live && tab.engine === "codex") {
       const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+      // Restored queued steers retain their original order even though this
+      // module's counter starts fresh in the replacement renderer.
+      nextCodexSteerOrder = Math.max(nextCodexSteerOrder, ...(get().bySession[key]?.queue.map((item) => item.steerOrder ?? 0) ?? []));
       const delivery: LiveDelivery = { ...live, item: {
         ...(live.item ?? { id: newId(), text: prompt, images, queuedAt: Date.now(), computerUse: options?.computerUse }),
         steerOrder: ++nextCodexSteerOrder,
@@ -206,15 +226,10 @@ export function createMessagingActions(
     const key = sessionKey(tab.engine, null, tab.workspacePath);
     const draft = get().bySession[key];
     if (draft?.loading || draft?.streaming || draft?.draftLaunching) return;
-    const leaderOnStart = draft?.leaderOnStart === true;
-    if (leaderOnStart && !canStartDraftLeader(tab.engine, tab.workspacePath, get().workspaces)) {
-      patchSession(set, key, { error: i18n.t("leader.draftUnavailable") });
-      return;
-    }
     const draftLaunch = { id: newId(), invoked: false };
     patchSession(set, key, { draftLaunching: draftLaunch.id, interrupted: false });
     try {
-      await sendPreparedPrompt(tab, prompt, images, options, live, leaderOnStart, draftLaunch);
+      await sendPreparedPrompt(tab, prompt, images, options, live, draftLaunch);
     } finally {
       if (get().bySession[key]?.draftLaunching === draftLaunch.id) {
         patchSession(set, key, { draftLaunching: undefined });
@@ -229,7 +244,6 @@ export function createMessagingActions(
     images: string[],
     options?: SendOptions,
     live?: LiveDelivery,
-    leaderOnStart = false,
     draftLaunch?: { id: string; invoked: boolean },
   ) {
     if (!prompt.trim() && images.length === 0) return;
@@ -301,10 +315,6 @@ export function createMessagingActions(
     if (tab.sessionId === null && !get().openTabs.some((t) =>
       t.engine === engine && t.sessionId === null && t.workspacePath === tab.workspacePath)) return;
     if (draftLaunch && (get().bySession[key]?.draftLaunching !== draftLaunch.id || get().bySession[key]?.interrupted)) return;
-    if (leaderOnStart && !canStartDraftLeader(engine, tab.workspacePath, get().workspaces)) {
-      patchSession(set, key, { error: i18n.t("leader.draftUnavailable") });
-      return;
-    }
     // Computer use asks for the driver; engines without an MCP-mount path
     // would run the prompt text-only while the user believes the machine is
     // under agent control. Refuse loudly instead of downgrading silently.
@@ -317,9 +327,12 @@ export function createMessagingActions(
     // write instead of the session's history.
     // The session's own model, not the engine default: continuing a
     // conversation keeps running the model that conversation uses.
-    const model =
+    const storedModel =
       resolveSessionModel(tab, get().bySession[key], get().models[engine]) ||
       null;
+    // 【cursor模型】会话记住基础 id；启动参数另写进 CLI 配置，不进会话记录。
+    const model = engine === "cursor" ? cursorRememberedModel(storedModel) : storedModel;
+    const launchModel = engine === "cursor" ? cursorLaunchModel(storedModel) : storedModel;
     // Remember what this session runs, spelled as the picker spells it: the
     // engine's own transcript keeps only the bare model name, so this record
     // is what a restart or another client reads back (see
@@ -335,12 +348,13 @@ export function createMessagingActions(
       }
     }
     const effort =
-      resolveSessionEffort(tab, get().bySession[key], get().efforts[engine]) ??
+      resolveSessionEffort(tab, get().bySession[key], get().efforts[engine], get().models[engine]) ??
       null;
     // Read the latest pending tab: resolving an agent block above can yield
     // while the user changes the starting switch.
     const currentTab = get().openTabs.find((t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key) ?? tab;
     const claudeUltracode = resolveClaudeUltracode(currentTab, get().bySession[key], get().defaultClaudeUltracode);
+    const claudeHaikuAssist = engine === "claude" && currentTab.claudeHaikuAssist === true;
     if (engine === "claude" && tab.sessionId) {
       void persistClaudeUltracode(set, claudeUltracode, tab.sessionId);
     }
@@ -380,7 +394,7 @@ export function createMessagingActions(
     // that process, no launch.
     if (live) {
       if (engine === "codex") return deliverCodexSteer(tab, key, prompt, typedPrompt, images, options, live, agentResolveError);
-      return deliverFollowUp(tab, key, prompt, typedPrompt, images, options, live, agentResolveError);
+      return deliverFollowUp(currentTab, key, prompt, typedPrompt, images, options, live, agentResolveError);
     }
     // Optimistic user message.
     const requestedRunId = options?.requestedRunId ?? `run-${newId()}`;
@@ -406,7 +420,7 @@ export function createMessagingActions(
           ? {
               ...beginNativeRun(get().bySession[key] ?? EMPTY_SESSION, requestedRunId),
               // The CLI fixes these at launch: a later live follow-up compares.
-              liveLaunch: { model, effort, provider, permission, claudeUltracode },
+              liveLaunch: { model, effort, provider, permission, claudeUltracode, claudeHaikuAssist },
             }
           : {}),
         ...(engine === "codex" ? { codexRunId: requestedRunId, liveLaunch: { model, effort, provider, permission } } : {}),
@@ -430,7 +444,7 @@ export function createMessagingActions(
     // Refresh independently: a slow history read must not delay sending or Stop.
     options?.onCommitted?.();
     void get().refreshSessionUsage(key);
-    settleOrphanedRuns(set, routeRun(requestedRunId, key));
+    routeAndReconcileRun(set, requestedRunId, key);
     if (agentResolveError) {
       patchSession(set, key, { error: agentResolveError });
     }
@@ -453,13 +467,12 @@ export function createMessagingActions(
         sessionId: tab.sessionId,
         prompt,
         imagePaths: images.length ? images : null,
-        model,
+        model: launchModel,
         effort,
-        ...(engine === "claude" ? { claudeUltracode } : {}),
+        ...(engine === "claude" ? { claudeUltracode, claudeHaikuAssist } : {}),
         permission,
         providerId: provider,
         computerUse: options?.computerUse === true,
-        ...(leaderOnStart ? { leaderOnStart: true } : {}),
       });
       if (nativeLaunch) {
         nativeLaunch.runId = result.runId;
@@ -512,11 +525,11 @@ export function createMessagingActions(
             .rememberSessionProvider?.(engine, result.sessionId, provider)
             ?.catch(() => {});
         }
-        settleOrphanedRuns(set, routeRun(result.runId, newKey));
+        routeAndReconcileRun(set, result.runId, newKey);
         set((s) => {
           const bySession = { ...s.bySession };
           if (bySession[key]) {
-            bySession[newKey] = { ...bySession[key], leaderOnStart: undefined, draftLaunching: undefined };
+            bySession[newKey] = { ...bySession[key], draftLaunching: undefined };
             if (newKey !== key) delete bySession[key];
           }
           // Stamp only the tab that owns this run; blanketing every pending
@@ -546,7 +559,15 @@ export function createMessagingActions(
               ? { ...s.active, sessionId: result.sessionId, effort: undefined, claudeUltracode: undefined }
               : s.active;
           const drafts = { ...s.drafts };
-          if (key in drafts) { drafts[newKey] = drafts[key]; delete drafts[key]; }
+          if (newKey !== key) {
+            adoptedDraftKeys.set(key, newKey);
+          }
+          if (newKey !== key && key in drafts) {
+            if (drafts[key] || !(newKey in drafts)) {
+              drafts[newKey] = drafts[key];
+            }
+            delete drafts[key];
+          }
           return {
             bySession,
             drafts,
@@ -574,7 +595,7 @@ export function createMessagingActions(
         // there while the tab renders the native key. If the pending state
         // is already gone the turn migrated (and possibly settled): routing
         // the id back would resurrect a dead pending key on the next event.
-        settleOrphanedRuns(set, routeRun(result.runId, key));
+        routeAndReconcileRun(set, result.runId, key);
       }
       // Stop can precede native spawn while invoke is still in flight.
       // Retry the interrupt now that the backend has registered the child.
@@ -610,6 +631,19 @@ export function createMessagingActions(
       const failedKey = runRouting.get(requestedRunId) ?? Object.keys(get().bySession).find(
         (candidate) => get().bySession[candidate]?.nativeTaskRunId === requestedRunId || get().bySession[candidate]?.codexRunId === requestedRunId,
       ) ?? key;
+      if (isDeliveryOutcomeUnknown(error)) {
+        const current = get().bySession[failedKey];
+        const ownsRun = engine === "claude" ? current?.nativeTaskRunId === requestedRunId
+          : engine === "codex" ? current?.codexRunId === requestedRunId
+          : runRouting.get(requestedRunId) === failedKey;
+        if (current && ownsRun && !current.settledRunIds?.includes(requestedRunId)) {
+          // The native side may already own this run. Keep Stop/event routing,
+          // its optimistic row and streaming state until real events settle it.
+          patchSession(set, failedKey, { error: errorText(error), queueParked: true });
+        }
+        if (options?.requestedRunId) throw error;
+        return;
+      }
       runRouting.delete(requestedRunId);
       untrackRun(requestedRunId);
       dropRunUsage(requestedRunId);
@@ -663,6 +697,7 @@ export function createMessagingActions(
 
   /** After a turn ends, send the oldest queued message for that session. */
   function drainQueue(key: string) {
+    if (isRuntimeSubmissionPaused()) return;
     const s = get();
     const session = s.bySession[key];
     if (!session || session.streaming || session.draftLaunching || session.queue.length === 0 ||
@@ -690,6 +725,7 @@ export function createMessagingActions(
    *  "send now" on that row. Returns whether a delivery started; a row the live
    *  path cannot take stays queued until the final done (today's drain). */
   function releaseQueuedLive(key: string, only?: string): boolean {
+    if (isRuntimeSubmissionPaused()) return false;
     const s = get();
     const session = s.bySession[key];
     if (!session || session.queue.length === 0) return false;
@@ -821,7 +857,7 @@ export function createMessagingActions(
   }
 
   /** Steering keeps the current turn's timer, usage, output and transport.
-   * A rejected/uncertain RPC remains visible for manual retry; an unavailable
+   * A rejected RPC remains visible for manual retry; an unavailable
    * turn queues until the original run actually settles. */
   async function deliverCodexSteer(
     tab: ActiveSession,
@@ -872,6 +908,12 @@ export function createMessagingActions(
         requeueCodexInput(key, item);
       }
     } catch (error) {
+      if (isDeliveryOutcomeUnknown(error)) {
+        // An accepted steer cannot become a second queued instruction. Keep
+        // the committed row and let actual native events settle the run.
+        patchSession(set, key, { error: errorText(error), queueParked: true });
+        return;
+      }
       rollback();
       requeueCodexInput(key, { ...item, manualOnly: true }, { error: errorText(error) });
     }
@@ -987,6 +1029,12 @@ export function createMessagingActions(
         imagePaths: images.length ? images : null,
       });
     } catch (error) {
+      if (isDeliveryOutcomeUnknown(error)) {
+        // A lost ACK is not permission to launch this prompt again. Retain the
+        // optimistic row/activity and park later work without requeueing it.
+        patchSession(set, key, { error: errorText(error), queueParked: true });
+        return;
+      }
       rollback();
       // A real failure (image load, pipe write): surface it and keep the text
       // where the user can see and resend it, in the queue. It is not retried
@@ -1236,7 +1284,7 @@ export function createMessagingActions(
     });
   }
 
-  return {
+  return guardRuntimeActions<ReturnType<typeof createMessagingActions>>({
     drainQueue,
     drainQueueLive: (key) => {
       releaseQueuedLive(key);
@@ -1244,7 +1292,7 @@ export function createMessagingActions(
     markUnseenIfBackground,
 
     send: async (prompt, images, options, target) => {
-      const session = target === undefined ? get().active : target;
+      const session = resolveLiveSessionTab(target === undefined ? get().active : target, get().openTabs);
       if (session) await sendPrompt(session, prompt, images, options);
     },
 
@@ -1393,7 +1441,7 @@ export function createMessagingActions(
     },
 
     queueMessage: (text, images, options, target) => {
-      const session = target === undefined ? get().active : target;
+      const session = resolveLiveSessionTab(target === undefined ? get().active : target, get().openTabs);
       if (!session || (!text.trim() && images.length === 0)) return;
       enqueue(session, text, images, options);
     },
@@ -1402,7 +1450,7 @@ export function createMessagingActions(
      *  with background tasks running takes it at once (as the native CLI
      *  does); anything else queues, as before. */
     sendWhileBusy: async (text, images, options, target) => {
-      const tab = target === undefined ? get().active : target;
+      const tab = resolveLiveSessionTab(target === undefined ? get().active : target, get().openTabs);
       if (!tab || (!text.trim() && images.length === 0)) return;
       const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
       const session = get().bySession[key];
@@ -1549,7 +1597,7 @@ export function createMessagingActions(
       await interruptByKey(key);
     },
 
-    compactContext: async (key?: string) => {
+    compactContext: async (key?: string, instructions?: string) => {
       const { active, streamingByKey, openTabs } = get();
       const targetKey =
         key ??
@@ -1563,7 +1611,7 @@ export function createMessagingActions(
           (t) =>
             sessionKey(t.engine, t.sessionId, t.workspacePath) === targetKey,
         ) ?? active;
-      if (!targetTab) return;
+      if (!targetTab?.sessionId || !engineSupportsCompact(get().engines, targetTab.engine)) return;
 
       // Manual-compaction flag: the tail status strip swaps to the compacting
       // label for the whole run. Cleared in the finally below.
@@ -1610,7 +1658,9 @@ export function createMessagingActions(
       });
 
       try {
-        await sendPrompt(targetTab, "/compact", []);
+        const trimmedInstructions = instructions?.trim();
+        const compactPrompt = trimmedInstructions ? `/compact ${trimmedInstructions}` : "/compact";
+        await sendPrompt(targetTab, compactPrompt, []);
       } catch (error) {
         cleanup?.();
         patchSession(set, targetKey, { compaction: null });
@@ -1711,5 +1761,6 @@ export function createMessagingActions(
         console.error("Failed to refresh session usage:", error);
       }
     },
-  };
+  }, ["send", "respondToGrant", "respondToPlanReview", "respondToQuestion", "resumePlanReview",
+    "resendLastUser", "queueMessage", "sendWhileBusy", "removeQueued", "moveQueued", "clearQueue", "sendQueuedNow", "interrupt", "compactContext"]);
 }

@@ -14,6 +14,7 @@ export type McpEngineId =
   | "agy"
   | "qoder"
   | "qoder-cn"
+  | "cursor"
   | "dsh"
   | "pi";
 

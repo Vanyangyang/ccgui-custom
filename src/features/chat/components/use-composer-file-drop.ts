@@ -1,16 +1,39 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { isWeb } from "@/lib/transport";
 
-/** Drag OS files onto the chat composer.
+/**
+ * 对话栏整列的命中标记。`ChatConversation` 把消息区和输入区包在带这个属性的节点里，
+ * 拖放落在消息列表上也算进当前对话，而不只认底栏那一条。
+ */
+export const CONVERSATION_FILE_DROP_SELECTOR = "[data-conversation-file-drop]";
+
+/** 挂载点若在对话栏内，命中整列；否则退回挂载点本身（单测与未包住的调用方）。 */
+function resolveDropZone(anchor: HTMLElement | null): HTMLElement | null {
+  if (!anchor) return null;
+  return anchor.closest<HTMLElement>(CONVERSATION_FILE_DROP_SELECTOR) ?? anchor;
+}
+
+/** 物理像素（Windows ScreenToClient）与 CSS 像素都试一次，避免 DPI 下误判在区外。 */
+function pointInside(el: HTMLElement, x: number, y: number): boolean {
+  const rect = el.getBoundingClientRect();
+  const hit = (px: number, py: number) =>
+    px >= rect.left && px <= rect.right && py >= rect.top && py <= rect.bottom;
+  if (hit(x, y)) return true;
+  const scale = window.devicePixelRatio || 1;
+  return scale !== 1 && hit(x / scale, y / scale);
+}
+
+/** Drag OS files onto the chat conversation.
  *
  * Desktop: with Tauri's default `dragDropEnabled` the webview never sees
- * HTML5 drops — the window drag-drop stream reports absolute native paths
- * instead, so the same partition as the file picker applies (images become
- * attachments, everything else an @mention at the caret).
+ * HTML5 drops. Tauri 2 emits `tauri://drag-*` only to the Webview target —
+ * `getCurrentWindow().onDragDropEvent` listens on Window and never fires —
+ * so this subscribes via `getCurrentWebview()`. Paths follow the file picker
+ * (images become attachments, everything else an @mention at the caret).
  *
- * Web bridge: no native paths exist, so the footer itself takes HTML5 drops
- * and only image File blobs make it through (paste pipeline).
+ * Web bridge: no native paths exist, so the conversation column takes HTML5
+ * drops and only image File blobs make it through (paste pipeline).
  *
  * Returns the drop-zone ref plus `isDragOver` for the visual hint. */
 export function useComposerFileDrop({
@@ -44,27 +67,18 @@ export function useComposerFileDrop({
     if (disabled || isWeb) return;
     let unlisten: (() => void) | null = null;
     let disposed = false;
-    void getCurrentWindow()
+    // 【拖放】必须订 webview：Tauri 2 的 drag-drop 不发给 Window 目标，订窗口等于永远收不到。
+    void getCurrentWebview()
       .onDragDropEvent((event) => {
-        const el = dropRef.current;
+        const el = resolveDropZone(dropRef.current);
         if (!el) return;
         const payload = event.payload;
         if (payload.type === "leave") {
           setIsDragOver(false);
           return;
         }
-        // Position space differs by platform (physical vs logical px);
-        // accept either rather than guessing from devicePixelRatio alone.
-        const rect = el.getBoundingClientRect();
         const { x, y } = payload.position;
-        const scale = window.devicePixelRatio || 1;
-        const inside =
-          (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) ||
-          (scale !== 1 &&
-            x / scale >= rect.left &&
-            x / scale <= rect.right &&
-            y / scale >= rect.top &&
-            y / scale <= rect.bottom);
+        const inside = pointInside(el, x, y);
         if (payload.type === "enter" || payload.type === "over") {
           setIsDragOver(inside);
           return;
@@ -88,7 +102,8 @@ export function useComposerFileDrop({
 
   useEffect(() => {
     if (disabled || !isWeb) return;
-    const el = dropRef.current;
+    // 【拖放】网页桥同样认整列对话，消息区松手也能带上图片。
+    const el = resolveDropZone(dropRef.current);
     if (!el) return;
     // dragenter/dragleave bubble from children; a depth counter keeps the
     // hint from flickering while the pointer moves inside the zone.

@@ -10,8 +10,11 @@ import {
   useSearchPalette,
   useWorkspaceMenu,
   useBlankMenu,
+  useSidebarChatListMode,
   useThreadMenu,
 } from "@/components/application/ai-chat/use-sidebar-state";
+import { recentThreadsByActivity } from "@/components/application/ai-chat/recent-threads";
+import { AuxiliaryTaskSection, canClassifyAuxiliary, useAuxiliaryTasks } from "./auxiliary-tasks";
 import { ArchivedSection, WorkspaceSection } from "@/components/application/ai-chat/workspace-sections";
 import {
   SidebarBrandRow,
@@ -21,6 +24,7 @@ import {
   SidebarPrimaryNav,
 } from "@/components/application/ai-chat/sidebar-chrome";
 import { SessionSearchPalette } from "@/components/application/ai-chat/session-search-palette";
+import { SessionCleanupDialog } from "@/components/application/ai-chat/session-cleanup-dialog";
 import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
 import { flattenLeaderThreads } from "@/features/leader/tree";
@@ -114,11 +118,23 @@ export function AiChatSidebar({
   const { t } = useTranslation();
   const { searchOpen, openSearch, closeSearch } = useSearchPalette();
   const { collapsedGroups, toggleGroup } = useCollapsedGroups();
+  const { listMode, toggleListMode } = useSidebarChatListMode();
   // Worktree 子行也进展开集/搜索面板的数据源：跟着父行扁平化。
-  const allRepos = useMemo(() => {
-    const topLevel = sections ? sections.flatMap((section) => section.repos) : repos;
-    return topLevel.flatMap((repo) => [repo, ...(repo.worktrees ?? [])]);
-  }, [sections, repos]);
+  const topLevelRepos = useMemo(
+    () => (sections ? sections.flatMap((section) => section.repos) : repos),
+    [sections, repos],
+  );
+  const allRepos = useMemo(
+    () => topLevelRepos.flatMap((repo) => [repo, ...(repo.worktrees ?? [])]),
+    [topLevelRepos],
+  );
+  // 【全部会话】父行自己的 worktree 由排序函数递归展开，这里只传顶层，避免重复。
+  const auxiliary = useAuxiliaryTasks(topLevelRepos, activeThreadId);
+  const mainSections = useMemo(() => {
+    const byId = new Map(topLevelRepos.map((repo, index) => [repo, auxiliary.mainRepos[index]]));
+    return sections?.map((section) => ({ ...section, repos: section.repos.map((repo) => byId.get(repo)!) }));
+  }, [sections, topLevelRepos, auxiliary.mainRepos]);
+  const recentThreads = useMemo(() => recentThreadsByActivity(auxiliary.mainRepos), [auxiliary.mainRepos]);
   const searchRepos = useMemo(() => allRepos.map((repo) => ({ ...repo, threads: flattenLeaderThreads(repo.threads) })), [allRepos]);
   const { isRepoExpanded, toggleRepoExpanded } = useExpandedWorkspaces(allRepos, activeThreadId);
   const { workspaceMenu, closeWorkspaceMenu, openWorkspaceMenu, openArchivedMenu } =
@@ -138,7 +154,12 @@ export function AiChatSidebar({
   const { threadMenu, openThreadMenu, closeThreadMenu } = useThreadMenu(
     onThreadAction,
     onCopyThreadId,
+    allRepos.some((repo) => repo.threads.some(canClassifyAuxiliary)),
   );
+  const menuThread = threadMenu ? allRepos.flatMap((repo) => repo.threads).find((thread) => thread.id === threadMenu.threadId) : undefined;
+  const menuAuxiliary = menuThread && canClassifyAuxiliary(menuThread)
+    ? auxiliary.auxiliaryThreads.some((thread) => thread.id === menuThread.id) : undefined;
+  const [cleanupOpen, setCleanupOpen] = useState(false);
   // Mid-drag the sidebar reveals the 已归档 section even when empty so it
   // can accept a dropped workspace row.
   const [workspaceDragging, setWorkspaceDragging] = useState(false);
@@ -181,8 +202,8 @@ export function AiChatSidebar({
           />
 
           <WorkspaceSection
-            repos={repos}
-            sections={sections}
+            repos={auxiliary.mainRepos}
+            sections={mainSections}
             collapsedGroups={collapsedGroups}
             isRepoExpanded={isRepoExpanded}
             onToggleRepo={toggleRepoExpanded}
@@ -202,6 +223,20 @@ export function AiChatSidebar({
             creatingGroup={creatingGroup}
             onCreateGroup={onCreateGroup && handleCreateGroupCommit}
             onCreateGroupCancel={() => setCreatingGroup(false)}
+            listMode={listMode}
+            onToggleListMode={toggleListMode}
+            onOpenCleanup={() => setCleanupOpen(true)}
+            recentThreads={recentThreads}
+          />
+          <AuxiliaryTaskSection
+            threads={auxiliary.auxiliaryThreads}
+            expanded={auxiliary.expanded}
+            onToggle={auxiliary.toggle}
+            threadLimit={topLevelRepos[0]?.threadLimit}
+            activeThreadId={activeThreadId}
+            onThreadSelect={onThreadSelect}
+            onThreadAction={onThreadAction}
+            onThreadContextMenu={openThreadMenu}
           />
           {(archivedRepos.length > 0 || workspaceDragging) && (
             <ArchivedSection
@@ -226,6 +261,13 @@ export function AiChatSidebar({
         onThreadSelect={onThreadSelect}
       />
 
+      {cleanupOpen && (
+        <SessionCleanupDialog
+          open={cleanupOpen}
+          onClose={() => setCleanupOpen(false)}
+        />
+      )}
+
       <SidebarContextMenus
         workspaceMenu={workspaceMenu}
         threadMenu={threadMenu}
@@ -240,6 +282,8 @@ export function AiChatSidebar({
         onDeleteWorktree={onDeleteWorktree}
         onThreadAction={onThreadAction}
         onCopyThreadId={onCopyThreadId}
+        auxiliary={menuAuxiliary}
+        onSetAuxiliary={auxiliary.setAuxiliary}
       />
     </aside>
   );

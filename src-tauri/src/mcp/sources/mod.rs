@@ -270,6 +270,24 @@ const SOURCES: &[Source] = &[
         readonly_reason_code: REASON_UNVERIFIED_WRITE,
     },
     json_source!(
+        "cursor_user",
+        "cursor",
+        "user",
+        None,
+        false,
+        false,
+        REASON_UNVERIFIED_WRITE
+    ),
+    json_source!(
+        "cursor_project",
+        "cursor",
+        "project",
+        None,
+        false,
+        false,
+        REASON_UNVERIFIED_WRITE
+    ),
+    json_source!(
         "qoder_user",
         "qoder",
         "user",
@@ -520,6 +538,10 @@ fn candidate_paths(id: &str, workspace: Option<&str>) -> Vec<PathBuf> {
         }
         "agy_project" => workspace_path
             .map(|path| vec![path.join(".agents").join("mcp_config.json")])
+            .unwrap_or_default(),
+        "cursor_user" => vec![crate::engine::cursor::cursor_home().join("mcp.json")],
+        "cursor_project" => workspace_path
+            .map(|path| vec![path.join(".cursor").join("mcp.json")])
             .unwrap_or_default(),
         "qoder_user" => vec![qoder_home(false).join("settings.json")],
         "qoder_local" => workspace_path

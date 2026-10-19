@@ -2,17 +2,15 @@ import { useTranslation } from "react-i18next";
 import PanelRightClose from "lucide-react/dist/esm/icons/panel-right-close";
 import PanelRightOpen from "lucide-react/dist/esm/icons/panel-right-open";
 import { PillTab, PillTabList } from "@/components/base/tabs/pill-tab";
-import { HeaderOpenActions } from "@/features/open-app/HeaderOpenActions";
-import { LaunchScriptActions } from "@/features/launch-script/LaunchScriptActions";
 import { pluginPanelTabIcon } from "@/features/plugins/hub/PluginPanelTabIcon";
 import { cx } from "@/utils/cx";
 import { PANEL_TOGGLE_CLASSES } from "./panel-toggle-classes";
 import { resolveActivePanelTab, useSortedPanelTabs } from "./use-panel-tabs";
 
-/** Tab-strip actions slot: the open-in-app cluster plus the side panel's
- * titlebar header (files/changes pills and collapse toggles). */
+/** Tab-strip actions slot: the side panel's titlebar header (files/changes
+ * pills and collapse toggles). */
 export function ChatPanelHeader({
-  workspacePath,
+  workspacePath: _workspacePath,
   panelTab,
   onPanelTabChange,
   panelCollapsed,
@@ -43,8 +41,6 @@ export function ChatPanelHeader({
   );
   return (
     <div className="flex h-full items-center">
-      <LaunchScriptActions key={workspacePath} workspacePath={workspacePath} />
-      <HeaderOpenActions workspacePath={workspacePath} />
       {
         // Deliberately outside the xl-gated chrome below: that wrapper is
         // display:none on narrow windows, and the toggle used to vanish with

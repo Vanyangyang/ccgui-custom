@@ -1,12 +1,20 @@
 export type ThreadAction = "pin" | "rename" | "archive" | "delete";
 
 export interface AiChatThread {
+  auxiliaryKind?: "cursor_cce" | "cursor_do" | null;
   id?: string;
   label: string;
   /** CLI engine id — brand mark rendered left of the label. */
   engine?: string;
+  /** Exact workspace identity for session-scoped activity. */
+  workspacePath?: string;
   /** Relative-time chip (e.g. "34m"). */
   time: string;
+  /** 【最后对话时间】毫秒时间戳。全部会话视图用它排序；相对时间文案不能比较先后。 */
+  updatedAt?: number | null;
+  promptCache?: import("@/lib/ipc").PromptCacheWindow | null;
+  /** 【全部会话】这一行所属工作区名称，只在跨工作区列表里显示。 */
+  workspaceLabel?: string;
   isSelected?: boolean;
   pinned?: boolean;
   /** A turn is streaming in this session — breathing blue dot unless retrying. */
@@ -17,6 +25,7 @@ export interface AiChatThread {
   /** Pending tab: first message not sent, so pin/rename/copy-id do not apply. */
   isDraft?: boolean;
   children?: AiChatThread[];
+  /** Has created child tasks; derived from branch relationships, not a mode. */
   isLeader?: boolean;
   leaderBranch?: import("@/features/leader/types").LeaderBranch;
   protectedFromDeletion?: boolean;

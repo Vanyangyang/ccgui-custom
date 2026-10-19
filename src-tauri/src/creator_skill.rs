@@ -1,6 +1,5 @@
-//! 内置 skill 的落盘器：把随应用分发的「插件开发」skill 同步进各 CLI 的
-//! skills 根，让用户在任意引擎里都能用自然语言（或 `/ccgui-plugin-creator`）
-//! 触发插件生成。
+//! 内置 skill 的落盘器：把随应用分发的插件开发、自更新 skill 同步进各 CLI 的
+//! skills 根，由相应 CLI 通过自然语言或 skill 命令发现。
 //!
 //! 为什么必须落到 CLI 自己的根：skill 是 CLI 的原生能力——composer 的 `/`
 //! 选择器只是把磁盘上的 skill 显示出来，真正加载并触发它的仍是 CLI
@@ -26,6 +25,10 @@ use std::path::{Component, Path, PathBuf};
 
 /// 随包分发的 skill 目录名（= SKILL.md frontmatter 的 name）。
 pub const SKILL_ID: &str = "ccgui-plugin-creator";
+pub const SELF_UPDATE_SKILL_ID: &str = "ccgui-self-update";
+pub const COLLAB_SKILL_ID: &str = "ccgui-collab";
+pub const GLOBAL_BUNDLED_SKILL_IDS: &[&str] = &[SKILL_ID, COLLAB_SKILL_ID];
+pub const BUNDLED_SKILL_IDS: &[&str] = &[SKILL_ID, SELF_UPDATE_SKILL_ID, COLLAB_SKILL_ID];
 
 /// 资源目录内的父目录（与 tauri.conf.json 的 resources 映射一致）。
 const SKILLS_DIR: &str = "skills";
@@ -131,13 +134,18 @@ fn tree_hash(files: &[(PathBuf, Vec<u8>)]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+#[cfg(test)]
 fn read_meta(skill_dir: &Path) -> Option<ManagedMeta> {
-    let content = std::fs::read_to_string(meta_path(skill_dir)).ok()?;
-    let meta: ManagedMeta = serde_json::from_str(&content).ok()?;
-    (meta.managed_by == MANAGED_BY && meta.skill == SKILL_ID).then_some(meta)
+    read_skill_meta(skill_dir, SKILL_ID)
 }
 
-fn write_tree(skill_dir: &Path, files: &[(PathBuf, Vec<u8>)], hash: &str) -> Result<(), String> {
+fn read_skill_meta(skill_dir: &Path, skill_id: &str) -> Option<ManagedMeta> {
+    let content = std::fs::read_to_string(meta_path(skill_dir)).ok()?;
+    let meta: ManagedMeta = serde_json::from_str(&content).ok()?;
+    (meta.managed_by == MANAGED_BY && meta.skill == skill_id).then_some(meta)
+}
+
+fn write_tree(skill_dir: &Path, files: &[(PathBuf, Vec<u8>)], hash: &str, skill_id: &str) -> Result<(), String> {
     for (rel, bytes) in files {
         let target = skill_dir.join(rel);
         if let Some(parent) = target.parent() {
@@ -148,7 +156,7 @@ fn write_tree(skill_dir: &Path, files: &[(PathBuf, Vec<u8>)], hash: &str) -> Res
     }
     let meta = ManagedMeta {
         managed_by: MANAGED_BY.to_string(),
-        skill: SKILL_ID.to_string(),
+        skill: skill_id.to_string(),
         source_hash: hash.to_string(),
         files: files
             .iter()
@@ -164,6 +172,10 @@ fn write_tree(skill_dir: &Path, files: &[(PathBuf, Vec<u8>)], hash: &str) -> Res
 
 /// 把 `source` 同步到 `skill_dir`。判定规则见模块头注释。
 pub(crate) fn install_skill_into(skill_dir: &Path, source: &Path) -> Result<SkillAction, String> {
+    install_named_skill_into(skill_dir, source, SKILL_ID)
+}
+
+fn install_named_skill_into(skill_dir: &Path, source: &Path, skill_id: &str) -> Result<SkillAction, String> {
     let files = collect_tree(source)?;
     if files.is_empty() {
         return Err(format!("bundled skill {} is empty", source.display()));
@@ -179,18 +191,18 @@ pub(crate) fn install_skill_into(skill_dir: &Path, source: &Path) -> Result<Skil
         Err(_) => {
             std::fs::create_dir_all(skill_dir)
                 .map_err(|e| format!("create {}: {e}", skill_dir.display()))?;
-            write_tree(skill_dir, &files, &hash)?;
+            write_tree(skill_dir, &files, &hash, skill_id)?;
             return Ok(SkillAction::Written);
         }
     }
 
-    let Some(meta) = read_meta(skill_dir) else {
+    let Some(meta) = read_skill_meta(skill_dir, skill_id) else {
         return Ok(SkillAction::Conflict);
     };
     if meta.source_hash == hash {
         return Ok(SkillAction::Current);
     }
-    write_tree(skill_dir, &files, &hash)?;
+    write_tree(skill_dir, &files, &hash, skill_id)?;
     // 清理上一版托管、这一版不再分发的文件（只删标记里列过的路径）。
     let shipped: Vec<String> = files
         .iter()
@@ -207,26 +219,30 @@ pub(crate) fn install_skill_into(skill_dir: &Path, source: &Path) -> Result<Skil
 
 /// 随包 skill 的源目录：resource dir 优先，开发/测试回落到 CARGO_MANIFEST_DIR。
 pub(crate) fn skill_source_root(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    named_skill_source_root(resource_dir, SKILL_ID)
+}
+
+fn named_skill_source_root(resource_dir: Option<&Path>, skill_id: &str) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(root) = resource_dir {
-        candidates.push(root.join(SKILLS_DIR).join(SKILL_ID));
-        candidates.push(root.join("resources").join(SKILLS_DIR).join(SKILL_ID));
+        candidates.push(root.join(SKILLS_DIR).join(skill_id));
+        candidates.push(root.join("resources").join(SKILLS_DIR).join(skill_id));
     }
     if let Ok(executable) = std::env::current_exe() {
         if let Some(dir) = executable.parent() {
             if cfg!(target_os = "macos") {
                 if let Some(contents) = dir.parent() {
-                    candidates.push(contents.join("Resources").join(SKILLS_DIR).join(SKILL_ID));
+                    candidates.push(contents.join("Resources").join(SKILLS_DIR).join(skill_id));
                 }
             }
-            candidates.push(dir.join(SKILLS_DIR).join(SKILL_ID));
+            candidates.push(dir.join(SKILLS_DIR).join(skill_id));
         }
     }
     candidates.push(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("resources")
             .join(SKILLS_DIR)
-            .join(SKILL_ID),
+            .join(skill_id),
     );
     candidates
         .into_iter()
@@ -242,9 +258,105 @@ pub(crate) fn engine_skill_roots() -> Vec<PathBuf> {
     crate::skills_hub::installed_engine_skill_roots()
 }
 
+/// 识别 `ccgui-custom` 源码工作区根（支持在仓库根目录或其子目录下发起会话）。
+pub(crate) fn self_update_workspace_root(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let canonical = dunce::canonicalize(path).ok();
+    for candidate in canonical.as_deref().into_iter().chain(std::iter::once(path)) {
+        for ancestor in candidate.ancestors() {
+            if ancestor.join("scripts").join("self-update-build.mjs").is_file()
+                && ancestor.join("src-tauri").join("tauri.conf.json").is_file()
+            {
+                return Some(ancestor.to_path_buf());
+            }
+            if ancestor
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("ccgui-custom"))
+            {
+                return Some(ancestor.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+/// `ccgui-self-update` 仅同步到 `ccgui-custom` 仓库自身的项目级 skills 目录（已在 `.gitignore` 中忽略）。
+pub(crate) fn workspace_self_update_skill_roots(workspace_root: &Path) -> Vec<PathBuf> {
+    let Some(repo_root) = self_update_workspace_root(workspace_root) else {
+        return Vec::new();
+    };
+    if !repo_root.is_dir() {
+        return Vec::new();
+    }
+    vec![
+        repo_root.join(".claude").join("skills"),
+        repo_root.join(".agents").join("skills"),
+    ]
+}
+
+/// 移除某目录中由本应用托管的指定 skill；若无匹配的 `.ccgui-managed.json` 标记则完全不动。
+pub(crate) fn remove_managed_skill_into(skill_dir: &Path, skill_id: &str) -> Result<bool, String> {
+    match std::fs::symlink_metadata(skill_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        _ => return Ok(false),
+    }
+    let Some(meta) = read_skill_meta(skill_dir, skill_id) else {
+        return Ok(false);
+    };
+    for rel in &meta.files {
+        let rel_path = Path::new(rel);
+        if rel_path.components().any(|c| !matches!(c, Component::Normal(_))) {
+            continue;
+        }
+        let target = skill_dir.join(rel_path);
+        if target.starts_with(skill_dir) {
+            let _ = std::fs::remove_file(&target);
+            let mut parent = target.parent();
+            while let Some(dir) = parent {
+                if dir == skill_dir || !dir.starts_with(skill_dir) {
+                    break;
+                }
+                if std::fs::remove_dir(dir).is_err() {
+                    break;
+                }
+                parent = dir.parent();
+            }
+        }
+    }
+    let _ = std::fs::remove_file(meta_path(skill_dir));
+    let _ = std::fs::remove_dir(skill_dir);
+    Ok(true)
+}
+
+pub(crate) fn remove_managed_skill_from_global_roots(skill_id: &str) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    for root in engine_skill_roots() {
+        let skill_dir = root.join(skill_id);
+        if remove_managed_skill_into(&skill_dir, skill_id).unwrap_or(false) {
+            removed.push(skill_dir);
+        }
+    }
+    removed
+}
+
 /// 同步到全部引擎根；单个目标失败不影响其它目标（启动路径不抛错）。
 pub fn install(resource_dir: Option<&Path>) -> SkillInstallReport {
-    let source = skill_source_root(resource_dir);
+    install_named(resource_dir, SKILL_ID)
+}
+
+fn install_named(resource_dir: Option<&Path>, skill_id: &str) -> SkillInstallReport {
+    install_named_to_roots(resource_dir, skill_id, engine_skill_roots())
+}
+
+fn install_named_to_roots(
+    resource_dir: Option<&Path>,
+    skill_id: &str,
+    roots: Vec<PathBuf>,
+) -> SkillInstallReport {
+    let source = named_skill_source_root(resource_dir, skill_id);
     let Some(source) = source else {
         return SkillInstallReport {
             source: None,
@@ -252,9 +364,9 @@ pub fn install(resource_dir: Option<&Path>) -> SkillInstallReport {
         };
     };
     let mut targets = Vec::new();
-    for root in engine_skill_roots() {
-        let skill_dir = root.join(SKILL_ID);
-        let (action, error) = match install_skill_into(&skill_dir, &source) {
+    for root in roots {
+        let skill_dir = root.join(skill_id);
+        let (action, error) = match install_named_skill_into(&skill_dir, &source, skill_id) {
             Ok(action) => (action, None),
             Err(message) => (SkillAction::Failed, Some(message)),
         };
@@ -271,28 +383,58 @@ pub fn install(resource_dir: Option<&Path>) -> SkillInstallReport {
     }
 }
 
-/// 启动时同步（非致命：失败只写日志，插件开发 skill 缺失不影响应用使用）。
+/// 仅当 `workspace_root` 位于 `ccgui-custom` 仓库内时，把 `ccgui-self-update` 同步到该仓库的项目级 skills 目录。
+pub(crate) fn sync_self_update_skill_for_workspace(
+    resource_dir: Option<&Path>,
+    workspace_root: &Path,
+) -> SkillInstallReport {
+    install_named_to_roots(
+        resource_dir,
+        SELF_UPDATE_SKILL_ID,
+        workspace_self_update_skill_roots(workspace_root),
+    )
+}
+
+/// 启动时逐个同步全局内置 skill，清理旧版遗留在全局 CLI 目录的 `ccgui-self-update`，
+/// 并将 `ccgui-self-update` 同步到 `ccgui-custom` 工作区本地目录。
 pub(crate) fn install_at_startup(app: &tauri::AppHandle) {
     use tauri::Manager;
     let resource_dir = app.path().resource_dir().ok();
-    let report = install(resource_dir.as_deref());
+    for skill_id in GLOBAL_BUNDLED_SKILL_IDS {
+        log_install_report(skill_id, install_named(resource_dir.as_deref(), skill_id));
+    }
+    for removed in remove_managed_skill_from_global_roots(SELF_UPDATE_SKILL_ID) {
+        eprintln!(
+            "[bundled-skill:{SELF_UPDATE_SKILL_ID}] removed global copy at {}",
+            removed.display()
+        );
+    }
+    if let Some(repo_root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+        log_install_report(
+            SELF_UPDATE_SKILL_ID,
+            sync_self_update_skill_for_workspace(resource_dir.as_deref(), repo_root),
+        );
+    }
+}
+
+fn log_install_report(skill_id: &str, report: SkillInstallReport) {
     if report.source.is_none() {
-        eprintln!("[creator-skill] bundled skill resource is missing; skip install");
+        eprintln!("[bundled-skill:{skill_id}] resource is missing; skip install");
         return;
     }
     for target in &report.targets {
         match (target.action, &target.error) {
             (SkillAction::Written, _) => {
-                eprintln!("[creator-skill] installed into {}", target.path);
+                eprintln!("[bundled-skill:{skill_id}] installed into {}", target.path);
             }
             (SkillAction::Conflict, _) => {
                 eprintln!(
-                    "[creator-skill] {} exists without our marker; left untouched",
+                    "[bundled-skill:{skill_id}] {} exists without a matching managed marker; left untouched",
                     target.path
                 );
             }
             (SkillAction::Failed, Some(error)) => {
-                eprintln!("[creator-skill] {} failed: {error}", target.path);
+                eprintln!("[bundled-skill:{skill_id}] {} failed: {error}", target.path);
             }
             _ => {}
         }
@@ -311,6 +453,78 @@ pub fn creator_skill_install(app: tauri::AppHandle) -> SkillInstallReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn self_update_source(scratch: &Scratch) -> PathBuf {
+        let source = scratch.dir.join("self-update-source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("SKILL.md"), b"---\nname: ccgui-self-update\n---\nfixture v1\n").unwrap();
+        source
+    }
+
+    #[test]
+    fn two_bundled_skills_install_with_separate_identity_and_upgrade_independently() {
+        let scratch = Scratch::new("two-bundled-skills");
+        let creator_source = scratch.source();
+        let update_source = self_update_source(&scratch);
+        let creator = scratch.target();
+        let update = creator.parent().unwrap().join(SELF_UPDATE_SKILL_ID);
+        assert_eq!(install_skill_into(&creator, &creator_source).unwrap(), SkillAction::Written);
+        assert_eq!(install_named_skill_into(&update, &update_source, SELF_UPDATE_SKILL_ID).unwrap(), SkillAction::Written);
+        let original_creator = std::fs::read(creator.join("SKILL.md")).unwrap();
+        let creator_hash = read_meta(&creator).unwrap().source_hash;
+        assert_eq!(read_skill_meta(&update, SELF_UPDATE_SKILL_ID).unwrap().skill, SELF_UPDATE_SKILL_ID);
+        assert!(read_skill_meta(&update, SKILL_ID).is_none());
+        assert!(read_skill_meta(&creator, SELF_UPDATE_SKILL_ID).is_none());
+        std::fs::write(update_source.join("SKILL.md"), b"---\nname: ccgui-self-update\n---\nfixture v2\n").unwrap();
+        assert_eq!(install_named_skill_into(&update, &update_source, SELF_UPDATE_SKILL_ID).unwrap(), SkillAction::Written);
+        assert_eq!(std::fs::read(update.join("SKILL.md")).unwrap(), std::fs::read(update_source.join("SKILL.md")).unwrap());
+        assert_eq!(std::fs::read(creator.join("SKILL.md")).unwrap(), original_creator);
+        assert_eq!(read_meta(&creator).unwrap().source_hash, creator_hash);
+        assert_eq!(install_skill_into(&creator, &creator_source).unwrap(), SkillAction::Current);
+        assert_eq!(install_named_skill_into(&update, &update_source, SELF_UPDATE_SKILL_ID).unwrap(), SkillAction::Current);
+    }
+
+    #[test]
+    fn self_update_foreign_directory_does_not_block_creator_installation() {
+        let scratch = Scratch::new("self-update-foreign");
+        let creator_source = scratch.source();
+        let update_source = self_update_source(&scratch);
+        let creator = scratch.target();
+        let update = creator.parent().unwrap().join(SELF_UPDATE_SKILL_ID);
+        std::fs::create_dir_all(&update).unwrap();
+        std::fs::write(update.join("SKILL.md"), b"user-owned instructions").unwrap();
+        assert_eq!(install_named_skill_into(&update, &update_source, SELF_UPDATE_SKILL_ID).unwrap(), SkillAction::Conflict);
+        assert_eq!(std::fs::read(update.join("SKILL.md")).unwrap(), b"user-owned instructions");
+        assert!(!meta_path(&update).exists());
+        assert_eq!(install_skill_into(&creator, &creator_source).unwrap(), SkillAction::Written);
+    }
+
+    #[test]
+    fn creator_marker_cannot_authorize_overwriting_a_self_update_directory() {
+        let scratch = Scratch::new("bundled-identity-conflict");
+        let creator_source = scratch.source();
+        let update_source = self_update_source(&scratch);
+        let update = scratch.target().parent().unwrap().join(SELF_UPDATE_SKILL_ID);
+        // Simulate a misplaced creator copy carrying a valid marker for the wrong skill.
+        install_skill_into(&update, &creator_source).unwrap();
+        let before = std::fs::read(update.join("SKILL.md")).unwrap();
+        assert_eq!(install_named_skill_into(&update, &update_source, SELF_UPDATE_SKILL_ID).unwrap(), SkillAction::Conflict);
+        assert_eq!(std::fs::read(update.join("SKILL.md")).unwrap(), before);
+        assert_eq!(read_meta(&update).unwrap().skill, SKILL_ID);
+    }
+
+    #[test]
+    fn source_resolution_keeps_bundled_resource_identities_separate() {
+        let scratch = Scratch::new("bundled-source-identities");
+        let resources = scratch.dir.join("resources");
+        for id in BUNDLED_SKILL_IDS {
+            let source = resources.join(SKILLS_DIR).join(id);
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::write(source.join("SKILL.md"), format!("---\nname: {id}\n---\n")).unwrap();
+            assert_eq!(named_skill_source_root(Some(&resources), id), Some(source));
+        }
+        assert_eq!(skill_source_root(Some(&resources)), Some(resources.join(SKILLS_DIR).join(SKILL_ID)));
+    }
 
     struct Scratch {
         dir: PathBuf,
@@ -359,11 +573,12 @@ mod tests {
         fn apply(vars: &[(&'static str, &Path)]) -> Self {
             // 引擎 home 的全部 env 变量参与 `engine_skill_roots` 解析：开发机上
             // 真实设置的 GROK_HOME 等不能把测试的写入引到 scratch 之外。
-            const KEYS: [&str; 13] = [
+            const KEYS: [&str; 14] = [
                 "HOME",
                 "USERPROFILE",
                 "CLAUDE_CONFIG_DIR",
                 "CODEX_HOME",
+                "CURSOR_CONFIG_DIR",
                 "KIMI_CODE_HOME",
                 "GROK_HOME",
                 "PI_CODING_AGENT_DIR",
@@ -617,5 +832,57 @@ mod tests {
             skill_source_root(None).expect("bundled skill must resolve from CARGO_MANIFEST_DIR");
         assert!(root.join("SKILL.md").is_file());
         assert!(root.join("references/sdk-api.md").is_file());
+    }
+
+    #[test]
+    fn self_update_skill_is_scoped_to_ccgui_custom_and_cleaned_from_global_roots() {
+        let scratch = Scratch::new("self-update-workspace-scope");
+        let resource_dir = scratch.dir.join("resource_dir");
+        let bundled = resource_dir.join(SKILLS_DIR).join(SELF_UPDATE_SKILL_ID);
+        std::fs::create_dir_all(&bundled).unwrap();
+        std::fs::write(
+            bundled.join("SKILL.md"),
+            b"---\nname: ccgui-self-update\n---\nscoped\n",
+        )
+        .unwrap();
+
+        let other_workspace = scratch.dir.join("spellcast");
+        std::fs::create_dir_all(&other_workspace).unwrap();
+        assert_eq!(self_update_workspace_root(&other_workspace), None);
+        let ignored = sync_self_update_skill_for_workspace(Some(&resource_dir), &other_workspace);
+        assert!(ignored.targets.is_empty());
+        assert!(!other_workspace.join(".claude").exists());
+        assert!(!other_workspace.join(".agents").exists());
+
+        let ccgui_workspace = scratch.dir.join("ccgui-custom");
+        let nested_subdir = ccgui_workspace.join("src-tauri").join("src").join("engine");
+        std::fs::create_dir_all(&nested_subdir).unwrap();
+        let report = sync_self_update_skill_for_workspace(Some(&resource_dir), &nested_subdir);
+        assert_eq!(report.targets.len(), 2);
+        assert!(ccgui_workspace
+            .join(".claude/skills")
+            .join(SELF_UPDATE_SKILL_ID)
+            .join("SKILL.md")
+            .is_file());
+        assert!(ccgui_workspace
+            .join(".agents/skills")
+            .join(SELF_UPDATE_SKILL_ID)
+            .join("SKILL.md")
+            .is_file());
+
+        // Legacy global managed copy is removed cleanly; foreign directory is untouched.
+        let global_managed = scratch.dir.join("global-skills").join(SELF_UPDATE_SKILL_ID);
+        assert_eq!(
+            install_named_skill_into(&global_managed, &bundled, SELF_UPDATE_SKILL_ID).unwrap(),
+            SkillAction::Written
+        );
+        assert!(remove_managed_skill_into(&global_managed, SELF_UPDATE_SKILL_ID).unwrap());
+        assert!(!global_managed.exists());
+
+        let foreign = scratch.dir.join("foreign-skills").join(SELF_UPDATE_SKILL_ID);
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("SKILL.md"), b"user-owned\n").unwrap();
+        assert!(!remove_managed_skill_into(&foreign, SELF_UPDATE_SKILL_ID).unwrap());
+        assert!(foreign.join("SKILL.md").is_file());
     }
 }

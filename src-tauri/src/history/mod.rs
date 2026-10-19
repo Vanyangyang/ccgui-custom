@@ -1,8 +1,11 @@
-mod agy;
+pub(crate) mod agy;
+pub(crate) mod codex_rollout;
 mod codex_titles;
+mod cursor_auxiliary;
 pub(crate) mod discovery;
 mod extract;
 pub mod reader;
+pub(crate) mod prompt_cache;
 pub mod scanner;
 pub mod search;
 
@@ -55,7 +58,11 @@ pub struct Message {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache: Option<prompt_cache::CacheWindow>,
     pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auxiliary_kind: Option<String>,
     pub session_id: String,
     pub workspace_path: String,
     pub file_path: String,
@@ -251,6 +258,9 @@ pub(crate) fn is_injected_user_context(text: &str) -> bool {
         || t.starts_with("<ide_selection>")
         || t.starts_with("<opened_file>")
         || t.starts_with("<workspace_path>")
+        || t.starts_with("<git_status>")
+        || t.starts_with("<available_subagent_types>")
+        || t.starts_with("<dynamic_tool_catalog>")
 }
 
 /// Prefer the `<user_query>` body when the turn is a Grok-style envelope.
@@ -329,6 +339,15 @@ const INJECTED_LEADING_TAGS: &[&str] = &[
     "user_instructions",
     "skill",
     "recommended_plugins",
+    // Cursor / Grok prefix transcript user turns with wall-clock stamps and
+    // attachment / skill envelopes ahead of `<user_query>`.
+    "timestamp",
+    "image_files",
+    "manually_attached_skills",
+    "external_links",
+    "attached_files",
+    "code_selection",
+    "uploaded_documents",
 ];
 
 /// Clean a user turn down to the typed body: drop leading injected blocks
@@ -364,6 +383,15 @@ pub(crate) fn clean_user_turn(text: &str) -> String {
                 rest = strip_leading_named_block(rest, tag);
             }
         }
+        if let Some(after_open) =
+            rest.strip_prefix(crate::engine::cursor::CURSOR_HOST_INSTRUCTIONS_START)
+        {
+            if let Some(end) = after_open.find(crate::engine::cursor::CURSOR_HOST_INSTRUCTIONS_END)
+            {
+                rest = after_open[end + crate::engine::cursor::CURSOR_HOST_INSTRUCTIONS_END.len()..]
+                    .trim_start();
+            }
+        }
         if rest.len() == prev_len {
             break;
         }
@@ -372,6 +400,10 @@ pub(crate) fn clean_user_turn(text: &str) -> String {
 }
 
 pub(crate) fn strip_title_noise(text: &str) -> String {
+    let text = match text.find(crate::engine::cursor::CURSOR_IMAGE_MARKER) {
+        Some(idx) => &text[..idx],
+        None => text,
+    };
     // Remove every `<file …>…</file>` envelope; an unterminated one loses
     // just its opening tag (truncated content is still user-visible text).
     let mut out = String::with_capacity(text.len());
@@ -424,6 +456,13 @@ pub(crate) fn strip_title_noise(text: &str) -> String {
     }
     cleaned.push_str(rest);
     let unwrapped = clean_user_turn(&cleaned);
+    let unwrapped = match unwrapped.strip_prefix("[Message from CC GUI {") {
+        Some(after_open) => match after_open.find("}]") {
+            Some(end) => after_open[end + 2..].trim_start().to_string(),
+            None => unwrapped,
+        },
+        None => unwrapped,
+    };
     if is_injected_user_context(&unwrapped) {
         return String::new();
     }
@@ -595,6 +634,14 @@ mod tests {
         assert_eq!(
             strip_title_noise("<skill>\n<name>plan</name>\n</skill>"),
             ""
+        );
+        assert_eq!(
+            strip_title_noise("<skill>\n<name>plan</name>\n</skill>"),
+            ""
+        );
+        assert_eq!(
+            stripped("<timestamp>t</timestamp>\n<user_query>\n[Message from CC GUI {\"engine\":\"agy\",\"session_id\":\"00e180de\"}]\n\n帮我检查一下这个实现\n</user_query>"),
+            "帮我检查一下这个实现"
         );
     }
 }

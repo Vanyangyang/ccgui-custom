@@ -24,7 +24,20 @@ import { sessionFromThreadId } from "@/features/chat/split/store";
 import { cx } from "@/utils/cx";
 import { threadContains, flattenLeaderThreads } from "@/features/leader/tree";
 import { useLeaderTreeUI } from "@/features/leader/tree-ui";
+import { threadTreeWorkspaceKey, type RecentThread } from "./recent-threads";
 import { leaderDeadlineInfo } from "@/features/leader/branch-health";
+import { Focusable } from "react-aria-components";
+import { Tooltip, TooltipContent } from "@/components/base/tooltip/tooltip";
+import {
+  cacheHeatChipStyle,
+  cacheHeatRingStroke,
+  cacheHeatTextColor,
+} from "@/features/chat/session-cleanup";
+import { usePromptCacheHeat } from "@/features/chat/use-prompt-cache";
+import { CrossSessionThreadIndicator, useCrossSessionThreadActivity } from "@/features/chat/components/CrossSessionCommsPanel";
+import Hourglass from "lucide-react/dist/esm/icons/hourglass";
+import { cacheWindowSummary, cacheWindowText, getPromptCacheHeatRatio, getSessionCacheHeat, isPromptCacheExpiringSoon, promptCacheForEngine, type CacheHeat } from "@/features/chat/prompt-cache";
+import type { PromptCacheWindow } from "@/lib/ipc";
 
 /** Streaming/unseen status dot on a thread row; renders nothing when the
  *  thread is neither streaming nor waiting to be seen. */
@@ -126,11 +139,192 @@ function ThreadHoverActions({
 /** Chat row under an open repo — indented 36px, relative-time chip on the
  *  right, hover action icons (pin / rename / delete; archive lives in the
  *  right-click menu only). */
+/** Hover card & badge for prompt-cache retention: replaces the native OS
+ *  title box with a compact, gradient-synced card (status pill, countdown,
+ *  progress bar, and local expiry window). */
+export function CacheHeatHoverBadge({
+  engine,
+  time,
+  cache,
+  cacheHeat,
+  heatRatio,
+  updatedAt,
+  streaming = false,
+  hideOnGroupHover = false,
+}: {
+  engine?: string;
+  time: string;
+  cache?: PromptCacheWindow | null;
+  cacheHeat: CacheHeat;
+  heatRatio: number;
+  updatedAt?: number | null;
+  streaming?: boolean;
+  hideOnGroupHover?: boolean;
+}) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const [now, setNow] = useState(Date.now);
+
+  useEffect(() => {
+    if (!open) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [open]);
+
+  if (engine === "cursor") {
+    return (
+      <span
+        style={cacheHeatChipStyle(0)}
+        className={cx(
+          "inline-flex shrink-0 items-center justify-center rounded-sm bg-background-tertiary-default px-1 py-px text-caption-2-medium whitespace-nowrap text-text-tertiary transition-colors duration-300",
+          hideOnGroupHover && "group-hover:hidden",
+        )}
+      >
+        {time}
+      </span>
+    );
+  }
+
+  const liveHeat = open ? getSessionCacheHeat(cache, now) : cacheHeat;
+  const liveRatio = open ? getPromptCacheHeatRatio(cache, updatedAt, streaming, now) : heatRatio;
+  const badgeExpiringSoon = isPromptCacheExpiringSoon(heatRatio);
+  const summary = cacheWindowSummary(t, cache, liveHeat, now);
+  const cardExpiringSoon = summary.expiringSoon;
+  const fullText = cacheWindowText(t, cache, liveHeat);
+  const pct = Math.round(Math.max(0, Math.min(1, liveRatio)) * 100);
+  const accentColor = cardExpiringSoon ? "var(--color-text-warning-primary)" : cacheHeatTextColor(liveRatio);
+  const barColor = cardExpiringSoon ? "var(--color-text-warning-primary)" : cacheHeatRingStroke(liveRatio);
+  const chipStyle = cardExpiringSoon
+    ? {
+        color: "var(--color-text-warning-primary)",
+        backgroundColor: "var(--color-background-tertiary-warning)",
+      }
+    : cacheHeatChipStyle(liveRatio);
+  const triggerStyle = badgeExpiringSoon
+    ? {
+        color: "var(--color-text-warning-primary)",
+        backgroundColor: "var(--color-background-tertiary-warning)",
+      }
+    : cacheHeatChipStyle(heatRatio);
+
+  return (
+    <Tooltip isOpen={open} onOpenChange={setOpen} delay={120} closeDelay={0}>
+      <Focusable>
+        <span
+          role="button"
+          tabIndex={0}
+          data-cache-heat={cacheHeat}
+          data-cache-heat-ratio={heatRatio}
+          data-cache-expiring-soon={badgeExpiringSoon ? "true" : undefined}
+          aria-label={fullText}
+          title={open ? undefined : fullText}
+          style={triggerStyle}
+          className={cx(
+            "inline-flex shrink-0 items-center justify-center gap-0.5 rounded-sm px-1 py-px text-caption-2-medium whitespace-nowrap outline-none transition-colors duration-300 focus-visible:ring-1 focus-visible:ring-border-focus-ring",
+            badgeExpiringSoon || heatRatio >= 0.35
+              ? "bg-background-tertiary-warning text-text-warning-primary"
+              : "bg-background-tertiary-default text-text-tertiary",
+          )}
+        >
+          {badgeExpiringSoon && (
+            <Hourglass
+              data-testid="cache-expiring-hourglass"
+              className="size-2.5 shrink-0 animate-pulse motion-reduce:animate-none"
+              aria-hidden
+            />
+          )}
+          {time}
+        </span>
+      </Focusable>
+      <TooltipContent
+        placement="right"
+        offset={8}
+        className="w-[268px] max-w-[calc(100vw-32px)] rounded-xl border border-border-button-default bg-background-primary-default p-2.5 shadow-lg"
+      >
+        <div data-testid="cache-window-hover-card" className="flex flex-col gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <span
+              style={chipStyle}
+              className="inline-flex items-center gap-1.5 rounded-md px-1.5 py-0.5 text-caption-2-medium"
+            >
+              {cardExpiringSoon ? (
+                <Hourglass
+                  data-testid="cache-card-expiring-hourglass"
+                  style={{ color: barColor }}
+                  className="size-3 shrink-0 animate-pulse motion-reduce:animate-none"
+                  aria-hidden
+                />
+              ) : (
+                <span
+                  style={{ backgroundColor: barColor }}
+                  className="size-1.5 shrink-0 rounded-full"
+                  aria-hidden
+                />
+              )}
+              {summary.statusLabel}
+            </span>
+            <span
+              style={{ color: accentColor }}
+              className="text-caption-1-medium whitespace-nowrap tabular-nums"
+            >
+              {summary.headline}
+            </span>
+          </div>
+
+          {cache && (
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-background-tertiary-default">
+              <div
+                data-testid="cache-window-progress-bar"
+                style={{
+                  width: `${pct}%`,
+                  backgroundColor: barColor,
+                }}
+                className="h-full rounded-full transition-[width,background-color] duration-300"
+              />
+            </div>
+          )}
+
+          {summary.expiryRange && (
+            <div className="flex flex-col gap-0.5 rounded-lg bg-background-secondary-default px-2 py-1 text-caption-2-medium">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-text-tertiary">
+                  {t(summary.isReference ? "chat.cacheCardReferenceExpiryLabel" : "chat.cacheCardExpiryLabel")}
+                </span>
+                {summary.expirySpanLabel && (
+                  <span className="text-text-tertiary">
+                    {summary.expirySpanLabel}
+                  </span>
+                )}
+              </div>
+              <span
+                style={{ color: liveRatio > 0 ? accentColor : undefined }}
+                className="font-mono whitespace-nowrap text-text-secondary tabular-nums"
+              >
+                {summary.expiryRange}
+              </span>
+            </div>
+          )}
+
+          <p className="text-caption-2-medium leading-relaxed text-text-tertiary">
+            {summary.note}
+            {summary.mixedNote ? ` ${summary.mixedNote}` : ""}
+          </p>
+        </div>
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
 function ThreadItem({
   id,
   label,
   engine,
   time,
+  updatedAt,
+  promptCache,
+  workspaceLabel,
+  workspacePath,
   pinned = false,
   isSelected = false,
   streaming = false,
@@ -139,13 +333,13 @@ function ThreadItem({
   isDraft = false,
   protectedFromDeletion,
   selectable = true,
-  isLeader,
   leaderBranch,
   disclosure,
   tabIndex,
   onSelect,
   onAction,
   onContextMenu,
+  flat = false,
 }: AiChatThread & {
   tabIndex?: number;
   onSelect?: (id: string) => void;
@@ -153,9 +347,15 @@ function ThreadItem({
   /** Right-click anywhere on the row: opens the thread context menu. */
   onContextMenu?: (event: ReactMouseEvent<HTMLElement>, id: string) => void;
   disclosure?: ReactNode;
+  /** 【全部会话】不缩进到工作区树下。 */
+  flat?: boolean;
 }) {
   const { t } = useTranslation();
   const branchDeadline = leaderBranch ? leaderDeadlineInfo(leaderBranch) : null;
+  const comms = useCrossSessionThreadActivity(isDraft ? undefined : id, workspacePath ?? leaderBranch?.workspacePath);
+  const enabledCache = promptCacheForEngine(engine, promptCache);
+  const cacheHeat = usePromptCacheHeat(enabledCache);
+  const heatRatio = getPromptCacheHeatRatio(enabledCache, updatedAt, streaming);
   const branchStatus = leaderBranch ? t(`leader.state.${leaderBranch.state}`) : "";
   const branchTTL = leaderBranch && branchDeadline
     ? branchDeadline.known ? t(branchDeadline.expired ? "leader.ttlExpiredShort" : "leader.ttlShort", { time: new Date(leaderBranch.deadlineAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }) : t("leader.ttlUnknownShort")
@@ -173,12 +373,17 @@ function ThreadItem({
   );
   return (
     <div
+      data-comm-active={comms.active || undefined}
+      data-comm-related={comms.related || undefined}
       onContextMenu={
         id && onContextMenu ? (event) => onContextMenu(event, id) : undefined
       }
       className={cx(
-        "group flex w-full cursor-pointer items-center gap-2.5 rounded-2lg py-[5px] pr-2 pl-9 transition-colors duration-150 ease",
+        "group flex w-full cursor-pointer items-center gap-1.5 rounded-2lg py-[5px] pr-2 transition-colors duration-150 ease motion-reduce:transition-none",
+        flat ? "pl-2" : "pl-9",
         isSelected ? "bg-background-secondary-hover" : "hover:bg-background-secondary-hover",
+        comms.active && "bg-status-purple-background/50",
+        comms.related && "ring-1 ring-inset ring-status-purple-text",
       )}
     >
       {disclosure}
@@ -187,11 +392,13 @@ function ThreadItem({
       <button
         type="button"
         tabIndex={tabIndex}
+        data-thread-select=""
+        title={comms.active ? [label, workspaceLabel, time].filter(Boolean).join(" · ") : undefined}
         aria-current={isSelected ? "page" : undefined}
         disabled={!selectable}
         onPointerDown={selectable ? startDrag : undefined}
         onClick={() => id && onSelect?.(id)}
-        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left"
+        className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
       >
         {engine && (
           <EngineIcon
@@ -204,7 +411,7 @@ function ThreadItem({
         {/* Native title tooltip: hover a moment to read the full title when
             the row truncates it (same pattern as the repo row below). */}
         <span
-          className="min-w-0 flex-1 truncate text-body-2-medium text-text-secondary"
+          className={cx("min-w-0 flex-1 truncate text-body-2-medium", isSelected ? "text-text-primary" : "text-text-secondary")}
           title={label}
         >
           {pinned && (
@@ -214,22 +421,53 @@ function ThreadItem({
               aria-hidden
             />
           )}
-          {label}
+          {(() => {
+            const match = /^(.+?)\s*[｜|]\s*(.+)$/.exec(label);
+            const topic = match?.[1]?.trim();
+            const detail = match?.[2]?.trim();
+            if (!topic || !detail) return label;
+            return (
+              <>
+                <span className="font-medium text-text-primary">{topic}</span>
+                <span aria-hidden className="mx-1.5 text-text-quaternary">·</span>
+                <span className={cx("font-normal", isSelected ? "text-text-secondary" : "text-text-tertiary")}>{detail}</span>
+              </>
+            );
+          })()}
         </span>
-        {isLeader && <span className="shrink-0 text-caption-2-medium text-text-tertiary">{t("leader.badge")}</span>}
+        {comms.summary && <span data-testid="thread-cross-session-summary" title={comms.summary}
+          className="max-w-[48%] shrink truncate text-caption-2-medium text-status-purple-text">{comms.summary}</span>}
       </button>
       {id && selectable && (
         <ThreadHoverActions id={id} pinned={pinned} isDraft={isDraft} protectedFromDeletion={protectedFromDeletion} onAction={onAction} />
       )}
-      {leaderBranch && <span className="flex max-w-24 shrink-0 flex-col items-end text-caption-2-medium text-text-tertiary" title={branchTooltip}>
+      {leaderBranch && <span className="inline-flex max-w-28 shrink-0 items-center gap-1 rounded-sm bg-background-tertiary-default px-1 py-px text-caption-2-medium text-text-tertiary group-hover:hidden" title={branchTooltip}>
         <span className="max-w-full truncate">{branchStatus}</span>
-        <span className="whitespace-nowrap">{branchTTL}</span>
+        {!["completed", "failed", "stopped"].includes(leaderBranch.state) && branchTTL && <span className="whitespace-nowrap">{branchTTL}</span>}
       </span>}
-      {time ? (
-        <span className="inline-flex shrink-0 items-center justify-center rounded-sm bg-background-tertiary-default px-1 py-px text-caption-2-medium whitespace-nowrap text-text-secondary group-hover:hidden">
-          {time}
+      {workspaceLabel && !comms.active ? (
+        <span
+          title={workspaceLabel}
+          className="max-w-28 shrink-0 truncate rounded-sm bg-background-tertiary-default/60 px-1.5 py-px text-caption-2-regular text-text-tertiary group-hover:hidden"
+        >
+          {workspaceLabel}
         </span>
       ) : null}
+      {time && !leaderBranch && !comms.active ? (
+        <CacheHeatHoverBadge
+          engine={engine}
+          time={time}
+          cache={enabledCache}
+          cacheHeat={cacheHeat}
+          heatRatio={heatRatio}
+          updatedAt={updatedAt}
+          streaming={streaming}
+          hideOnGroupHover={engine === "cursor"}
+        />
+      ) : null}
+      {/* Keep this at the row edge: hover swaps metadata for action buttons,
+          so a marker placed before them would move away from the pointer. */}
+      {id && !isDraft && <CrossSessionThreadIndicator threadId={id} workspacePath={workspacePath ?? leaderBranch?.workspacePath} />}
     </div>
   );
 }
@@ -667,7 +905,7 @@ function prefersReducedMotion(): boolean {
  *  Content stays mounted until the close animation ends (instant unmount
  *  pops; unmount + opacity fade leaves a compositor ghost), then drops out of
  *  the DOM and the a11y tree. Reduced motion cuts straight to the end. */
-function SidebarDisclosure({
+export function SidebarDisclosure({
   expanded,
   children,
 }: {
@@ -705,13 +943,15 @@ function SidebarDisclosure({
 /** The collapsible thread area under a repo row, animated by
  *  `SidebarDisclosure` (height clips shut, no opacity fade). */
 /** Pagination operates on roots; descendants always travel with their parent. */
-function ThreadTreeItem({ thread, activeThreadId, onSelect, onAction, onContextMenu, workspaceKey }: {
+function ThreadTreeItem({ thread, activeThreadId, onSelect, onAction, onContextMenu, workspaceKey, flat = false, nested = false }: {
   thread: AiChatThread;
   activeThreadId?: string;
   onSelect?: (id: string) => void;
   onAction?: (id: string, action: ThreadAction) => void;
   onContextMenu?: (event: ReactMouseEvent<HTMLElement>, id: string) => void;
   workspaceKey: string;
+  flat?: boolean;
+  nested?: boolean;
 }) {
   const { t } = useTranslation();
   const identity = `${workspaceKey}/${thread.leaderBranch?.id ?? thread.id ?? thread.label}`;
@@ -722,17 +962,18 @@ function ThreadTreeItem({ thread, activeThreadId, onSelect, onAction, onContextM
   }, [activeThreadId, identity, containsSelectedDescendant]);
   const count = thread.children?.length ?? 0;
   return <div>
-    <ThreadItem {...thread} isSelected={thread.id ? thread.id === activeThreadId : thread.isSelected}
+    <ThreadItem {...thread} workspaceLabel={flat && nested ? undefined : thread.workspaceLabel}
+      flat={flat} isSelected={thread.id ? thread.id === activeThreadId : thread.isSelected}
       onSelect={onSelect} onAction={onAction} onContextMenu={onContextMenu}
       disclosure={count ? <button type="button" aria-expanded={expanded} aria-label={t("leader.toggleChildren", { count })}
-        className="-ml-5 flex shrink-0 items-center gap-0.5 text-foreground-icon-secondary" onClick={() => useLeaderTreeUI.getState().toggle(identity)}>
+        className={cx("flex shrink-0 items-center gap-0.5 text-foreground-icon-secondary", flat ? "w-7" : "-ml-5")} onClick={() => useLeaderTreeUI.getState().toggle(identity)}>
         <ChevronRight aria-hidden className={cx("size-3 transition-transform duration-300 motion-reduce:transition-none", expanded && "rotate-90")} />
         <span className="text-caption-2-medium">{count}</span>
       </button> : undefined} />
     {!!count && <SidebarDisclosure expanded={expanded}>
       <div className="ml-7 border-l border-border-button-default pl-1">
         {thread.children!.map((child) => <ThreadTreeItem key={child.leaderBranch?.id ?? child.id} thread={child} activeThreadId={activeThreadId}
-          onSelect={onSelect} onAction={onAction} onContextMenu={onContextMenu} workspaceKey={workspaceKey} />)}
+          onSelect={onSelect} onAction={onAction} onContextMenu={onContextMenu} workspaceKey={workspaceKey} flat={flat} nested />)}
       </div>
     </SidebarDisclosure>}
   </div>;
@@ -824,7 +1065,7 @@ function PagedThreadList({
           key={thread.id ?? thread.label}
           thread={thread}
           activeThreadId={activeThreadId}
-          workspaceKey={thread.leaderBranch?.workspacePath ?? threads.find((row) => row.children?.length)?.children?.[0]?.leaderBranch?.workspacePath ?? ""}
+          workspaceKey={threadTreeWorkspaceKey(thread, threads)}
           onSelect={onThreadSelect}
           onAction={onThreadAction}
           onContextMenu={onThreadContextMenu}
@@ -945,6 +1186,61 @@ export function RepoItem({
           ) : undefined
         }
       />
+    </div>
+  );
+}
+
+/** 【全部会话】跨工作区的任务树列表，以根分页；选中后代时揭示其根。 */
+export function RecentThreadList({
+  threads,
+  threadLimit,
+  activeThreadId,
+  onThreadSelect,
+  onThreadAction,
+  onThreadContextMenu,
+}: {
+  threads: RecentThread[];
+  threadLimit?: number;
+  activeThreadId?: string;
+  onThreadSelect?: (id: string) => void;
+  onThreadAction?: (id: string, action: ThreadAction) => void;
+  onThreadContextMenu?: (event: ReactMouseEvent<HTMLElement>, id: string) => void;
+}) {
+  const { t } = useTranslation();
+  const [page, setPage] = useState(0);
+  const [revealed, setRevealed] = useState<string | undefined>();
+  if (activeThreadId && revealed !== activeThreadId) {
+    setRevealed(activeThreadId);
+    const index = threads.findIndex((thread) => threadContains(thread, activeThreadId));
+    if (index >= (threadLimit ?? threads.length)) setPage(2);
+  }
+  if (threads.length === 0) {
+    return <p className="px-2 text-body-regular text-text-tertiary">{t("chat.noSessions")}</p>;
+  }
+  const { visibleThreads, hiddenCount } = paginateThreads(threads, threadLimit, page);
+  return (
+    <div className="flex w-full flex-col gap-0.5">
+      {visibleThreads.map((thread, index) => (
+        <ThreadTreeItem
+          key={thread.id ?? thread.label}
+          thread={thread}
+          flat
+          activeThreadId={activeThreadId}
+          workspaceKey={threads[index].treeWorkspaceKey ?? threadTreeWorkspaceKey(thread, threads)}
+          onSelect={onThreadSelect}
+          onAction={onThreadAction}
+          onContextMenu={onThreadContextMenu}
+        />
+      ))}
+      {hiddenCount > 0 && (
+        <button
+          type="button"
+          onClick={() => setPage((current) => current + 1)}
+          className="flex w-full cursor-pointer items-center rounded-2lg py-[5px] pr-2 pl-2 text-caption-1-medium text-text-tertiary transition-colors duration-150 ease hover:bg-background-secondary-hover hover:text-text-secondary"
+        >
+          <span className="truncate">{t("chat.showMoreSessions")}</span>
+        </button>
+      )}
     </div>
   );
 }

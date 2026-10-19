@@ -50,6 +50,7 @@ fn fixture_with_engine(delete: Arc<Delete>, engine: &str) -> Fixture {
         CREATE TABLE session_efforts(engine TEXT,session_id TEXT,effort TEXT);
         CREATE TABLE session_claude_options(session_id TEXT PRIMARY KEY,ultracode INTEGER,updated_at INTEGER);
         CREATE TABLE session_providers(engine TEXT,session_id TEXT,provider_id TEXT);
+        CREATE TABLE plugin_kv(plugin_id TEXT,key TEXT,value TEXT,PRIMARY KEY(plugin_id,key));
         CREATE TABLE session_auto_titles(engine TEXT,session_id TEXT,title TEXT);",
     )
     .unwrap();
@@ -108,9 +109,400 @@ fn basic() -> Fixture {
     fixture(Arc::new(|_, _, _| Ok(())))
 }
 
+fn user_delete_tree(f: &Fixture) -> (String, String, String, String) {
+    save_group_session(f, &f.parent, "Root", "");
+    let (child, run) = spawn(f, "delete-child");
+    observe(f, &run, "delete-child-session", "session", json!("delete-child-session"), 1);
+    f.manager.processes.insert(run.clone(), reservation(&run));
+    let caller = Caller {
+        run_id: run.clone(), engine: "codex".into(), session_id: "delete-child-session".into(),
+        workspace_path: f.parent.workspace_path.clone(),
+    };
+    let parent = identity("codex", "delete-child-session", &f.parent.workspace_path);
+    let args = args("delete-grandchild");
+    let Reservation::Start((grand, grand_run)) = f.manager.reserve_spawn(
+        &caller, &parent, "manual", &args, encoded(&args).unwrap(), None, None,
+    ).unwrap() else { panic!("unexpected replay"); };
+    settle(f, &grand, &grand_run, "delete-grand-session");
+    f.manager.processes.remove_reservation(&run);
+    settle(f, &child, &run, "delete-child-session");
+    let (sibling, sibling_run) = spawn(f, "delete-sibling");
+    settle(f, &sibling, &sibling_run, "delete-sibling-session");
+    (child, grand, sibling, run)
+}
+
+#[tokio::test]
+async fn user_branch_delete_leaf_and_subtree_preserve_parent_and_siblings() {
+    for leaf in [true, false] {
+        let (f, deleted) = recording_fixture();
+        let (child, grand, sibling, _) = user_delete_tree(&f);
+        let (parent, target, expected) = if leaf {
+            (identity("codex", "delete-child-session", &f.parent.workspace_path), grand.clone(), vec![grand.clone()])
+        } else {
+            (f.parent.clone(), child.clone(), vec![child.clone(), grand.clone()])
+        };
+        // Root remains running; it is not part of the selected subtree.
+        let snapshot = f.manager.delete_branch_for_user(&parent, &target, &expected).await.unwrap();
+        assert_eq!(branch(&f, &grand).state, "reclaimed");
+        assert_eq!(branch(&f, &child).state, if leaf { "completed" } else { "reclaimed" });
+        assert_eq!(branch(&f, &sibling).state, "completed");
+        assert!(snapshot.leaders.iter().any(|root| root == &f.parent));
+        assert!(f.manager.processes.get(&f.caller.run_id).is_some());
+        assert_eq!(*deleted.lock(), if leaf { vec!["delete-grand-session"] } else { vec!["delete-grand-session", "delete-child-session"] });
+        assert!(f.manager.inner.lock().retiring.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn user_branch_delete_rejects_wrong_owner_workspace_and_confirmation_scope() {
+    let (f, deleted) = recording_fixture();
+    let (child, grand, _, _) = user_delete_tree(&f);
+    let ids = vec![child.clone(), grand.clone()];
+    for parent in [identity("codex", "foreign", &f.parent.workspace_path), identity("claude", &f.parent.session_id, "other-workspace")] {
+        assert!(f.manager.delete_branch_for_user(&parent, &child, &ids).await.is_err());
+    }
+    for expected in [vec![child.clone()], vec![child.clone(), grand.clone(), "extra".into()], vec![child.clone(), grand.clone(), grand.clone()]] {
+        assert!(f.manager.delete_branch_for_user(&f.parent, &child, &expected).await.unwrap_err().contains("confirmation"));
+    }
+    save_group_session(&f, &identity("codex", "delete-grand-session", "wrong-workspace"), "Foreign", "");
+    assert!(f.manager.delete_branch_for_user(&f.parent, &child, &ids).await.unwrap_err().contains("workspace"));
+    assert!(deleted.lock().is_empty());
+    assert_eq!(branch(&f, &child).state, "completed");
+}
+
+#[tokio::test]
+async fn user_branch_delete_rejects_active_pending_binding_launch_and_retirement() {
+    for fence in ["running", "waiting", "stopping", "reclaiming", "process", "launch", "binding", "retiring", "shutdown"] {
+        let (f, deleted) = recording_fixture();
+        let (child, grand, _, _) = user_delete_tree(&f);
+        let run = branch(&f, &grand).run_id.unwrap();
+        {
+            let mut inner = f.manager.inner.lock();
+            match fence {
+                "running" | "waiting" | "reclaiming" => inner.branches.get_mut(&grand).unwrap().branch.state = fence.into(),
+                "stopping" => inner.branches.get_mut(&grand).unwrap().stopping = true,
+                "process" => { f.manager.processes.insert(run.clone(), reservation(&run)); },
+                "launch" => { let run = inner.runs.get_mut(&run).unwrap(); run.retired = false; run.launch_pending = true; },
+                "binding" => { inner.pending_bindings.insert(run.clone(), ("codex".into(), "uncommitted".into())); },
+                "retiring" => { inner.retiring.insert(("codex".into(), "delete-grand-session".into())); },
+                "shutdown" => inner.shutdown = true,
+                _ => unreachable!(),
+            }
+        }
+        assert!(f.manager.delete_branch_for_user(&f.parent, &child, &[child.clone(), grand]).await.is_err(), "{fence}");
+        assert!(deleted.lock().is_empty(), "{fence}");
+        if fence == "process" {
+            assert!(!f.manager.processes.get(&run).unwrap().killed.load(Ordering::SeqCst));
+        }
+    }
+}
+
+#[tokio::test]
+async fn user_branch_delete_rejects_archived_group_and_corrupt_ownership() {
+    for corrupt in ["archive", "duplicate", "cycle", "cross-workspace"] {
+        let (f, deleted) = recording_fixture();
+        let (child, grand, sibling, _) = user_delete_tree(&f);
+        if corrupt == "archive" {
+            idle_group_root(&f);
+            f.manager.archive_group(&f.parent).unwrap();
+        } else {
+            let mut inner = f.manager.inner.lock();
+            match corrupt {
+                "duplicate" => inner.branches.get_mut(&sibling).unwrap().branch.session_id = Some("delete-grand-session".into()),
+                "cycle" => inner.branches.get_mut(&grand).unwrap().branch.session_id = Some(f.parent.session_id.clone()),
+                "cross-workspace" => inner.branches.get_mut(&grand).unwrap().branch.workspace_path = "foreign".into(),
+                _ => unreachable!(),
+            }
+            if corrupt == "cycle" { inner.branches.get_mut(&grand).unwrap().branch.engine = f.parent.engine.clone(); }
+        }
+        assert!(f.manager.delete_branch_for_user(&f.parent, &child, &[child.clone(), grand]).await.is_err(), "{corrupt}");
+        assert!(deleted.lock().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn user_branch_delete_partial_failure_retries_and_late_events_cannot_revive() {
+    let deleted = Arc::new(Mutex::new(Vec::new()));
+    let seen = deleted.clone();
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail_delete = fail.clone();
+    let f = fixture(Arc::new(move |_, _, session| {
+        if session == "delete-child-session" && fail_delete.load(Ordering::SeqCst) {
+            return Err("transcript locked".into());
+        }
+        seen.lock().push(session.to_string());
+        Ok(())
+    }));
+    let (child, grand, sibling, run) = user_delete_tree(&f);
+    assert!(f.manager.delete_branch_for_user(&f.parent, &child, &[child.clone(), grand.clone()]).await.unwrap_err().contains("locked"));
+    assert_eq!(branch(&f, &grand).state, "reclaimed");
+    assert_eq!(branch(&f, &child).state, "unknown");
+    assert_eq!(branch(&f, &sibling).state, "completed");
+    assert!(f.manager.inner.lock().retiring.is_empty());
+    observe(&f, &run, "delete-child-session", "delta", json!("late content"), 100);
+    assert_eq!(branch(&f, &child).state, "unknown");
+    assert!(!branch(&f, &child).result.contains("late content"));
+    fail.store(false, Ordering::SeqCst);
+    f.manager.delete_branch_for_user(&f.parent, &child, &[child.clone()]).await.unwrap();
+    observe(&f, &run, "delete-child-session", "question", json!({"requestId":"late"}), 101);
+    assert_eq!(branch(&f, &child).state, "reclaimed");
+    assert_eq!(*deleted.lock(), vec!["delete-grand-session", "delete-child-session"]);
+    assert_eq!(reload(&f).unwrap().inner.lock().branches[&child].branch.state, "reclaimed");
+}
+
+#[tokio::test]
+async fn user_branch_delete_atomic_fence_blocks_resume_descendants_and_group_actions() {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let started = Mutex::new(Some(started_tx));
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release = Mutex::new(release_rx);
+    let f = fixture(Arc::new(move |_, _, _| {
+        if let Some(started) = started.lock().take() {
+            let _ = started.send(());
+            release.lock().recv_timeout(Duration::from_secs(10)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }));
+    let (child, grand, _, run) = user_delete_tree(&f);
+    let manager = f.manager.clone();
+    let parent = f.parent.clone();
+    let target = child.clone();
+    let expected = vec![child.clone(), grand.clone()];
+    let deleting = tokio::spawn(async move { manager.delete_branch_for_user(&parent, &target, &expected).await });
+    tokio::time::timeout(Duration::from_secs(10), started_rx).await.unwrap().unwrap();
+    assert!(f.manager.prepare("concurrent-resume", "codex", Some("delete-grand-session"), &f.parent.workspace_path, None).is_err());
+    assert!(f.manager.prepare_isolated("isolated-resume", "codex", Some("delete-grand-session"), &f.parent.workspace_path, &launch_marker()).is_err());
+    assert!(f.manager.delete_branch_for_user(&f.parent, &child, &[child.clone(), grand]).await.is_err());
+    idle_group_root(&f);
+    assert!(f.manager.archive_group(&f.parent).is_err());
+    let caller = Caller { run_id: run, engine: "codex".into(), session_id: "delete-child-session".into(), workspace_path: f.parent.workspace_path.clone() };
+    let args = args("concurrent-descendant");
+    assert!(f.manager.reserve_spawn(&caller, &identity("codex", "delete-child-session", &f.parent.workspace_path), "manual", &args, encoded(&args).unwrap(), None, None).is_err());
+    release_tx.send(()).unwrap();
+    deleting.await.unwrap().unwrap();
+    assert!(f.manager.inner.lock().retiring.is_empty());
+}
+
+#[test]
+fn ordinary_task_parents_ignore_legacy_flags_but_cannot_manage_each_others_children() {
+    let f = basic();
+    f.manager.db.0.lock().execute("UPDATE leader_roles SET enabled=0", []).unwrap();
+    let other = Caller { run_id: "ordinary-other".into(), engine: "claude".into(),
+        session_id: "ordinary-other-session".into(), workspace_path: f.parent.workspace_path.clone() };
+    f.manager.processes.insert(other.run_id.clone(), reservation(&other.run_id));
+    assert_eq!(f.manager.prepare(&other.run_id, &other.engine, Some(&other.session_id),
+        &other.workspace_path, Some("plan")).unwrap(), Some(role(false)));
+    let (other_parent, permission) = f.manager.authorize(&f.manager.inner.lock(), &other).unwrap();
+    assert_eq!(permission, "plan");
+    let (parent, permission) = f.manager.authorize(&f.manager.inner.lock(), &f.caller).unwrap();
+    assert_eq!(permission, "manual");
+    let (id, _) = spawn(&f, "disabled-flag-child");
+    let child_args = args("ordinary-child");
+    let Reservation::Start((other_id, _)) = f.manager.reserve_spawn(&other, &other_parent, "plan",
+        &child_args, encoded(&child_args).unwrap(), None, None).unwrap() else { panic!("unexpected replay") };
+    let inner = f.manager.inner.lock();
+    assert!(f.manager.child(&inner, &parent, &id).is_ok());
+    assert!(f.manager.child(&inner, &other_parent, &other_id).is_ok());
+    assert!(f.manager.child(&inner, &parent, &other_id).err().unwrap().contains("direct parent"));
+    assert!(f.manager.child(&inner, &other_parent, &id).err().unwrap().contains("direct parent"));
+    let mut forged = other.clone();
+    forged.session_id = f.caller.session_id.clone();
+    assert!(f.manager.authorize(&inner, &forged).is_err());
+}
+
+#[test]
+fn legacy_empty_role_creates_neither_task_group_nor_deletion_protection() {
+    let f = basic();
+    assert!(f.manager.snapshot().unwrap().leaders.is_empty());
+    assert!(ensure_unmanaged(&f.manager.db, &f.parent.engine, &f.parent.session_id).is_ok());
+    f.manager.finish(&f.caller.run_id);
+    f.manager.processes.remove_reservation(&f.caller.run_id);
+    let guard = f.manager.begin_retirement(&f.parent.engine, &f.parent.session_id).unwrap();
+    drop(guard);
+    let restarted = reload(&f).unwrap();
+    assert!(restarted.snapshot().unwrap().leaders.is_empty());
+}
+
+#[test]
+fn task_methods_preserve_idempotency_and_reject_retired_leader_tools() {
+    let f = basic();
+    let a = args("task-shared");
+    let raw = encoded(&a).unwrap();
+    assert_eq!(validate_arguments("task_spawn", raw.clone()).unwrap(), raw);
+    let (id, _) = spawn_with_args(&f, &a);
+    for _ in 0..2 {
+        let inner = f.manager.inner.lock();
+        let replay = f.manager.replay(&inner, &f.parent, &a.request_id,
+            "task_spawn", &raw).unwrap().unwrap();
+        assert_eq!(replay["branch"]["id"], id);
+    }
+    assert_eq!(f.manager.inner.lock().branches.len(), 1);
+    let mut changed = raw.clone(); changed["task"] = json!("Different task");
+    assert!(f.manager.replay(&f.manager.inner.lock(), &f.parent, &a.request_id,
+        "task_spawn", &changed).is_err());
+    for suffix in ["spawn", "list", "wait", "send", "renew", "stop"] {
+        assert!(is_method(&format!("task_{suffix}")));
+        let retired = format!("leader_{suffix}");
+        assert!(!is_method(&retired));
+        assert!(validate_arguments(&retired, raw.clone()).is_err());
+    }
+    assert!(!is_method("leader_reclaim"));
+}
+
+#[test]
+fn legacy_request_methods_migrate_durably_without_restarting_spawn_or_send() {
+    let f = basic();
+    let spawn_args = args("migrated-spawn");
+    let (id, run) = spawn_with_args(&f, &spawn_args);
+    settle(&f, &id, &run, "migrated-child");
+    f.manager.acknowledge(&f.parent, &spawn_args.request_id, &run,
+        Ok(crate::engine::SendResult { run_id: run.clone(), session_id: Some("migrated-child".into()) })).unwrap();
+    let send_args = SendArgs { branch_id: id.clone(), request_id: "migrated-send".into(), message: "Continue the same task".into() };
+    let Reservation::Start((_, send_run)) = f.manager.reserve_send(&f.caller, &f.parent, "manual",
+        &send_args, encoded(&send_args).unwrap()).unwrap() else { panic!("unexpected replay") };
+    observe(&f, &send_run, "migrated-child", "message", json!({"role":"assistant","text":"Retained migration result"}), 1);
+    observe(&f, &send_run, "migrated-child", "done", json!({}), 2);
+    f.manager.finish(&send_run);
+    f.manager.acknowledge(&f.parent, &send_args.request_id, &send_run,
+        Ok(crate::engine::SendResult { run_id: send_run.clone(), session_id: Some("migrated-child".into()) })).unwrap();
+    let expected: Vec<_> = {
+        let inner = f.manager.inner.lock();
+        [(&spawn_args.request_id, "leader_spawn"), (&send_args.request_id, "leader_send")]
+            .into_iter().map(|(request_id, legacy_method)| {
+                let request = inner.requests[&(key(&f.parent), request_id.clone())].clone();
+                let mut legacy = request.clone();
+                legacy.method = legacy_method.into();
+                write_request(&f.manager.db.0.lock(), &legacy).unwrap();
+                request
+            }).collect()
+    };
+    let recovered = reload(&f).unwrap();
+    for request in &expected {
+        let actual = recovered.inner.lock().requests[&(key(&f.parent), request.request_id.clone())].clone();
+        assert_eq!(encoded(&actual).unwrap(), encoded(request).unwrap(), "migration must only rename the persisted method");
+        let stored: String = f.manager.db.0.lock().query_row(
+            "SELECT record_json FROM leader_requests WHERE request_id=?1", [&request.request_id], |row| row.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&stored).unwrap(), encoded(request).unwrap());
+    }
+    recovered.processes.insert(f.caller.run_id.clone(), reservation(&f.caller.run_id));
+    recovered.prepare(&f.caller.run_id, &f.caller.engine, Some(&f.caller.session_id),
+        &f.caller.workspace_path, Some("manual")).unwrap();
+    assert!(matches!(recovered.reserve_spawn(&f.caller, &f.parent, "manual", &spawn_args,
+        encoded(&spawn_args).unwrap(), None, None).unwrap(), Reservation::Replay(_)));
+    let Reservation::Replay(reply) = recovered.reserve_send(&f.caller, &f.parent, "manual",
+        &send_args, encoded(&send_args).unwrap()).unwrap() else { panic!("migrated send relaunched") };
+    assert_eq!(reply["branch"]["result"], "Retained migration result");
+    let inner = recovered.inner.lock();
+    assert_eq!(inner.branches.len(), 1);
+    assert_eq!(inner.requests.len(), 2);
+    assert_eq!(inner.branches[&id].branch.run_id.as_deref(), Some(send_run.as_str()));
+    drop(inner);
+    let restarted = reload(&f).unwrap();
+    for request in &expected {
+        assert_eq!(encoded(&restarted.inner.lock().requests[&(key(&f.parent), request.request_id.clone())]).unwrap(),
+            encoded(request).unwrap());
+    }
+}
+
+fn worker_proxy(manager: &LeaderManager, run_id: &str) {
+    let mut entry = reservation(run_id);
+    entry.pid = 42;
+    manager.processes.insert(run_id.into(), entry);
+}
+
+#[test]
+fn worker_task_capsule_restores_frozen_permissions_and_rejects_invalid_ownership() {
+    for permission in ["plan", "manual", "bypass"] {
+        let f = basic();
+        let run_id = format!("worker-{permission}");
+        worker_proxy(&f.manager, &run_id);
+        f.manager.prepare(&run_id, "claude", Some("worker-session"), &f.parent.workspace_path, Some(permission)).unwrap();
+        let saved = f.manager.capture_worker_registration(&run_id).unwrap();
+        let recovered = reload(&f).unwrap();
+        assert!(recovered.restore_worker_registration(&saved).unwrap_err().contains("no live routing proxy"));
+        recovered.processes.insert(run_id.clone(), reservation(&run_id));
+        assert!(recovered.restore_worker_registration(&saved).unwrap_err().contains("not active"));
+        worker_proxy(&recovered, &run_id);
+        recovered.restore_worker_registration(&saved).unwrap();
+        let caller = Caller { run_id: run_id.clone(), engine: "claude".into(),
+            session_id: "worker-session".into(), workspace_path: f.parent.workspace_path.clone() };
+        assert_eq!(recovered.authorize(&recovered.inner.lock(), &caller).unwrap().1, permission);
+        recovered.restore_worker_registration(&saved).unwrap();
+        let mut changed = saved.clone(); changed.session_id = Some("different-session".into());
+        assert!(recovered.restore_worker_registration(&changed).unwrap_err().contains("conflicts"));
+        let mut changed = saved.clone(); changed.permission = if permission == "plan" { "bypass" } else { "plan" }.into();
+        assert!(recovered.restore_worker_registration(&changed).unwrap_err().contains("conflicts"));
+        assert!(!saved.matches_origin(&run_id, "codex", &caller.workspace_path, Some(&caller.session_id)));
+        recovered.finish(&run_id);
+        assert!(recovered.capture_worker_registration(&run_id).is_none());
+        assert!(recovered.restore_worker_registration(&saved).unwrap_err().contains("conflicts"));
+    }
+}
+
+#[test]
+fn worker_task_capsule_preserves_first_root_baseline_and_unscanned_provenance() {
+    let f = basic();
+    let (_workspace, caller) = first_root_with_saved(&f, "worker-new-root", &["existing-before-worker"]);
+    let saved = f.manager.capture_worker_registration(&caller.run_id).unwrap();
+    let recovered = reload(&f).unwrap();
+    worker_proxy(&recovered, &caller.run_id);
+    recovered.restore_worker_registration(&saved).unwrap();
+    assert!(recovered.bind_session(&caller.run_id, &caller.engine, "existing-before-worker").is_err());
+    recovered.bind_session(&caller.run_id, &caller.engine, &caller.session_id).unwrap();
+    recovered.processes.rekey(&caller.run_id, caller.session_id.clone()).unwrap();
+    recovered.commit_binding(&caller.run_id, &caller.engine, &caller.session_id).unwrap();
+    let bound = recovered.capture_worker_registration(&caller.run_id).unwrap();
+    assert!(bound.verified_new_root);
+    assert!(!bound.root_on_start);
+    assert_eq!(f.manager.db.0.lock().query_row("SELECT COUNT(*) FROM sessions WHERE session_id=?1",
+        [&caller.session_id], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    let next = reload(&f).unwrap();
+    worker_proxy(&next, &caller.run_id);
+    next.restore_worker_registration(&bound).unwrap();
+    let (parent, permission) = next.authorize(&next.inner.lock(), &caller).unwrap();
+    assert_eq!(permission, "manual");
+    assert!(next.inner.lock().verified_new_roots.contains_key(&key(&parent)));
+    validate_parent(&next.db, &parent, true).unwrap();
+    assert!(next.snapshot().unwrap().leaders.is_empty());
+}
+
+#[test]
+fn published_task_capability_uses_trusted_run_without_a_mode_flag() {
+    let f = basic();
+    assert!(f.manager.run_has_task_capability(&f.caller.run_id));
+    assert!(!f.manager.run_has_task_capability("forged-run"));
+    assert_eq!(f.manager.prepare("ordinary-mode", "claude", Some("ordinary-session"),
+        &f.parent.workspace_path, Some("manual")).unwrap(), Some(role(false)));
+    assert!(f.manager.inner.lock().runs["ordinary-mode"].leader_eligible);
+    assert!(!f.manager.run_has_task_capability("ordinary-mode"));
+    f.manager.processes.insert("ordinary-mode".into(), reservation("ordinary-mode"));
+    assert!(f.manager.run_has_task_capability("ordinary-mode"));
+    let ordinary = Caller { run_id: "ordinary-mode".into(), engine: "claude".into(),
+        session_id: "ordinary-session".into(), workspace_path: f.parent.workspace_path.clone() };
+    let (parent, permission) = f.manager.authorize(&f.manager.inner.lock(), &ordinary).unwrap();
+    assert_eq!(parent.session_id, ordinary.session_id);
+    assert_eq!(permission, "manual");
+
+    let (_workspace, root) = first_root(&f, "unbound-mode-root");
+    assert!(f.manager.inner.lock().runs[&root.run_id].session_id.is_none());
+    assert!(f.manager.run_has_task_capability(&root.run_id));
+    let (_, child_run) = spawn(&f, "mode-child");
+    assert!(f.manager.run_has_task_capability(&child_run));
+    f.manager.inner.lock().runs.get_mut(&child_run).unwrap().retired = true;
+    assert!(!f.manager.run_has_task_capability(&child_run));
+}
+
 #[test]
 fn workspace_separator_keys_preserve_authority_boundaries() {
     assert_eq!(same_workspace(r"G:\project\repo", "G:/project/repo"), cfg!(windows));
+    assert_eq!(same_workspace(r"G:\\project\\repo", "G:/project/repo"), cfg!(windows));
+    assert_eq!(same_workspace("G://project///repo", "G:/project/repo"), cfg!(windows));
+    assert_eq!(same_workspace(r"G:\/project/\repo", "G:/project/repo"), cfg!(windows));
+    assert_eq!(same_workspace("G:////", "G:/"), cfg!(windows));
+    assert!(!same_workspace("G:/project/repo", "G:/project/repo/"));
+    assert!(!same_workspace("/tmp/a//b", "/tmp/a/b"));
+    assert!(!same_workspace(r"G:repo\\child", r"G:repo\child"));
+    assert!(!same_workspace(r"\\server\share", r"\\server\\share"));
     assert!(!same_workspace(r"/tmp/a\b", "/tmp/a/b"));
     assert!(!same_workspace("G:/repo", "g:/repo"));
     assert!(!same_workspace("G:/repo", "G:/repo/child"));
@@ -166,7 +558,7 @@ fn windows_first_root_accepts_scanning_before_and_after_binding() {
 
 #[cfg(windows)]
 #[test]
-fn windows_roles_deduplicate_variants_and_disabled_wins_on_reload() {
+fn windows_legacy_roles_deduplicate_but_neither_flag_restores_authority() {
     let f = basic();
     let slash = identity("codex", "variant-role", "G:/project/repo");
     let native = identity("codex", "variant-role", r"G:\project\repo");
@@ -182,7 +574,8 @@ fn windows_roles_deduplicate_variants_and_disabled_wins_on_reload() {
     let restarted = LeaderManager::with_services(f.manager.db.clone(), f.manager.processes.clone(),
         f.emitter.clone(), Arc::new(now_ms), Arc::new(|_, _, _| Ok(()))).unwrap();
     assert!(!restarted.inner.lock().leaders.contains_key(&key(&slash)));
-    assert!(restarted.inner.lock().disabled.contains(&key(&native)));
+    assert!(!restarted.inner.lock().disabled.contains(&key(&native)));
+    assert!(restarted.snapshot().unwrap().leaders.is_empty());
     write_role(&mut f.manager.db.0.lock(), &slash, true).unwrap();
     assert!(role_enabled(&f.manager.db.0.lock(), &native).unwrap());
 }
@@ -232,7 +625,7 @@ fn windows_request_replay_and_branch_authority_survive_separator_changes() {
     let restarted = LeaderManager::with_services(f.manager.db.clone(), f.manager.processes.clone(),
         f.emitter.clone(), Arc::new(now_ms), Arc::new(|_, _, _| Ok(()))).unwrap();
     assert_eq!(restarted.inner.lock().requests.len(), 1);
-    assert!(restarted.replay(&restarted.inner.lock(), &alias, &args.request_id, "leader_spawn", &encoded(&args).unwrap()).unwrap().is_some());
+    assert!(restarted.replay(&restarted.inner.lock(), &alias, &args.request_id, "task_spawn", &encoded(&args).unwrap()).unwrap().is_some());
 }
 
 struct FirstRootWorkspace(std::path::PathBuf);
@@ -283,11 +676,11 @@ fn first_root_binds_transactionally_and_preserves_same_run_guidance() {
     assert!(f.manager.inner.lock().verified_new_roots.contains_key(&key(&parent)));
     assert!(f.manager.bind_session(&caller.run_id, "claude", "changed-id").is_err());
     assert_eq!(f.manager.db.0.lock().query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
-    assert_eq!(f.manager.db.0.lock().query_row("SELECT enabled FROM leader_roles WHERE session_id=?1", [&caller.session_id], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(f.manager.db.0.lock().query_row("SELECT COUNT(*) FROM leader_roles WHERE session_id=?1", [&caller.session_id], |r| r.get::<_, i64>(0)).unwrap(), 0);
     let restarted = LeaderManager::with_services(Arc::clone(&f.manager.db), Arc::clone(&f.manager.processes),
         f.emitter.clone(), Arc::new(now_ms), Arc::new(|_, _, _| Ok(()))).unwrap();
     assert!(restarted.inner.lock().verified_new_roots.is_empty());
-    assert!(restarted.inner.lock().leaders.contains_key(&key(&parent)));
+    assert!(restarted.snapshot().unwrap().leaders.is_empty());
     f.manager.db.0.lock().execute("INSERT INTO sessions(engine,session_id,workspace_path) VALUES(?1,?2,?3)",
         params![parent.engine, parent.session_id, "different-workspace"]).unwrap();
     assert!(validate_parent(&f.manager.db, &parent, true).is_err(), "provenance never bypasses a real wrong-workspace row");
@@ -296,17 +689,65 @@ fn first_root_binds_transactionally_and_preserves_same_run_guidance() {
 }
 
 #[test]
-fn first_root_has_no_partial_role_after_storage_failure_or_stop() {
+fn unscanned_retired_root_identity_cannot_be_adopted_by_another_child_or_root() {
+    let f = basic();
+    let (_workspace, owner) = first_root(&f, "unscanned-owner");
+    f.manager.bind_session(&owner.run_id, &owner.engine, &owner.session_id).unwrap();
+    f.manager.processes.rekey(&owner.run_id, owner.session_id.clone()).unwrap();
+    f.manager.commit_binding(&owner.run_id, &owner.engine, &owner.session_id).unwrap();
+    f.manager.finish(&owner.run_id);
+    f.manager.processes.remove_run_if_pid(&owner.run_id, 0);
+    let mut request = args("foreign-child"); request.engine = "claude".into();
+    let Reservation::Start((_, child_run)) = f.manager.reserve_spawn(&f.caller, &f.parent, "manual",
+        &request, encoded(&request).unwrap(), None, None).unwrap() else { panic!("expected new child"); };
+    assert!(f.manager.bind_session(&child_run, "claude", &owner.session_id).unwrap_err().contains("owned by another chat"));
+    // The verified identity still fences a later first launch after the retired
+    // run cache is pruned and before the history scanner creates its row.
+    f.manager.inner.lock().runs.remove(&owner.run_id);
+    let (_later_workspace, later) = first_root(&f, "later-unscanned-root");
+    assert!(f.manager.bind_session(&later.run_id, "claude", &owner.session_id).unwrap_err().contains("owned by another chat"));
+    assert_eq!(f.manager.db.0.lock().query_row("SELECT COUNT(*) FROM sessions WHERE session_id=?1", [&owner.session_id], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}
+
+#[test]
+fn agy_first_root_binds_only_its_owned_native_identity() {
+    let f = fixture_with_engine(Arc::new(|_, _, _| Ok(())), "agy");
+    let path = std::env::temp_dir().join(format!("ccgui-agy-first-root-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&path).unwrap();
+    let _cleanup = FirstRootWorkspace(path.clone());
+    let workspace = path.to_string_lossy().to_string();
+    f.manager.db.0.lock().execute("INSERT INTO workspaces(id,path) VALUES(?1,?2)",
+        params![uuid::Uuid::new_v4().to_string(), workspace]).unwrap();
+    let entry = reservation("agy-root-run");
+    let killed = Arc::clone(&entry.killed);
+    f.manager.processes.insert("agy-root-run".into(), entry);
+    assert_eq!(f.manager.prepare_first_root("agy-root-run", "agy", &workspace, Some("auto"), &killed).unwrap(), role(false));
+    let caller = Caller { run_id: "agy-root-run".into(), engine: "agy".into(),
+        session_id: "agy-native-root".into(), workspace_path: workspace };
+    assert!(f.manager.authorize(&f.manager.inner.lock(), &caller).is_err());
+    f.manager.bind_session(&caller.run_id, "agy", &caller.session_id).unwrap();
+    assert!(f.manager.commit_binding(&caller.run_id, "agy", &caller.session_id).is_err());
+    f.manager.processes.rekey(&caller.run_id, caller.session_id.clone()).unwrap();
+    f.manager.commit_binding(&caller.run_id, "agy", &caller.session_id).unwrap();
+    let (parent, permission) = f.manager.authorize(&f.manager.inner.lock(), &caller).unwrap();
+    assert_eq!(permission, "auto");
+    assert_eq!(parent.engine, "agy");
+    assert!(f.manager.bind_session(&caller.run_id, "agy", "foreign-id").is_err());
+    assert!(f.manager.bind_session(&caller.run_id, "claude", &caller.session_id).is_err());
+}
+
+#[test]
+fn first_root_commit_does_not_write_legacy_roles_and_stop_still_fences_binding() {
     let f = basic();
     let (_workspace, caller) = first_root(&f, "first-root-failure");
     f.manager.bind_session(&caller.run_id, "claude", &caller.session_id).unwrap();
     f.manager.processes.rekey(&caller.run_id, caller.session_id.clone()).unwrap();
     f.manager.db.0.lock().execute_batch("CREATE TRIGGER fail_first_role BEFORE INSERT ON leader_roles BEGIN SELECT RAISE(ABORT, 'fixture role failure'); END;").unwrap();
-    assert!(f.manager.commit_binding(&caller.run_id, "claude", &caller.session_id).unwrap_err().contains("fixture role failure"));
+    f.manager.commit_binding(&caller.run_id, "claude", &caller.session_id).unwrap();
     {
         let inner = f.manager.inner.lock();
-        assert!(inner.runs[&caller.run_id].session_id.is_none());
-        assert!(inner.verified_new_roots.is_empty());
+        assert_eq!(inner.runs[&caller.run_id].session_id.as_deref(), Some(caller.session_id.as_str()));
+        assert!(inner.verified_new_roots.contains_key(&key(&identity("claude", &caller.session_id, &caller.workspace_path))));
         assert!(!inner.leaders.contains_key(&key(&identity("claude", &caller.session_id, &caller.workspace_path))));
     }
     f.manager.finish(&caller.run_id);
@@ -322,7 +763,7 @@ fn first_root_has_no_partial_role_after_storage_failure_or_stop() {
 }
 
 #[test]
-fn first_root_rejects_foreign_saved_roles_pending_and_isolated_identity() {
+fn first_root_rejects_foreign_saved_pending_and_isolated_identity_but_ignores_legacy_role() {
     let f = basic();
     let (_workspace, caller) = first_root(&f, "first-root-foreign");
     let db = f.manager.db.0.lock();
@@ -330,7 +771,9 @@ fn first_root_rejects_foreign_saved_roles_pending_and_isolated_identity() {
     db.execute("INSERT INTO session_archives(engine,session_id) VALUES('claude','archived')", []).unwrap();
     db.execute("INSERT INTO leader_roles(engine,session_id,workspace_path,enabled) VALUES('claude','disabled','foreign',0)", []).unwrap();
     drop(db);
-    for foreign in ["parent-session", "saved", "archived", "disabled"] {
+    f.manager.bind_session(&caller.run_id, "claude", "disabled").unwrap();
+    f.manager.release_binding(&caller.run_id, "claude", "disabled");
+    for foreign in ["parent-session", "saved", "archived"] {
         assert!(f.manager.bind_session(&caller.run_id, "claude", foreign).is_err(), "accepted {foreign}");
     }
     let isolated = reservation("isolated-owner");
@@ -353,9 +796,9 @@ fn first_root_rejects_foreign_saved_roles_pending_and_isolated_identity() {
     let ordinary = reservation("ordinary-draft");
     let marker = Arc::clone(&ordinary.killed);
     f.manager.processes.insert("ordinary-draft".into(), ordinary);
-    assert_eq!(f.manager.prepare("ordinary-draft", "claude", None, &caller.workspace_path, None).unwrap(), None);
+    assert_eq!(f.manager.prepare("ordinary-draft", "claude", None, &caller.workspace_path, None).unwrap(), Some(role(false)));
     assert!(f.manager.prepare_first_root("ordinary-draft", "claude", &caller.workspace_path, None, &marker).is_err());
-    assert!(!f.manager.inner.lock().runs["ordinary-draft"].root_on_start);
+    assert!(f.manager.inner.lock().runs["ordinary-draft"].root_on_start);
 }
 
 #[test]
@@ -621,29 +1064,29 @@ fn argument_schemas_reject_parent_spoofing_permission_and_invalid_ttl() {
     assert!(
         validate_arguments("leader_reclaim", json!({"branch_id":"cached-old-tool"}))
             .unwrap_err()
-            .contains("cannot delete conversations")
+            .contains("Unknown task method")
     );
     let mut args = encoded(&args("one")).unwrap();
     args["parent_session_id"] = json!("someone-else");
-    assert!(validate_arguments("leader_spawn", args).is_err());
+    assert!(validate_arguments("task_spawn", args).is_err());
     let mut args = encoded(&super::SpawnArgs {
         ttl_seconds: Some(59),
         ..self::args("two")
     })
     .unwrap();
-    assert!(validate_arguments("leader_spawn", args.clone()).is_err());
+    assert!(validate_arguments("task_spawn", args.clone()).is_err());
     args["ttl_seconds"] = json!(60);
     args["permission"] = json!("bypass");
-    assert!(validate_arguments("leader_spawn", args).is_err());
-    assert!(validate_arguments("leader_wait", json!({"timeout_seconds":21})).is_err());
-    assert!(validate_arguments("leader_wait", json!({"timeout_seconds":20})).is_ok());
+    assert!(validate_arguments("task_spawn", args).is_err());
+    assert!(validate_arguments("task_wait", json!({"timeout_seconds":21})).is_err());
+    assert!(validate_arguments("task_wait", json!({"timeout_seconds":20})).is_ok());
 }
 
 #[test]
 fn spawn_ttl_uses_child_engine_defaults_and_preserves_explicit_overrides() {
-    for parent_engine in ["claude", "codex"] {
+    for parent_engine in ["claude", "codex", "agy"] {
         let f = fixture_with_engine(Arc::new(|_, _, _| Ok(())), parent_engine);
-        for (child_engine, default_seconds) in [("claude", 3600), ("codex", 1800)] {
+        for (child_engine, default_seconds) in [("claude", 3600), ("codex", 1800), ("agy", 1800)] {
             for seconds in [None, Some(60), Some(120), Some(86_400)] {
                 let args = SpawnArgs {
                     request_id: format!("{child_engine}-{seconds:?}"),
@@ -652,7 +1095,7 @@ fn spawn_ttl_uses_child_engine_defaults_and_preserves_explicit_overrides() {
                     ..self::args("unused")
                 };
                 let arguments = encoded(&args).unwrap();
-                assert_eq!(validate_arguments("leader_spawn", arguments.clone()).unwrap(), arguments,
+                assert_eq!(validate_arguments("task_spawn", arguments.clone()).unwrap(), arguments,
                     "validation must not resolve omitted TTL into the request fingerprint");
                 let (id, _) = spawn_with_args(&f, &args);
                 let child = branch(&f, &id);
@@ -666,7 +1109,7 @@ fn spawn_ttl_uses_child_engine_defaults_and_preserves_explicit_overrides() {
                     ttl_seconds: Some(seconds),
                     ..self::args("invalid")
                 };
-                assert!(validate_arguments("leader_spawn", encoded(&args).unwrap()).is_err());
+                assert!(validate_arguments("task_spawn", encoded(&args).unwrap()).is_err());
             }
         }
     }
@@ -674,9 +1117,9 @@ fn spawn_ttl_uses_child_engine_defaults_and_preserves_explicit_overrides() {
 
 #[test]
 fn renewal_without_ttl_uses_target_child_engine_and_validates_overrides() {
-    for parent_engine in ["claude", "codex"] {
+    for parent_engine in ["claude", "codex", "agy"] {
         let f = fixture_with_engine(Arc::new(|_, _, _| Ok(())), parent_engine);
-        for (child_engine, default_seconds) in [("claude", 3600), ("codex", 1800)] {
+        for (child_engine, default_seconds) in [("claude", 3600), ("codex", 1800), ("agy", 1800)] {
             let args = SpawnArgs { engine: child_engine.into(), ..self::args(child_engine) };
             let (id, _) = spawn_with_args(&f, &args);
             f.clock.fetch_add(61_000, Ordering::SeqCst);
@@ -706,7 +1149,7 @@ fn renewal_without_ttl_uses_target_child_engine_and_validates_overrides() {
 fn existing_claude_deadline_survives_restart_and_omitted_ttl_replay() {
     let f = basic();
     let args = SpawnArgs { engine: "claude".into(), ttl_seconds: None, ..self::args("legacy-default") };
-    let arguments = validate_arguments("leader_spawn", encoded(&args).unwrap()).unwrap();
+    let arguments = validate_arguments("task_spawn", encoded(&args).unwrap()).unwrap();
     let (id, _) = spawn_with_args(&f, &args);
     let old_deadline = {
         let mut inner = f.manager.inner.lock();
@@ -719,14 +1162,14 @@ fn existing_claude_deadline_survives_restart_and_omitted_ttl_replay() {
     let recovered = reload(&f).unwrap();
     assert_eq!(recovered.inner.lock().branches[&id].branch.deadline_at, old_deadline);
     let response = recovered.replay(&recovered.inner.lock(), &f.parent, &args.request_id,
-        "leader_spawn", &arguments).unwrap().unwrap();
+        "task_spawn", &arguments).unwrap().unwrap();
     assert_eq!(response["branch"]["id"], id);
     assert_eq!(response["branch"]["deadlineAt"], old_deadline);
     assert_eq!(recovered.inner.lock().branches.len(), 1);
     let mut explicit = arguments;
     explicit["ttl_seconds"] = json!(3600);
     assert!(recovered.replay(&recovered.inner.lock(), &f.parent, &args.request_id,
-        "leader_spawn", &explicit).is_err(), "an explicit TTL is still a different request");
+        "task_spawn", &explicit).is_err(), "an explicit TTL is still a different request");
 }
 
 #[test]
@@ -872,7 +1315,7 @@ fn duplicate_requests_launch_once_and_conflicts_fail() {
             &f.manager.inner.lock(),
             &f.parent,
             &send.request_id,
-            "leader_send",
+            "task_send",
             &encoded(&send).unwrap()
         )
         .is_err());
@@ -952,6 +1395,7 @@ fn ttl_marks_attention_without_deleting_retrying_or_changing_waiting() {
     let views = f.manager.views(&f.manager.inner.lock(), &f.parent, Some(&[id.clone()])).unwrap();
     assert_eq!(views[0]["needsAttention"], true);
     assert_eq!(views[0]["processAlive"], true);
+    assert_eq!(views[0]["cacheWarmth"], "unknown");
     observe(
         &f,
         &run,
@@ -1046,7 +1490,7 @@ fn restart_makes_inflight_unknown_and_never_replays_unacknowledged_launch() {
             &recovered.inner.lock(),
             &f.parent,
             &args.request_id,
-            "leader_spawn",
+            "task_spawn",
             &encoded(&args).unwrap(),
         )
         .unwrap()
@@ -1376,7 +1820,7 @@ fn ordinary_retirement_atomically_fences_new_runs_and_clears_on_drop() {
 }
 
 #[test]
-fn disabled_role_returns_empty_guidance_and_survives_restart() {
+fn disabled_legacy_role_does_not_disable_task_capability_after_restart() {
     let f = basic();
     {
         let mut inner = f.manager.inner.lock();
@@ -1399,8 +1843,11 @@ fn disabled_role_returns_empty_guidance_and_survives_restart() {
                 Some("manual")
             )
             .unwrap(),
-        Some(String::new())
+        Some(role(false))
     );
+    f.manager.processes.insert("disabled-root".into(), reservation("disabled-root"));
+    assert!(f.manager.run_has_task_capability("disabled-root"));
+    assert!(f.manager.run_has_task_capability(&f.caller.run_id));
     assert_eq!(
         f.manager
             .prepare(
@@ -1411,7 +1858,7 @@ fn disabled_role_returns_empty_guidance_and_survives_restart() {
                 Some("manual")
             )
             .unwrap(),
-        None
+        Some(role(false))
     );
     let recovered = LeaderManager::with_services(
         f.manager.db.clone(),
@@ -1432,7 +1879,7 @@ fn disabled_role_returns_empty_guidance_and_survives_restart() {
                 Some("manual")
             )
             .unwrap(),
-        Some(String::new())
+        Some(role(false))
     );
 }
 
@@ -1468,6 +1915,8 @@ fn unknown_run_cannot_bind_to_managed_identity() {
 #[test]
 fn isolated_launch_rejects_roots_children_and_tombstones_across_workspace_aliases() {
     let f = basic();
+    let (id, run) = spawn(&f, "one");
+    settle(&f, &id, &run, "child-session");
     assert!(f
         .manager
         .prepare_isolated(
@@ -1478,8 +1927,6 @@ fn isolated_launch_rejects_roots_children_and_tombstones_across_workspace_aliase
             &Arc::new(std::sync::atomic::AtomicBool::new(false))
         )
         .is_err());
-    let (id, run) = spawn(&f, "one");
-    settle(&f, &id, &run, "child-session");
     f.manager.inner.lock().leaders.remove(&key(&f.parent));
     for state in ["completed", "running", "waiting", "reclaiming", "reclaimed"] {
         f.manager
@@ -2363,14 +2810,14 @@ fn request_fingerprints_match_json_equality_and_validated_arguments() {
         .reverse();
     assert_ne!(fingerprint, arguments_fingerprint(&different).unwrap());
 
-    let validated = validate_arguments("leader_spawn", encoded(&args("one")).unwrap()).unwrap();
+    let validated = validate_arguments("task_spawn", encoded(&args("one")).unwrap()).unwrap();
     let reordered: Value = serde_json::from_str(
         r#"{"ttl_seconds":60,"effort":null,"task":"Check the parser and report concrete evidence.","model":null,"title":"Inspect parsing","engine":"codex","request_id":"one"}"#,
     )
     .unwrap();
     assert_eq!(
         arguments_fingerprint(&validated).unwrap(),
-        arguments_fingerprint(&validate_arguments("leader_spawn", reordered).unwrap()).unwrap()
+        arguments_fingerprint(&validate_arguments("task_spawn", reordered).unwrap()).unwrap()
     );
 }
 
@@ -2690,10 +3137,10 @@ async fn reclamation_erases_branch_and_all_requests_without_touching_sibling() {
     for (request_id, method, arguments) in [
         (
             "private-spawn",
-            "leader_spawn",
+            "task_spawn",
             encoded(&spawn_args).unwrap(),
         ),
-        ("private-send", "leader_send", encoded(&send_args).unwrap()),
+        ("private-send", "task_send", encoded(&send_args).unwrap()),
     ] {
         let reply = recovered
             .replay(&inner, &f.parent, request_id, method, &arguments)
@@ -2770,7 +3217,7 @@ fn legacy_arguments_and_already_reclaimed_content_are_migrated_on_load() {
             &inner,
             &f.parent,
             "legacy-active",
-            "leader_spawn",
+            "task_spawn",
             &encoded(&args("legacy-active")).unwrap(),
         )
         .unwrap()
@@ -2782,7 +3229,7 @@ fn legacy_arguments_and_already_reclaimed_content_are_migrated_on_load() {
             &inner,
             &f.parent,
             "legacy-deleted",
-            "leader_spawn",
+            "task_spawn",
             &encoded(&args("legacy-deleted")).unwrap(),
         )
         .unwrap()
@@ -2796,7 +3243,7 @@ fn legacy_arguments_and_already_reclaimed_content_are_migrated_on_load() {
             &inner,
             &f.parent,
             "legacy-deleted",
-            "leader_spawn",
+            "task_spawn",
             &encoded(&changed).unwrap()
         )
         .is_err());
@@ -2839,7 +3286,7 @@ fn legacy_reclaimed_request_never_replays_cached_or_live_content() {
             &recovered.inner.lock(),
             &f.parent,
             "legacy-request-tombstone",
-            "leader_spawn",
+            "task_spawn",
             &encoded(&args("legacy-request-tombstone")).unwrap(),
         )
         .unwrap()
@@ -3488,6 +3935,8 @@ fn group_archive_sql_failure_rolls_back_every_marker_and_memory_fence() {
 #[test]
 fn restore_between_delete_stages_cannot_leave_a_stale_deleting_fence() {
     let f = basic();
+    let (child, run) = spawn(&f, "archive-child");
+    settle(&f, &child, &run, "archive-child-session");
     idle_group_root(&f);
     let expected = f.manager.archive_group(&f.parent).unwrap();
     f.manager.restore_group(&f.parent).unwrap();
@@ -3516,6 +3965,8 @@ fn restore_between_delete_stages_cannot_leave_a_stale_deleting_fence() {
     assert!(f.manager.inner.lock().retiring.is_empty());
     // The first interleaving alone must also permit a fresh archive and restore.
     let second = basic();
+    let (child, run) = spawn(&second, "archive-child");
+    settle(&second, &child, &run, "archive-child-session");
     idle_group_root(&second);
     let stale = second.manager.archive_group(&second.parent).unwrap();
     second.manager.restore_group(&second.parent).unwrap();
@@ -3734,7 +4185,7 @@ async fn gui_group_delete_uses_owned_native_deletion_and_keeps_foreign_transcrip
         "foreign-session"
     )
     .unwrap_err()
-    .contains("whole-group deletion"));
+    .contains("confirmed deletion"));
     manager.delete_group(&f.parent).await.unwrap();
     assert!(!root_file.exists());
     assert!(!child_file.exists());

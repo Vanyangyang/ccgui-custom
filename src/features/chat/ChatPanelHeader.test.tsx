@@ -216,4 +216,48 @@ describe("ChatPanelHeader plugin pills", () => {
     );
     expect(tile?.textContent).toBe("代");
   });
+
+  it("omits top-right open-app/launch-script actions and resolves branch via useBranchSwitcher isCurrent fallback", async () => {
+    const { useGitStore } = await import("@/features/git/store");
+    const { useBranchSwitcher } = await import("./components/use-branch-switcher");
+    let currentBranch: string | undefined;
+    function Probe() {
+      const { branch } = useBranchSwitcher({ workspacePath: "/tmp/ws" });
+      currentBranch = branch;
+      return header();
+    }
+    useGitStore.setState({
+      statusByWorkspace: {},
+      notRepoByWorkspace: {},
+      branchesByWorkspace: {
+        "/tmp/ws": [
+          { name: "main", isRemote: false },
+          { name: "feat/composer-branch", isRemote: false, isCurrent: true },
+        ],
+      },
+    });
+    await render(<Probe />);
+    expect(container.querySelector('[data-testid="header-branch-pill"]')).toBeNull();
+    expect(currentBranch).toBe("feat/composer-branch");
+
+    act(() => {
+      useGitStore.setState({
+        statusByWorkspace: {
+          "/tmp/ws": {
+            branch: "release/live",
+            staged: [],
+            unstaged: [],
+            untracked: [],
+          },
+        },
+      });
+    });
+    expect(currentBranch).toBe("release/live");
+    act(() => {
+      useGitStore.setState({
+        statusByWorkspace: {},
+        branchesByWorkspace: {},
+      });
+    });
+  });
 });

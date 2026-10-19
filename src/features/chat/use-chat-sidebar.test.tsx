@@ -84,6 +84,12 @@ function Harness() {
 }
 
 describe("useChatSidebar repo mapping", () => {
+  it("passes structured auxiliary classification through without title inference", async () => {
+    await act(async () => useChatStore.setState({ sessions: [{ ...SESSION, auxiliaryKind: "cursor_cce" }] }));
+    expect(captured[0].threads[0].auxiliaryKind).toBe("cursor_cce");
+    await act(async () => useChatStore.setState({ sessions: [{ ...SESSION, title: "cursor_context_engine" }] }));
+    expect(captured[0].threads[0].auxiliaryKind).toBeUndefined();
+  });
   beforeEach(async () => {
     useChatStore.setState({
       workspaces: [WS],
@@ -116,6 +122,24 @@ describe("useChatSidebar repo mapping", () => {
     expect(captured).toHaveLength(1);
     expect(captured[0]?.threadLimit).toBe(7);
     expect(captured[0]?.threads.map((t) => t.id)).toEqual(["codex/s-1"]);
+  });
+
+  it("includes saved sessions and drafts when a Windows workspace has repeated separators", async () => {
+    const workspacePath = String.raw`C:\\Users\\Administrator\\Documents\\Codex\\2026-10-11\\bot-bridge-gui`;
+    const sessionPath = String.raw`C:\Users\Administrator\Documents\Codex\2026-10-11\bot-bridge-gui`;
+    const draftPath = "C:/Users/Administrator/Documents/Codex/2026-10-11/bot-bridge-gui";
+    await act(async () => {
+      useChatStore.setState({
+        workspaces: [{ ...WS, path: workspacePath }],
+        sessions: [{ ...SESSION, workspacePath: sessionPath }],
+        openTabs: [{ engine: "codex", sessionId: null, workspacePath: draftPath }],
+      });
+    });
+    expect(captured[0]?.threads.map((thread) => thread.id)).toEqual([
+      `new:codex:${draftPath}`,
+      "codex/s-1",
+    ]);
+    expect(captured[0]?.path).toBe(workspacePath);
   });
 
   it("offers the remote add button and registers the chosen host path, preserving cancellation", async () => {
@@ -233,7 +257,7 @@ describe("useChatSidebar repo mapping", () => {
   });
 });
 
-describe("empty Leader root action guards", () => {
+describe("created task relationship action guards", () => {
   const setDialog = vi.fn();
   const originalLeaderRefresh = useLeaderStore.getState().refresh;
   function ActionHarness() {
@@ -255,15 +279,16 @@ describe("empty Leader root action guards", () => {
     await act(async () => root.unmount()); container.remove(); vi.restoreAllMocks();
     useLeaderStore.setState({ snapshot: { leaders: [], branches: [] }, managing: null, error: null, busy: false, refresh: originalLeaderRefresh });
   });
-  it.each(["archive", "delete"] as const)("routes stale ordinary %s actions on an enabled root with no children to group management", async (action) => {
+  it.each(["archive", "delete"] as const)("routes stale ordinary %s actions on an archived task group to management without a mode marker", async (action) => {
     const identity = { engine: SESSION.engine, sessionId: SESSION.sessionId, workspacePath: SESSION.workspacePath };
     const staleAction = sidebar.handleThreadAction;
-    await act(async () => useLeaderStore.setState({ snapshot: { leaders: [identity], branches: [] } }));
+    await act(async () => useLeaderStore.setState({ snapshot: { leaders: [], branches: [],
+      archivedGroups: [{ root: identity, title: "Archived task", archivedAt: 1, members: [], branchIds: [] }] } }));
     await act(async () => staleAction("codex/s-1", action));
     expect(useLeaderStore.getState().managing).toEqual(identity);
     expect(useChatStore.getState().archiveSession).not.toHaveBeenCalled(); expect(setDialog).not.toHaveBeenCalled();
   });
-  it.each(["disabled", "other-workspace", "other-engine"] as const)("preserves ordinary archive/delete actions for an empty %s root identity", async (mode) => {
+  it.each(["legacy-marker", "disabled", "other-workspace", "other-engine"] as const)("preserves ordinary archive/delete actions for an empty %s root identity", async (mode) => {
     const identity = { engine: mode === "other-engine" ? "claude" : SESSION.engine, sessionId: SESSION.sessionId,
       workspacePath: mode === "other-workspace" ? "/different-workspace" : SESSION.workspacePath };
     await act(async () => useLeaderStore.setState({ snapshot: { leaders: mode === "disabled" ? [] : [identity], branches: [] } }));

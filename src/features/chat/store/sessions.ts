@@ -6,10 +6,11 @@ import {
   type Workspace,
 } from "@/lib/ipc";
 import type { EffortLevel } from "@/components/application/ai-chat/cli-menu";
+import { encodedModelEffort } from "@/components/application/ai-chat/model-effort";
 import { listenEngineEvents, listenSessionsChanged, listenComputerUseEscape } from "@/lib/events";
 import { errorText } from "@/lib/errors";
 import { writeStored } from "@/lib/storage";
-import { subscribeTauriEvent } from "@/hooks/use-tauri-event";
+import { hasRestoredChatCheckpoint } from "./runtime-checkpoint";
 import {
   CLI_CONFIG_CHANGED_EVENT,
   engineCurrents,
@@ -104,6 +105,7 @@ export function createSessionActions(
   | "selectSession"
   | "loadEarlier"
   | "archiveSession"
+  | "restoreSession"
   | "deleteSession"
   | "pinSession"
   | "renameSession"
@@ -313,13 +315,22 @@ export function createSessionActions(
     get().setActiveEngine(usable.find((e) => e.available)?.id ?? usable[0].id);
   }
 
+  let initialization: Promise<void> | undefined;
   return {
-    init: async () => {
+    init: () => initialization ??= (async () => {
       if (get().initialized) return;
+      const restoring = hasRestoredChatCheckpoint(get);
       set({ initialized: true });
-      eventTeardowns.push(
-        subscribeTauriEvent(() =>
-          listenEngineEvents((events) =>
+      let cancelled = false;
+      const installed: Array<() => void> = [];
+      const subscribe = async (setup: Promise<() => void>) => {
+        const off = await setup;
+        if (cancelled || disposed) off();
+        else { installed.push(off); eventTeardowns.push(off); }
+      };
+      try {
+        await Promise.all([
+          subscribe(listenEngineEvents((events) =>
             handleEngineEvents(events, {
               set,
               get,
@@ -329,18 +340,19 @@ export function createSessionActions(
               upsertSessionMeta: (meta) => upsertSessionMetaInto(set, meta),
               refreshSessionUsage: (k) => get().refreshSessionUsage(k),
             }),
-          ),
-        ),
-        subscribeTauriEvent(() =>
-          listenSessionsChanged(() => void get().refreshSessions()),
-        ),
+          )),
+          subscribe(listenSessionsChanged(() => void get().refreshSessions())),
         // Global Esc during a computer-use run: the backend arms that hotkey
         // only while a run is active, so this fires exactly when the user
         // needs the escape hatch out of a machine-driving turn.
-        subscribeTauriEvent(() =>
-          listenComputerUseEscape(() => void get().interrupt()),
-        ),
-      );
+          subscribe(listenComputerUseEscape(() => void get().interrupt())),
+        ]);
+      } catch (error) {
+        cancelled = true;
+        for (const off of installed) off();
+        throw error;
+      }
+      if (disposed) throw new Error("Chat store was disposed during event subscription");
       // Settings' CLI enable switch / channel edits: re-filter history and
       // picker options without a restart.
       const onCliConfigChanged = () => void get().refreshEngines();
@@ -349,10 +361,10 @@ export function createSessionActions(
         window.removeEventListener(CLI_CONFIG_CHANGED_EVENT, onCliConfigChanged),
       );
       const [workspaces, sessions, archivedSessions, engines] = await Promise.all([
-        ipc.listWorkspaces().catch(() => [] as Workspace[]),
-        ipc.listSessions().catch(() => [] as SessionMeta[]),
+        ipc.listWorkspaces().catch(() => restoring ? get().workspaces : [] as Workspace[]),
+        ipc.listSessions().catch(() => restoring ? get().sessions : [] as SessionMeta[]),
         ipc.listArchivedSessions().catch(() => [] as SessionMeta[]),
-        ipc.listEngines().catch(() => [] as EngineInfo[]),
+        ipc.listEngines().catch(() => restoring ? get().engines : [] as EngineInfo[]),
       ]);
       // Plugin session sources (remote/容器内 CLI) merge under the local
       // scan so WSL 等远端会话进侧栏,且重启时已开标签不至于因“会话表无
@@ -366,10 +378,11 @@ export function createSessionActions(
       );
       set({
         workspaces,
-        sessions: visibleSessions(allSessions, engines),
+        sessions: visibleSessions(restoring ? preserveUnscannedSessions(allSessions, get().sessions, get().bySession) : allSessions, engines),
         archivedSessionKeys,
         engines,
       });
+      if (!restoring) {
       ensureUsableEngine(engines);
       // Restore persisted tabs; drop ones whose workspace/session is gone.
       const restoredTabs = readPersistedTabs().filter(
@@ -395,6 +408,7 @@ export function createSessionActions(
           ? persistedActive
           : (restoredTabs[0] ?? null);
       if (activeTab) activateTab(activeTab);
+      }
       const ultracodeVersion = claudeUltracodeWriteVersion();
       const pendingUltracodeDefault = pendingClaudeUltracode();
       ipc
@@ -426,7 +440,11 @@ export function createSessionActions(
         .getCliConfig?.()
         ?.then((config) => set({ providers: engineCurrents(config) }))
         .catch(() => {});
-    },
+    })().catch((error) => {
+      initialization = undefined;
+      set({ initialized: false });
+      throw error;
+    }),
 
     refreshSessions: async () => {
       const ultracodeVersion = claudeUltracodeWriteVersion();
@@ -480,10 +498,15 @@ export function createSessionActions(
           const key = sessionKey(meta.engine, meta.sessionId, meta.workspacePath);
           const current = bySession[key];
           if (!current) continue;
+          const activeModel = meta.model ?? current.activeModel;
+          const activeEffort =
+            activeModel && encodedModelEffort(meta.engine, activeModel)
+              ? null
+              : (meta.effort ?? current.activeEffort);
           bySession[key] = {
             ...current,
-            activeModel: meta.model ?? current.activeModel,
-            activeEffort: meta.effort ?? current.activeEffort,
+            activeModel,
+            activeEffort,
             ...(meta.engine === "claude" ? {
               claudeUltracode: meta.claudeUltracode ?? current.claudeUltracode,
             } : {}),
@@ -581,8 +604,12 @@ export function createSessionActions(
       }
       // Same for the reasoning level: the picker and the next send follow the
       // session, so an unset level adopts the one this session last ran.
-      const rememberedEffort = meta?.effort;
-      if (rememberedEffort && !get().bySession[key]?.activeEffort) {
+      const effectiveModel = get().bySession[key]?.activeModel ?? remembered;
+      const modelEncodesEffort = Boolean(effectiveModel && encodedModelEffort(engine, effectiveModel));
+      const rememberedEffort = modelEncodesEffort ? undefined : meta?.effort;
+      if (modelEncodesEffort && get().bySession[key]?.activeEffort) {
+        patchSession(set, key, { activeEffort: null });
+      } else if (rememberedEffort && !get().bySession[key]?.activeEffort) {
         patchSession(set, key, { activeEffort: rememberedEffort });
       }
       const rememberedProvider = meta?.provider;
@@ -677,16 +704,13 @@ export function createSessionActions(
       }
       set((s) => {
         const bySession = { ...s.bySession };
-        const drafts = { ...s.drafts };
         delete bySession[key];
-        delete drafts[key];
         return {
           sessions: s.sessions.filter(
             (item) => !(item.engine === engine && item.sessionId === sessionId),
           ),
           archivedSessionKeys: { ...s.archivedSessionKeys, [key]: true },
           bySession,
-          drafts,
           unseen: omitKey(s.unseen, key),
           actionError: null,
         };
@@ -696,6 +720,29 @@ export function createSessionActions(
         (item) => item.engine === engine && item.sessionId === sessionId,
       );
       if (tab) removeTab(engine, sessionId, tab.workspacePath);
+    },
+
+    restoreSession: async (session) => {
+      const { engine, sessionId, workspacePath } = session;
+      const key = sessionKey(engine, sessionId, workspacePath);
+      try {
+        await ipc.restoreSession(engine, sessionId);
+      } catch (error) {
+        set({ actionError: errorText(error) });
+        return;
+      }
+      set((s) => {
+        const exists = s.sessions.some(
+          (item) => item.engine === engine && item.sessionId === sessionId,
+        );
+        const archivedSessionKeys = { ...s.archivedSessionKeys };
+        delete archivedSessionKeys[key];
+        return {
+          sessions: exists ? s.sessions : [session, ...s.sessions],
+          archivedSessionKeys,
+          actionError: null,
+        };
+      });
     },
 
     deleteSession: async (engine, sessionId) => {

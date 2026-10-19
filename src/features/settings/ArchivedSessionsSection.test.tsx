@@ -46,7 +46,7 @@ beforeEach(async () => {
   vi.spyOn(useChatStore.getState(), "refreshSessions").mockResolvedValue();
   vi.mocked(ipc.listArchivedSessions).mockImplementation(async () => [...(snapshot.archivedGroups?.length ? flatMembers : []), ordinary]);
   vi.mocked(invoke).mockReset().mockImplementation(async (command) => {
-    if (command === "leader_group_action") snapshot = { ...snapshot, archivedGroups: [] };
+    if (command === "task_group_action") snapshot = { ...snapshot, archivedGroups: [] };
     return snapshot;
   });
   container = document.createElement("div"); document.body.append(container); root = createRoot(container);
@@ -63,7 +63,7 @@ describe("archived task groups", () => {
     vi.mocked(invoke).mockRejectedValueOnce(new Error("Leader snapshot denied"));
     await render();
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("Leader snapshot denied");
-    expect(invoke).toHaveBeenCalledWith("leader_snapshot", {});
+    expect(invoke).toHaveBeenCalledWith("task_snapshot", {});
     await act(async () => connected({ payload: "1.1.1" }));
     expect(container.textContent).toContain("Saved research group");
     expect(container.querySelector('[role="alert"]')).toBeNull();
@@ -107,7 +107,7 @@ describe("archived task groups", () => {
     runtime.web = web;
     await render();
     await act(async () => button(container, "Restore entire task group").click());
-    expect(invoke).toHaveBeenCalledWith("leader_group_action", { ...identity, action: "restore" });
+    expect(invoke).toHaveBeenCalledWith("task_group_action", { ...identity, action: "restore" });
     expect(ipc.rescanSessions).toHaveBeenCalledOnce(); expect(useChatStore.getState().refreshSessions).toHaveBeenCalledOnce();
     expect(ipc.restoreSession).not.toHaveBeenCalled(); expect(container.querySelector("[data-leader-archived-group]")).toBeNull();
     await act(async () => button(container, "Restore").click());
@@ -117,13 +117,13 @@ describe("archived task groups", () => {
     runtime.web = web;
     await render();
     await act(async () => button(container, "Delete entire task group").click());
-    expect(invoke).not.toHaveBeenCalledWith("leader_group_action", expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith("task_group_action", expect.anything());
     let dialog = document.body.querySelector('[role="dialog"]')!;
     expect(dialog.textContent).toContain("root and all 2 descendant conversations"); expect(dialog.textContent).toContain("cannot be undone");
     await act(async () => button(dialog, "Cancel").click()); expect(snapshot.archivedGroups).toHaveLength(1);
     await act(async () => button(container, "Delete entire task group").click()); dialog = document.body.querySelector('[role="dialog"]')!;
     await act(async () => button(dialog, "Delete entire task group").click());
-    expect(invoke).toHaveBeenCalledWith("leader_group_action", { ...identity, action: "delete" });
+    expect(invoke).toHaveBeenCalledWith("task_group_action", { ...identity, action: "delete" });
     expect(ipc.deleteSession).not.toHaveBeenCalled(); expect(ipc.deleteRemoteSession).not.toHaveBeenCalled();
   });
   it("guards simultaneous group and ordinary actions, retains the card on error, and permits retry", async () => {
@@ -131,7 +131,7 @@ describe("archived task groups", () => {
     let reject!: (error: Error) => void;
     vi.mocked(invoke).mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }));
     await act(async () => { button(container, "Restore entire task group").click(); button(container, "Restore entire task group").click(); });
-    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "leader_group_action")).toHaveLength(1);
+    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "task_group_action")).toHaveLength(1);
     expect(button(container, "Restore").disabled).toBe(true); expect(button(container, "Delete entire task group").disabled).toBe(true);
     await act(async () => reject(new Error("Group restore unavailable")));
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("Group restore unavailable");
@@ -144,7 +144,7 @@ describe("archived task groups", () => {
     await act(async () => button(container, "Delete").click());
     await act(async () => button(document.body.querySelector('[role="dialog"]')!, "Confirm").click());
     expect(ipc.deleteSession).toHaveBeenCalledWith(ordinary.engine, ordinary.sessionId);
-    expect(invoke).not.toHaveBeenCalledWith("leader_group_action", expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith("task_group_action", expect.anything());
   });
   it("warns when deletion has started, disables restoration, and requires confirmation before retrying whole-group deletion", async () => {
     snapshot.archivedGroups![0].deletionStarted = true;
@@ -154,15 +154,15 @@ describe("archived task groups", () => {
     expect(button(card, "Restore entire task group").disabled).toBe(true);
     expect(container.textContent).not.toContain("Duplicated");
     await act(async () => button(card, "Restore entire task group").click());
-    expect(invoke).not.toHaveBeenCalledWith("leader_group_action", expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith("task_group_action", expect.anything());
     expect(ipc.restoreSession).not.toHaveBeenCalled();
     const retry = button(card, "Retry deleting entire task group"); expect(retry.disabled).toBe(false);
     await act(async () => retry.click());
-    expect(invoke).not.toHaveBeenCalledWith("leader_group_action", expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith("task_group_action", expect.anything());
     const dialog = document.body.querySelector('[role="dialog"]')!;
     expect(dialog.textContent).toContain("root and all 2 descendant conversations");
     await act(async () => button(dialog, "Delete entire task group").click());
-    expect(invoke).toHaveBeenCalledWith("leader_group_action", { ...identity, action: "delete" });
+    expect(invoke).toHaveBeenCalledWith("task_group_action", { ...identity, action: "delete" });
     expect(ipc.deleteSession).not.toHaveBeenCalled();
   });
 });

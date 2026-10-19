@@ -1,4 +1,4 @@
-import { isValidElement, memo, useMemo, useState, type ComponentProps, type ReactNode } from "react";
+import { createContext, isValidElement, lazy, memo, Suspense, useContext, useMemo, useState, type ComponentProps, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
@@ -12,6 +12,7 @@ import {
   restoreMathDollars,
 } from "./math-delimiters";
 import { RevealText } from "./reveal-text";
+import { ChatImage } from "./ChatImage";
 import { useLiveReveal } from "./use-live-reveal";
 import { createRevealPlan } from "./reveal-plan";
 import { createCachedHighlighter } from "./cached-highlight";
@@ -24,6 +25,7 @@ import { markdownRegistry, useRegistry } from "@ccgui/plugin-sdk";
 import { useCopied } from "@/hooks/use-copied";
 import { FileLinkContextMenu } from "./FileLinkContextMenu";
 import { resolveChatFileLink } from "@/features/chat/file-link-resolution";
+import { INTERACTIVE_LANGUAGE, isClosedInteractiveFence } from "@/features/interactive-answer/protocol";
 import {
   decodeFileLink,
   isFileLinkUrl,
@@ -33,6 +35,8 @@ import {
 } from "@/lib/fileLinks";
 
 const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkDisplayMath, remarkGithubAlerts];
+const InteractiveAnswer = lazy(() => import("@/features/interactive-answer/InteractiveAnswer"));
+const InteractiveContext = createContext<{ enabled: boolean; source: string; streaming: boolean; identity?: string }>({ enabled: false, source: "", streaming: false });
 /** ReactMarkdown's plugin-list prop type, derived here instead of importing
  * `PluggableList` from unified (a transitive dep we don't declare). */
 type PluginListProp = NonNullable<
@@ -52,6 +56,10 @@ function openFileFromChat(rawPath: string, workspacePath: string) {
 
 function openExternalUrl(url: string) {
   openExternal(url);
+}
+
+function containsImage(node: { type: string; tagName?: string; children?: readonly { type: string; tagName?: string }[] }): boolean {
+  return node.tagName === "img" || !!node.children?.some(containsImage);
 }
 
 /** Green dotted-underline file link (parity with desktop-cc-gui). */
@@ -109,13 +117,22 @@ function extractText(node: ReactNode): string {
 
 /** shadcn-style code block card: language header + copy button, theme-aware
  * muted surface. Single-line fences render compact with a floating copy. */
-function CodeBlock({ children }: { children?: ReactNode }) {
+function CodeBlock({ children, start, end }: { children?: ReactNode; start?: number; end?: number }) {
   const { t } = useTranslation();
   const { copied, copy } = useCopied();
+  const interactive = useContext(InteractiveContext);
 
   const codeProps = isValidElement(children) ? children.props : undefined;
   const language = /language-([\w+-]+)/.exec(codeProps?.className ?? "")?.[1] ?? null;
   const value = extractText(codeProps?.children).replace(/\n$/, "");
+
+  if (interactive.enabled && language === INTERACTIVE_LANGUAGE) {
+    const complete = start !== undefined && end !== undefined && isClosedInteractiveFence(interactive.source.slice(start, end));
+    return <Suspense fallback={<p role="status">{t("interactiveAnswer.generating")}</p>}>
+      <InteractiveAnswer source={value} complete={complete} streaming={interactive.streaming}
+        identity={interactive.identity && start !== undefined ? JSON.stringify([interactive.identity, start]) : undefined} />
+    </Suspense>;
+  }
 
   const copyButton = (
     <button
@@ -153,10 +170,14 @@ export default memo(function Markdown({
   text,
   workspacePath,
   streaming = false,
+  interactive = false,
+  interactiveIdentity,
 }: {
   text: string;
   workspacePath: string;
   streaming?: boolean;
+  interactive?: boolean;
+  interactiveIdentity?: string;
 }) {
   const contributions = useRegistry(markdownRegistry);
   // External rehype plugins may mutate highlighted nodes in place. Avoid
@@ -174,6 +195,7 @@ export default memo(function Markdown({
   // not end remark-math's span early; the prepared text feeds both the plan
   // and the renderer so reveal offsets stay aligned with the DOM.
   const mathText = useMemo(() => prepareMathText(text), [text]);
+  const interactiveContext = useMemo(() => ({ enabled: interactive, source: mathText, streaming, identity: interactiveIdentity }), [interactive, mathText, streaming, interactiveIdentity]);
   const plan = useMemo(createRevealPlan, [mathText, contributions]);
   // Show already-received text on mount (including virtualizer remounts);
   // smooth only subsequent arrivals, never replay a paragraph from empty.
@@ -192,7 +214,10 @@ export default memo(function Markdown({
           ? <RevealText controller={controller} start={start}>{children}</RevealText>
           : <span className={className} {...rest}>{children}</span>;
       },
-      a: ({ href, children }) => {
+      img: ({ src, alt }) => <ChatImage src={src ?? ""} alt={alt} workspacePath={workspacePath} />,
+      a: ({ href, children, node }) => {
+        // A preview button cannot be nested inside a navigable anchor.
+        if (node && containsImage(node)) return <span>{children}</span>;
         const url = href ?? "";
         if (isFileLinkUrl(url)) {
           return (
@@ -239,7 +264,7 @@ export default memo(function Markdown({
           </FileLink>
         );
       },
-      pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
+      pre: ({ node, children }) => <CodeBlock start={node?.position?.start.offset} end={node?.position?.end.offset}>{children}</CodeBlock>,
       // GitHub-style alert (`> [!NOTE]` …): the remark plugin stamps the
       // className onto the blockquote; a plain quote keeps the flattened
       // Codex-style flow.
@@ -296,12 +321,15 @@ export default memo(function Markdown({
   }, [hostComponents, contributions]);
 
   return (
+    <InteractiveContext.Provider value={interactiveContext}>
     <div className="prose-chat text-body-regular text-text-primary">
       <ReactMarkdown
         remarkPlugins={remarkPlugins}
         rehypePlugins={rehypePlugins}
         components={components}
-        urlTransform={(url) =>
+        urlTransform={(url, key, node) =>
+          // Images are validated by ChatImage before any browser/IPC access.
+          key === "src" && node.tagName === "img" ? url :
           // file: is deliberately excluded: model output must not smuggle in
           // local-file URLs. Real file paths are handled via FileLink above.
           isFileLinkUrl(url) ||
@@ -318,5 +346,6 @@ export default memo(function Markdown({
         {mathText}
       </ReactMarkdown>
     </div>
+    </InteractiveContext.Provider>
   );
 });

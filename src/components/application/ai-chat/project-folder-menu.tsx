@@ -45,11 +45,11 @@ export function ProjectFolderMenu({
     <AriaDialogTrigger isOpen={isOpen} onOpenChange={setOpen}>
       <AriaButton
         ref={triggerRef}
-        className="flex cursor-pointer items-center gap-1 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+        className="flex cursor-pointer items-center gap-1.5 rounded-full bg-background-secondary-default px-2.5 py-1 outline-none transition-colors duration-150 ease hover:bg-background-tertiary-default focus-visible:ring-2 focus-visible:ring-border-focus-ring"
       >
-        <FolderSymlink className="size-3.5 shrink-0 text-foreground-icon-tertiary" aria-hidden />
-        <span className="flex items-center">
-          <span className="text-caption-1-regular whitespace-nowrap text-text-tertiary">
+        <FolderSymlink className="size-3.5 shrink-0 text-foreground-icon-secondary" aria-hidden />
+        <span className="flex items-center gap-0.5">
+          <span className="text-caption-1-medium whitespace-nowrap text-text-secondary">
             {selectedName ?? t("chat.noProjectSelected")}
           </span>
           <ChevronDown

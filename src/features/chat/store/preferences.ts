@@ -3,14 +3,16 @@ import { errorText } from "@/lib/errors";
 import { writeStored } from "@/lib/storage";
 import {
   PERMISSION_PREF_KEY,
+  persistTabs,
   sessionKey,
   type ActiveSession,
 } from "./persistence";
-import { patchSession } from "./stream";
+import { patchSession, resolveLiveSessionTab } from "./stream";
 import { notifyCliConfigChanged } from "@/features/settings/providers";
 import { persistSettings } from "./settings-persist";
 import { persistClaudeUltracode } from "./claude-ultracode";
 import { normalizeEffortLevel } from "@/components/application/ai-chat/effort-levels";
+import { encodedModelEffort } from "@/components/application/ai-chat/model-effort";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
 
@@ -35,6 +37,7 @@ export function createPreferenceActions(
   | "setCodexServiceTier"
   | "setEffort"
   | "setClaudeUltracode"
+  | "setClaudeHaikuAssist"
   | "setModel"
   | "setProvider"
   | "pinModels"
@@ -61,10 +64,17 @@ export function createPreferenceActions(
     },
     setEffort: async (engine, effort) => {
       effort = normalizeEffortLevel(engine, effort);
-      const active = get().active;
+      const active = resolveLiveSessionTab(get().active, get().openTabs);
       if (active?.engine === engine && active.sessionId) {
         const key = sessionKey(engine, active.sessionId, active.workspacePath);
         patchSession(set, key, { activeEffort: effort });
+        set((s) => ({
+          sessions: s.sessions.map((session) =>
+            session.engine === engine && session.sessionId === active.sessionId
+              ? { ...session, effort }
+              : session,
+          ),
+        }));
         void ipc.rememberSessionEffort(engine, active.sessionId, effort).catch(() => {});
         return;
       }
@@ -75,7 +85,7 @@ export function createPreferenceActions(
       }));
     },
     setClaudeUltracode: async (enabled) => {
-      const active = get().active;
+      const active = resolveLiveSessionTab(get().active, get().openTabs);
       if (active?.engine === "claude" && active.sessionId) {
         patchSession(set, sessionKey("claude", active.sessionId, active.workspacePath), { claudeUltracode: enabled });
         stampActiveTab({ claudeUltracode: undefined });
@@ -90,14 +100,26 @@ export function createPreferenceActions(
         await persistClaudeUltracode(set, enabled);
       }
     },
+    setClaudeHaikuAssist: (enabled, target = get().active ?? undefined) => {
+      if (target?.engine !== "claude") return;
+      const key = sessionKey(target.engine, target.sessionId, target.workspacePath);
+      set((s) => {
+        const matches = (tab: ActiveSession) => sessionKey(tab.engine, tab.sessionId, tab.workspacePath) === key;
+        if (!s.openTabs.some(matches)) return {};
+        const openTabs = s.openTabs.map((tab) => matches(tab) ? { ...tab, claudeHaikuAssist: enabled } : tab);
+        const active = s.active && matches(s.active) ? { ...s.active, claudeHaikuAssist: enabled } : s.active;
+        persistTabs(openTabs, active);
+        return { openTabs, active };
+      });
+    },
     setModel: async (engine, model) => {
-      const active = get().active;
+      const active = resolveLiveSessionTab(get().active, get().openTabs);
       // Model choice is a property of the CONVERSATION: picking one inside a
       // session must not rewrite the engine-wide default, or a second session
       // of the same CLI would silently switch models with it. Only a pending
       // "new chat" tab (no session yet) edits the default — that tab is where
       // the next conversation's starting choice is made.
-      if (!active || active.sessionId === null) {
+      if (!active || active.sessionId === null || active.engine !== engine) {
         const models = { ...get().models };
         if (model) models[engine] = model;
         else delete models[engine];
@@ -113,6 +135,20 @@ export function createPreferenceActions(
         // Empty = "CLI default": clear the tab override so the session falls
         // back to its own history/model default again.
         stampActiveTab({ model: model || undefined });
+        if (active.sessionId && model) {
+          const key = sessionKey(engine, active.sessionId, active.workspacePath);
+          if (encodedModelEffort(engine, model) && get().bySession[key]?.activeEffort) {
+            patchSession(set, key, { activeEffort: null });
+          }
+          // Remember the chosen model on the session immediately so switching
+          // between an encoded-tier catalog model (e.g. gemini-4-argon-high) and
+          // an independent-effort model (e.g. gemini-4-argon) keeps session_models
+          // in sync with remember_session_effort before the next send.
+          patchSession(set, key, { activeModel: model });
+          set((s) => ({ sessions: s.sessions.map((session) => session.engine === engine && session.sessionId === active.sessionId
+            ? { ...session, model, ...(encodedModelEffort(engine, model) ? { effort: null } : {}) } : session) }));
+          await ipc.rememberSessionModel(engine, active.sessionId, model);
+        }
       }
     },
     setProvider: async (engine, providerId) => {

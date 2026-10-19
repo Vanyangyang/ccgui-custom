@@ -306,7 +306,7 @@ pub(super) fn discover_qoder(
 /// characters collapses to one `-`, ends trimmed, and a Windows drive letter
 /// is lowercased (`G:\VibeProj\ccgui-custom` → `g-VibeProj-ccgui-custom`,
 /// `/Users/foo/bar` → `Users-foo-bar`).
-pub(super) fn cursor_encode_project_slug(path: &str, lowercase_drive: bool) -> String {
+pub(crate) fn cursor_encode_project_slug(path: &str, lowercase_drive: bool) -> String {
     let path = path.trim();
     let mut chars: Vec<char> = path.chars().collect();
     if lowercase_drive && chars.len() >= 2 && chars[1] == ':' && chars[0].is_ascii_alphabetic() {
@@ -779,7 +779,8 @@ fn is_codex_subagent_head(head: &serde_json::Value) -> bool {
 }
 
 pub(super) fn is_codex_subagent_file(path: &Path) -> bool {
-    peek_head_json_lines(path, false, 8)
+    let path = super::codex_rollout::resolve_path(path);
+    peek_head_json_lines(&path, super::codex_rollout::is_compressed(&path), 8)
         .iter()
         .any(is_codex_subagent_head)
 }
@@ -818,7 +819,12 @@ pub(super) fn identify_head(engine: &str, path: &Path) -> Option<(String, String
     };
     // Scan the first few head lines: newer pi-family files prepend a
     // `title` line before the `session` line.
-    for head in peek_head_json_lines(path, engine == "dsh", 8) {
+    let resolved;
+    let path = if engine == "codex" {
+        resolved = super::codex_rollout::resolve_path(path);
+        resolved.as_path()
+    } else { path };
+    for head in peek_head_json_lines(path, engine == "dsh" || (engine == "codex" && super::codex_rollout::is_compressed(path)), 8) {
         if head.get("type").and_then(|v| v.as_str()) != Some(expected) {
             continue;
         }
@@ -864,15 +870,17 @@ pub(crate) fn codex_candidates() -> Vec<PathBuf> {
                     } else if path
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .map(|n| n.starts_with("rollout-") && n.ends_with(".jsonl"))
+                        .map(|n| n.starts_with("rollout-") && (n.ends_with(".jsonl") || n.ends_with(".jsonl.zst")))
                         .unwrap_or(false)
                     {
-                        out.push(path);
+                        out.push(super::codex_rollout::resolve_path(&path));
                     }
                 }
             }
         }
     }
+    out.sort();
+    out.dedup();
     out
 }
 
@@ -1054,6 +1062,16 @@ mod tests {
         .unwrap();
         assert_eq!(identify_head("codex", &path), None);
         assert!(is_codex_subagent_file(&path));
+        let compressed = path.with_extension("jsonl.zst");
+        std::fs::write(&compressed, zstd::encode_all(std::fs::read(&path).unwrap().as_slice(), 1).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(identify_head("codex", &compressed), None);
+        assert!(is_codex_subagent_file(&path));
+        assert!(is_codex_subagent_file(&compressed));
+        let top = b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"parent\",\"cwd\":\"/ws\"}}\n";
+        std::fs::write(&compressed, zstd::encode_all(&top[..], 1).unwrap()).unwrap();
+        assert_eq!(identify_head("codex", &path), Some(("parent".into(), "/ws".into())));
+        assert!(!is_codex_subagent_file(&compressed));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1401,6 +1419,9 @@ mod tests {
         std::fs::create_dir_all(&managed).unwrap();
         std::fs::write(active.join("rollout-2026-09-01T00-00-00-new.jsonl"), "").unwrap();
         std::fs::write(managed.join("rollout-2026-08-19T00-00-00-old.jsonl"), "").unwrap();
+        std::fs::write(active.join("rollout-2026-09-01T00-00-00-new.jsonl.zst"), "").unwrap();
+        let compressed_only = managed.join("rollout-compressed.jsonl.zst");
+        std::fs::write(&compressed_only, "").unwrap();
 
         let _guard = HomeGuard::set(&home);
         let prev_codex_home = std::env::var_os("CODEX_HOME");
@@ -1416,6 +1437,9 @@ mod tests {
             .collect();
         assert!(names.iter().any(|n| n.contains("new")));
         assert!(names.iter().any(|n| n.contains("old")));
+        assert!(found.contains(&compressed_only));
+        assert_eq!(names.iter().filter(|n| n.contains("new")).count(), 1);
+        assert!(names.iter().any(|n| n.ends_with("new.jsonl")));
 
         std::fs::remove_dir_all(&home).ok();
     }

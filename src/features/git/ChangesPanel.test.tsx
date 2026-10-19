@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChangesPanel } from "./ChangesPanel";
 import { useGitStore } from "./store";
 import { ChatSidePanel } from "@/features/chat/ChatSidePanel";
+import { getRuntimeCheckpointReadiness } from "@/lib/runtime-checkpoint";
 
 vi.mock("@/features/files/FilesPanel", () => ({ FilesPanel: () => <div>files</div> }));
 
@@ -107,6 +108,26 @@ describe("ChangesPanel virtual rows", () => {
     });
     expect(section.textContent).toContain("file-1999.ts");
     expect(section.querySelectorAll("li").length).toBeLessThan(40);
+  });
+
+  it("blocks handoff for an unsaved commit draft even while the panel is hidden and unregisters on unmount", () => {
+    const blockers = () => getRuntimeCheckpointReadiness().filter((item) => item.participant.startsWith("git-changes:"));
+    expect(blockers()).toEqual([]);
+    act(() => Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "write draft")!.click());
+    expect(blockers().map((item) => item.reason)).toContain("unsaved-git-commit-message");
+    act(() => root.render(<ChangesPanel workspacePath="/repo" repoPath="/repo" visible={false} />));
+    expect(blockers().map((item) => item.reason)).toContain("unsaved-git-commit-message");
+    act(() => root.render(<div />));
+    expect(blockers()).toEqual([]);
+  });
+
+  it("keeps mutation readiness blocked until the actual Git operation settles", async () => {
+    let settle!: () => void;
+    vi.mocked(useGitStore.getState().stage).mockImplementationOnce(() => new Promise<void>((resolve) => { settle = resolve; }));
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="git.stage"]')!.click());
+    expect(getRuntimeCheckpointReadiness().some((item) => item.reason === "git-operation-pending")).toBe(true);
+    await act(async () => { settle(); });
+    expect(getRuntimeCheckpointReadiness().some((item) => item.reason === "git-operation-pending")).toBe(false);
   });
 
   it("preserves row diff, stage, unstage, discard confirmation and whole-group actions", async () => {

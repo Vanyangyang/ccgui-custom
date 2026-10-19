@@ -24,6 +24,7 @@ fn parse(events: &[Value]) -> ParsedSession {
         std::io::Cursor::new(text),
         &extractor_for("codex", ImageMode::Collect, None),
     )
+    .unwrap()
 }
 
 #[test]

@@ -53,6 +53,16 @@ export function sameIdentity(a: LeaderIdentity, b: LeaderIdentity) {
   return a.engine === b.engine && a.sessionId === b.sessionId && sameLeaderWorkspace(a.workspacePath, b.workspacePath);
 }
 
+/** Managed membership comes from created branches or retained archive records,
+ * never the compatibility list of formerly enabled leaders. */
+export function isLeaderGroupMember(snapshot: LeaderSnapshot, identity: LeaderIdentity): boolean {
+  return snapshot.branches.some((branch) => branch.state !== "reclaimed" &&
+    (isDirectChild(branch, identity) || (branch.sessionId !== null && sameIdentity({
+      engine: branch.engine, sessionId: branch.sessionId, workspacePath: branch.workspacePath,
+    }, identity)))) || !!snapshot.archivedGroups?.some((group) =>
+      sameIdentity(group.root, identity) || group.members.some((member) => sameIdentity(member, identity)));
+}
+
 export function leaderGroupRoot(snapshot: LeaderSnapshot, identity: LeaderIdentity): LeaderIdentity {
   let root = identity;
   const seen = new Set<string>();
@@ -78,4 +88,13 @@ export function leaderGroupBranches(snapshot: LeaderSnapshot, root: LeaderIdenti
     }
   }
   return result;
+}
+
+export function leaderBranchSubtree(snapshot: LeaderSnapshot, branchId: string): LeaderBranch[] {
+  const branch = snapshot.branches.find((b) => b.id === branchId && b.state !== "reclaimed");
+  if (!branch) return [];
+  const descendants = branch.sessionId ? leaderGroupBranches(snapshot, {
+    engine: branch.engine, sessionId: branch.sessionId, workspacePath: branch.workspacePath,
+  }) : [];
+  return [branch, ...descendants.filter((b) => b.id !== branch.id)];
 }

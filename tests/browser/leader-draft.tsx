@@ -28,22 +28,19 @@ const workspace: Workspace = { id: "draft-fixture", path: "G:/leader-draft-fixtu
 const engine = params.get("engine") === "codex" ? "codex" : "claude";
 const engines: EngineInfo[] = ["claude", "codex"].map(id => ({ id, available: true, enabled: true, supportsImages: true, supportsComputerUse: true, permissions: ["auto", "manual", "bypass"] }));
 const initial = { engine, sessionId: null, workspacePath: workspace.path };
-let snapshot: LeaderSnapshot = { leaders: [], branches: [], archivedGroups: [] };
+const snapshot: LeaderSnapshot = { leaders: [], branches: [], archivedGroups: [] };
 let pendingAgent: (() => void) | null = null;
 let failLaunch = false;
 window.__DRAFT_SENDS__ = [];
 window.__DRAFT_INVOKE__ = async (command, args = {}) => {
-  if (command === "send_message" || command === "send_leader_message") {
+  if (command.startsWith("leader_") || command === "send_leader_message") throw new Error("Retired task entry is unavailable");
+  if (command === "send_message") {
     window.__DRAFT_SENDS__.push({ command, args });
     if (failLaunch) throw new Error("Fixture: launch rejected, no real process started");
     const id = `native-root-${window.__DRAFT_SENDS__.length}`;
-    if (command === "send_leader_message") {
-      snapshot.leaders.push({ engine: String(args.engine), sessionId: id, workspacePath: String(args.workspacePath) });
-      useLeaderStore.setState({ snapshot: structuredClone(snapshot) });
-    }
     return { runId: args.runId, sessionId: id };
   }
-  if (command === "leader_snapshot") return structuredClone(snapshot);
+  if (command === "task_snapshot") return structuredClone(snapshot);
   if (command === "resolve_enabled_built_in_agent") return new Promise(resolve => {
     pendingAgent = () => { pendingAgent = null; resolve({ id: "delayed", name: "Delayed fixture", icon: null, prompt: "Fixture instructions", promptHash: "fixture" }); };
   });
@@ -71,12 +68,11 @@ function Fixture() {
   const active = useChatStore(s => s.active);
   const tabs = useChatStore(s => s.openTabs);
   const sessions = useChatStore(s => s.sessions);
-  const bySession = useChatStore(s => s.bySession);
   const leaders = useLeaderStore(s => s.snapshot);
   const ref = useRef<ComposerInputHandle | null>(null);
   const [, refreshCount] = useState(0);
   const threads = groupLeaderThreads([
-    ...tabs.filter(tab => tab.sessionId === null).map(tab => ({ id: sessionKey(tab.engine, null, tab.workspacePath), label: i18n.t("chat.newChat"), engine: tab.engine, time: "", isDraft: true, isLeader: bySession[sessionKey(tab.engine, null, tab.workspacePath)]?.leaderOnStart === true })),
+    ...tabs.filter(tab => tab.sessionId === null).map(tab => ({ id: sessionKey(tab.engine, null, tab.workspacePath), label: i18n.t("chat.newChat"), engine: tab.engine, time: "", isDraft: true })),
     ...sessions.map(s => ({ id: `${s.engine}/${s.sessionId}`, label: s.title, engine: s.engine, time: "" })),
   ], leaders, workspace.path);
   const finish = () => {

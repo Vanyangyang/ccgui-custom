@@ -4,6 +4,8 @@
  * (so the transcript the CLI sees matches ours), but the user bubble strips
  * it and shows a small badge instead.
  */
+import { stripInteractiveAnswerPrompt } from "@/features/interactive-answer/prompt";
+
 export const AGENT_BLOCK_HEADER = "## Agent Role and Instructions";
 
 /** Tail block: two blank-line separated `## Agent Role and Instructions`
@@ -38,14 +40,14 @@ export function buildAgentBlock(input: {
 
 export function stripAgentBlock(text: string): StrippedAgentBlock {
   const match = AGENT_BLOCK_TAIL_REGEX.exec(text);
-  if (!match || match.index < 0) return { text };
+  if (!match || match.index < 0) return { text: stripInteractiveAnswerPrompt(text) };
   const block = match[1] ?? "";
   const name = AGENT_NAME_LINE_REGEX.exec(block)?.[1]?.trim();
   const icon = AGENT_ICON_LINE_REGEX.exec(block)?.[1]?.trim();
   return {
     // A message that opens with the block and has nothing before it
     // displays an empty body; the badge still carries the agent identity.
-    text: text.slice(0, match.index).replace(/\s+$/, ""),
+    text: stripInteractiveAnswerPrompt(text.slice(0, match.index).replace(/\s+$/, "")),
     agentName: name || undefined,
     agentIcon: icon || undefined,
   };

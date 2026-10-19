@@ -404,6 +404,7 @@ export const ChatConversation = memo(function ChatConversation({
     branchError,
     handleBranchSelect,
     dismissBranchError,
+    reloadBranches,
   } = useBranchSwitcher(active);
   // Permission mode lives in the store (persisted) and flows into every
   // send; engines that cannot honor the selected mode fall back to their
@@ -569,7 +570,8 @@ export const ChatConversation = memo(function ChatConversation({
   return (
     <SessionScope session={active}>
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden max-md:flex-col">
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {/* 【拖放】整列都是落点：消息区和输入区都能把文件拖进当前对话。 */}
+        <div data-conversation-file-drop="" className="relative flex min-h-0 min-w-0 flex-1 flex-col">
         <ConversationBody
           active={active}
           hasSession={hasSession}
@@ -622,6 +624,7 @@ export const ChatConversation = memo(function ChatConversation({
           branch={branch}
           branches={branches}
           branchRepoName={branchRepoName}
+          onBranchOpen={reloadBranches}
           onBranchSelect={handleBranchSelect}
           startNewChat={startNewChat}
         />

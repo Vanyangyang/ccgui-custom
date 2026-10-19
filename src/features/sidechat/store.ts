@@ -4,6 +4,9 @@ import type { EngineEventPayload, TurnCompletePayload } from "@/lib/events";
 import { errorText } from "@/lib/errors";
 import { parseUsage, type ParsedUsage } from "@/features/chat/usage";
 
+import { initialSideRunProgress, reduceSideRunProgress, type SideRunProgress } from "./progress";
+export type { SideRunProgress } from "./progress";
+
 type SideEvent = Omit<EngineEventPayload, "kind"> & { kind: string };
 
 export const SUPPORTED_SIDECHAT_ENGINES = [
@@ -51,10 +54,12 @@ export interface BtwState {
   workspacePath: string;
   parentSessionId: string | null;
   question: string;
+  images?: string[];
   answer: string;
   thinking: string;
   tools: SideToolItem[];
   streaming: boolean;
+  progress?: SideRunProgress;
   error: string | null;
   usage: ParsedUsage | null;
   startedAt: number;
@@ -71,7 +76,9 @@ export interface SidechatState {
   sideSessionId: string | null;
   runId: string | null;
   streaming: boolean;
+  progress?: SideRunProgress;
   draft: string;
+  draftImages?: string[];
   messages: Message[];
   error: string | null;
   usage: ParsedUsage | null;
@@ -202,6 +209,8 @@ export interface SidechatStore {
     workspacePath: string;
     parentSessionId: string | null;
     question: string;
+    images?: string[];
+    onAccepted?: () => void;
     parentMessages: Message[];
     model?: string | null;
     effort?: string | null;
@@ -218,6 +227,8 @@ export interface SidechatStore {
     workspacePath: string;
     parentSessionId: string | null;
     initialQuestion?: string;
+    images?: string[];
+    onAccepted?: () => void;
     parentMessages?: Message[];
     model?: string | null;
     effort?: string | null;
@@ -235,6 +246,7 @@ export interface SidechatStore {
   resetSidechat: (sessionKey: string) => Promise<void>;
   discardSidechat: (sessionKey: string) => Promise<void>;
   setSidechatDraft: (sessionKey: string, draft: string) => void;
+  updateSidechatImages: (sessionKey: string, updater: (paths: string[]) => string[]) => void;
 
   sendSidechatMessage: (args: {
     sessionKey: string;
@@ -242,6 +254,8 @@ export interface SidechatStore {
     workspacePath: string;
     parentSessionId: string | null;
     prompt: string;
+    images?: string[];
+    onAccepted?: () => void;
     parentMessages: Message[];
     model?: string | null;
     effort?: string | null;
@@ -266,13 +280,15 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
     workspacePath,
     parentSessionId,
     question,
+    images = [],
+    onAccepted,
     parentMessages,
     model,
     effort,
     providerId,
   }) => {
     const trimmed = question.trim();
-    if (!trimmed) return;
+    if (!trimmed && images.length === 0) return;
 
     const prev = get().btwBySession[sessionKey];
     if (prev) {
@@ -300,10 +316,12 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
           workspacePath,
           parentSessionId,
           question: trimmed,
+          images,
           answer: "",
           thinking: "",
           tools: [],
           streaming: true,
+          progress: initialSideRunProgress(),
           error: null,
           usage: null,
           startedAt,
@@ -320,6 +338,7 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
         parentSessionId,
         sideSessionId: null,
         prompt: trimmed,
+        imagePaths: images,
         ephemeral: true,
         fallbackTranscript,
         model: model ?? null,
@@ -327,6 +346,7 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
         providerId: providerId ?? null,
         runId,
       });
+      onAccepted?.();
       const resultKey = sideRunRouting.get(runId)?.sessionKey ?? sessionKey;
       if (res?.sessionId) {
         set((s) => {
@@ -419,6 +439,7 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
         seq: 1,
         role: "user",
         text: btw.question,
+        images: btw.images,
         ts: nowIso,
       },
     ];
@@ -462,6 +483,7 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
             runId: existingSc?.runId ?? null,
             streaming: existingSc?.streaming ?? false,
             draft: existingSc?.draft ?? "",
+            draftImages: existingSc?.draftImages,
             messages: [...baseMessages, ...appended],
             error: null,
             usage: btw.usage ?? existingSc?.usage ?? null,
@@ -489,6 +511,8 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
     workspacePath,
     parentSessionId,
     initialQuestion,
+    images = [],
+    onAccepted,
     parentMessages = [],
     model,
     effort,
@@ -526,19 +550,22 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
     });
 
     const trimmed = initialQuestion?.trim() ?? "";
-    if (trimmed) {
+    if (trimmed || images.length > 0) {
+      get().updateSidechatImages(sessionKey, (paths) => [...new Set([...paths, ...images])]);
       await get().sendSidechatMessage({
         sessionKey,
         engine,
         workspacePath,
         parentSessionId,
         prompt: trimmed,
+        images,
+        onAccepted,
         parentMessages,
         model,
         effort,
         providerId,
       });
-    }
+    } else onAccepted?.();
   },
 
   toggleSidechat: ({ sessionKey, engine, workspacePath, parentSessionId }) => {
@@ -627,6 +654,7 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
             error: null,
             usage: null,
             startedAt: null,
+            progress: undefined,
             pendingContext: undefined,
           },
         },
@@ -672,26 +700,69 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
     });
   },
 
+  updateSidechatImages: (sessionKey, updater) => set((s) => {
+    const current = s.sidechatBySession[sessionKey];
+    if (!current) return s;
+    return { sidechatBySession: { ...s.sidechatBySession, [sessionKey]: {
+      ...current, draftImages: updater(current.draftImages ?? []),
+    } } };
+  }),
+
   sendSidechatMessage: async ({
     sessionKey,
     engine,
     workspacePath,
     parentSessionId,
     prompt,
+    images = [],
+    onAccepted,
     parentMessages,
     model,
     effort,
     providerId,
   }) => {
     const trimmed = prompt.trim();
-    if (!trimmed) return;
+    if (!trimmed && images.length === 0) return;
     const current = get().sidechatBySession[sessionKey];
-    if (current?.streaming || sideOperations.has(sessionKey)) return;
+    if (sideOperations.has(sessionKey)) return;
+    if (current?.streaming) {
+      const prevRunId = current.runId;
+      const targetId = prevRunId ?? current.sideSessionId;
+      sideOperations.add(sessionKey);
+      try {
+        if (targetId) await ipc.interruptSession(targetId);
+      } catch (error) {
+        showSideError(sessionKey, error);
+        return;
+      } finally {
+        sideOperations.delete(sessionKey);
+      }
+      if (prevRunId) {
+        sideRunRouting.delete(prevRunId);
+      }
+      const prevDurationMs = current.startedAt ? Date.now() - current.startedAt : null;
+      set((s) => {
+        const existing = s.sidechatBySession[sessionKey];
+        if (!existing || existing.runId !== prevRunId) return s;
+        return {
+          sidechatBySession: {
+            ...s.sidechatBySession,
+            [sessionKey]: {
+              ...existing,
+              streaming: false,
+              runId: null,
+              messages: settleLiveMessages(existing.messages, prevDurationMs),
+            },
+          },
+        };
+      });
+    }
 
     const runId = `sidechat-${crypto.randomUUID()}`;
     const startedAt = Date.now();
-    const effectiveParentId = current?.sideSessionId ? current.parentSessionId : parentSessionId ?? current?.parentSessionId ?? null;
-    const existingSideId = current?.sideSessionId ?? null;
+    const latest = get().sidechatBySession[sessionKey] ?? current;
+    const effectiveParentId = latest?.sideSessionId ? latest.parentSessionId : parentSessionId ?? latest?.parentSessionId ?? null;
+    const existingSideId = latest?.sideSessionId ?? null;
 
     sideRunRouting.set(runId, { kind: "sidechat", sessionKey });
 
@@ -702,6 +773,7 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
         seq: nextSeq(prevMessages),
         role: "user",
         text: trimmed,
+        images,
         ts: new Date().toISOString(),
       };
       return {
@@ -715,7 +787,9 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
             sideSessionId: existingSideId,
             runId,
             streaming: true,
+            progress: initialSideRunProgress(),
             draft: "",
+            draftImages: [...new Set([...(prev?.draftImages ?? []), ...images])],
             messages: [...prevMessages, userMsg],
             error: null,
             usage: prev?.usage ?? null,
@@ -743,6 +817,7 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
         parentSessionId: effectiveParentId,
         sideSessionId: existingSideId,
         prompt: promptWithSeed,
+        imagePaths: images,
         ephemeral: false,
         fallbackTranscript,
         model: model ?? null,
@@ -750,6 +825,10 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
         providerId: providerId ?? null,
         runId,
       });
+      const submitted = new Set(images);
+      get().updateSidechatImages(sideRunRouting.get(runId)?.sessionKey ?? sessionKey,
+        (paths) => paths.filter((path) => !submitted.has(path)));
+      onAccepted?.();
       const resultKey = sideRunRouting.get(runId)?.sessionKey ?? sessionKey;
       if (res?.sessionId) {
         set((s) => {
@@ -777,6 +856,7 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
               streaming: false,
               runId: null,
               error: errorText(err),
+              draft: cur.draft || trimmed,
               messages: settleLiveMessages(cur.messages),
             },
           },
@@ -896,16 +976,35 @@ export function handleSideRunEvent(event: SideEvent): void {
   }
 }
 
+/** Fold progress into the same notification as text/tool changes. */
+function sideEventSetter(sessionKey: string, event: SideEvent, kind: SideRunTarget["kind"]) {
+  const receivedAt = Date.now();
+  return (update: (state: SidechatStore) => Partial<SidechatStore>) => {
+    useSidechatStore.setState((state) => {
+      const key = kind === "btw" ? "btwBySession" : "sidechatBySession";
+      const current = state[key][sessionKey];
+      if (!current?.streaming || current.runId !== event.runId) return state;
+      const change = update(state);
+      const progress = reduceSideRunProgress(current.progress, event, receivedAt);
+      if (progress === current.progress) return change;
+      const entries = change[key] ?? state[key];
+      return { ...change, [key]: { ...entries, [sessionKey]: { ...entries[sessionKey], progress } } };
+    });
+  };
+}
+
 function handleBtwEvent(sessionKey: string, event: SideEvent): void {
   const state = useSidechatStore.getState();
   const cur = state.btwBySession[sessionKey];
-  if (!cur || cur.runId !== event.runId) return;
+  if (!cur || !cur.streaming || cur.runId !== event.runId) return;
+
+  const setEventState = sideEventSetter(sessionKey, event, "btw");
 
   switch (event.kind) {
     case "session": {
       const sid = typeof event.data === "string" ? event.data.trim() : "";
       if (!sid) return;
-      useSidechatStore.setState((s) => {
+      setEventState((s) => {
         const b = s.btwBySession[sessionKey];
         if (!b || b.runId !== event.runId) return s;
         return {
@@ -920,7 +1019,7 @@ function handleBtwEvent(sessionKey: string, event: SideEvent): void {
     case "delta": {
       const delta = typeof event.data === "string" ? event.data : "";
       if (!delta) return;
-      useSidechatStore.setState((s) => {
+      setEventState((s) => {
         const b = s.btwBySession[sessionKey];
         if (!b || b.runId !== event.runId) return s;
         return {
@@ -935,7 +1034,7 @@ function handleBtwEvent(sessionKey: string, event: SideEvent): void {
     case "thinking": {
       const delta = typeof event.data === "string" ? event.data : "";
       if (!delta) return;
-      useSidechatStore.setState((s) => {
+      setEventState((s) => {
         const b = s.btwBySession[sessionKey];
         if (!b || b.runId !== event.runId) return s;
         return {
@@ -956,7 +1055,7 @@ function handleBtwEvent(sessionKey: string, event: SideEvent): void {
       } | null;
       if (!raw || typeof raw !== "object") return;
       if (raw.role === "assistant" && typeof raw.text === "string" && raw.text.trim()) {
-        useSidechatStore.setState((s) => {
+        setEventState((s) => {
           const b = s.btwBySession[sessionKey];
           if (!b || b.runId !== event.runId) return s;
           const nextAnswer = b.answer.slice(0, b.answerCommitted ?? 0) + raw.text!;
@@ -968,7 +1067,7 @@ function handleBtwEvent(sessionKey: string, event: SideEvent): void {
           };
         });
       } else if (raw.role === "thinking" && typeof raw.text === "string" && raw.text.trim()) {
-        useSidechatStore.setState((s) => {
+        setEventState((s) => {
           const b = s.btwBySession[sessionKey];
           if (!b || b.runId !== event.runId) return s;
           const nextThinking = b.thinking.slice(0, b.thinkingCommitted ?? 0) + raw.text!;
@@ -982,12 +1081,14 @@ function handleBtwEvent(sessionKey: string, event: SideEvent): void {
       } else if (raw.role === "tool" || raw.role === "tool_result") {
         const name = (raw.text ?? "tool").trim();
         const isPatch = raw.patch === true || raw.role === "tool_result";
-        useSidechatStore.setState((s) => {
+        setEventState((s) => {
           const b = s.btwBySession[sessionKey];
           if (!b || b.runId !== event.runId) return s;
           const tools = [...b.tools];
           if (isPatch && tools.length > 0) {
-            const idx = tools.findLastIndex((t) => t.name === name || t.status === "running");
+            let idx = tools.findLastIndex((t) => t.status === "running" && t.name === name);
+            if (idx < 0) idx = tools.findLastIndex((t) => t.status === "running");
+            if (idx < 0) idx = tools.findLastIndex((t) => t.name === name);
             if (idx >= 0) {
               tools[idx] = { ...tools[idx], status: "done" };
             }
@@ -1011,8 +1112,8 @@ function handleBtwEvent(sessionKey: string, event: SideEvent): void {
     }
     case "usage": {
       const parsed = parseUsage(event.data);
-      if (!parsed) return;
-      useSidechatStore.setState((s) => {
+      if (!parsed) { setEventState((s) => s); return; }
+      setEventState((s) => {
         const b = s.btwBySession[sessionKey];
         if (!b || b.runId !== event.runId) return s;
         return {
@@ -1027,8 +1128,8 @@ function handleBtwEvent(sessionKey: string, event: SideEvent): void {
     case "turn_complete": {
       const payload = event.data as TurnCompletePayload | null;
       const parsed = payload?.usage ? parseUsage(payload.usage) : null;
-      if (!parsed) return;
-      useSidechatStore.setState((s) => {
+      if (!parsed) { setEventState((s) => s); return; }
+      setEventState((s) => {
         const b = s.btwBySession[sessionKey];
         if (!b || b.runId !== event.runId) return s;
         return {
@@ -1043,7 +1144,7 @@ function handleBtwEvent(sessionKey: string, event: SideEvent): void {
     case "error": {
       const msg = typeof event.data === "string" ? event.data : errorText(event.data);
       sideRunRouting.delete(event.runId);
-      useSidechatStore.setState((s) => {
+      setEventState((s) => {
         const b = s.btwBySession[sessionKey];
         if (!b || b.runId !== event.runId) return s;
         return {
@@ -1065,7 +1166,7 @@ function handleBtwEvent(sessionKey: string, event: SideEvent): void {
       const data = event.data as { sessionId?: string | null; usage?: unknown } | null;
       const parsed = data?.usage ? parseUsage(data.usage) : null;
       sideRunRouting.delete(event.runId);
-      useSidechatStore.setState((s) => {
+      setEventState((s) => {
         const b = s.btwBySession[sessionKey];
         if (!b || b.runId !== event.runId) return s;
         return {
@@ -1085,6 +1186,7 @@ function handleBtwEvent(sessionKey: string, event: SideEvent): void {
       return;
     }
     default:
+      setEventState((s) => s);
       return;
   }
 }
@@ -1095,13 +1197,15 @@ function handleSidechatPanelEvent(
 ): void {
   const state = useSidechatStore.getState();
   const cur = state.sidechatBySession[sessionKey];
-  if (!cur || cur.runId !== event.runId) return;
+  if (!cur || !cur.streaming || cur.runId !== event.runId) return;
+
+  const setEventState = sideEventSetter(sessionKey, event, "sidechat");
 
   switch (event.kind) {
     case "session": {
       const sid = typeof event.data === "string" ? event.data.trim() : "";
       if (!sid) return;
-      useSidechatStore.setState((s) => {
+      setEventState((s) => {
         const sc = s.sidechatBySession[sessionKey];
         if (!sc || sc.runId !== event.runId) return s;
         return {
@@ -1116,7 +1220,7 @@ function handleSidechatPanelEvent(
     case "delta": {
       const delta = typeof event.data === "string" ? event.data : "";
       if (!delta) return;
-      useSidechatStore.setState((s) => {
+      setEventState((s) => {
         const sc = s.sidechatBySession[sessionKey];
         if (!sc || sc.runId !== event.runId) return s;
         return {
@@ -1134,7 +1238,7 @@ function handleSidechatPanelEvent(
     case "thinking": {
       const delta = typeof event.data === "string" ? event.data : "";
       if (!delta) return;
-      useSidechatStore.setState((s) => {
+      setEventState((s) => {
         const sc = s.sidechatBySession[sessionKey];
         if (!sc || sc.runId !== event.runId) return s;
         return {
@@ -1160,7 +1264,7 @@ function handleSidechatPanelEvent(
       } | null;
       if (!raw || typeof raw !== "object") return;
       if (raw.role === "assistant" && typeof raw.text === "string" && raw.text.trim()) {
-        useSidechatStore.setState((s) => {
+        setEventState((s) => {
           const sc = s.sidechatBySession[sessionKey];
           if (!sc || sc.runId !== event.runId) return s;
           const liveIndex = sc.messages.findLastIndex((m) => m.live && m.role === "assistant");
@@ -1189,7 +1293,7 @@ function handleSidechatPanelEvent(
           };
         });
       } else if (raw.role === "thinking" && typeof raw.text === "string" && raw.text.trim()) {
-        useSidechatStore.setState((s) => {
+        setEventState((s) => {
           const sc = s.sidechatBySession[sessionKey];
           if (!sc || sc.runId !== event.runId) return s;
           const liveIndex = sc.messages.findLastIndex((m) => m.live && m.role === "thinking");
@@ -1220,14 +1324,14 @@ function handleSidechatPanelEvent(
       } else if (raw.role === "tool" || raw.role === "tool_result") {
         const name = (raw.text ?? "tool").trim();
         const isPatch = raw.patch === true || raw.role === "tool_result";
-        useSidechatStore.setState((s) => {
+        setEventState((s) => {
           const sc = s.sidechatBySession[sessionKey];
           if (!sc || sc.runId !== event.runId) return s;
           const msgs = [...sc.messages];
           if (isPatch) {
-            const idx = msgs.findLastIndex(
-              (m) => m.role === "tool" && (m.text === name || m.result === undefined),
-            );
+            let idx = msgs.findLastIndex((m) => m.role === "tool" && m.live && m.text === name);
+            if (idx < 0) idx = msgs.findLastIndex((m) => m.role === "tool" && m.live);
+            if (idx < 0) idx = msgs.findLastIndex((m) => m.role === "tool" && m.text === name);
             if (idx >= 0) {
               msgs[idx] = {
                 ...msgs[idx],
@@ -1264,8 +1368,8 @@ function handleSidechatPanelEvent(
     }
     case "usage": {
       const parsed = parseUsage(event.data);
-      if (!parsed) return;
-      useSidechatStore.setState((s) => {
+      if (!parsed) { setEventState((s) => s); return; }
+      setEventState((s) => {
         const sc = s.sidechatBySession[sessionKey];
         if (!sc || sc.runId !== event.runId) return s;
         return {
@@ -1280,8 +1384,8 @@ function handleSidechatPanelEvent(
     case "turn_complete": {
       const payload = event.data as TurnCompletePayload | null;
       const parsed = payload?.usage ? parseUsage(payload.usage) : null;
-      if (!parsed) return;
-      useSidechatStore.setState((s) => {
+      if (!parsed) { setEventState((s) => s); return; }
+      setEventState((s) => {
         const sc = s.sidechatBySession[sessionKey];
         if (!sc || sc.runId !== event.runId) return s;
         return {
@@ -1296,7 +1400,7 @@ function handleSidechatPanelEvent(
     case "error": {
       const msg = typeof event.data === "string" ? event.data : errorText(event.data);
       sideRunRouting.delete(event.runId);
-      useSidechatStore.setState((s) => {
+      setEventState((s) => {
         const sc = s.sidechatBySession[sessionKey];
         if (!sc || sc.runId !== event.runId) return s;
         const durationMs = sc.startedAt ? Date.now() - sc.startedAt : null;
@@ -1319,7 +1423,7 @@ function handleSidechatPanelEvent(
       const data = event.data as { sessionId?: string | null; usage?: unknown } | null;
       const parsed = data?.usage ? parseUsage(data.usage) : null;
       sideRunRouting.delete(event.runId);
-      useSidechatStore.setState((s) => {
+      setEventState((s) => {
         const sc = s.sidechatBySession[sessionKey];
         if (!sc || sc.runId !== event.runId) return s;
         const durationMs = sc.startedAt ? Date.now() - sc.startedAt : null;
@@ -1341,6 +1445,7 @@ function handleSidechatPanelEvent(
       return;
     }
     default:
+      setEventState((s) => s);
       return;
   }
 }

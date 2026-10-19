@@ -15,6 +15,7 @@ import { createWorkspaceActions } from "./store/workspaces";
 import { createPreferenceActions } from "./store/preferences";
 import { createComposerActions } from "./store/composer";
 import type { ChatStore } from "./store/types";
+import { registerChatCheckpoint } from "./store/runtime-checkpoint";
 
 // Facade re-exports: callers keep importing everything from "../store".
 export { parseDraftSessionKey, sessionKey } from "./store/persistence";
@@ -31,6 +32,7 @@ export { sortedWorkspaceGroups } from "./store/session-utils";
 
 /** Unlisteners for the module-scope event subscriptions set up in init. */
 const eventTeardowns: Array<() => void> = [];
+let resumeCheckpointQueues: () => void = () => {};
 
 /** Load a page of session history, routing remote (plugin-fed, e.g. WSL
  *  distro CLI) transcripts through the host's remote fetch instead of the
@@ -114,6 +116,15 @@ export const useChatStore = create<ChatStore>((set, get) => {
     stampActiveTab,
   });
   const composerActions = createComposerActions({ set });
+  resumeCheckpointQueues = () => {
+    for (const [key, session] of Object.entries(get().bySession)) {
+      if (session.interrupted || session.queueParked || session.messages.some((row) =>
+        row.question?.status === "pending" || row.grant?.status === "pending" ||
+        ["awaiting_review", "deferred", "submitting"].includes(row.planReview?.status ?? ""))) continue;
+      if (!session.streaming) drainQueue(key);
+      else if (session.nativeActivity === "waiting") drainQueueLive(key);
+    }
+  };
 
   return {
     workspaces: [],
@@ -153,6 +164,9 @@ export const useChatStore = create<ChatStore>((set, get) => {
     ...messagingActions,
   };
 });
+
+// Registration restores synchronously before any importer can render or send.
+eventTeardowns.push(registerChatCheckpoint(useChatStore, useChatStore.getState, () => resumeCheckpointQueues()));
 
 // Dev-only handle for poking the store from the webview console; stripped
 // from production builds by the env guard.

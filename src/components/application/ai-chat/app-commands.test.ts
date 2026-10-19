@@ -104,15 +104,24 @@ describe("parseAppCommand", () => {
     expect(parseAppCommand("/ccgui-cua", WS)).toEqual({ command: "cua", arg: "" });
   });
 
-  it("gives the argument-less commands no argument", () => {
+  it("gives the argument-less commands no argument and parses /compact and /handoff arguments", () => {
     expect(parseAppCommand("/new", WS)).toEqual({ command: "new", arg: "" });
     expect(parseAppCommand("  /compact  ", WS)).toEqual({
       command: "compact",
       arg: "",
     });
-    // Not an ARG_COMMANDS member: the CLI's own argument form still belongs
-    // to the engine.
-    expect(parseAppCommand("/compact 聚焦改动", WS)).toBeNull();
+    expect(parseAppCommand("/compact 聚焦改动", WS)).toEqual({
+      command: "compact",
+      arg: "聚焦改动",
+    });
+    expect(parseAppCommand("/handoff", WS)).toEqual({
+      command: "handoff",
+      arg: "",
+    });
+    expect(parseAppCommand("/handoff 切换到 Codex 继续", WS)).toEqual({
+      command: "handoff",
+      arg: "切换到 Codex 继续",
+    });
     expect(parseAppCommand("/mcp 参数", WS)).toBeNull();
   });
 

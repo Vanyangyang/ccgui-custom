@@ -30,6 +30,7 @@ import { ChatCenterPane } from "./ChatCenterPane";
 import { SplitDragProvider } from "./split/drag";
 import { useComposerBridge } from "./split/composer-bridge";
 import { resolvePanelLayout } from "./panel-layout";
+import { ReminderPopover } from "@/features/assistant-notices/ReminderPopover";
 // Side-effect import: registers the builtin files/changes tabs into
 // panelTabRegistry (plan §4.2 #4).
 import "./panel-tabs";
@@ -271,7 +272,9 @@ export default function ChatPage() {
             ) : undefined
           }
           actions={
-            active ? (
+            <>
+              <ReminderPopover />
+              {active && (
               <ChatPanelHeader
                 workspacePath={active.workspacePath}
                 panelTab={panelTab}
@@ -282,7 +285,8 @@ export default function ChatPage() {
                 panelHeaderRef={panelHeaderRef}
                 dragging={dragging}
               />
-            ) : undefined
+              )}
+            </>
           }
         />
 

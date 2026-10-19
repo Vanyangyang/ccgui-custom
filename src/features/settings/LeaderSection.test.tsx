@@ -9,6 +9,7 @@ const { refreshAppSettings, updateAppSettings, listEngineModels } = vi.hoisted((
 vi.mock("@/lib/ipc", () => ({ ipc: { refreshAppSettings, updateAppSettings, listEngineModels } }));
 import i18n from "@/lib/i18n";
 import { LeaderSection } from "./LeaderSection";
+import { CLI_DISPLAY_NAMES } from "@/components/foundations/icons/engine-brands";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let container: HTMLDivElement;
@@ -35,7 +36,7 @@ const MODE_KEYS = {
 } as const;
 function mode(engine: string, value: PolicyMode) {
   const group = [...container.querySelectorAll<HTMLElement>('[role="group"]')].find((element) =>
-    element.getAttribute("aria-label") === i18n.t("settings.leaderPolicyForEngine", { engine: engine === "claude" ? "Claude Code" : "Codex CLI" }));
+    element.getAttribute("aria-label") === i18n.t("settings.leaderPolicyForEngine", { engine: CLI_DISPLAY_NAMES[engine] }));
   const element = [...(group?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find((item) => item.textContent === i18n.t(MODE_KEYS[value]));
   if (!element) throw new Error(`missing ${engine} ${value} policy button`);
   return element;
@@ -65,13 +66,51 @@ beforeEach(() => {
   stored = makeSettings();
   refreshAppSettings.mockReset().mockImplementation(async () => stored);
   updateAppSettings.mockReset().mockImplementation(async (settings: AppSettings) => { stored = settings; });
-  listEngineModels.mockReset().mockImplementation(async (engine: string) => catalog(engine === "claude" ? ["catalog-first", "default-claude"] : ["codex-first", "codex-second"]));
+  listEngineModels.mockReset().mockImplementation(async (engine: string) => catalog(engine === "claude" ? ["catalog-first", "default-claude"] : engine === "agy" ? ["gemini-3.8-flash-high", "claude-opus-4-6"] : ["codex-first", "codex-second"]));
   container = document.createElement("div"); document.body.appendChild(container);
   root = createRoot(container); unmounted = false;
 });
 afterEach(() => { if (!unmounted) unmount(); container.remove(); vi.useRealTimers(); });
 
 describe("LeaderSection", () => {
+  it("treats null as unrestricted without changing another engine's disabled policy", async () => {
+    stored = makeSettings({ leaderAllowedModels: { claude: null, agy: [] } as unknown as AppSettings["leaderAllowedModels"] });
+    await render();
+    expectMode("claude", "unrestricted");
+    expectMode("agy", "disabled");
+    expect(updateAppSettings).not.toHaveBeenCalled();
+    await click(mode("cursor", "disabled")); await save();
+    expect(stored.leaderAllowedModels).toEqual({ claude: null, agy: [], cursor: [] });
+  });
+  it("preserves Cursor's exact models through restricted, disabled and unrestricted policies", async () => {
+    listEngineModels.mockImplementation(async (engine: string) => catalog(engine === "cursor" ? ["gemini-3.8-flash", "claude-opus-5-5"] : ["other-model"]));
+    await render();
+    expect(listEngineModels).toHaveBeenCalledWith("cursor");
+    expectMode("cursor", "unrestricted");
+    await click(mode("cursor", "restricted"));
+    await click(choice("claude-opus-5-5")); await save();
+    expect(stored.leaderAllowedModels?.cursor).toEqual(["gemini-3.8-flash", "claude-opus-5-5"]);
+    await click(mode("cursor", "disabled")); await save();
+    expect(stored.leaderAllowedModels?.cursor).toEqual([]);
+    await click(mode("cursor", "unrestricted")); await save();
+    expect(stored.leaderAllowedModels).toEqual({});
+  });
+  it("loads and saves AGY model restrictions independently, including exact effort variants", async () => {
+    await render();
+    expect(listEngineModels).toHaveBeenCalledWith("agy");
+    expectMode("agy", "unrestricted");
+    await click(mode("agy", "restricted"));
+    expect(choice("gemini-3.8-flash-high").checked).toBe(true);
+    await click(choice("claude-opus-4-6"));
+    await save();
+    expect(stored.leaderAllowedModels).toEqual({ agy: ["gemini-3.8-flash-high", "claude-opus-4-6"] });
+    expectMode("claude", "unrestricted");
+    expectMode("codex", "unrestricted");
+    await click(mode("agy", "disabled")); await save();
+    expect(stored.leaderAllowedModels?.agy).toEqual([]);
+    await click(mode("agy", "unrestricted")); await save();
+    expect(stored.leaderAllowedModels).toEqual({});
+  });
   it("defaults to unrestricted without writing and selects each engine mode independently", async () => {
     await render();
     expectMode("claude", "unrestricted");

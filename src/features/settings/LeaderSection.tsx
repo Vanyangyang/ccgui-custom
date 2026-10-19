@@ -11,7 +11,7 @@ import { CLI_DISPLAY_NAMES } from "@/components/foundations/icons/engine-brands"
 import { errorText } from "@/lib/errors";
 import { ipc, type AppSettings, type EngineModel } from "@/lib/ipc";
 
-const ENGINES = ["claude", "codex"] as const;
+const ENGINES = ["claude", "codex", "agy", "cursor"] as const;
 type LeaderEngine = (typeof ENGINES)[number];
 type PolicyMode = "unrestricted" | "restricted" | "disabled";
 interface ModelPolicy { mode: PolicyMode; models: string[] }
@@ -34,7 +34,7 @@ function normalizedModelId(id: string): string {
 
 function policies(settings?: AppSettings): Draft {
   return Object.fromEntries(ENGINES.map((engine) => [engine, {
-    mode: settings?.leaderAllowedModels?.[engine] === undefined ? "unrestricted" :
+    mode: settings?.leaderAllowedModels?.[engine] == null ? "unrestricted" :
       settings.leaderAllowedModels[engine].length ? "restricted" : "disabled",
     models: [...new Set((settings?.leaderAllowedModels?.[engine] ?? []).map(normalizedModelId))],
   }])) as Draft;

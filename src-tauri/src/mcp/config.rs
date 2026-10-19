@@ -44,6 +44,10 @@ pub(super) fn read_text(path: &Path) -> Result<String, McpError> {
 /// 且该目录下存在 `.claude.json` 时优先使用自定义目录（两者都是 CLI
 /// 实际会读取的位置，按存在性回退）。
 pub(super) fn claude_user_config_path() -> PathBuf {
+    if let Some(home) = crate::development_profile::home() {
+        let candidate = home.join(".claude/.claude.json");
+        return if candidate.is_file() { candidate } else { home.join(".claude.json") };
+    }
     if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty()) {
         let candidate = PathBuf::from(dir).join(".claude.json");
         if candidate.is_file() {

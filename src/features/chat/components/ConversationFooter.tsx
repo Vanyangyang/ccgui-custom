@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import {
   Composer,
@@ -6,6 +7,7 @@ import {
   type ComposerInputHandle,
 } from "@/components/application/ai-chat/ai-chat-composer";
 import { MessageQueue } from "@/components/application/ai-chat/message-queue";
+import { engineSupportsCompact } from "@/components/application/ai-chat/app-commands";
 import type { ContextSegment } from "@/components/application/agent-limits/agent-limits-card";
 import type { BranchInfo, Workspace } from "@/lib/ipc";
 import type { ActiveSession, QueuedMessage, QueueMoveDirection } from "../store";
@@ -19,11 +21,12 @@ import { PlanReviewDock, usePendingPlanReview } from "./PlanReviewDock";
 import { ErrorBanner } from "./ErrorBanner";
 import { sessionKey } from "../store";
 import { BtwOverlayCard } from "@/features/sidechat/BtwOverlayCard";
+import { HandoffOverlayCard } from "./HandoffOverlayCard";
 import { ComposerSlotExtras } from "@/features/plugins/boundary/composer-slot-extras";
 import { COMPOSER_DRAFT_TOPIC, pluginBus } from "@/features/plugins/runtime/events";
-import { cursorContextOccupancyKnown } from "../usage";
+import { cursorContextOccupancyKnown, selectCursorContext } from "../usage";
 import { USAGE_PART_LABEL_KEYS, usageBreakdown } from "./usage-breakdown";
-import { useComposerFileDrop } from "./use-composer-file-drop";
+import { CONVERSATION_FILE_DROP_SELECTOR, useComposerFileDrop } from "./use-composer-file-drop";
 import { useClaudeContextWindow } from "./use-claude-context-window";
 import { useCodexContextWindow } from "./use-codex-context-window";
 import { CodexContextWindowEditor } from "./CodexContextWindowEditor";
@@ -42,6 +45,11 @@ import { selectAgyContext } from "./agy-context";
 import { useAgyContextWindow } from "./use-agy-context-window";
 import { AgyContextWindowEditor } from "./AgyContextWindowEditor";
 import type { ThroughputState } from "../throughput";
+import { InlineAside } from "@/features/assistant-notices/InlineAside";
+import { chatHostVisible, subscribeChatHostPresence } from "@/features/assistant-notices/host-presence";
+import { useHandoffStore } from "../session-cleanup";
+import { usePromptCacheHeat } from "../use-prompt-cache";
+import { cacheWindowText, getPromptCacheHeatRatio, promptCacheForEngine } from "../prompt-cache";
 
 /** Path → trailing name (folder or file) for status-bar and chip labels.
  *  Both separators: workspace/attachment paths are native — backslashes on
@@ -152,6 +160,20 @@ function ActiveRunStatus({ active }: { active: ActiveSession | null }) {
   );
 }
 
+/** Only the focused pane presents an aside; the native window handles other sources. */
+function ConversationAside({ active }: { active: ActiveSession | null }) {
+  // Center surfaces stay mounted when hidden. Withdraw the source so hidden
+  // cards release their hover/focus leases and stop reading the native feed.
+  const chatVisible = useSyncExternalStore(subscribeChatHostPresence, chatHostVisible, () => false);
+  const focused = useChatStore(s => Boolean(active?.sessionId
+    && s.active?.engine === active.engine && s.active.sessionId === active.sessionId
+    && s.active.workspacePath === active.workspacePath));
+  const source = useMemo(() => chatVisible && focused && active?.sessionId ? {
+    engine: active.engine, sessionId: active.sessionId, workspacePath: active.workspacePath,
+  } : null, [chatVisible, focused, active?.engine, active?.sessionId, active?.workspacePath]);
+  return <InlineAside source={source} />;
+}
+
 /** Composer with its slot menus, disabled state, and image-paste wiring. */
 function FooterComposer({
   active,
@@ -225,6 +247,7 @@ function FooterStatusBar({
   branch,
   branches,
   branchRepoName,
+  onBranchOpen,
   onBranchSelect,
   startNewChat,
 }: {
@@ -240,6 +263,7 @@ function FooterStatusBar({
   branch: string | undefined;
   branches: BranchInfo[] | undefined;
   branchRepoName: string | undefined;
+  onBranchOpen?: () => void;
   onBranchSelect: (name: string) => void;
   startNewChat: (workspacePath: string) => void;
 }) {
@@ -259,9 +283,32 @@ function FooterStatusBar({
     () => usageBreakdown(sessionUsage, displayMax),
     [sessionUsage, displayMax],
   );
-  // 【cursor上下文】整轮合计会远超所选窗口。只有一次请求放得进窗口时才画占用。
-  const cursorOccupancyKnown = displayEngine === "cursor" && cursorContextOccupancyKnown(sessionUsage, displayMax);
+  // 【cursor上下文】本机会话状态的当前占用优先；没有它时，整轮合计超出窗口仍显示未知。
+  const cursorContext = useMemo(
+    () => (displayEngine === "cursor" ? selectCursorContext(sessionUsage, displayMax) : undefined),
+    [displayEngine, sessionUsage, displayMax],
+  );
+  const cursorOccupancyKnown = cursorContext?.occupancyKnown
+    || (displayEngine === "cursor" && cursorContextOccupancyKnown(sessionUsage, displayMax));
   const cursorBillingOnly = displayEngine === "cursor" && usage !== null && !cursorOccupancyKnown;
+  const cursorSegments = useMemo(() => {
+    if (!cursorContext?.occupancyKnown) return undefined;
+    const labels: Record<string, string> = {
+      system_prompt: t("chat.cursorContextPartSystem"),
+      tools: t("chat.cursorContextPartTools"),
+      rules: t("chat.cursorContextPartRules"),
+      skills: t("chat.cursorContextPartSkills"),
+      mcp: t("chat.cursorContextPartMcp"),
+      subagents: t("chat.cursorContextPartSubagents"),
+      summarized_conversation: t("chat.cursorContextPartSummary"),
+      conversation: t("chat.cursorContextPartConversation"),
+      uncategorized: t("chat.cursorContextPartOther"),
+    };
+    return cursorContext.categories.map((category) => ({
+      label: labels[category.id] ?? category.id,
+      tokens: category.tokens,
+    }));
+  }, [cursorContext, t]);
   const agyContextWindow = useAgyContextWindow(displayEngine);
   const agyContext = useMemo(() => displayEngine === "agy" ? selectAgyContext(sessionUsage, agyContextWindow.window, contextMaxKnown ? contextMax : undefined) : undefined, [displayEngine, sessionUsage, agyContextWindow.window, contextMax, contextMaxKnown]);
   const contextSegments: ContextSegment[] | undefined = useMemo(
@@ -283,7 +330,15 @@ function FooterStatusBar({
     ? sessionKey(active.engine, active.sessionId, active.workspacePath)
     : "";
 
+  const engines = useChatStore((s) => s.engines);
+  const canCompactSession =
+    engineSupportsCompact(engines, displayEngine) &&
+    Boolean(active?.sessionId) &&
+    !streaming &&
+    !compacting;
+
   const handleCompact = useCallback(async () => {
+    if (!canCompactSession) return;
     if (!active || streaming || compacting) return;
     setCompacting(true);
     try {
@@ -291,7 +346,7 @@ function FooterStatusBar({
     } finally {
       setCompacting(false);
     }
-  }, [active, streaming, compacting, compactContext, sessionKeyValue]);
+  }, [canCompactSession, active, streaming, compacting, compactContext, sessionKeyValue]);
 
   const handleRefresh = useCallback(async () => {
     if (!active || refreshing) return;
@@ -321,27 +376,55 @@ function FooterStatusBar({
     [visibleWorkspaces, startNewChat],
   );
 
+  const activeMeta = useChatStore((s) =>
+    active?.sessionId
+      ? s.sessions.find((item) => item.engine === active.engine && item.sessionId === active.sessionId)
+      : undefined,
+  );
+  const enabledCache = promptCacheForEngine(active?.engine, activeMeta?.promptCache);
+  const observedCacheHeat = usePromptCacheHeat(enabledCache);
+  const cacheHeat = active?.sessionId && active.engine !== "cursor" ? observedCacheHeat : undefined;
+  const cacheHeatRatio = active?.sessionId && active.engine !== "cursor"
+    ? getPromptCacheHeatRatio(enabledCache, activeMeta?.updatedAt, streaming)
+    : undefined;
+
+  const handleArchiveAndHandoff = useCallback(() => {
+    if (!active?.sessionId || !activeMeta || streaming) return;
+    const currentState = useChatStore.getState().bySession[sessionKeyValue];
+    const title = activeMeta.customTitle || activeMeta.title || activeMeta.sessionId.slice(0, 8);
+    useHandoffStore.getState().startHandoff({
+      workspacePath: active.workspacePath,
+      sourceEngine: active.engine,
+      sourceSessionId: active.sessionId,
+      sourceTitle: title,
+      sourceMeta: activeMeta,
+      sourceState: currentState,
+      archiveSourceOnSend: true,
+    });
+  }, [active, activeMeta, streaming, sessionKeyValue]);
+
   return (
     <div className="mx-auto w-full max-w-3xl">
       <StatusBar
         branch={branch}
         branches={branches}
         branchRepoName={branchRepoName}
+        onBranchOpen={onBranchOpen}
         onBranchSelect={onBranchSelect}
         folders={statusFolders}
         selectedFolder={active ? baseName(active.workspacePath) : undefined}
         onFolderSelect={handleFolderSelect}
-        usagePct={agyContext ? agyContext.pct : usage?.pct}
-        contextMax={agyContext ? agyContext.max : displayMax}
-        contextMaxKnown={agyContext?.capacityKnown ?? contextMaxKnown}
-        contextOccupancyKnown={agyContext?.occupancyKnown ?? (displayEngine === "cursor" ? cursorOccupancyKnown : usage !== null)}
+        usagePct={cursorContext?.occupancyKnown ? cursorContext.pct : agyContext ? agyContext.pct : usage?.pct}
+        contextMax={cursorContext?.occupancyKnown && cursorContext.max ? cursorContext.max : agyContext ? agyContext.max : displayMax}
+        contextMaxKnown={cursorContext?.occupancyKnown ? true : agyContext?.capacityKnown ?? contextMaxKnown}
+        contextOccupancyKnown={cursorContext?.occupancyKnown ? true : agyContext?.occupancyKnown ?? (displayEngine === "cursor" ? cursorOccupancyKnown : usage !== null)}
         contextShowCapacity={agyContext?.capacityKnown ?? (displayEngine === "cursor" && contextMaxKnown)}
         contextCountsKnown={agyContext?.countsKnown}
         contextLabel={agyContext ? t(agyContext.labelKey) : undefined}
         contextNote={cursorBillingOnly ? t("chat.cursorContextBilling") : agyContext?.noteKey ? t(agyContext.noteKey) : undefined}
         autoCompactWindow={autoCompactWindow}
         modelContextMax={agyContext ? agyContext.reportedMax : autoCompactWindow && contextMaxKnown ? contextMax : undefined}
-        contextSegments={cursorBillingOnly ? [] : contextSegments}
+        contextSegments={cursorSegments ?? (cursorBillingOnly ? [] : contextSegments)}
         onContextOpen={() => { void refreshContextWindow(); void codexContextWindow.refresh(); void agyContextWindow.refresh(); }}
         quotaStatus={quota.enabled ? <ClaudeQuotaStatus snapshot={quota.snapshot} now={quota.now} loading={quota.loading} refresh={quota.refresh} /> : codexQuota.enabled ? <CodexQuotaStatus snapshot={codexQuota.snapshot} now={codexQuota.now} loading={codexQuota.loading} refresh={codexQuota.refresh} /> : agyQuota.enabled ? <AgyQuotaStatus model={model} snapshot={agyQuota.snapshot} now={agyQuota.now} loading={agyQuota.loading} refresh={agyQuota.refresh} /> : cursorQuota.enabled ? <CursorQuotaStatus snapshot={cursorQuota.snapshot} now={cursorQuota.now} loading={cursorQuota.loading} refresh={cursorQuota.refresh} /> : undefined}
         throughputStatus={active ? <ThroughputStatus key={sessionKeyValue} throughput={throughput} scope={{engine: active.engine, sessionId: active.sessionId ?? undefined, workspacePath: active.workspacePath}} /> : undefined}
@@ -357,7 +440,11 @@ function FooterStatusBar({
         onRefreshUsage={handleRefresh}
         compacting={compacting}
         refreshing={refreshing}
-        canCompact={displayEngine !== "agy" && Boolean(active) && !streaming && !compacting}
+        canCompact={canCompactSession}
+        cacheHeat={cacheHeat}
+        cacheHeatRatio={cacheHeatRatio}
+        cacheNote={cacheHeat ? cacheWindowText(t, enabledCache, cacheHeat) : undefined}
+        onArchiveAndHandoff={active?.sessionId && activeMeta && !streaming && !enabledCache?.reference ? () => void handleArchiveAndHandoff() : undefined}
       />
     </div>
   );
@@ -417,6 +504,7 @@ export function ConversationFooter({
   branch,
   branches,
   branchRepoName,
+  onBranchOpen,
   onBranchSelect,
   startNewChat,
 }: {
@@ -461,6 +549,7 @@ export function ConversationFooter({
   providerId?: string;
   branch: string | undefined;
   branches: BranchInfo[] | undefined;
+  onBranchOpen?: () => void;
   onBranchSelect: (name: string) => void;
   branchRepoName: string | undefined;
   startNewChat: (workspacePath: string) => void;
@@ -482,27 +571,30 @@ export function ConversationFooter({
   }, [draft]);
 
   const { t } = useTranslation();
-  // OS file drop target: the whole footer column (chips + composer + status
-  // bar). Images become attachments, other files @mentions at the caret.
+  // 文件拖放落在整列对话（消息区 + 输入区）。图片变附件，其他文件在光标处变成 @引用。
   const { dropRef, isDragOver } = useComposerFileDrop({
     disabled: !onDropPaths,
     onDropPaths,
     onDropFiles,
   });
+  const dropHint = isDragOver ? (
+    <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-xl border-2 border-dashed border-border-focus-ring bg-background-primary-default/85">
+      <span className="text-body-medium text-text-secondary">
+        {t("chat.dropFilesHint")}
+      </span>
+    </div>
+  ) : null;
+  // 提示盖住对话栏整列；没有标记时仍画在输入区上，避免单测和旧挂载点空白。
+  const hintHost = dropRef.current?.closest<HTMLElement>(CONVERSATION_FILE_DROP_SELECTOR) ?? null;
 
   return (
     <>
+      {dropHint && hintHost ? createPortal(dropHint, hintHost) : null}
       <div
         ref={dropRef}
         className="relative flex w-full flex-col gap-2.5 bg-background-primary-default px-4 pt-2.5 pb-2"
       >
-        {isDragOver && (
-          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-xl border-2 border-dashed border-border-focus-ring bg-background-primary-default/85">
-            <span className="text-body-medium text-text-secondary">
-              {t("chat.dropFilesHint")}
-            </span>
-          </div>
-        )}
+        {dropHint && !hintHost ? dropHint : null}
         <MessageQueue
           queue={queue}
           onRemove={onRemoveQueued}
@@ -524,6 +616,8 @@ export function ConversationFooter({
         <BtwOverlayCard
           sessionKey={active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : ""}
         />
+        <HandoffOverlayCard active={active} model={model} />
+        <ConversationAside active={active} />
         <ActiveRunStatus active={active} />
 
         {pendingPlan ? (
@@ -563,6 +657,7 @@ export function ConversationFooter({
           branch={branch}
           branches={branches}
           branchRepoName={branchRepoName}
+          onBranchOpen={onBranchOpen}
           onBranchSelect={onBranchSelect}
           startNewChat={startNewChat}
         />

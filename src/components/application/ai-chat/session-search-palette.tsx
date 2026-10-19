@@ -50,6 +50,8 @@ interface SessionMatch {
   /** Relative-time chip (e.g. "34m"), same string the sidebar shows. */
   time: string;
   workspace: string;
+  /** Short session id badge shown when the user's query matched by session ID. */
+  matchedIdBadge?: string;
 }
 
 /**
@@ -112,11 +114,18 @@ export function SessionSearchPalette({
         : false;
       for (const thread of repo.threads) {
         if (!thread.id || thread.selectable === false) continue;
-        if (
-          normalized &&
-          !repoHit &&
-          !thread.label.toLocaleLowerCase().includes(normalized)
-        ) {
+        const labelHit = normalized
+          ? thread.label.toLocaleLowerCase().includes(normalized)
+          : true;
+        const slashIdx = thread.id.indexOf("/");
+        const rawSessionId = slashIdx >= 0 ? thread.id.slice(slashIdx + 1) : thread.id;
+        const idHit =
+          Boolean(normalized) &&
+          !thread.isDraft &&
+          !thread.id.startsWith("new:") &&
+          (rawSessionId.toLocaleLowerCase().includes(normalized) ||
+            thread.id.toLocaleLowerCase().includes(normalized));
+        if (normalized && !repoHit && !labelHit && !idHit) {
           continue;
         }
         out.push({
@@ -125,6 +134,12 @@ export function SessionSearchPalette({
           engine: thread.engine,
           time: thread.time,
           workspace: repo.label,
+          matchedIdBadge:
+            idHit && !labelHit && !repoHit
+              ? normalized.includes("/") && slashIdx >= 0
+                ? `${thread.id.slice(0, slashIdx + 1)}${rawSessionId.slice(0, 8)}`
+                : rawSessionId.slice(0, 8)
+              : undefined,
         });
         if (out.length >= MAX_RESULTS) return out;
       }
@@ -444,6 +459,14 @@ function PaletteResults({
             <span className="min-w-0 flex-1 truncate text-body-medium text-text-primary">
               {match.label}
             </span>
+            {match.matchedIdBadge && (
+              <span
+                data-testid="search-matched-id"
+                className="shrink-0 rounded-xs bg-background-secondary-default px-1.5 py-0.5 font-mono text-caption-2-regular text-text-secondary"
+              >
+                {match.matchedIdBadge}
+              </span>
+            )}
             {match.time && (
               <span className="shrink-0 text-caption-1-medium text-text-tertiary">
                 {match.time}

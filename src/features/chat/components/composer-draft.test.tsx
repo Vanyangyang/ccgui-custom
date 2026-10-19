@@ -67,23 +67,23 @@ beforeEach(async () => {
   useChatStore.setState({ initialized: true, active: tab, openTabs: [tab], activeEngine: "claude", workspaces: [workspace], sessions: [], drafts: { [key]: "first task" },
     bySession: {}, streamingByKey: {}, retryingByKey: {}, archivedSessionKeys: {}, unseen: {}, models: {}, efforts: {}, providers: {}, permission: "manual",
     engines: [{ id: "claude", available: true, enabled: true, supportsImages: true, supportsComputerUse: true, permissions: ["manual"] }] });
-  state().setDraftLeader("claude", workspace.path, true);
   node = document.createElement("div"); document.body.append(node); root = createRoot(node);
   await act(async () => root.render(render()));
 });
 afterEach(async () => { await act(async () => root.unmount()); node.remove(); vi.restoreAllMocks(); });
 
 describe("draft composer accepts before clearing", () => {
-  it("retains draft, attachments and focus on eligibility rejection", async () => {
+  it("sends through ordinary IPC without the retired Leader workspace eligibility gate", async () => {
     await act(async () => button("attach-first").click()); draftInput().focus();
     useChatStore.setState({ workspaces: [{ ...workspace, meta: { wsl: null } }] });
     await act(async () => button("submit").click());
-    expect(nativeSends()).toHaveLength(0); expect(draftInput().value).toBe("first task");
-    expect(attached()).toEqual(["/sandbox/first.png"]); expect(document.activeElement).toBe(draftInput());
-    expect(state().bySession[key].error).toContain("Leader");
+    expect(nativeSends()).toHaveLength(1); expect(nativeSends()[0][0]).toBe("send_message");
+    expect(nativeSends()[0][1]).toMatchObject({ prompt: "first task", imagePaths: ["/sandbox/first.png"] });
+    expect(draftInput().value).toBe(""); expect(attached()).toEqual([]);
+    expect(document.activeElement).toBe(draftInput());
   });
 
-  it.each(["stop", "close", "remote"])("retains input through delayed Agent preparation cancelled by %s", async (action) => {
+  it.each(["stop", "close"])("retains input through delayed Agent preparation cancelled by %s", async (action) => {
     await act(async () => button("attach-first").click());
     vi.mocked(getSelectedAgent).mockReturnValue({ source: "builtIn", id: "agent", name: "Agent", icon: "", prompt: "" });
     const agent = deferred<ResolvedBuiltInAgent>(); vi.spyOn(ipc, "resolveEnabledBuiltInAgent").mockReturnValueOnce(agent.promise);
@@ -91,8 +91,7 @@ describe("draft composer accepts before clearing", () => {
     expect(draftInput().value).toBe("first task"); expect(attached()).toEqual(["/sandbox/first.png"]);
     expect(button("stop")).toBeTruthy();
     if (action === "stop") await act(async () => button("stop").click());
-    else if (action === "close") await act(async () => state().closeTab("claude", null, workspace.path));
-    else await act(async () => useChatStore.setState({ workspaces: [{ ...workspace, meta: { wsl: {} } }] }));
+    else await act(async () => state().closeTab("claude", null, workspace.path));
     await act(async () => agent.resolve(agentValue));
     expect(nativeSends()).toHaveLength(0); expect(draftInput().value).toBe("first task");
     expect(attached()).toEqual(["/sandbox/first.png"]); expect(document.activeElement).toBe(draftInput());
@@ -174,10 +173,10 @@ describe("draft composer accepts before clearing", () => {
     expect(state().bySession[key].messages.filter((m) => m.role === "user")).toMatchObject([{ text: "retry task" }]);
   });
 
-  it("accepts /cua as the first Leader task once and clears the submitted command", async () => {
+  it("accepts /cua as the first ordinary task once and clears the submitted command", async () => {
     await edit("/ccgui-cua first computer task");
     await act(async () => button("submit").click());
-    expect(nativeSends()).toHaveLength(1); expect(nativeSends()[0][0]).toBe("send_leader_message");
+    expect(nativeSends()).toHaveLength(1); expect(nativeSends()[0][0]).toBe("send_message");
     expect(nativeSends()[0][1]).toMatchObject({ prompt: "first computer task", computerUse: true });
     expect(draftInput().value).toBe("");
   });

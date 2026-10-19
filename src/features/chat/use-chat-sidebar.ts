@@ -7,7 +7,7 @@ import { useMissionStore } from "@/features/mission/store";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
 import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/ai-chat-sidebar";
 import { ARCHIVED_SECTION_ID } from "@/components/application/ai-chat/use-sidebar-state";
-import { worktreeMetaOf, type SessionMeta, type Workspace } from "@/lib/ipc";
+import { ipc, worktreeMetaOf, type SessionMeta, type Workspace } from "@/lib/ipc";
 import { pickDirectory } from "@/lib/platform";
 import { recentPointerAnchor } from "@/lib/pointer-anchor";
 import { parseDraftSessionKey, sessionKey, useChatStore, sortedWorkspaceGroups } from "./store";
@@ -18,10 +18,9 @@ import { useWorkspaceUIHooks, workspaceLabelSuffix } from "./workspace-ui-bridge
 import type { ChatPageDialog } from "./ChatPageDialogs";
 import { useLeaderStore, manageLeader } from "@/features/leader/store";
 import { groupLeaderThreads } from "@/features/leader/tree";
+import { isLeaderGroupMember } from "@/features/leader/types";
 import { isManagedLeaderSession } from "@/features/leader/event-state";
-import { sameIdentity } from "@/features/leader/types";
 import { sameLeaderWorkspace } from "@/features/leader/workspace-path";
-import { canStartDraftLeader } from "@/features/leader/draft";
 
 /** Sidebar data and actions: the workspace/thread repo list plus thread
  * selection, pin/rename/delete dispatch, workspace add/remove/reorder, and
@@ -43,10 +42,6 @@ export function useChatSidebar({
 }) {
   const { t, i18n } = useTranslation();
   const leaderSnapshot = useLeaderStore((s) => s.snapshot);
-  const draftLeaderKeys = useChatStore(useShallow((s) => s.openTabs.filter((tab) => tab.sessionId === null &&
-    canStartDraftLeader(tab.engine, tab.workspacePath, s.workspaces) &&
-    s.bySession[sessionKey(tab.engine, null, tab.workspacePath)]?.leaderOnStart)
-    .map((tab) => sessionKey(tab.engine, null, tab.workspacePath))));
   const { active, openTabs, workspaces, sessions, threadLimit, workspaceGroups, workspaceAliases, archivedWorkspaces, unseen } = useChatStore(
     useShallow((s) => ({
       active: s.active,
@@ -144,7 +139,6 @@ export function useChatSidebar({
                 engine: tab.engine,
                 time: "",
                 isDraft: true,
-                isLeader: draftLeaderKeys.includes(sessionKey(tab.engine, null, tab.workspacePath)),
               },
             ];
           }),
@@ -153,14 +147,19 @@ export function useChatSidebar({
             return [
               {
                 id: `${s.engine}/${s.sessionId}`,
+                workspacePath: s.workspacePath,
                 label: s.customTitle || s.title || s.sessionId.slice(0, 8),
                 engine: s.engine,
+                auxiliaryKind: s.auxiliaryKind,
                 time: relativeTime(s.updatedAt),
+                // 【最后对话时间】全部会话视图靠这个时间戳排序。
+                updatedAt: s.updatedAt,
+                promptCache: s.promptCache,
                 pinned: s.pinned,
                 streaming: streamingById.get(`${s.engine}/${s.sessionId}`) ?? false,
                 retrying: retryingById.get(`${s.engine}/${s.sessionId}`) ?? false,
                 unseen: unseen[`${s.engine}/${s.sessionId}`] ?? false,
-                protectedFromDeletion: isManagedLeaderSession(`${s.engine}/${s.sessionId}`),
+                protectedFromDeletion: isLeaderGroupMember(leaderSnapshot, s) || isManagedLeaderSession(`${s.engine}/${s.sessionId}`),
               },
             ];
           }),
@@ -168,7 +167,7 @@ export function useChatSidebar({
       };
     };
     return parentWorkspaces.map((w, index) => buildRepo(w, index === 0));
-  }, [parentWorkspaces, childrenByParent, workspaceAliases, sessions, openTabs, threadLimit, threadStreaming, threadRetrying, unseen, i18n.language, uiHooks, t, leaderSnapshot, draftLeaderKeys]);
+  }, [parentWorkspaces, childrenByParent, workspaceAliases, sessions, openTabs, threadLimit, threadStreaming, threadRetrying, unseen, i18n.language, uiHooks, t, leaderSnapshot]);
   // 工作区二级分类: bucket repos by their workspace's group assignment.
   // Ungrouped repos come first (no header), then groups in settings order.
   // Empty groups stay in the tree — the sidebar renders them like populated
@@ -250,6 +249,31 @@ export function useChatSidebar({
           const slash = id.indexOf("/");
           void selectSession(id.slice(0, slash), id.slice(slash + 1), branch.workspacePath);
           collapseSidebarOnMobile();
+          return;
+        }
+        const slash = id.indexOf("/");
+        if (slash > 0) {
+          const engine = id.slice(0, slash);
+          const sessionId = id.slice(slash + 1);
+          const inArchivedLeaderGroup = (leaderSnapshot.archivedGroups ?? []).some((group) =>
+            [group.root, ...group.members].some(
+              (m) => m.engine === engine && m.sessionId === sessionId,
+            ),
+          );
+          if (!inArchivedLeaderGroup) {
+            void ipc
+              .listArchivedSessions?.()
+              ?.then(async (archived) => {
+                const found = archived?.find(
+                  (s) => s.engine === engine && s.sessionId === sessionId,
+                );
+                if (!found) return;
+                await useChatStore.getState().restoreSession(found);
+                await selectSession(found.engine, found.sessionId, found.workspacePath);
+                collapseSidebarOnMobile();
+              })
+              .catch(() => {});
+          }
         }
       }
     },
@@ -261,9 +285,7 @@ export function useChatSidebar({
       const session = sessionById.get(id);
       if (session) {
         const currentLeaderSnapshot = useLeaderStore.getState().snapshot;
-        if ((action === "delete" || action === "archive") && (currentLeaderSnapshot.leaders.some((leader) => sameIdentity(leader, session)) ||
-          currentLeaderSnapshot.branches.some((b) => sameLeaderWorkspace(b.workspacePath, session.workspacePath) &&
-          ((b.engine === session.engine && b.sessionId === session.sessionId) || (b.parentEngine === session.engine && b.parentSessionId === session.sessionId))))) {
+        if ((action === "delete" || action === "archive") && (isLeaderGroupMember(currentLeaderSnapshot, session) || isManagedLeaderSession(id))) {
           manageLeader({ engine: session.engine, sessionId: session.sessionId, workspacePath: session.workspacePath });
           return;
         }

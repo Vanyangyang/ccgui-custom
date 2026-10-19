@@ -256,7 +256,15 @@ impl TreeSnapshots {
                 // Sparse checkouts hide unmaterialized paths from the tree:
                 // same skip-worktree filter as `git_status`.
                 let index = repo.index().ok();
-                repo.statuses(Some(&mut opts)).ok().map(|statuses| {
+                let statuses = repo.statuses(Some(&mut opts)).or_else(|_| {
+                    if !self.recurse_untracked_dirs {
+                        return Err(git2::Error::from_str("status failed"));
+                    }
+                    let mut fallback = StatusOptions::new();
+                    fallback.include_untracked(true).recurse_untracked_dirs(false);
+                    repo.statuses(Some(&mut fallback))
+                });
+                statuses.ok().map(|statuses| {
                     statuses
                         .iter()
                         .filter_map(|entry| {
@@ -387,6 +395,7 @@ fn diff_line_counts(diff: &mut git2::Diff) -> HashMap<String, (usize, usize)> {
 
 const MAX_UNTRACKED_BYTES: usize = 1024 * 1024;
 const MAX_UNTRACKED_LINES: usize = 100_000;
+const MAX_UNTRACKED_STAT_FILES: usize = 128;
 
 /// Exact (+lines, 0) for regular untracked text within 1 MiB and 100k lines.
 /// Unsupported files and exceeded budgets leave the optional stats unknown.
@@ -549,7 +558,7 @@ fn fill_line_stats(
             entry.deletions = Some(d);
         }
     }
-    for entry in untracked.iter_mut() {
+    for entry in untracked.iter_mut().take(MAX_UNTRACKED_STAT_FILES) {
         if let Some((a, d)) = count_untracked_lines(repo, &entry.path) {
             entry.additions = Some(a);
             entry.deletions = Some(d);
@@ -581,7 +590,16 @@ fn git_status_blocking(path: &str) -> Result<GitStatus, String> {
     let mut opts = StatusOptions::new();
     opts.include_untracked(true).recurse_untracked_dirs(true);
     let index = repo.index().map_err(|e| e.to_string())?;
-    let statuses = repo.statuses(Some(&mut opts)).map_err(|e| e.to_string())?;
+    let statuses = repo
+        .statuses(Some(&mut opts))
+        .or_else(|_| {
+            // An unreadable nested directory (e.g. locked browser cache inside
+            // an unignored folder) should not fail the whole status & branch read.
+            let mut fallback = StatusOptions::new();
+            fallback.include_untracked(true).recurse_untracked_dirs(false);
+            repo.statuses(Some(&mut fallback))
+        })
+        .map_err(|e| e.to_string())?;
     let (mut staged, mut unstaged, mut untracked) = collect_status_entries(&index, &statuses);
     fill_line_stats(&repo, &mut staged, &mut unstaged, &mut untracked);
     let (ahead, behind) = ahead_behind(&repo).unzip();
@@ -1010,13 +1028,17 @@ pub struct BranchInfo {
     /// Remote-tracking branch (`origin/<name>`). Checkout materializes the
     /// local tracking branch instead of detaching HEAD.
     pub is_remote: bool,
+    /// True for the checked-out local HEAD branch at the time `git_branches`
+    /// runs. Consumers still prefer the live `git_status.branch` once loaded,
+    /// using this as an instant fallback while `git_status` is walking the
+    /// worktree.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_current: bool,
 }
 
 #[tauri::command]
 pub fn git_branches(path: String) -> Result<Vec<BranchInfo>, String> {
     let repo = open_repo(&path)?;
-    // No is_current flag: consumers compare against the live status branch —
-    // a cached flag here goes stale on external (CLI) checkouts.
     let mut out = Vec::new();
     // Locals first, then remote-tracking branches. A branch that only exists
     // on the remote (e.g. right after a fetch) must still be listed: hiding
@@ -1037,6 +1059,7 @@ pub fn git_branches(path: String) -> Result<Vec<BranchInfo>, String> {
                 out.push(BranchInfo {
                     name: name.to_string(),
                     is_remote: branch_type == git2::BranchType::Remote,
+                    is_current: branch_type == git2::BranchType::Local && b.is_head(),
                 });
             }
         }
@@ -2149,5 +2172,35 @@ mod tests {
             std::fs::read_to_string(scratch.0.join("a.txt")).unwrap(),
             "a\n"
         );
+    }
+
+    #[test]
+    fn branches_marks_current_and_status_caps_untracked_line_stats() {
+        let scratch = Scratch::new();
+        let repo = Repository::init(&scratch.0).unwrap();
+        commit_file(&repo, "base.txt", "base\n");
+        let path_str = scratch.0.to_string_lossy().into_owned();
+
+        git_create_branch(path_str.clone(), "feat/test".to_string()).unwrap();
+        let branches = git_branches(path_str.clone()).unwrap();
+        let current: Vec<&str> = branches
+            .iter()
+            .filter(|b| b.is_current)
+            .map(|b| b.name.as_str())
+            .collect();
+        assert_eq!(current, vec!["feat/test"]);
+
+        for i in 0..(MAX_UNTRACKED_STAT_FILES + 5) {
+            std::fs::write(scratch.0.join(format!("u_{i:04}.txt")), "line1\nline2\n").unwrap();
+        }
+        let status = git_status_blocking(&path_str).unwrap();
+        assert_eq!(status.branch, "feat/test");
+        assert_eq!(status.untracked.len(), MAX_UNTRACKED_STAT_FILES + 5);
+        let counted = status
+            .untracked
+            .iter()
+            .filter(|e| e.additions.is_some())
+            .count();
+        assert_eq!(counted, MAX_UNTRACKED_STAT_FILES);
     }
 }

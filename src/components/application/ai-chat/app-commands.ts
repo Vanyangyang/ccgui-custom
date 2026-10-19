@@ -12,7 +12,7 @@ import { useSlashCommandStore } from "./slash-commands";
  * defined that command for the CLI, and the CLI expands it — the app
  * shortcut is only the fallback when no such command exists.
  */
-export type AppCommand = "new" | "compact" | "mcp" | "cua" | "ui" | "btw" | "sidechat";
+export type AppCommand = "new" | "compact" | "handoff" | "mcp" | "cua" | "ui" | "btw" | "sidechat";
 
 /** Bare input → catalog key. `/clear` is an alias of `/new`: in-place
  *  clearing is a TUI feature no headless/protocol launch honors, and a new
@@ -27,6 +27,7 @@ const APP_COMMAND_NAMES: Record<string, AppCommand> = {
   "/new": "new",
   "/clear": "new",
   "/compact": "compact",
+  "/handoff": "handoff",
   "/mcp": "mcp",
   "/ccgui-cua": "cua",
   "/ui": "ui",
@@ -38,7 +39,22 @@ const APP_COMMAND_NAMES: Record<string, AppCommand> = {
  *  command name. Every other app command matches the whole input —
  *  `/compact 聚焦改动` is the CLI's own command with an argument and must
  *  keep travelling to the engine verbatim. */
-const ARG_COMMANDS: ReadonlySet<AppCommand> = new Set<AppCommand>(["cua", "ui", "btw", "sidechat"]);
+const ARG_COMMANDS: ReadonlySet<AppCommand> = new Set<AppCommand>(["compact", "handoff", "cua", "ui", "btw", "sidechat"]);
+
+const DEFAULT_COMPACT_ENGINES: ReadonlySet<string> = new Set(["claude", "codex", "pi", "omp", "agy"]);
+
+/** Whether an engine supports manual context compaction (`/compact`). Falls back
+ *  to the known protocol list when `EngineInfo.supportsCompact` is not yet populated. */
+export function engineSupportsCompact(
+  engines: readonly { id: string; supportsCompact?: boolean }[],
+  engineId: string,
+): boolean {
+  const found = engines.find((e) => e.id === engineId);
+  if (typeof found?.supportsCompact === "boolean") {
+    return found.supportsCompact;
+  }
+  return DEFAULT_COMPACT_ENGINES.has(engineId);
+}
 
 /** One parsed app command: the command plus its task text (`""` for the
  *  argument-less forms). */
@@ -139,6 +155,13 @@ export function appCommandEntries(): SlashCommandEntry[] {
     {
       name: "compact",
       description: i18n.t("chat.slashAppCompact"),
+      source: "app",
+      kind: "app",
+    },
+    {
+      name: "handoff",
+      description: i18n.t("chat.slashAppHandoff"),
+      argumentHint: i18n.t("chat.slashAppHandoffArgHint"),
       source: "app",
       kind: "app",
     },
