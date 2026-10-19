@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Key } from "react";
 import { useShallow } from "zustand/react/shallow";
+import Loader2 from "lucide-react/dist/esm/icons/loader-2";
 import Plus from "lucide-react/dist/esm/icons/plus";
 import {
   SettingsCard,
@@ -15,6 +16,7 @@ import { ipc, type WorkspaceGroup } from "@/lib/ipc";
 import { pickDirectory } from "@/lib/platform";
 import { isWeb } from "@/lib/transport";
 import { useChatStore, sortedWorkspaceGroups } from "@/features/chat/store";
+import { canRequestSelfUpdate, useLiveUpdateStore } from "@/features/update/live-update";
 import { writeStoredSelfDevWorkspacePath } from "@/features/update/self-dev-workspace";
 import { useSelfDevWorkspace } from "@/features/update/use-self-dev-workspace";
 import { IS_CUSTOM_DISTRIBUTION } from "@/version/distribution";
@@ -134,6 +136,14 @@ export function WorkspacesSection() {
       ? t("settings.selfDevWorkspaceStatusArchived")
       : t("settings.selfDevWorkspaceStatusActive")
     : t("settings.selfDevWorkspaceStatusRemoved");
+  const liveUpdate = useLiveUpdateStore();
+  const isBuildingSelfDev =
+    liveUpdate.requesting ||
+    liveUpdate.channel?.batch?.phase === "Building" ||
+    liveUpdate.channel?.batch?.phase === "Staging";
+  const canBuildSelfDev = Boolean(
+    !isWeb && selfDev.path && canRequestSelfUpdate(liveUpdate, selfDev.path),
+  );
 
   return (
     <div className="flex w-full flex-col gap-6">
@@ -165,6 +175,22 @@ export function WorkspacesSection() {
               description={selfDev.path ?? t("settings.selfDevWorkspaceNoPath")}
             >
               <div className="flex shrink-0 flex-wrap items-center gap-2">
+                {!isWeb && selfDev.path && (
+                  <Button
+                    size="small"
+                    variant="primary"
+                    disabled={!canBuildSelfDev}
+                    onClick={() => void liveUpdate.requestUpdate(selfDev.path!)}
+                    data-testid="settings-self-dev-build"
+                  >
+                    {isBuildingSelfDev && (
+                      <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden />
+                    )}
+                    {isBuildingSelfDev
+                      ? t("settings.selfDevWorkspaceBuilding")
+                      : t("settings.selfDevWorkspaceBuildAndUpdate")}
+                  </Button>
+                )}
                 {selfDev.path && (
                   <Button
                     size="small"

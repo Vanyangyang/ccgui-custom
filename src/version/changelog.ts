@@ -30,18 +30,22 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
     version: "1.1.1+protected.34",
-    date: "2026-10-16",
+    date: "2026-10-19",
     content: {
       zh: `定制维护版
-- **Spellcast 桌面直连**：增加独立宿主开关、持久化完成通知与精确会话回跳，隔离旧轮次、取消与崩溃恢复。需要配套 Spellcast 新版及明确的宿主授权；旧服务和未更新通知助手不会被误认为已经接管。
-- **固定 Vertex 旁白**：获得 Spellcast 观察票据后，使用 Gemini 4 Argon / medium / Vertex 生成独立气泡；保留 App 的暂停和观察器控制，不启动 Agent 工具或回退订阅。
-- **Intelligence UI 参数**：按来源和源码保存参数，支持重启恢复、保存冲突处理与重新加载；当前参数可追加到来源会话草稿，由用户决定发送。
-- **旁聊截图**：Sidechat 支持截图粘贴、预览、移除及纯图片发送；带图的 /btw、/sidechat 正确路由，发送失败保留附件。`,
+- **精简交互式功能引导**：顶栏新增「功能引导」气泡（可随时隐藏并在外观设置中重开），采用「单主题单步一句话 + 3 阶段自动轮播交互微缩卡」展示网络代理、自更新与安装、Handoff、Sidechat、/btw、图片批注、助手与旁白、Intelligence UI，无需手动点击填入命令。
+- **自开发工程目录与一键「构建并热更新」**：侧栏为 \`ccgui-custom\` 显示专属紫色「自开发」徽章，移除时弹出显眼勾选确认（不删本地文件）；在「设置 → 工作区」与「设置 → 检查更新 → 运行中更新」新增 **「构建并热更新」** 按钮，手动 \`git pull\` 或改码后可一键后台增量构建并热切换。
+- **图片预览圈选批注**：点击会话或草稿中的图片打开大图预览，支持拖拽绘制最多 9 处编号红框并填写修改说明，点击「加入草稿」自动附上原图与归一化坐标说明。
+- **旁聊权限切换与截图**：Sidechat 支持「只读 / 可执行」模式实时切换，并支持截图粘贴、预览、移除及纯图片发送；带图的 /btw、/sidechat 正确路由，发送失败保留附件。
+- **代理启动保护三态自适应**：全新安装默认关闭强制代理门禁（安装即用）；老版本热自更新且已启用本地代理时自动识别并固化保护。
+- **Spellcast 桌面直连、固定 Vertex 旁白与 Intelligence UI 参数持久化**：支持独立宿主开关、持久化完成通知、Gemini 4 Argon / medium / Vertex 观察旁白，以及 Intelligence UI 参数跨重启恢复与追加草稿。`,
       en: `Maintained custom build
-- **Spellcast desktop connection**: add a separate host switch, durable completion delivery and exact conversation focus, with turn isolation, cancellation and crash recovery. Requires a matching Spellcast build and explicit host authorization; older services and notification helpers remain on their existing paths.
-- **Fixed Vertex observer**: after Spellcast grants an observation ticket, use Gemini 4 Argon / medium / Vertex for independent bubbles. Preserve App pause and observer controls, without Agent tools or subscription fallback.
-- **Intelligence UI parameters**: persist values by source and program, restore them after restart, and handle save conflicts and explicit reloads. Append current parameters to the source conversation draft for the user to send.
-- **Sidechat screenshots**: support image paste, preview, removal and image-only messages. Route /btw and /sidechat with images correctly and retain attachments when sending fails.`,
+- **Streamlined interactive feature guide**: add a top-bar "Feature Guide" spotlight tour (hideable anytime and re-enableable in Appearance settings) using a single concise sentence + 3-stage auto-cycling interactive preview card across Proxy, Self-Update & Install, Handoff, Sidechat, /btw, Image Annotation, Asides & Notices, and Intelligence UI.
+- **Self-Dev workspace & one-click "Build & Live Update"**: badge \`ccgui-custom\` with a purple "Self-Dev" tag in the sidebar, guard removal with an explicit consent notice (keeping disk files intact), and add a **"Build & Live Update"** button in Settings → Workspaces and Live Update for one-click incremental background builds after \`git pull\` or manual edits.
+- **Image preview annotation**: open any chat or draft image in the lightbox, draw up to 9 numbered red boxes with notes, and click "Add to draft" to attach both the image and normalized coordinates.
+- **Sidechat permission toggle & screenshots**: toggle Sidechat between Read-only and Execute modes at any time, and support image paste, preview, removal and image-only messages.
+- **Tri-state adaptive proxy launch protection**: default launch proxy protection to off on fresh installs while automatically preserving and persisting protection on live self-updates when a local proxy is active.
+- **Spellcast desktop connection, fixed Vertex observer & Intelligence UI persistence**: support durable completion delivery, Gemini 4 Argon / medium / Vertex observer bubbles, and persistent Intelligence UI parameters with one-click draft insertion.`,
     },
   },
   {

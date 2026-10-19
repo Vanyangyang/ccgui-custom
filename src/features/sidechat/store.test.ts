@@ -117,6 +117,61 @@ describe("side run event progress", () => {
 });
 
 describe("Sidechat isolated lifecycle", () => {
+  it("defaults to read-only and never grants BTW the Sidechat execution mode", async () => {
+    await state().sendSidechatMessage({ ...args, prompt: "inspect", parentPermission: "bypass" });
+    expect(ipc.sendSideMessage).toHaveBeenLastCalledWith(expect.objectContaining({ permission: null }));
+    event(state().sidechatBySession[args.sessionKey].runId!, 1, "done", {});
+    state().setSidechatMode(args.sessionKey, "execute");
+    await state().askBtw({ ...args, question: "quick question" });
+    const sent = vi.mocked(ipc.sendSideMessage).mock.lastCall![0];
+    expect(sent.ephemeral).toBe(true);
+    expect(sent.permission ?? null).toBeNull();
+  });
+
+  it("inherits each new parent permission, preserves the branch, and can return to read-only", async () => {
+    await state().openSidechat(args);
+    state().setSidechatMode(args.sessionKey, "execute");
+    for (const parentPermission of ["auto", "manual", "plan", "bypass"] as const) {
+      await state().openSidechat({ ...args, initialQuestion: parentPermission, parentPermission });
+      expect(ipc.sendSideMessage).toHaveBeenLastCalledWith(expect.objectContaining({ permission: parentPermission, ephemeral: false }));
+      const current = state().sidechatBySession[args.sessionKey];
+      state().setSidechatMode(args.sessionKey, "read-only");
+      expect(state().sidechatBySession[args.sessionKey].mode).toBe("execute");
+      event(current.runId!, 1, "done", {});
+    }
+    state().setSidechatMode(args.sessionKey, "read-only");
+    await state().sendSidechatMessage({ ...args, prompt: "inspect again", parentPermission: "bypass" });
+    expect(ipc.sendSideMessage).toHaveBeenLastCalledWith(expect.objectContaining({ permission: null, sideSessionId: "side" }));
+    expect(state().sidechatBySession[args.sessionKey].messages.filter(m => m.role === "user")).toHaveLength(5);
+  });
+
+  it("keeps mode per parent across close, reset, migration and failed sends", async () => {
+    await state().openSidechat(args);
+    state().setSidechatMode(args.sessionKey, "execute");
+    state().closeSidechat(args.sessionKey);
+    await state().openSidechat(args);
+    await state().openSidechat({ ...args, sessionKey: "claude:other", parentSessionId: "other" });
+    expect(state().sidechatBySession[args.sessionKey].mode).toBe("execute");
+    expect(state().sidechatBySession["claude:other"].mode ?? "read-only").toBe("read-only");
+    vi.mocked(ipc.sendSideMessage).mockRejectedValueOnce(new Error("launch failed"));
+    await state().sendSidechatMessage({ ...args, prompt: "retry me", parentPermission: "auto" });
+    expect(state().sidechatBySession[args.sessionKey]).toMatchObject({ mode: "execute", draft: "retry me", streaming: false });
+    await state().resetSidechat(args.sessionKey);
+    expect(state().sidechatBySession[args.sessionKey].mode).toBe("execute");
+    migrateSidechatSessionKey(args.sessionKey, "claude:new-parent", "new-parent");
+    expect(state().sidechatBySession["claude:new-parent"].mode).toBe("execute");
+  });
+
+  it("refuses an executable send without the current parent permission", async () => {
+    await state().openSidechat(args);
+    state().setSidechatMode(args.sessionKey, "execute");
+    state().setSidechatDraft(args.sessionKey, "keep draft");
+    await state().sendSidechatMessage({ ...args, prompt: "keep draft" });
+    expect(ipc.sendSideMessage).not.toHaveBeenCalled();
+    expect(state().sidechatBySession[args.sessionKey]).toMatchObject({ draft: "keep draft", streaming: false });
+    expect(state().sidechatBySession[args.sessionKey].error).toBeTruthy();
+  });
+
   it("sends image-only attachments and clears only the accepted draft images", async () => {
     await state().openSidechat(args);
     state().updateSidechatImages(args.sessionKey, () => ["/shot.png"]);

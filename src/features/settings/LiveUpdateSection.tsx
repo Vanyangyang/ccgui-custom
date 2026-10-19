@@ -9,7 +9,7 @@ import { ActionFeedbackIcon, useActionFeedback } from "@/components/base/action-
 import { SettingsCard, SettingsRow, SettingsSectionLabel } from "@/components/application/settings/settings-rows";
 import { pickDirectory } from "@/lib/platform";
 import { IS_CUSTOM_DISTRIBUTION } from "@/version/distribution";
-import { useLiveUpdateStore, type LiveUpdateBlocker } from "@/features/update/live-update";
+import { canRequestSelfUpdate, useLiveUpdateStore, type LiveUpdateBlocker } from "@/features/update/live-update";
 import {
   extractChannelSourceRoot,
   useStoredSelfDevWorkspacePath,
@@ -105,18 +105,36 @@ export function LiveUpdateSection() {
             }
             description={selfDevPath}
           >
-            <Button
-              size="small"
-              variant="secondary"
-              onClick={() =>
-                void import("@/features/update/use-self-dev-workspace").then((m) =>
-                  m.reopenSelfDevWorkspaceInChat(selfDevPath),
-                )
-              }
-              data-testid="live-update-self-dev-open"
-            >
-              {t("settings.selfDevWorkspaceReopen")}
-            </Button>
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              {state.support !== "web" && (
+                <Button
+                  size="small"
+                  variant="primary"
+                  disabled={!canRequestSelfUpdate(state, selfDevPath)}
+                  onClick={() => void state.requestUpdate(selfDevPath)}
+                  data-testid="live-update-self-dev-build"
+                >
+                  {(state.requesting || !!channelBuilding) && (
+                    <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden />
+                  )}
+                  {state.requesting || !!channelBuilding
+                    ? t("settings.selfDevWorkspaceBuilding")
+                    : t("settings.selfDevWorkspaceBuildAndUpdate")}
+                </Button>
+              )}
+              <Button
+                size="small"
+                variant="secondary"
+                onClick={() =>
+                  void import("@/features/update/use-self-dev-workspace").then((m) =>
+                    m.reopenSelfDevWorkspaceInChat(selfDevPath),
+                  )
+                }
+                data-testid="live-update-self-dev-open"
+              >
+                {t("settings.selfDevWorkspaceReopen")}
+              </Button>
+            </div>
           </SettingsRow>
         )}
       </SettingsCard>

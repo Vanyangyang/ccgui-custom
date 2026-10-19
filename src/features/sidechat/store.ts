@@ -2,6 +2,8 @@ import { create } from "zustand";
 import { ipc, type Message } from "@/lib/ipc";
 import type { EngineEventPayload, TurnCompletePayload } from "@/lib/events";
 import { errorText } from "@/lib/errors";
+import i18n from "@/lib/i18n";
+import type { ComposerPermission } from "@/components/application/ai-chat/permission-menu";
 import { parseUsage, type ParsedUsage } from "@/features/chat/usage";
 
 import { initialSideRunProgress, reduceSideRunProgress, type SideRunProgress } from "./progress";
@@ -68,8 +70,12 @@ export interface BtwState {
   thinkingCommitted?: number;
 }
 
+export type SidechatMode = "read-only" | "execute";
+
 export interface SidechatState {
   open: boolean;
+  /** Absent in older in-memory states means read-only. */
+  mode?: SidechatMode;
   engine: string;
   workspacePath: string;
   parentSessionId: string | null;
@@ -233,6 +239,7 @@ export interface SidechatStore {
     model?: string | null;
     effort?: string | null;
     providerId?: string | null;
+    parentPermission?: ComposerPermission;
   }) => Promise<void>;
 
   toggleSidechat: (args: {
@@ -246,6 +253,7 @@ export interface SidechatStore {
   resetSidechat: (sessionKey: string) => Promise<void>;
   discardSidechat: (sessionKey: string) => Promise<void>;
   setSidechatDraft: (sessionKey: string, draft: string) => void;
+  setSidechatMode: (sessionKey: string, mode: SidechatMode) => void;
   updateSidechatImages: (sessionKey: string, updater: (paths: string[]) => string[]) => void;
 
   sendSidechatMessage: (args: {
@@ -260,6 +268,7 @@ export interface SidechatStore {
     model?: string | null;
     effort?: string | null;
     providerId?: string | null;
+    parentPermission?: ComposerPermission;
   }) => Promise<void>;
 
   stopSidechat: (sessionKey: string) => Promise<void>;
@@ -477,6 +486,7 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
           [sessionKey]: {
             open: true,
             engine: btw.engine,
+            mode: existingSc?.mode ?? "read-only",
             workspacePath: btw.workspacePath,
             parentSessionId: existingSc ? existingSc.parentSessionId : btw.parentSessionId,
             sideSessionId: existingSc?.sideSessionId ?? null,
@@ -517,6 +527,7 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
     model,
     effort,
     providerId,
+    parentPermission,
   }) => {
     set((s) => {
       const existing = s.sidechatBySession[sessionKey];
@@ -564,6 +575,7 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
         model,
         effort,
         providerId,
+        parentPermission,
       });
     } else onAccepted?.();
   },
@@ -687,6 +699,15 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
     finally { sideOperations.delete(sessionKey); }
   },
 
+  setSidechatMode: (sessionKey, mode) => {
+    if (sideOperations.has(sessionKey)) return;
+    set((s) => {
+      const current = s.sidechatBySession[sessionKey];
+      if (!current || current.streaming) return s;
+      return { sidechatBySession: { ...s.sidechatBySession, [sessionKey]: { ...current, mode } } };
+    });
+  },
+
   setSidechatDraft: (sessionKey, draft) => {
     set((s) => {
       const cur = s.sidechatBySession[sessionKey];
@@ -720,11 +741,17 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
     model,
     effort,
     providerId,
+    parentPermission,
   }) => {
     const trimmed = prompt.trim();
     if (!trimmed && images.length === 0) return;
     const current = get().sidechatBySession[sessionKey];
     if (sideOperations.has(sessionKey)) return;
+    const mode = current?.mode ?? "read-only";
+    if (mode === "execute" && !parentPermission) {
+      showSideError(sessionKey, i18n.t("sidechat.parentPermissionUnavailable"));
+      return;
+    }
     if (current?.streaming) {
       const prevRunId = current.runId;
       const targetId = prevRunId ?? current.sideSessionId;
@@ -784,6 +811,7 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
             engine,
             workspacePath,
             parentSessionId: effectiveParentId,
+            mode,
             sideSessionId: existingSideId,
             runId,
             streaming: true,
@@ -819,6 +847,7 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
         prompt: promptWithSeed,
         imagePaths: images,
         ephemeral: false,
+        permission: mode === "execute" ? parentPermission : null,
         fallbackTranscript,
         model: model ?? null,
         effort: effort ?? null,

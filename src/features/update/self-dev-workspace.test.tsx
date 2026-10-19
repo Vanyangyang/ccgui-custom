@@ -70,6 +70,7 @@ beforeEach(() => {
   addWorkspaceMock.mockClear();
   removeWorkspaceMock.mockClear();
   useLiveUpdateStore.setState({
+    support: "supported",
     channel: {
       version: 1,
       ready: [
@@ -200,5 +201,21 @@ describe("self-dev workspace identification, removal protection, and settings re
       openBtn!.click();
     });
     expect(addSpy).toHaveBeenCalledWith("c:\\projects\\ccgui-custom");
+
+    const buildSpy = vi.fn(async () => undefined);
+    await act(async () => {
+      useLiveUpdateStore.setState({ requestUpdate: buildSpy });
+    });
+
+    const buildBtn = container.querySelector(
+      '[data-testid="settings-self-dev-build"]',
+    ) as HTMLButtonElement | null;
+    expect(buildBtn).not.toBeNull();
+    expect(buildBtn?.textContent).toContain("构建并热更新");
+
+    await act(async () => {
+      buildBtn!.click();
+    });
+    expect(buildSpy).toHaveBeenCalledWith("c:\\projects\\ccgui-custom");
   });
 });

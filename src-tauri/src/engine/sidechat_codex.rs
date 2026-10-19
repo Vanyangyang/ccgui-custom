@@ -122,6 +122,16 @@ pub(super) fn validate_thread(response: &Value) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn apply_thread_read_only(params: &mut Value) {
+    params["sandbox"] = json!("read-only");
+    params["approvalPolicy"] = json!("never");
+}
+
+pub(super) fn apply_turn_read_only(params: &mut Value) {
+    params["approvalPolicy"] = json!("never");
+    params["sandboxPolicy"] = json!({"type":"readOnly","networkAccess":false});
+}
+
 pub(super) fn fork_params(parent_id: &str, ephemeral: bool) -> Value {
     let mut params = json!({"threadId": parent_id});
     // Native forks reject deferGoalContinuation with ephemeral threads,
@@ -146,6 +156,17 @@ pub(super) fn requires_goal_clear(response: &Value, ephemeral: bool) -> Result<b
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn read_only_overlays_replace_previous_execution_permissions_on_resume() {
+        let mut thread = json!({"threadId":"owned-side-session","sandbox":"danger-full-access","approvalPolicy":"on-request"});
+        apply_thread_read_only(&mut thread);
+        assert_eq!(thread, json!({"threadId":"owned-side-session","sandbox":"read-only","approvalPolicy":"never"}));
+        let mut turn = json!({"threadId":"owned-side-session","sandboxPolicy":{"type":"dangerFullAccess"},"approvalPolicy":"on-request"});
+        apply_turn_read_only(&mut turn);
+        assert_eq!(turn["sandboxPolicy"], json!({"type":"readOnly","networkAccess":false}));
+        assert_eq!(turn["approvalPolicy"], "never");
+        assert_eq!(turn["threadId"], "owned-side-session");
+    }
     fn config() -> Value {
         let mut features = serde_json::Map::new();
         for name in DISABLED_FEATURES {

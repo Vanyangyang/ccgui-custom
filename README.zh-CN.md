@@ -44,8 +44,9 @@
    - 内置 `ccgui` 宿主 MCP 服务，支持 `task_spawn`、`task_list`、`task_wait`、`task_send`、`task_renew`、`task_stop` 创建和管理跨引擎（Claude / Codex / AGY / Cursor）父子任务树，支持按引擎配置允许的子任务模型白名单与默认 TTL。
    - 支持 `list_chats`、`send_message`、`get_message_status` 跨已保存会话异步投递消息与查询回执。
 
-3. **轻量旁聊（Sidechat / `/btw`）与交互式回答（Intelligence UI）**
-   - 支持在主任务运行期间发起 `/btw` 临时提问与 `/sidechat` 连续旁聊（支持粘贴截图附件、复制、插回主输入框或晋升为独立对话）。
+3. **轻量旁聊（Sidechat / `/btw`）、图片圈选批注与交互式回答（Intelligence UI）**
+   - 支持在主任务运行期间发起 `/btw` 临时提问与 `/sidechat` 连续旁聊（支持**只读 / 可执行模式实时切换**、粘贴截图附件、复制、插回主输入框或晋升为独立对话）。
+   - **图片预览圈选批注**：点击会话或输入框中的图片打开大图预览，支持拖拽绘制最多 9 处编号红框（`#1`–`#9`）并填写修改说明，一键「加入草稿」自动附图与精确归一化坐标说明。
    - 新增结构化交互问答卡片（Intelligence UI），支持按会话与代码块持久化参数、冲突检测及一键追加到来源草稿。
 
 4. **内置助手提醒与独立进度旁白（Assistant Notices & Observer）**
@@ -60,10 +61,11 @@
 6. **独立任务执行器（Task Worker）与无感热自更新（Live Update）**
    - 普通本地 Claude / Codex 会话运行在独立于 GUI 宿主的 `task-worker` 进程中，具备耐久事件日志（`events.jsonl`）与幂等命令回执，GUI 重启不中断正在运行的任务。
    - 内置 `ccgui-self-update` 协调器与 `self-update-build.mjs`：支持源码快照隔离构建、前端资源外置独立打包、UI/游标检查点保存、Supervisor 宿主热切换，以及新候选健康检查超时自动回退上一版本。
+   - **自开发工程目录（`ccgui-custom [自开发]`）与一键「构建并热更新」**：侧栏专属紫色「自开发」标识与移除确认保护；在「设置 → 工作区」或「设置 → 检查更新 → 运行中更新」提供一键 **「构建并热更新」** 按钮，无论 AI 改码还是手动 `git pull`，无需命令行即可后台增量构建并无感热切换。
 
-7. **代理隧道与启动保护门闩**
+7. **代理隧道与启动保护门闩（三态自适应）**
    - 外网 Relay 中继连接支持通过应用配置的 HTTP CONNECT 代理隧道建立连接，代理未就绪时拒绝直连泄露。
-   - Windows 正式版与自更新版本目录（`~/.ccgui-next/runtime-updates/releases/<hash>`）内置单实例互斥锁、启动前代理校验与独立防火墙规则核验。
+   - Windows 正式版与自更新版本目录（`~/.ccgui-next/runtime-updates/releases/<hash>`）内置单实例互斥锁与可选的启动前代理/防火墙校验：全新安装默认关闭强制代理门禁（安装即用），老版本热自更新且已启用本地代理时自动识别并固化保护。
 
 ---
 
@@ -82,6 +84,35 @@
 4. **清理冗余入口与旧工具别名**
    - 移除了聊天输入框底栏的快捷代理切换按钮（统一在「设置 → 网络代理」中管理）。
    - 移除了旧版 `leader_*` 公共 MCP 工具别名，统一为 `task_*` 工具集。
+
+---
+
+## 从 GitHub 安装与自开发热更新（`ccgui-custom`）
+
+### 1. 首次从 GitHub 克隆与安装
+环境要求：**Node.js 20+**、**pnpm 9+**、**Rust (stable)** 及系统 WebView2 / Tauri 2 构建依赖。
+
+```bash
+# 1. 克隆仓库到本地目录（建议命名为 ccgui-custom）
+git clone https://github.com/Vanyangyang/ccgui-custom.git ccgui-custom
+cd ccgui-custom
+
+# 2. 安装前端与工作区依赖
+pnpm install
+
+# 3. 方式 A：构建并安装桌面发行版（推荐日常使用，生成 NSIS 安装包）
+pnpm maint:build
+# 构建完成后运行 src-tauri/target/release/bundle/nsis/ 下的 setup.exe 完成安装
+
+# 3. 方式 B：直接启动开发调试模式
+pnpm dev
+```
+
+### 2. `ccgui-custom` 自开发工程目录需要手动构建吗？
+**日常在 CC GUI 内使用无需手动敲命令行构建：**
+1. 安装后打开 CC GUI，在「设置 → 工作区 → CC GUI 自开发工程目录」中绑定你克隆的 `ccgui-custom` 目录（侧栏会显示紫色 **`自开发`** 徽章）。
+2. **让 AI 自动改码并热更新**：在该工作区新建会话，直接让 AI 修改 CC GUI 功能。AI 验证通过后会自动登记「待更新」，你只需对 AI 说一句 **「更新」**，宿主就会自动在后台增量构建并热切换。
+3. **手动 `git pull` 或自己改代码后一键构建**：如果你从 GitHub 拉取了最新代码（`git pull`）或手动修改了源码，无需打开终端敲命令——直接点击 **「设置 → 工作区 → CC GUI 自开发工程目录」**（或 **「设置 → 检查更新 → 运行中更新」**）卡片上的 **「构建并热更新」** 按钮，CC GUI 会自动基于该源码目录后台增量构建并完成无感热切换（纯前端改动秒级复用原生二进制）。
 
 ---
 

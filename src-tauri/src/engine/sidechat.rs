@@ -28,6 +28,7 @@ static SESSION_OWNERS: LazyLock<Mutex<HashMap<(String, String), SideSessionOwner
     LazyLock::new(|| Mutex::new(HashMap::new()));
 struct SideRun {
     owner: SideSessionOwner,
+    read_only: bool,
     cancelled: bool,
     sessions: HashSet<String>,
     db: Option<Arc<crate::db::Db>>,
@@ -39,6 +40,7 @@ pub fn begin_run(
     run_id: &str,
     owner: SideSessionOwner,
     db: Option<Arc<crate::db::Db>>,
+    read_only: bool,
 ) -> Result<(), String> {
     let mut runs = SIDE_RUNS.lock().unwrap_or_else(|p| p.into_inner());
     if runs.contains_key(run_id) {
@@ -48,6 +50,7 @@ pub fn begin_run(
         run_id.to_string(),
         SideRun {
             owner,
+            read_only,
             cancelled: false,
             sessions: HashSet::new(),
             db,
@@ -206,6 +209,32 @@ pub fn is_side_run_id(run_id: &str) -> bool {
     run_id.starts_with(BTW_RUN_PREFIX) || run_id.starts_with(SIDECHAT_RUN_PREFIX)
 }
 
+/// Missing registrations fail closed; mode belongs to a run, not its saved history.
+pub fn is_read_only_run(run_id: &str) -> bool {
+    is_side_run_id(run_id) && (is_ephemeral_run_id(run_id)
+        || SIDE_RUNS.lock().unwrap_or_else(|p| p.into_inner())
+            .get(run_id).is_none_or(|run| run.read_only))
+}
+
+pub fn resolve_side_permission(engine: &str, ephemeral: bool, permission: Option<&str>) -> Result<String, String> {
+    if let Some(permission) = permission {
+        if ephemeral {
+            return Err("An ephemeral side question must remain read-only".into());
+        }
+        let adapter = super::engine_by_id(engine).ok_or("Unsupported Sidechat engine")?;
+        if !adapter.supported_permissions().contains(&permission) {
+            return Err(format!("Engine {engine} does not support Sidechat permission {permission}"));
+        }
+        return Ok(permission.to_string());
+    }
+    match engine {
+        "claude" | "codex" => Ok("manual".into()),
+        "agy" => Ok("plan".into()),
+        "cursor" => Ok("ask".into()),
+        _ => Err("Unsupported Sidechat engine".into()),
+    }
+}
+
 pub fn is_ephemeral_run_id(run_id: &str) -> bool {
     run_id.starts_with(BTW_RUN_PREFIX)
 }
@@ -362,6 +391,7 @@ pub fn format_side_prompt(
     prompt: &str,
     ephemeral: bool,
     fallback_transcript: Option<&str>,
+    read_only: bool,
 ) -> String {
     let mut out = String::new();
     if let Some(transcript) = fallback_transcript.map(str::trim).filter(|t| !t.is_empty()) {
@@ -378,13 +408,15 @@ pub fn format_side_prompt(
              Do not edit files, run commands, or modify workspace state; only use read-only inspection if strictly necessary to answer the question.\n\
              </system-reminder>",
         );
-    } else {
+    } else if read_only {
         out.push_str(
             "\n\n<system-reminder>\n\
              This turn is in a forked Sidechat branch (/sidechat) alongside the main conversation. \
              Answer the user's question or explore the topic directly in read-only mode without modifying files or workspace state.\n\
              </system-reminder>",
         );
+    } else {
+        out.push_str("\n\n<system-reminder>\nThis turn is in a forked Sidechat branch (/sidechat) alongside the main conversation. Follow the user's request using this turn's granted permissions.\n</system-reminder>");
     }
     out
 }
@@ -394,16 +426,17 @@ pub fn apply_claude_flags(
     command: &mut tokio::process::Command,
     fork_session: bool,
     ephemeral: bool,
+    read_only: bool,
 ) {
     // A user-configured permission allow rule must not turn a side question
     // into a write. Restrict built-ins and disable ambient MCP capabilities.
-    command.args([
+    if read_only || ephemeral { command.args([
         "--tools",
         "Read,Grep,Glob",
         "--strict-mcp-config",
         "--mcp-config",
         "{\"mcpServers\":{}}",
-    ]);
+    ]); }
     if fork_session {
         command.arg("--fork-session");
     }
@@ -1081,14 +1114,14 @@ mod tests {
             workspace_path: "/workspace".into(),
             parent_session_id: Some(parent.clone()),
         };
-        begin_run(&run_id, owner.clone(), None).unwrap();
-        assert!(begin_run(&run_id, owner.clone(), None).is_err());
+        begin_run(&run_id, owner.clone(), None, true).unwrap();
+        assert!(begin_run(&run_id, owner.clone(), None, true).is_err());
         assert!(register_owned_session(&run_id, &parent, None).is_err());
         assert!(!is_hidden_session("claude", &parent));
         register_owned_session(&run_id, &sid, None).unwrap();
         assert!(validate_session_owner(&owner, &sid, None).is_ok());
         let competing_run = format!("sidechat-{}", uuid::Uuid::new_v4());
-        begin_run(&competing_run, owner.clone(), None).unwrap();
+        begin_run(&competing_run, owner.clone(), None, true).unwrap();
         assert!(register_owned_session(&competing_run, &sid, None).is_err());
         finish_run(&competing_run);
         let mut foreign = owner.clone();
@@ -1148,7 +1181,7 @@ mod tests {
     #[test]
     fn claude_side_runs_disable_mutating_tools_and_ambient_mcp() {
         let mut command = tokio::process::Command::new("claude");
-        apply_claude_flags(&mut command, true, true);
+        apply_claude_flags(&mut command, true, true, true);
         let args: Vec<_> = command
             .as_std()
             .get_args()
@@ -1176,13 +1209,56 @@ mod tests {
     }
 
     #[test]
+    fn sidechat_permissions_follow_engine_support_and_keep_btw_read_only() {
+        for engine in SUPPORTED_ENGINES {
+            let adapter = super::super::engine_by_id(engine).unwrap();
+            for permission in ["auto", "manual", "plan", "bypass", "ask", "invalid", ""] {
+                assert_eq!(resolve_side_permission(engine, false, Some(permission)).is_ok(),
+                    adapter.supported_permissions().contains(&permission), "{engine}/{permission}");
+                assert!(resolve_side_permission(engine, true, Some(permission)).is_err());
+            }
+            assert!(resolve_side_permission(engine, false, None).is_ok());
+            assert!(resolve_side_permission(engine, true, None).is_ok());
+        }
+    }
+
+    #[test]
+    fn sidechat_mode_is_reselected_on_resume_and_fails_closed_after_finish() {
+        let run_id = format!("sidechat-mode-{}", uuid::Uuid::new_v4());
+        let owner = SideSessionOwner { engine: "codex".into(), workspace_path: "test".into(), parent_session_id: None };
+        for read_only in [true, false, true, false] {
+            begin_run(&run_id, owner.clone(), None, read_only).unwrap();
+            assert_eq!(is_read_only_run(&run_id), read_only);
+            assert!(run_owner(&run_id).is_ok());
+            cancel_run(&run_id);
+            assert_eq!(is_read_only_run(&run_id), read_only);
+            assert!(run_owner(&run_id).is_err());
+            finish_run(&run_id);
+            assert!(is_read_only_run(&run_id));
+        }
+    }
+
+    #[test]
+    fn executable_claude_sidechat_preserves_fork_without_read_only_tool_flags() {
+        let mut command = tokio::process::Command::new("claude");
+        apply_claude_flags(&mut command, true, false, false);
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(args, ["--fork-session"]);
+        let prompt = format_side_prompt("do work", false, Some("earlier history"), false);
+        assert!(prompt.contains("earlier history"));
+        assert!(prompt.contains("forked Sidechat branch"));
+        assert!(!prompt.contains("read-only"));
+        assert!(format_side_prompt("question", true, None, false).contains("Do not edit files"));
+    }
+
+    #[test]
     fn format_side_prompt_appends_reminder_after_user_prompt() {
-        let btw = format_side_prompt("what does foo do?", true, None);
+        let btw = format_side_prompt("what does foo do?", true, None, true);
         assert!(btw.starts_with("what does foo do?"));
         assert!(btw.contains("<system-reminder>"));
         assert!(btw.contains("(/btw)"));
 
-        let with_ctx = format_side_prompt("explain bar", false, Some("User: hi\nAssistant: hello"));
+        let with_ctx = format_side_prompt("explain bar", false, Some("User: hi\nAssistant: hello"), true);
         assert!(with_ctx.starts_with("<conversation-context>\nUser: hi\nAssistant: hello\n</conversation-context>\n\nexplain bar"));
         assert!(with_ctx.contains("(/sidechat)"));
     }

@@ -10,6 +10,7 @@ export const ONBOARDING_TOPICS = [
   "handoff",
   "sidechat",
   "btw",
+  "imageAnnotation",
   "assistantNotices",
   "intelligenceUi",
 ] as const;
@@ -25,8 +26,7 @@ export interface OnboardingStepSpec {
   tipKey?: string;
   action?:
     | { kind: "openSettings"; page: string; labelKey: string }
-    | { kind: "closeSettings"; labelKey: string }
-    | { kind: "fillComposer"; text: string; labelKey: string };
+    | { kind: "closeSettings"; labelKey: string };
 }
 
 export const ONBOARDING_STEPS_BY_TOPIC: Record<OnboardingTopicId, OnboardingStepSpec[]> = {
@@ -36,18 +36,6 @@ export const ONBOARDING_STEPS_BY_TOPIC: Record<OnboardingTopicId, OnboardingStep
       targetSelector: '[data-setting-anchor="proxyAddress"], [data-onboarding-target="sidebar-settings"]',
       titleKey: "onboarding.steps.proxyConfigTitle",
       bodyKey: "onboarding.steps.proxyConfigBody",
-      tipKey: "onboarding.steps.proxyAiScreenshotTip",
-      action: {
-        kind: "openSettings",
-        page: "proxy",
-        labelKey: "onboarding.actions.openProxySettings",
-      },
-    },
-    {
-      id: "proxy-protection",
-      targetSelector: '[data-setting-anchor="proxyLaunchProtection"], [data-onboarding-target="sidebar-settings"]',
-      titleKey: "onboarding.steps.proxyProtectionTitle",
-      bodyKey: "onboarding.steps.proxyProtectionBody",
       action: {
         kind: "openSettings",
         page: "proxy",
@@ -61,44 +49,19 @@ export const ONBOARDING_STEPS_BY_TOPIC: Record<OnboardingTopicId, OnboardingStep
       targetSelector: '[data-self-dev-workspace="true"], [data-onboarding-target="workspace-section"]',
       titleKey: "onboarding.steps.selfUpdateWorkspaceTitle",
       bodyKey: "onboarding.steps.selfUpdateWorkspaceBody",
-      tipKey: "onboarding.steps.selfUpdateWorkspaceTip",
       action: {
         kind: "openSettings",
         page: "workspaces",
         labelKey: "onboarding.actions.openWorkspacesSettings",
       },
     },
-    {
-      id: "self-update-flow",
-      targetSelector: '[data-onboarding-target="status-bar"]',
-      titleKey: "onboarding.steps.selfUpdateFlowTitle",
-      bodyKey: "onboarding.steps.selfUpdateFlowBody",
-      tipKey: "onboarding.steps.selfUpdateFlowTip",
-      action: {
-        kind: "openSettings",
-        page: "update",
-        labelKey: "onboarding.actions.openLiveUpdateSettings",
-      },
-    },
   ],
   handoff: [
     {
       id: "handoff-command",
-      targetSelector: '[data-onboarding-target="composer"]',
+      targetSelector: '[data-onboarding-target="composer-status"], [data-onboarding-target="composer"]',
       titleKey: "onboarding.steps.handoffCommandTitle",
       bodyKey: "onboarding.steps.handoffCommandBody",
-      tipKey: "onboarding.steps.handoffCommandTip",
-      action: {
-        kind: "fillComposer",
-        text: "/handoff ",
-        labelKey: "onboarding.actions.tryHandoff",
-      },
-    },
-    {
-      id: "handoff-switch-model",
-      targetSelector: '[data-onboarding-target="composer-status"]',
-      titleKey: "onboarding.steps.handoffSwitchTitle",
-      bodyKey: "onboarding.steps.handoffSwitchBody",
     },
   ],
   sidechat: [
@@ -107,12 +70,6 @@ export const ONBOARDING_STEPS_BY_TOPIC: Record<OnboardingTopicId, OnboardingStep
       targetSelector: '[data-onboarding-target="composer"]',
       titleKey: "onboarding.steps.sidechatTitle",
       bodyKey: "onboarding.steps.sidechatBody",
-      tipKey: "onboarding.steps.sidechatTip",
-      action: {
-        kind: "fillComposer",
-        text: "/sidechat ",
-        labelKey: "onboarding.actions.trySidechat",
-      },
     },
   ],
   btw: [
@@ -121,12 +78,14 @@ export const ONBOARDING_STEPS_BY_TOPIC: Record<OnboardingTopicId, OnboardingStep
       targetSelector: '[data-onboarding-target="composer"]',
       titleKey: "onboarding.steps.btwTitle",
       bodyKey: "onboarding.steps.btwBody",
-      tipKey: "onboarding.steps.btwTip",
-      action: {
-        kind: "fillComposer",
-        text: "/btw ",
-        labelKey: "onboarding.actions.tryBtw",
-      },
+    },
+  ],
+  imageAnnotation: [
+    {
+      id: "image-annotation-overview",
+      targetSelector: '[data-onboarding-target="chat-center"]',
+      titleKey: "onboarding.steps.imageAnnotationTitle",
+      bodyKey: "onboarding.steps.imageAnnotationBody",
     },
   ],
   assistantNotices: [
@@ -135,7 +94,6 @@ export const ONBOARDING_STEPS_BY_TOPIC: Record<OnboardingTopicId, OnboardingStep
       targetSelector: '[data-onboarding-target="assistant-notices"]',
       titleKey: "onboarding.steps.assistantNoticesTitle",
       bodyKey: "onboarding.steps.assistantNoticesBody",
-      tipKey: "onboarding.steps.assistantNoticesTip",
       action: {
         kind: "openSettings",
         page: "assistantNotices",
@@ -149,7 +107,6 @@ export const ONBOARDING_STEPS_BY_TOPIC: Record<OnboardingTopicId, OnboardingStep
       targetSelector: '[data-onboarding-target="chat-center"]',
       titleKey: "onboarding.steps.intelligenceUiTitle",
       bodyKey: "onboarding.steps.intelligenceUiBody",
-      tipKey: "onboarding.steps.intelligenceUiTip",
     },
   ],
 };

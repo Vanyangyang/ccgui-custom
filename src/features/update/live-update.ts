@@ -80,7 +80,7 @@ export interface LiveUpdateState {
   recoveryError?: string;
   requesting: boolean;
   requestError?: string;
-  requestUpdate: () => Promise<void>;
+  requestUpdate: (sourceRoot?: string) => Promise<void>;
   watch: () => () => void;
   refresh: () => Promise<void>;
   stagePackage: (source: string, manifestSha256: string) => Promise<void>;
@@ -105,12 +105,14 @@ const ERROR_POLL_MS = 10_000;
 const eligible = (transaction: LiveUpdateTransaction | null) => transaction?.phase === "Preparing" || transaction?.phase === "Ready";
 const busyBatchPhases = ["Building", "Staging", "Preparing", "Ready", "Activating"];
 
-export function canRequestSelfUpdate(state: LiveUpdateState): boolean {
+export function canRequestSelfUpdate(state: LiveUpdateState, sourceRoot?: string | null): boolean {
+  const hasQueued = (state.channel?.ready.length ?? 0) + (state.channel?.working?.length ?? 0) > 0;
+  const hasSource = Boolean(sourceRoot && sourceRoot.trim().length > 0);
   return state.support === "supported" && !state.requesting
     && ["idle", "error"].includes(state.stage) && state.errorCode !== "recoveryFailed"
     && !eligible(state.transaction) && state.transaction?.phase !== "Activating"
     && !state.channel?.updateRequest && !busyBatchPhases.includes(state.channel?.batch?.phase ?? "")
-    && ((state.channel?.ready.length ?? 0) + (state.channel?.working?.length ?? 0) > 0);
+    && (hasQueued || hasSource);
 }
 const message = (error: unknown): string => error instanceof Error ? error.message
   : typeof error === "string" ? error
@@ -144,15 +146,17 @@ export function createLiveUpdateStore(deps: LiveUpdateDependencies) {
   const store = create<LiveUpdateState>(() => ({
     support: !deps.custom ? "not-custom" : deps.web ? "web" : "checking",
     stage: "idle", checking: false, active: null, transaction: null, channel: null, blockers: [], canCancel: false, cancelled: false, requesting: false,
-    async requestUpdate() {
-      if (disposed || deps.web || !deps.custom || operation || !canRequestSelfUpdate(store.getState())) return;
+    async requestUpdate(sourceRoot?: string) {
+      const trimmedSource = sourceRoot?.trim() || undefined;
+      if (disposed || deps.web || !deps.custom || operation || !canRequestSelfUpdate(store.getState(), trimmedSource)) return;
       requestId ??= `ui-${crypto.randomUUID()}`;
       revision++;
       clearTimer();
       store.setState({ requesting: true, requestError: undefined, checking: false });
       operation = (async () => {
         try {
-          const reply = await deps.native<{ channel: LiveUpdateChannel }>("live_update_request", { requestId });
+          const payload = trimmedSource ? { requestId, sourceRoot: trimmedSource } : { requestId };
+          const reply = await deps.native<{ channel: LiveUpdateChannel }>("live_update_request", payload);
           if (!reply?.channel || !Array.isArray(reply.channel.ready)) throw new Error("Invalid self-update request reply");
           if (disposed) return;
           requestId = undefined;

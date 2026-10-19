@@ -470,13 +470,30 @@ impl UpdateStore {
     /// Inspecting the queue and requesting its bounded scope share the same OS
     /// lock as MCP coordination, so a competing request cannot be overwritten.
     pub fn request_update_from_main_window(&self, request_id: String) -> Result<Reply, String> {
+        self.request_update_from_main_window_with_source(request_id, None)
+    }
+
+    pub fn request_update_from_main_window_with_source(
+        &self,
+        request_id: String,
+        fallback_source_root: Option<String>,
+    ) -> Result<Reply, String> {
         let active = crate::host_chat::active_runs_snapshot();
-        self.request_update_from_main_window_with_active(request_id, active.as_ref())
+        self.request_update_from_main_window_with_active_and_source(request_id, fallback_source_root, active.as_ref())
     }
 
     fn request_update_from_main_window_with_active(
         &self,
         request_id: String,
+        active: Option<&ActiveRunsSnapshot>,
+    ) -> Result<Reply, String> {
+        self.request_update_from_main_window_with_active_and_source(request_id, None, active)
+    }
+
+    fn request_update_from_main_window_with_active_and_source(
+        &self,
+        request_id: String,
+        fallback_source_root: Option<String>,
         active: Option<&ActiveRunsSnapshot>,
     ) -> Result<Reply, String> {
         if !key(&request_id) { return Err("Invalid self-update request ID".into()); }
@@ -492,6 +509,19 @@ impl UpdateStore {
         }
         let state = self.read_state()?;
         prune_orphaned_working(&mut channel, active);
+        if channel.ready.is_empty() && channel.working.is_empty() {
+            if let Some(raw_root) = fallback_source_root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let normalized = source_root(raw_root)?;
+                channel.ready.push(Change {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    change_id: "self-dev-manual-build".to_string(),
+                    summary: "Manual build & live update from self-dev workspace".to_string(),
+                    source_root: normalized,
+                    revision: "working-tree".to_string(),
+                    owner: owner.clone(),
+                });
+            }
+        }
         let mut roots = channel.ready.iter().map(|c| c.source_root.as_str())
             .chain(channel.working.iter().map(|t| t.source_root.as_str()));
         let root = roots.next().ok_or("no ready or working changes are registered")?;
@@ -1240,6 +1270,23 @@ mod tests {
         assert!(auto_batch.auto_build);
         assert_eq!(auto_batch.changes.len(), 1);
         assert_eq!(auto_batch.changes[0].change_id, "change-a");
+    }
+
+    #[test]
+    fn manual_build_from_fallback_source_root_without_ready_changes() {
+        let f = Fixture::new();
+        let root: String = f.0.to_string_lossy().into();
+        let reply = f
+            .store()
+            .request_update_from_main_window_with_source("ui-manual-1".into(), Some(root.clone()))
+            .unwrap();
+        assert!(reply.start_build);
+        let batch = reply.channel.batch.expect("should freeze manual build batch");
+        assert!(batch.auto_build);
+        assert_eq!(batch.phase, Phase::Building);
+        assert_eq!(batch.changes.len(), 1);
+        assert_eq!(batch.changes[0].change_id, "self-dev-manual-build");
+        assert_eq!(batch.changes[0].revision, "working-tree");
     }
 
     #[test]

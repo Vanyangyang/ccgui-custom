@@ -447,10 +447,11 @@ async fn run_auto_build_batch(batch: crate::live_update::channel::Batch) -> Resu
 pub(crate) async fn live_update_request(
     window: tauri::WebviewWindow,
     request_id: String,
+    source_root: Option<String>,
 ) -> Result<crate::live_update::channel::Reply, String> {
     main_window(&window)?;
     let operation = OPERATIONS.lock().await;
-    let reply = store()?.request_update_from_main_window(request_id)?;
+    let reply = store()?.request_update_from_main_window_with_source(request_id, source_root)?;
     drop(operation);
     ensure_auto_build();
     Ok(reply)

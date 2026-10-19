@@ -84,7 +84,7 @@ describe("OnboardingTour & OnboardingEntryButton", () => {
     expect(byTestId("onboarding-open-button")).toBeTruthy();
   });
 
-  it("allows freely selecting and viewing all 7 feature guides (proxy, selfUpdate, handoff, sidechat, btw, assistantNotices, intelligenceUi)", () => {
+  it("allows freely selecting and viewing all 8 feature guides (proxy, selfUpdate, handoff, sidechat, btw, imageAnnotation, assistantNotices, intelligenceUi)", () => {
     act(() => {
       useOnboardingStore.getState().openTour("proxy");
     });
@@ -95,7 +95,8 @@ describe("OnboardingTour & OnboardingEntryButton", () => {
     // 1. Proxy guide includes AI screenshot tip
     expect(dialog()?.textContent).toContain("截图");
 
-    // 2. Switch to each of the 7 topics and verify content renders
+    // 2. Switch to each of the 8 topics and verify content renders
+    expect(ONBOARDING_TOPICS).toHaveLength(8);
     for (const topic of ONBOARDING_TOPICS) {
       const tab = byTestId(`onboarding-topic-${topic}`);
       click(tab);
@@ -106,7 +107,7 @@ describe("OnboardingTour & OnboardingEntryButton", () => {
     // Verify specific topics
     click(byTestId("onboarding-topic-selfUpdate"));
     expect(dialog()?.textContent).toContain("ccgui-custom");
-    expect(dialog()?.textContent).toContain("DIY");
+    expect(dialog()?.textContent).toContain("构建并热更新");
     click(byTestId("onboarding-demo-stage-2"));
     expect(byTestId("onboarding-demo-self-dev-remove-guard")).toBeTruthy();
 
@@ -115,9 +116,14 @@ describe("OnboardingTour & OnboardingEntryButton", () => {
 
     click(byTestId("onboarding-topic-sidechat"));
     expect(dialog()?.textContent).toContain("/sidechat");
+    expect(dialog()?.textContent).toContain("只读");
 
     click(byTestId("onboarding-topic-btw"));
     expect(dialog()?.textContent).toContain("/btw");
+
+    click(byTestId("onboarding-topic-imageAnnotation"));
+    expect(dialog()?.textContent).toContain("批注");
+    expect(byTestId("onboarding-demo-image-annotation")).toBeTruthy();
 
     click(byTestId("onboarding-topic-assistantNotices"));
     expect(dialog()?.textContent).toContain("旁白");

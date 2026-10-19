@@ -44,8 +44,9 @@ This repository is a customized distribution (`custom/protected`) based on upstr
    - Built-in `ccgui` MCP server providing `task_spawn`, `task_list`, `task_wait`, `task_send`, `task_renew`, and `task_stop` to orchestrate parent/child tasks across Claude, Codex, AGY, and Cursor, with per-engine allowed-model policies and TTL management.
    - Cross-session messaging via `list_chats`, `send_message`, and `get_message_status`.
 
-3. **Lightweight Sidechat (`/btw` & `/sidechat`) & Interactive Answers (Intelligence UI)**
-   - Ask temporary `/btw` questions or hold continuous `/sidechat` conversations (with image paste/attachments, copy, insert-to-draft, and promote-to-chat) while the main task continues running.
+3. **Lightweight Sidechat (`/btw` & `/sidechat`), Image Annotation & Interactive Answers (Intelligence UI)**
+   - Ask temporary `/btw` questions or hold continuous `/sidechat` conversations (with **live Read-only / Execute permission mode toggle**, image paste/attachments, copy, insert-to-draft, and promote-to-chat) while the main task continues running.
+   - **Image Preview Annotation**: Click any image in a message or composer draft to open the lightbox, draw up to 9 numbered red boxes (`#1`–`#9`) with revision notes, and click "Add to draft" to attach both the image and normalized coordinates.
    - Structured interactive answer cards (Intelligence UI) with per-session/code-block parameter persistence and one-click draft insertion.
 
 4. **Native Assistant Notices & Independent Progress Observer**
@@ -60,10 +61,11 @@ This repository is a customized distribution (`custom/protected`) based on upstr
 6. **Independent Task Workers & Zero-Downtime Live Self-Update**
    - Ordinary local Claude and Codex runs execute in detached `task-worker` processes backed by durable `events.jsonl` logs and idempotent command receipts, surviving GUI restarts.
    - Built-in `ccgui-self-update` coordinator and `self-update-build.mjs`: supports isolated source-snapshot incremental builds, externalized frontend asset bundles, UI/cursor checkpointing, supervisor-managed live host switching, and automatic rollback on health timeout.
+   - **Self-Dev Workspace (`ccgui-custom [Self-Dev]`) & One-Click "Build & Live Update"**: Dedicated purple `[Self-Dev]` sidebar badge, explicit removal consent guard, and a one-click **"Build & Live Update"** button in `Settings → Workspaces` and `Settings → Check for Updates → Update while running` to build and hot-swap directly from your `ccgui-custom` working tree after AI edits or `git pull`.
 
-7. **Proxy Tunneling & Launch Protection**
+7. **Proxy Tunneling & Tri-State Adaptive Launch Protection**
    - Outbound WebSocket relay tunnels strictly through the configured HTTP CONNECT proxy and refuses direct fallback when the proxy is unavailable.
-   - Windows single-instance mutex fencing, pre-launch proxy verification, and per-release firewall rule enforcement for both the installed binary and staged `runtime-updates/releases/<hash>` binaries.
+   - Windows single-instance mutex fencing and optional pre-launch proxy/firewall verification: off by default on fresh installs so the app launches out-of-the-box, while automatically preserving protection on live self-updates when a local proxy is active.
 
 ---
 
@@ -82,6 +84,35 @@ This repository is a customized distribution (`custom/protected`) based on upstr
 4. **Removed Redundant Controls & Legacy Tool Aliases**
    - Removed the quick proxy toggle button from the chat composer footer (proxy settings are managed centrally in Settings).
    - Removed legacy `leader_*` public MCP tool aliases in favor of the unified `task_*` toolset.
+
+---
+
+## Installing from GitHub & Self-Dev Live Update (`ccgui-custom`)
+
+### 1. Clone & Build from GitHub
+Prerequisites: **Node.js 20+**, **pnpm 9+**, **Rust (stable)**, and platform Tauri 2 / WebView2 build dependencies.
+
+```bash
+# 1. Clone the repository (recommended folder name: ccgui-custom)
+git clone https://github.com/Vanyangyang/ccgui-custom.git ccgui-custom
+cd ccgui-custom
+
+# 2. Install workspace dependencies
+pnpm install
+
+# 3. Option A: Build the desktop installer (recommended for daily use)
+pnpm maint:build
+# Run the generated NSIS installer under src-tauri/target/release/bundle/nsis/
+
+# 3. Option B: Run directly in development mode
+pnpm dev
+```
+
+### 2. Does the `ccgui-custom` Self-Dev Workspace Need Manual Building?
+**No manual terminal build is needed during daily use inside CC GUI:**
+1. Bind your cloned `ccgui-custom` directory in **Settings → Workspaces → CC GUI Self-Dev Workspace** (it appears in the sidebar with a purple **`Self-Dev`** badge).
+2. **AI-Assisted Live Update**: Ask AI in a `ccgui-custom` chat to customize CC GUI. Once verified, the AI registers the change as ready (`coordinate_self_update(ready)`), and you simply say **"Update"** to build and hot-swap in the background.
+3. **One-Click "Build & Live Update" after `git pull` or Manual Edits**: After pulling updates from GitHub (`git pull`) or editing source files yourself, click **"Build & Live Update"** in **Settings → Workspaces → CC GUI Self-Dev Workspace** (or **Settings → Check for Updates → Update while running**) to trigger an incremental background build and hot-swap without touching the command line.
 
 ---
 

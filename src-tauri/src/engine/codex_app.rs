@@ -1660,7 +1660,7 @@ async fn drive(
     killed: &Arc<AtomicBool>,
     decision: Option<&DecisionCheck>,
 ) -> Result<(), String> {
-    if super::sidechat::is_side_run_id(&core.run_id) {
+    if super::sidechat::is_read_only_run(&core.run_id) {
         sidechat_codex::configure(command);
         // No thread/model operation during discovery. CLI overrides merge
         // maps, so mcp_servers={} cannot disable inherited servers.
@@ -2114,6 +2114,7 @@ async fn handshake_and_start(
     // turn — there is no degraded fallback.
     view.auto_review = codex_auto_review::enabled(req.permission.as_deref());
     let side_run = super::sidechat::is_side_run_id(&core.run_id);
+    let side_read_only = super::sidechat::is_read_only_run(&core.run_id);
     let experimental = side_run || view.auto_review || codex_read_only::requested(req)
         || decision.is_some()
         || req.permission.as_deref() == Some("plan");
@@ -2174,7 +2175,7 @@ async fn handshake_and_start(
             }
         }
     }
-    if side_run {
+    if side_read_only {
         let key = server.request("config/read", json!({"cwd":req.workspace.to_string_lossy(),"includeLayers":false})).await?;
         let response = server.pump("config/read", Expect::Reply(&key), Some(Instant::now() + RPC_HANDSHAKE_TIMEOUT),
             killed, None, &mut |value| route(core, state, view, value)).await?
@@ -2229,6 +2230,9 @@ async fn handshake_and_start(
     }
     if let Some(instructions) = developer_instructions {
         params["developerInstructions"] = json!(instructions);
+    }
+    if side_read_only {
+        sidechat_codex::apply_thread_read_only(&mut params);
     }
     if codex_read_only::requested(req) {
         params["ephemeral"] = json!(true);
@@ -2289,7 +2293,7 @@ async fn handshake_and_start(
     // Adopt the newly created branch before a capability failure so its
     // transcript remains owned/hidden and can be reclaimed on every exit.
     let side_needs_goal_clear = if side_run {
-        sidechat_codex::validate_thread(&result)?;
+        if side_read_only { sidechat_codex::validate_thread(&result)?; }
         sidechat_codex::requires_goal_clear(&result, super::sidechat::is_ephemeral_run_id(&core.run_id))?
     } else { false };
     if side_needs_goal_clear {
@@ -2332,9 +2336,8 @@ async fn handshake_and_start(
         verify_plan_item(server, core, state, view, &thread_id, check, killed).await?;
     }
     let mut turn_params = json!({ "threadId": thread_id, "input": turn_input(req) });
-    if codex_read_only::requested(req) || side_run {
-        turn_params["approvalPolicy"] = json!("never");
-        turn_params["sandboxPolicy"] = json!({"type":"readOnly","networkAccess":false});
+    if codex_read_only::requested(req) || side_read_only {
+        sidechat_codex::apply_turn_read_only(&mut turn_params);
     }
     if let Some(check) = decision {
         // Approve → one execution turn (mode "default"); RequestChanges → a

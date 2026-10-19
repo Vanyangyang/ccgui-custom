@@ -87,4 +87,25 @@ describe("Sidechat panel resize integration", () => {
     expect(container.querySelector("[data-side-run-status]")).toBeNull();
     expect(container.querySelector('[role="alert"]')?.textContent).toBe("connection lost");
   });
+
+  it.each([
+    { language: "zh", readOnly: "只读", execute: "可执行" },
+    { language: "en", readOnly: "Read-only", execute: "Executable" },
+  ])("switches mode with accessible controls and locks them during a run ($language)", async ({ language, readOnly, execute }) => {
+    await i18n.changeLanguage(language);
+    await open();
+    await act(async () => root.render(<SidechatPanel active={null} sessionKey={sessionKey} />));
+    const buttons = () => [...container.querySelectorAll<HTMLButtonElement>('[role="group"] button')];
+    expect(buttons().map(b => b.textContent)).toEqual([readOnly, execute]);
+    expect(buttons().map(b => b.getAttribute("aria-pressed"))).toEqual(["true", "false"]);
+    await act(async () => buttons()[1].click());
+    expect(useSidechatStore.getState().sidechatBySession[sessionKey].mode).toBe("execute");
+    expect(buttons().map(b => b.getAttribute("aria-pressed"))).toEqual(["false", "true"]);
+    await act(async () => useSidechatStore.setState((s) => ({ sidechatBySession: { ...s.sidechatBySession, [sessionKey]: {
+      ...s.sidechatBySession[sessionKey], streaming: true, runId: "sidechat-mode", startedAt: Date.now(),
+    } } })));
+    expect(buttons().every(b => b.disabled && b.title.length > 0)).toBe(true);
+    await act(async () => buttons()[0].click());
+    expect(useSidechatStore.getState().sidechatBySession[sessionKey].mode).toBe("execute");
+  });
 });

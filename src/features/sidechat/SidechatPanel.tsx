@@ -115,6 +115,7 @@ export const SidechatPanel = memo(function SidechatPanel({
         model: launch.model,
         effort: launch.effort,
         providerId: launch.providerId,
+        parentPermission: launch.parentPermission,
       });
     },
     [active, key],
@@ -155,7 +156,6 @@ export const SidechatPanel = memo(function SidechatPanel({
             {t("sidechat.sidechatTitle")}
           </span>
           <span className="flex min-w-0 flex-wrap items-center gap-1.5 text-caption-1-medium text-text-tertiary">
-            <span title={t("sidechat.readOnlyHint")}>{t("sidechat.readOnly")}</span>
             <CacheHitBadge cacheRead={sc.usage?.cacheRead} />
           </span>
         </div>
@@ -189,6 +189,27 @@ export const SidechatPanel = memo(function SidechatPanel({
           onClick={() => closeSidechat(key)}
         />
       </header>
+
+      <div className="flex shrink-0 flex-col gap-1 border-b border-border-button-default px-3 py-2">
+        <div role="group" aria-label={t("sidechat.modeLabel")} className="flex flex-wrap gap-1">
+          {(["read-only", "execute"] as const).map((mode) => (
+            <Button
+              key={mode}
+              variant={(sc.mode ?? "read-only") === mode ? "secondary" : "ghost"}
+              size="xs"
+              aria-pressed={(sc.mode ?? "read-only") === mode}
+              disabled={sc.streaming}
+              title={t(sc.streaming ? "sidechat.modeBusyHint" : mode === "execute" ? "sidechat.executeHint" : "sidechat.readOnlyHint")}
+              onClick={() => useSidechatStore.getState().setSidechatMode(key, mode)}
+            >
+              {t(mode === "execute" ? "sidechat.execute" : "sidechat.readOnly")}
+            </Button>
+          ))}
+        </div>
+        <p className="text-caption-1-regular text-text-tertiary">
+          {t(sc.streaming ? "sidechat.modeBusyHint" : sc.mode === "execute" ? "sidechat.executeHint" : "sidechat.readOnlyHint")}
+        </p>
+      </div>
 
       <div
         ref={scrollRef}

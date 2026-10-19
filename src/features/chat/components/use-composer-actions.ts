@@ -13,6 +13,7 @@ import {
   resolveSessionProvider,
 } from "../store/stream";
 import { cursorLaunchModel } from "@/components/application/ai-chat/cursor-models";
+import { effectivePermission } from "../store/permissions";
 import { isSidechatSupportedEngine, useSidechatStore } from "@/features/sidechat/store";
 import { engineSupportsCompact, parseAppCommand } from "@/components/application/ai-chat/app-commands";
 import {
@@ -209,6 +210,7 @@ export function useComposerActions({
           workspacePath: liveActive.workspacePath,
           parentSessionId: liveActive.sessionId,
           initialQuestion: appCommand.arg || undefined,
+          parentPermission: effectivePermission(current.engines, liveActive.engine, current.permission),
           images,
           onAccepted,
           parentMessages,

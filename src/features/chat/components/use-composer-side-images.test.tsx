@@ -5,7 +5,7 @@ import "@/lib/i18n";
 import { useComposerActions } from "./use-composer-actions";
 import { sessionKey, useChatStore } from "../store";
 import { EMPTY_SESSION } from "../store/stream";
-import { useSidechatStore } from "@/features/sidechat/store";
+import { handleSideRunEvent, useSidechatStore } from "@/features/sidechat/store";
 import { useSlashCommandStore } from "@/components/application/ai-chat/slash-commands";
 import { ipc } from "@/lib/ipc";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
@@ -36,6 +36,21 @@ async function submit(text: string, supported = true) {
   await act(async () => host.querySelector("button")!.click());
 }
 describe("side commands with screenshots", () => {
+  it("uses the current parent permission for executable /sidechat while /btw stays read-only", async () => {
+    const sideSend = vi.spyOn(ipc, "sendSideMessage").mockResolvedValue({ runId: "unused", sessionId: "side" });
+    await useSidechatStore.getState().openSidechat({ sessionKey: key, engine: tab.engine, workspacePath: tab.workspacePath, parentSessionId: tab.sessionId });
+    useSidechatStore.getState().setSidechatMode(key, "execute");
+    for (const permission of ["auto", "plan"] as const) {
+      useChatStore.setState({ permission });
+      await submit("/sidechat 看图并处理");
+      expect(sideSend).toHaveBeenLastCalledWith(expect.objectContaining({ permission, ephemeral: false }));
+      const runId = useSidechatStore.getState().sidechatBySession[key].runId!;
+      await act(async () => handleSideRunEvent({ engine: tab.engine, sessionId: "side", runId, seq: 1, kind: "done", data: {} }));
+    }
+    await submit("/btw 看图解释");
+    expect(sideSend.mock.lastCall![0].permission ?? null).toBeNull();
+  });
+
   it.each(["btw", "sidechat"])("forwards /%s screenshots and only clears the source when accepted", async (command) => {
     let resolve!: (value: { runId: string; sessionId: string }) => void;
     const sideSend = vi.spyOn(ipc, "sendSideMessage").mockImplementation(() => new Promise((yes) => { resolve = yes; }));

@@ -1286,7 +1286,7 @@ async fn send_reserved(
             .session_id
             .as_deref()
             .is_some_and(|sid| ephemeral || !sidechat::is_hidden_session("claude", sid));
-        sidechat::apply_claude_flags(&mut launch.built.command, fork_session, ephemeral);
+        sidechat::apply_claude_flags(&mut launch.built.command, fork_session, ephemeral, sidechat::is_read_only_run(&run_id));
         if fork_session {
             launch.built.preassigned_session_id = None;
             launch.req.session_id = None;
@@ -1708,6 +1708,7 @@ pub(crate) async fn send_side_message_inner(
     effort: Option<String>,
     provider_id: Option<String>,
     run_id: Option<String>,
+    permission: Option<String>,
 ) -> Result<SendResult, String> {
     if !sidechat::is_supported_engine(&engine) {
         return Err(format!(
@@ -1717,6 +1718,8 @@ pub(crate) async fn send_side_message_inner(
     if prompt.trim().is_empty() && image_paths.as_ref().is_none_or(Vec::is_empty) {
         return Err("Sidechat question is empty".into());
     }
+    let read_only = permission.is_none();
+    let permission = Some(sidechat::resolve_side_permission(&engine, ephemeral, permission.as_deref())?);
     let prefix = if ephemeral {
         sidechat::BTW_RUN_PREFIX
     } else {
@@ -1749,7 +1752,7 @@ pub(crate) async fn send_side_message_inner(
         sidechat::validate_session_owner(&owner, sid, Some(&state.db))?;
         if state.processes.get(sid).is_some_and(|e| !e.killed.load(std::sync::atomic::Ordering::SeqCst)) { return Err("Sidechat session is already running".into()); }
     }
-    sidechat::begin_run(&run_id, owner, Some(Arc::clone(&state.db)))?;
+    sidechat::begin_run(&run_id, owner, Some(Arc::clone(&state.db)), read_only)?;
     if let Some(sid) = side_session_id.as_deref() {
         if let Err(error) = sidechat::register_owned_session(&run_id, sid, Some(&state.db)) {
             sidechat::finish_run(&run_id);
@@ -1757,14 +1760,6 @@ pub(crate) async fn send_side_message_inner(
         }
     }
     let result = async {
-    let permission = match engine.as_str() {
-        "claude" => Some("manual".to_string()),
-        "codex" => Some("manual".to_string()),
-        "agy" => Some("plan".to_string()),
-        "cursor" => Some("ask".to_string()),
-        _ => None,
-    };
-
     let (effective_session_id, use_fallback_transcript, pre_forked_session_id) =
         if !ephemeral && side_session_id.is_some() {
             let sid = side_session_id.unwrap();
@@ -1864,6 +1859,7 @@ pub(crate) async fn send_side_message_inner(
         } else {
             None
         },
+        read_only,
     );
 
     let result = if let Err(error) = sidechat::run_owner(&run_id) {
@@ -1931,6 +1927,7 @@ pub async fn send_side_message(
     effort: Option<String>,
     provider_id: Option<String>,
     run_id: Option<String>,
+    permission: Option<String>,
 ) -> Result<SendResult, String> {
     send_side_message_inner(
         &state,
@@ -1946,6 +1943,7 @@ pub async fn send_side_message(
         effort,
         provider_id,
         run_id,
+        permission,
     )
     .await
 }

@@ -28,6 +28,8 @@ pub(super) async fn ensure_supported(bin: &str) -> Result<(), String> {
     let mut command = super::command_for_binary(bin);
     command.arg("--help").stdin(Stdio::null()).stdout(Stdio::piped())
         .stderr(Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    super::hide_console(&mut command);
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut child = command.spawn().map_err(|_| unavailable("Could not inspect the selected Claude CLI."))?;
         let mut help = Vec::new();

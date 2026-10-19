@@ -7,6 +7,24 @@ use super::{web_access_status, web_device_approve, web_device_revoke, web_device
 // ==================== Command dispatch ====================
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SendSideMessageArgs {
+    engine: String,
+    workspace_path: String,
+    parent_session_id: Option<String>,
+    side_session_id: Option<String>,
+    prompt: String,
+    image_paths: Option<Vec<String>>,
+    ephemeral: bool,
+    fallback_transcript: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    provider_id: Option<String>,
+    run_id: Option<String>,
+    permission: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct RelayArgs {
     url: String,
     key: String,
@@ -940,22 +958,6 @@ pub(super) async fn dispatch(
             .await)
         }
         "send_side_message" => {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase", deny_unknown_fields)]
-            struct SendSideMessageArgs {
-                engine: String,
-                workspace_path: String,
-                parent_session_id: Option<String>,
-                side_session_id: Option<String>,
-                prompt: String,
-                image_paths: Option<Vec<String>>,
-                ephemeral: bool,
-                fallback_transcript: Option<String>,
-                model: Option<String>,
-                effort: Option<String>,
-                provider_id: Option<String>,
-                run_id: Option<String>,
-            }
             let a: SendSideMessageArgs = parse_args(&raw)?;
             ser(crate::engine::send_side_message(
                 app.state(),
@@ -971,6 +973,7 @@ pub(super) async fn dispatch(
                 a.effort,
                 a.provider_id,
                 a.run_id,
+                a.permission,
             )
             .await)
         }
@@ -1723,6 +1726,20 @@ fn authorize_collaboration_context(db: &crate::db::Db, command: &str, context: &
 #[cfg(test)]
 mod follow_up_args_tests {
     use super::*;
+
+    #[test]
+    fn sidechat_wire_permission_preserves_old_requests_and_explicit_modes() {
+        let mut raw = serde_json::json!({"engine":"codex","workspacePath":"test","prompt":"question","ephemeral":false});
+        assert!(serde_json::from_value::<SendSideMessageArgs>(raw.clone()).unwrap().permission.is_none());
+        raw["permission"] = Value::Null;
+        assert!(serde_json::from_value::<SendSideMessageArgs>(raw.clone()).unwrap().permission.is_none());
+        for mode in ["auto", "manual", "plan", "bypass"] {
+            raw["permission"] = serde_json::json!(mode);
+            assert_eq!(serde_json::from_value::<SendSideMessageArgs>(raw.clone()).unwrap().permission.as_deref(), Some(mode));
+        }
+        raw["permission"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<SendSideMessageArgs>(raw).is_err());
+    }
     use serde_json::json;
 
     #[test]

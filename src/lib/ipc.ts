@@ -1399,6 +1399,8 @@ export const ipc = {
     prompt: string;
     imagePaths?: string[] | null;
     ephemeral: boolean;
+    /** Omitted/null keeps side runs read-only; otherwise inherit the parent's effective permission. */
+    permission?: string | null;
     fallbackTranscript?: string | null;
     model?: string | null;
     effort?: string | null;

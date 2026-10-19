@@ -13,7 +13,6 @@ import type { OnboardingTopicId } from "./store";
 interface OnboardingInteractiveDemoProps {
   topic: OnboardingTopicId;
   stepIndex: number;
-  onTryFillComposer?: (text: string) => void;
 }
 
 const STAGE_COUNT = 3;
@@ -22,7 +21,6 @@ const AUTO_INTERVAL_MS = 2600;
 export function OnboardingInteractiveDemo({
   topic,
   stepIndex,
-  onTryFillComposer,
 }: OnboardingInteractiveDemoProps) {
   const { i18n } = useTranslation();
   const isEn = i18n.language?.startsWith("en");
@@ -34,6 +32,8 @@ export function OnboardingInteractiveDemo({
   const [proxyPreset, setProxyPreset] = useState<"7897" | "7890" | "10809">("7897");
   const [selfDevRemoveConsented, setSelfDevRemoveConsented] = useState(false);
   const [handoffMode, setHandoffMode] = useState<"smart" | "local" | "excerpt">("smart");
+  const [sidechatMode, setSidechatMode] = useState<"readonly" | "execute">("readonly");
+  const [activeBox, setActiveBox] = useState<1 | 2>(1);
   const [iuiWorkers, setIuiWorkers] = useState(6);
   const [iuiStrategy, setIuiStrategy] = useState<"conservative" | "balanced" | "aggressive">("balanced");
   const [iuiApplied, setIuiApplied] = useState(false);
@@ -68,6 +68,12 @@ export function OnboardingInteractiveDemo({
         if (topic === "handoff") {
           setHandoffMode(next === 0 ? "smart" : next === 1 ? "local" : "excerpt");
         }
+        if (topic === "sidechat") {
+          setSidechatMode(next === 1 ? "execute" : "readonly");
+        }
+        if (topic === "imageAnnotation") {
+          setActiveBox(next === 1 ? 2 : 1);
+        }
         return next;
       });
     }, AUTO_INTERVAL_MS);
@@ -82,21 +88,23 @@ export function OnboardingInteractiveDemo({
   const stageLabels: Record<OnboardingTopicId, [string, string, string]> = isEn
     ? {
         proxy: ["1. Default Direct", "2. Optional Port", "3. Ask AI Screenshot"],
-        selfUpdate: ["1. DIY Self-Dev Project", "2. AI Ready & Hot-Swap", "3. Removal Consent Guard"],
-        handoff: ["1. Type /handoff", "2. Pick Summary", "3. Archive & Continue"],
-        sidechat: ["1. Main Task Busy", "2. Split /sidechat", "3. Follow-up / Promote"],
-        btw: ["1. Type /btw", "2. Instant Answer", "3. Zero Context Pollution"],
+        selfUpdate: ["1. GitHub & DIY", "2. 1-Click Build & Update", "3. Removal Guard"],
+        handoff: ["1. Context Ring / /handoff", "2. Pick Summary", "3. Switch CLI & Continue"],
+        sidechat: ["1. Parallel Split", "2. Read-Only / Execute", "3. Paste Image / Promote"],
+        btw: ["1. Quick /btw Ask", "2. Instant Card", "3. Zero History Pollution"],
+        imageAnnotation: ["1. Click Annotate", "2. Draw Red Boxes #1-#9", "3. Add to Draft"],
         assistantNotices: ["1. Task Done Bell", "2. AI Aside Card", "3. Insert to Draft"],
         intelligenceUi: ["1. AI Renders Controls", "2. Drag Sliders Live", "3. Apply Parameters"],
       }
     : {
-        proxy: ["1. 默认直连无拦截", "2. 按需填端口/保护", "3. 截图发 AI 问配置"],
-        selfUpdate: ["1. DIY 自开发项目", "2. AI 改码一键热更新", "3. 移除防误删确认"],
-        handoff: ["1. 输入 /handoff", "2. 切换摘要与模型", "3. 归档并无缝接力"],
-        sidechat: ["1. 主会话运行中", "2. 右侧开 /sidechat", "3. 多轮追问或转独立"],
-        btw: ["1. 输入 /btw 提问", "2. 原地秒回小卡片", "3. 零上下文污染"],
-        assistantNotices: ["1. 后台完成亮铃铛", "2. AI 主动旁白卡片", "3. 一键带入草稿"],
-        intelligenceUi: ["1. 模型生成交互卡", "2. 拖动滑杆实时测算", "3. 参数带回草稿讨论"],
+        proxy: ["1. 默认直连无拦截", "2. 按需改端口", "3. 截图发 AI 问配置"],
+        selfUpdate: ["1. GitHub 与 DIY", "2. 一键构建并热更新", "3. 移除防误删确认"],
+        handoff: ["1. 上下文环 / /handoff", "2. 选压缩模式", "3. 换模型接力新会话"],
+        sidechat: ["1. 右侧分栏旁聊", "2. 只读 / 可执行切换", "3. 贴图追问或转独立"],
+        btw: ["1. 顺带一问 /btw", "2. 浮卡秒回", "3. 零上下文污染"],
+        imageAnnotation: ["1. 预览点「批注」", "2. 画红框写说明", "3. 一键加入草稿"],
+        assistantNotices: ["1. 完成提醒铃铛", "2. AI 主动旁白", "3. 一键带入草稿"],
+        intelligenceUi: ["1. 生成动态控件", "2. 拖动滑杆实时测算", "3. 参数带回草稿"],
       };
 
   const labels = stageLabels[topic];
@@ -104,7 +112,7 @@ export function OnboardingInteractiveDemo({
   return (
     <div
       data-testid="onboarding-interactive-demo"
-      className="mt-3 overflow-hidden rounded-lg border border-border-secondary bg-bg-secondary/70"
+      className="mt-1.5 overflow-hidden rounded-lg border border-border-secondary bg-bg-secondary/70"
     >
       {/* Top stage switcher + Auto/Interactive mode toggle */}
       <div className="flex items-center justify-between gap-1.5 border-b border-border-secondary bg-bg-primary/60 px-2.5 py-1.5">
@@ -229,12 +237,12 @@ export function OnboardingInteractiveDemo({
               <span className="text-[11px] text-text-tertiary">
                 {stage === 0
                   ? isEn
-                    ? "DIY & Self-Update Here"
-                    : "DIY 改造客户端就用这个项目"
+                    ? "git clone · DIY Here"
+                    : "GitHub 克隆 · DIY 专属工程"
                   : stage === 1
                     ? isEn
-                      ? "coordinate_self_update(ready)"
-                      : "AI 验证后自动登记 待更新"
+                      ? "Build & Live Update Button"
+                      : "一键「构建并热更新」按钮"
                     : isEn
                       ? "Removal Consent Guard"
                       : "防误删知情确认弹窗"}
@@ -246,11 +254,11 @@ export function OnboardingInteractiveDemo({
                 <span className="text-[11px] text-text-secondary">
                   {stage === 0
                     ? isEn
-                      ? "① Want to DIY new features or tweak CC GUI? Start a chat directly inside ccgui-custom [Self-Dev]!"
-                      : "① 想自己 DIY 改造 CC GUI 并自更新？直接在侧栏 ccgui-custom [自开发] 新建会话让 AI 改代码！"
+                      ? "① Clone from GitHub (`pnpm maint:build` for first install). To DIY CC GUI, chat directly in `ccgui-custom [Self-Dev]`!"
+                      : "① 首次从 GitHub 克隆可执行 `pnpm maint:build` 安装；后续想自己 DIY 改造客户端，直接在 `ccgui-custom [自开发]` 发会话让 AI 修改！"
                     : isEn
-                      ? "② AI verifies & registers ready → tell AI \"Update\" to hot-swap with automatic rollback protection."
-                      : "② AI 验证后自动亮起「待更新」，对 AI 说「更新」即可无感热替换（异常自动回退）"}
+                      ? "② AI edits auto-light \"Ready to update\", or click \"Build & Live Update\" in Settings → Workspaces anytime after `git pull`!"
+                      : "② AI 改完会对状态栏登记「待更新」；若手动 `git pull` 或改码，也可在「设置 → 工作区」点「构建并热更新」一键无感热切换！"}
                 </span>
                 <button
                   type="button"
@@ -261,7 +269,7 @@ export function OnboardingInteractiveDemo({
                   className="inline-flex shrink-0 items-center gap-1 rounded bg-bg-brand-secondary px-2 py-0.5 text-[11px] font-medium text-text-brand-secondary cursor-pointer"
                 >
                   <RefreshCw className="size-3" />
-                  {isEn ? "Simulate Next" : "演练下一步"}
+                  {isEn ? "Next" : "下一步"}
                 </button>
               </div>
             ) : (
@@ -308,67 +316,61 @@ export function OnboardingInteractiveDemo({
         )}
 
         {topic === "handoff" && (
-          <div className="space-y-2">
+          <div className="space-y-1.5">
             <div className="flex items-center justify-between rounded-md border border-border-secondary bg-bg-primary px-2.5 py-1.5">
-              <code className="font-mono text-[11px] text-fg-brand-primary">
-                /handoff {isEn ? "continue implementing UI" : "继续实现下阶段功能"}
-              </code>
-              {onTryFillComposer && (
-                <button
-                  type="button"
-                  onClick={() => onTryFillComposer("/handoff ")}
-                  className="rounded bg-bg-brand-secondary px-1.5 py-0.5 text-[11px] font-medium text-text-brand-secondary cursor-pointer"
-                >
-                  {isEn ? "Fill Input" : "填入输入框"}
-                </button>
-              )}
-            </div>
-            <div className="rounded-md border border-border-secondary bg-bg-primary p-2">
-              <div className="mb-1.5 flex items-center justify-between">
-                <span className="text-[11px] font-medium text-text-primary">
-                  {isEn ? "Handoff Summary Mode (Click to try):" : "接管摘要模式（可点击切换体验）："}
-                </span>
-                <div className="flex items-center gap-1">
-                  {(
-                    [
-                      ["smart", isEn ? "Smart Compress" : "智能压缩"],
-                      ["local", isEn ? "Local Summary" : "本地结论"],
-                      ["excerpt", isEn ? "Excerpts" : "多轮摘录"],
-                    ] as const
-                  ).map(([id, label]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      onClick={() => {
-                        setAutoPlay(false);
-                        setHandoffMode(id);
-                      }}
-                      className={cx(
-                        "rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors duration-150 cursor-pointer",
-                        handoffMode === id
-                          ? "bg-bg-brand-solid text-text-white"
-                          : "bg-bg-secondary text-text-secondary hover:text-text-primary",
-                      )}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <p className="text-[11px] text-text-secondary">
-                {handoffMode === "smart"
+              <span className="text-[11px] text-text-secondary">
+                {stage === 0
                   ? isEn
-                    ? "Distills core decisions, modified files, and next steps into a compact brief."
-                    : "自动提炼原会话核心结论、已改文件与待办事项，告别长上下文降智。"
-                  : handoffMode === "local"
+                    ? "Trigger from bottom-right Context Ring popover or `/handoff`"
+                    : "点击右下角「上下文圆环 → 归档并交接」或输入 `/handoff` 即可唤出交接卡"
+                  : stage === 1
                     ? isEn
-                      ? "Instant local conclusion extraction without extra model calls."
-                      : "零模型调用，毫秒级提取最近结论与任务目标，即刻开聊。"
+                      ? "Pick compression mode below:"
+                      : "自由选择交接压缩方式："
                     : isEn
-                      ? "Preserves verbatim recent turns for detailed code handoff."
-                      : "保留最近多轮关键对话原文，适合接力贴合度高的代码细节。"}
-              </p>
+                      ? "Switch CLI / Model (e.g. Claude → Codex/AGY) & archive old chat"
+                      : "发送前可直接在左下角切换接管 CLI 与模型，无缝继续任务"}
+              </span>
+              <div className="flex shrink-0 items-center gap-1">
+                {(
+                  [
+                    ["smart", isEn ? "Smart" : "智能压缩"],
+                    ["local", isEn ? "Local" : "本地结论"],
+                    ["excerpt", isEn ? "Excerpt" : "多轮摘录"],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      setAutoPlay(false);
+                      setHandoffMode(id);
+                    }}
+                    className={cx(
+                      "rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors duration-150 cursor-pointer",
+                      handoffMode === id
+                        ? "bg-bg-brand-solid text-text-white"
+                        : "bg-bg-secondary text-text-secondary hover:text-text-primary",
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
+            <p className="px-1 text-[11px] text-text-tertiary">
+              {handoffMode === "smart"
+                ? isEn
+                  ? "Distills core decisions, modified files, and next steps into a fresh session."
+                  : "自动提炼核心结论、已改文件与下一步待办带入新会话。"
+                : handoffMode === "local"
+                  ? isEn
+                    ? "0-token instant local conclusion extraction."
+                    : "0 Token 毫秒级提取最近结论与目标。"
+                  : isEn
+                    ? "Preserves verbatim recent turns for code handoff."
+                    : "保留最近多轮关键对话原文接力。"}
+            </p>
           </div>
         )}
 
@@ -377,39 +379,51 @@ export function OnboardingInteractiveDemo({
             <div className="rounded-md border border-border-secondary bg-bg-primary p-2">
               <div className="flex items-center gap-1.5 text-[11px] font-medium text-text-primary">
                 <span className="inline-block size-2 rounded-full bg-fg-brand-primary" />
-                {isEn ? "Main Chat (Running)" : "主对话（正在执行重任）"}
+                {isEn ? "Main Chat (Running)" : "主对话（流式执行中）"}
               </div>
               <p className="mt-1 text-[11px] text-text-tertiary">
                 {isEn
-                  ? "Refactoring 8 files... context stays focused."
-                  : "正在重构 8 个模块… 主线上下文保持纯粹不被打断。"}
+                  ? "Main task continues uninterrupted."
+                  : "主任务持续运行，上下文不被旁支问题打断。"}
               </p>
             </div>
             <div className="rounded-md border border-accent-300/60 bg-bg-brand-secondary/25 p-2">
               <div className="flex items-center justify-between text-[11px] font-medium text-text-brand-secondary">
-                <span>{isEn ? "Right Sidechat Panel" : "右侧独立旁聊面板"}</span>
-                {onTryFillComposer && (
-                  <button
-                    type="button"
-                    onClick={() => onTryFillComposer("/sidechat ")}
-                    className="underline cursor-pointer"
-                  >
-                    {isEn ? "Try" : "试一下"}
-                  </button>
-                )}
+                <span>{isEn ? "Sidechat Split" : "右侧旁聊分屏"}</span>
+                <div className="flex items-center gap-1">
+                  {(
+                    [
+                      ["readonly", isEn ? "Read-only" : "只读"],
+                      ["execute", isEn ? "Execute" : "可执行"],
+                    ] as const
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => {
+                        setAutoPlay(false);
+                        setSidechatMode(mode);
+                      }}
+                      className={cx(
+                        "rounded px-1.5 py-0.5 text-[10px] font-medium cursor-pointer",
+                        sidechatMode === mode
+                          ? "bg-bg-brand-solid text-text-white"
+                          : "bg-bg-primary text-text-secondary",
+                      )}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
               </div>
               <p className="mt-1 text-[11px] text-text-secondary">
-                {stage === 0
+                {sidechatMode === "readonly"
                   ? isEn
-                    ? "Type /sidechat to open split panel."
-                    : "输入 /sidechat 滑出右侧独立分栏"
-                  : stage === 1
-                    ? isEn
-                      ? "Ask multi-turn follow-up questions freely."
-                      : "支持多轮追问、贴图，独立停止不伤主线"
-                    : isEn
-                      ? "Insert answer back or promote to full chat."
-                      : "结论可一键插回主输入框或提升为独立会话"}
+                    ? "Default Read-only: ask questions & paste screenshots safely."
+                    : "默认只读讨论与贴图提问；结论可插回主输入框或转独立页签。"
+                  : isEn
+                    ? "Execute mode: inherits main chat permissions to run tools."
+                    : "可执行模式：沿用主对话当前权限，可在旁聊中直接执行操作。"}
               </p>
             </div>
           </div>
@@ -422,21 +436,70 @@ export function OnboardingInteractiveDemo({
                 /btw {isEn ? "what is Rust PathBuf to String?" : "Rust 里 PathBuf 怎么转 String？"}
               </code>
               <span className="rounded bg-bg-secondary px-1.5 py-0.5 text-[10px] text-text-tertiary">
-                {isEn ? "Main Context +0 tokens" : "主对话上下文 +0 token"}
+                {isEn ? "Main Context +0 tokens" : "主对话历史 0 写入"}
               </span>
             </div>
             <div className="rounded-md border border-border-secondary bg-bg-primary px-2.5 py-1.5 text-[11px] text-text-secondary">
               {stage === 0
                 ? isEn
-                  ? "1. Ask a quick syntax or concept question with /btw."
-                  : "① 写代码遇到小疑问，直接在输入框打 /btw <问题>"
+                  ? "① Ask a quick syntax question inline while the main agent works."
+                  : "① 主任务运行中随时穿插查语法/命令"
                 : stage === 1
                   ? isEn
-                    ? "2. Instant pop-up answer: `path.to_string_lossy().into_owned()`"
-                    : "② 原地弹出轻量卡片秒回：`path.to_string_lossy().into_owned()`"
+                    ? "② Pop-up card answers instantly: `path.to_string_lossy().into_owned()`"
+                    : "② 输入框上方浮卡秒回：`path.to_string_lossy().into_owned()`"
                   : isEn
-                    ? "3. Dismiss with one click — main conversation history stays 100% clean!"
-                    : "③ 看完即关或一键复制，主对话历史 100% 干净不留痕！"}
+                    ? "③ Close card when done — zero pollution to main transcript!"
+                    : "③ 看完即关，绝不污染主对话上下文！"}
+            </div>
+          </div>
+        )}
+
+        {topic === "imageAnnotation" && (
+          <div
+            data-testid="onboarding-demo-image-annotation"
+            className="space-y-1.5 rounded-md border border-border-secondary bg-bg-primary p-2"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium text-text-primary">
+                {isEn
+                  ? "Image Lightbox → Click \"Annotate\" (Up to 9 boxes)"
+                  : "点开任意图片预览 → 点「批注」拖拽画红框（最多 9 处）"}
+              </span>
+              <div className="flex items-center gap-1">
+                {([1, 2] as const).map((num) => (
+                  <button
+                    key={num}
+                    type="button"
+                    onClick={() => {
+                      setAutoPlay(false);
+                      setActiveBox(num);
+                    }}
+                    className={cx(
+                      "rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold cursor-pointer",
+                      activeBox === num
+                        ? "border-fg-error-primary bg-bg-error-solid text-text-white"
+                        : "border-fg-error-primary/50 text-fg-error-primary",
+                    )}
+                  >
+                    #{num}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded bg-bg-secondary/70 px-2 py-1 text-[11px] text-text-secondary">
+              <span>
+                {activeBox === 1
+                  ? isEn
+                    ? "Box #1 (12%–38%): \"Align this button to the right\""
+                    : "红框 #1 (12%–38%)：「把这个按钮右对齐」"
+                  : isEn
+                    ? "Box #2 (54%–82%): \"Tighten card padding here\""
+                    : "红框 #2 (54%–82%)：「收紧这里的卡片内边距」"}
+              </span>
+              <span className="shrink-0 rounded bg-bg-brand-secondary px-1.5 py-0.5 text-[10px] font-medium text-text-brand-secondary">
+                {isEn ? "Add to Draft" : "加入草稿"}
+              </span>
             </div>
           </div>
         )}

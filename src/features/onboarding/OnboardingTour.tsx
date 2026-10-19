@@ -6,7 +6,6 @@ import EyeOff from "lucide-react/dist/esm/icons/eye-off";
 import Sparkles from "lucide-react/dist/esm/icons/sparkles";
 import X from "lucide-react/dist/esm/icons/x";
 import { Button } from "@/components/base/buttons/button";
-import { sessionKey, useChatStore } from "@/features/chat/store";
 import { cx } from "@/utils/cx";
 import {
   ONBOARDING_STEPS_BY_TOPIC,
@@ -261,19 +260,6 @@ export function OnboardingTourHost() {
     if (action.kind === "closeSettings") {
       window.location.hash = "#/";
       window.setTimeout(measureTarget, 180);
-      return;
-    }
-    if (action.kind === "fillComposer") {
-      if (window.location.hash.startsWith("#/settings")) {
-        window.location.hash = "#/";
-      }
-      const chatState = useChatStore.getState();
-      const active = chatState.active;
-      const key = active
-        ? sessionKey(active.engine, active.sessionId, active.workspacePath)
-        : "";
-      chatState.setDraft(key, action.text);
-      closeTour();
     }
   };
 
@@ -328,7 +314,7 @@ export function OnboardingTourHost() {
           left: bubblePos.left,
           width: Math.min(BUBBLE_WIDTH, (typeof window !== "undefined" ? window.innerWidth : 1280) - BUBBLE_MARGIN * 2),
         }}
-        className="fixed z-10 flex flex-col gap-3 rounded-2xl border border-border-button-default bg-background-primary-default p-4 shadow-dropdown transition-all duration-200 ease-out"
+        className="fixed z-10 flex flex-col gap-2.5 rounded-2xl border border-border-button-default bg-background-primary-default p-4 shadow-dropdown transition-all duration-200 ease-out"
       >
         {/* Header: Title + Close button */}
         <div className="flex items-center justify-between gap-2">
@@ -338,7 +324,7 @@ export function OnboardingTourHost() {
               {t("onboarding.hubTitle")}
             </span>
             <span className="rounded-md bg-background-secondary-default px-1.5 py-0.5 text-caption-2-medium text-text-tertiary tabular-nums">
-              {stepIndex + 1} / {steps.length}
+              {topicIdx + 1} / {ONBOARDING_TOPICS.length}
             </span>
           </div>
           <button
@@ -357,7 +343,7 @@ export function OnboardingTourHost() {
         <div
           role="tablist"
           aria-label={t("onboarding.topicListLabel")}
-          className="flex flex-wrap gap-1.5 border-b border-separator-border pb-2.5"
+          className="flex flex-wrap gap-1 border-b border-separator-border pb-2"
         >
           {ONBOARDING_TOPICS.map((item: OnboardingTopicId) => {
             const active = item === topic;
@@ -370,7 +356,7 @@ export function OnboardingTourHost() {
                 data-testid={`onboarding-topic-${item}`}
                 onClick={() => selectTopic(item)}
                 className={cx(
-                  "cursor-pointer rounded-lg px-2 py-1 text-caption-1-medium transition-colors duration-150",
+                  "cursor-pointer rounded-lg px-2 py-0.5 text-caption-1-medium transition-colors duration-150",
                   active
                     ? "bg-button-primary text-text-white"
                     : "bg-background-secondary-default text-text-secondary hover:bg-background-tertiary-default hover:text-text-primary",
@@ -382,31 +368,13 @@ export function OnboardingTourHost() {
           })}
         </div>
 
-        {/* Step Content */}
-        <div className="flex flex-col gap-2">
-          <h3 className="text-body-medium text-text-primary">
-            {t(currentStep.titleKey)}
-          </h3>
-          <p className="text-body-2-regular whitespace-pre-line text-text-secondary">
-            {t(currentStep.bodyKey)}
-          </p>
-
-          <OnboardingInteractiveDemo
-            topic={topic}
-            stepIndex={stepIndex}
-            onTryFillComposer={(text) =>
-              handleStepAction({ kind: "fillComposer", text, labelKey: "" })
-            }
-          />
-
-          {currentStep.tipKey && (
-            <div className="rounded-xl border border-border-button-default bg-background-secondary-default px-3 py-2 text-caption-1-regular whitespace-pre-line text-text-secondary">
-              {t(currentStep.tipKey)}
-            </div>
-          )}
-
-          {currentStep.action && (
-            <div className="pt-1">
+        {/* Step Content: Concise 1-line summary + visual interactive walkthrough */}
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-body-medium text-text-primary">
+              {t(currentStep.titleKey)}
+            </h3>
+            {currentStep.action && (
               <Button
                 size="small"
                 variant="secondary"
@@ -415,8 +383,16 @@ export function OnboardingTourHost() {
               >
                 {t(currentStep.action.labelKey)}
               </Button>
-            </div>
-          )}
+            )}
+          </div>
+          <p className="text-caption-1-regular text-text-secondary">
+            {t(currentStep.bodyKey)}
+          </p>
+
+          <OnboardingInteractiveDemo
+            topic={topic}
+            stepIndex={stepIndex}
+          />
         </div>
 
         {/* Footer: Hide Top-Bar Entry & Step Navigation */}
