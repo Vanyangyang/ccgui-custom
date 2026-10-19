@@ -47,6 +47,7 @@ import { usePlanReviewGateActive } from "./PlanReviewDock";
 import { useConversationMode } from "@/features/plugins/conversation/use-conversation-mode";
 import { SidechatPanel } from "@/features/sidechat/SidechatPanel";
 import { SidechatToggle } from "@/features/sidechat/SidechatToggle";
+import { ImageAnnotationTargetProvider } from "./image-annotation-target";
 
 
 const EMPTY_QUEUE: QueuedMessage[] = [];
@@ -472,6 +473,10 @@ export const ChatConversation = memo(function ChatConversation({
 
   const engineInfo = engines.find((e) => e.id === activeEngine);
   const supportsImages = engineInfo?.supportsImages ?? false;
+  const annotationTarget = useMemo(
+    () => (key ? { sessionKey: key, supportsImages, attachFiles: pasteImages } : null),
+    [key, supportsImages, pasteImages],
+  );
 
   const handleLoadEarlier = useCallback(
     () => void loadEarlier(key),
@@ -569,6 +574,7 @@ export const ChatConversation = memo(function ChatConversation({
 
   return (
     <SessionScope session={active}>
+      <ImageAnnotationTargetProvider value={annotationTarget}>
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden max-md:flex-col">
         {/* 【拖放】整列都是落点：消息区和输入区都能把文件拖进当前对话。 */}
         <div data-conversation-file-drop="" className="relative flex min-h-0 min-w-0 flex-1 flex-col">
@@ -632,6 +638,7 @@ export const ChatConversation = memo(function ChatConversation({
         </div>
         <SidechatPanel active={active} sessionKey={key} />
       </div>
+      </ImageAnnotationTargetProvider>
     </SessionScope>
   );
 });

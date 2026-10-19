@@ -37,6 +37,17 @@ reappear after remount, and never expose base64 as fallback text. This verifies
 frontend rendering only; native Codex event/history parsing has separate Rust
 tests, and this fixture does not prove installed-client history restoration.
 
+Open `/tests/browser/image-annotation.html` for the production chat image and
+lightbox inside a synthetic annotation target. Open the thumbnail, toggle
+「批注图片」, drag boxes at fit and after wheel zoom, fill every note and add to
+the draft. The overlay box must stay on the same pixels after zoom/pan, the
+page shows the attached original plus `*-annotated.png` (same natural size as
+the source) and the appended draft block. `?images=0` simulates an engine
+without image input (text only). Composer attachment and draft are local mocks;
+this does not verify the native paste/save pipeline. Verified 2026-10-19 with
+playwright-cli at 1280×800: overlay and image rects matched exactly at 100% and
+182%.
+
 Open `/tests/browser/cursor-auxiliary.html` for the production sidebar with
 synthetic ordinary Cursor chats, CCE tasks, delegated tasks and a worktree.
 Use `?mode=workspace`, `?width=260`, or `?lang=en&theme=dark` for variants.

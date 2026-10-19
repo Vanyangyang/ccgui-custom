@@ -46,6 +46,18 @@ export const en: Messages = {
     generating: "Creating interactive content…", invalid: "This interactive content cannot be displayed yet. You can still read the explanation in the answer or view its source.",
     calculationError: "Some results could not be calculated. Check the inputs or read the explanation.",
   },
+  imageAnnotation: {
+    toggle: "Annotate image", panel: "Image annotations",
+    hint: "Drag to draw a box and add a note, up to {{max}}. Hold Space or use the middle button to pan.",
+    noteLabel: "Note {{index}}", notePlaceholder: "What is wrong here?", remove: "Remove note {{index}}",
+    cancel: "Cancel", addToDraft: "Add to draft", submitting: "Adding…",
+    submitFailed: "Could not add to the draft: {{message}}. Your notes are kept.",
+    discardTitle: "Discard {{count}} notes?", discard: "Discard", keepEditing: "Keep editing",
+    noTarget: "The conversation for this image is unavailable",
+    draftHeader: "[Image notes] {{name}}", draftWithImage: " (annotated copy attached; box numbers match the list)",
+    draftTextOnly: " (this engine does not accept image attachments; notes only)", draftSource: "Original: {{path}}",
+    draftItem: "{{index}}. x {{x1}}%–{{x2}}%, y {{y1}}%–{{y2}}%: {{note}}",
+  },
   assistantNotices: {
     title: "Assistant & asides",
     scopeGroup: "Features and scope", sources: "Current sources", scopeDescription: "Follows the engines enabled in CCGUI and their selected providers. All sources can receive completion reminders and asides; engine switches are managed in CCGUI.",

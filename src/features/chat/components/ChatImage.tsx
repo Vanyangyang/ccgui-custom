@@ -5,6 +5,7 @@ import FileImage from "lucide-react/dist/esm/icons/file-image";
 import { ipc } from "@/lib/ipc";
 import { ImageLightbox } from "@/components/base/image-lightbox";
 import { chatImageName, isRasterDataUrl, resolveChatImage } from "./chat-image-refs";
+import { submitImageAnnotation, useImageAnnotationTarget } from "./image-annotation-target";
 
 export function ChatImage({ src, alt, workspacePath = "" }: { src: string; alt?: string; workspacePath?: string }) {
   const { t } = useTranslation();
@@ -12,6 +13,7 @@ export function ChatImage({ src, alt, workspacePath = "" }: { src: string; alt?:
   const [loaded, setLoaded] = useState<{ source: typeof source; url: string | null } | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const [zoom, setZoom] = useState(false);
+  const target = useImageAnnotationTarget();
   const name = alt || chatImageName(src) || t("chat.imageName");
   const url = source?.kind === "data" ? source.value : loaded?.source === source ? loaded.url : undefined;
 
@@ -38,6 +40,9 @@ export function ChatImage({ src, alt, workspacePath = "" }: { src: string; alt?:
       className="inline-block max-w-full cursor-zoom-in overflow-hidden rounded-lg align-middle" aria-label={t("chat.previewImage", { name })}>
       <img src={url} alt={name} onError={() => setFailed(url)} className="max-h-48 max-w-full rounded-lg object-contain" style={{ width: "auto", height: "auto", maxWidth: "min(16rem, 100%)" }} loading="lazy" />
     </button>
-    {zoom && createPortal(<ImageLightbox src={url} name={name} onClose={() => setZoom(false)} />, document.body)}
+    {zoom && createPortal(<ImageLightbox src={url} name={name} onClose={() => setZoom(false)}
+      annotation={target ? { onSubmit: (boxes) => submitImageAnnotation(target, {
+        src: url, name, sourcePath: source.kind === "file" ? source.value : undefined, includeOriginal: true,
+      }, boxes, t) } : undefined} />, document.body)}
   </>;
 }

@@ -13,6 +13,7 @@ import type { BranchInfo, Workspace } from "@/lib/ipc";
 import type { ActiveSession, QueuedMessage, QueueMoveDirection } from "../store";
 import { useChatStore } from "../store";
 import { ImageLightbox } from "@/components/base/image-lightbox";
+import { submitImageAnnotation, useImageAnnotationTarget } from "./image-annotation-target";
 import { imageMetaText } from "@/utils/image-meta";
 import type { AttachmentPreview } from "./use-composer-images";
 import { RunStatusStrip } from "./RunStatusStrip";
@@ -450,7 +451,8 @@ function FooterStatusBar({
   );
 }
 
-/** Attachment preview lightbox; hidden until a chip is clicked. */
+/** Attachment preview lightbox; hidden until a chip is clicked. The chip is
+ *  already attached, so annotation adds only the annotated copy. */
 function AttachmentLightbox({
   zoom,
   onClose,
@@ -458,8 +460,11 @@ function AttachmentLightbox({
   zoom: ZoomImage;
   onClose: () => void;
 }) {
+  const { t } = useTranslation();
+  const target = useImageAnnotationTarget();
   if (!zoom) return null;
-  return <ImageLightbox src={zoom.src} name={zoom.name} onClose={onClose} />;
+  return <ImageLightbox src={zoom.src} name={zoom.name} onClose={onClose}
+    annotation={target ? { onSubmit: (boxes) => submitImageAnnotation(target, { ...zoom, includeOriginal: false }, boxes, t) } : undefined} />;
 }
 
 /** Bottom column of the conversation: the message queue, error banners,

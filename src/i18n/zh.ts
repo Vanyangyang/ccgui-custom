@@ -45,6 +45,18 @@ export const zh = {
     generating: "正在生成交互内容…", invalid: "这段交互内容暂时无法显示。你仍可阅读回答中的文字说明，或查看原文。",
     calculationError: "部分结果暂时无法计算，请核对输入或阅读文字说明。",
   },
+  imageAnnotation: {
+    toggle: "批注图片", panel: "图片批注",
+    hint: "拖动画框并填写批注，最多 {{max}} 个；按住空格或中键拖动可平移。",
+    noteLabel: "批注 {{index}}", notePlaceholder: "这里有什么问题？", remove: "删除批注 {{index}}",
+    cancel: "取消", addToDraft: "添加到草稿", submitting: "正在添加…",
+    submitFailed: "未能添加到草稿：{{message}}。批注已保留。",
+    discardTitle: "放弃 {{count}} 条批注？", discard: "放弃", keepEditing: "继续编辑",
+    noTarget: "找不到这张图片所在的会话",
+    draftHeader: "[图片批注] {{name}}", draftWithImage: "（附带标注图，编号框与下列编号对应）",
+    draftTextOnly: "（当前引擎不支持图片附件，仅附文字批注）", draftSource: "原图：{{path}}",
+    draftItem: "{{index}}. x {{x1}}%–{{x2}}%，y {{y1}}%–{{y2}}%：{{note}}",
+  },
   assistantNotices: {
     title: "助手与旁白",
     scopeGroup: "功能与作用范围", sources: "当前来源", scopeDescription: "跟随 CCGUI 当前已启用的引擎及所选供应商；所有来源均可接收完成提醒与旁白，无需重复设置引擎开关。",
