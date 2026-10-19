@@ -625,10 +625,10 @@ function RepoHeaderRow({
         {repo.isSelfDev && (
           <span
             data-testid="self-dev-workspace-badge"
-            title={t("chat.selfDevWorkspaceHint")}
+            title={t("chat.selfDevBadgeHint")}
             className="ml-1.5 inline-flex shrink-0 items-center rounded-sm bg-status-purple-background px-1.5 py-px text-caption-2-medium text-status-purple-text"
           >
-            {t("chat.selfDevWorkspaceBadge")}
+            {t("chat.selfDevBadge")}
           </span>
         )}
         {repo.labelSuffix && (
