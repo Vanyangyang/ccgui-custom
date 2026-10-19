@@ -145,6 +145,7 @@ impl EventSink {
         if self.name == ENGINE_EVENT_NAME {
             crate::leader::observe_event(&mut event);
             crate::auto_title::observe_event(&event);
+            if crate::assistant_notices::completion_outbox::observe_event(&event).is_err() { eprintln!("[assistant-notices] completion persistence failed"); }
         }
         let Ok(json) = serde_json::to_string(&event) else {
             return;
@@ -194,6 +195,14 @@ impl EventSink {
     /// Non-batched immediate emit for low-frequency signals.
     pub fn emit_sessions_changed(&self) {
         self.emitter.emit_json(SESSIONS_CHANGED_EVENT, "null");
+    }
+    /// Follow this run's emitter into either the GUI or the worker journal.
+    /// A process-global GUI callback cannot notify from an independent worker.
+    pub fn emit_throughput_changed(&self) {
+        self.emitter.emit_json("throughput://changed", "null");
+    }
+    pub(crate) fn emit_codex_quota_observation(&self, payload: &str) {
+        self.emitter.emit_json(crate::codex_quota::OBSERVATION_EVENT, payload);
     }
     /// Non-batched immediate emit; the scan loop self-throttles.
     pub fn emit_scan_progress(&self, progress: ScanProgress) {
