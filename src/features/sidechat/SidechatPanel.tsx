@@ -191,20 +191,32 @@ export const SidechatPanel = memo(function SidechatPanel({
       </header>
 
       <div className="flex shrink-0 flex-col gap-1 border-b border-border-button-default px-3 py-2">
-        <div role="group" aria-label={t("sidechat.modeLabel")} className="flex flex-wrap gap-1">
-          {(["read-only", "execute"] as const).map((mode) => (
-            <Button
-              key={mode}
-              variant={(sc.mode ?? "read-only") === mode ? "secondary" : "ghost"}
-              size="xs"
-              aria-pressed={(sc.mode ?? "read-only") === mode}
-              disabled={sc.streaming}
-              title={t(sc.streaming ? "sidechat.modeBusyHint" : mode === "execute" ? "sidechat.executeHint" : "sidechat.readOnlyHint")}
-              onClick={() => useSidechatStore.getState().setSidechatMode(key, mode)}
-            >
-              {t(mode === "execute" ? "sidechat.execute" : "sidechat.readOnly")}
-            </Button>
-          ))}
+        <div
+          role="group"
+          aria-label={t("sidechat.modeLabel")}
+          className="inline-flex w-fit flex-wrap items-center gap-0.5 rounded-md border border-border-button-default bg-background-secondary-default p-0.5"
+        >
+          {(["read-only", "execute"] as const).map((mode) => {
+            const selected = (sc.mode ?? "read-only") === mode;
+            return (
+              <Button
+                key={mode}
+                variant={selected ? "primary" : "secondary"}
+                size="xs"
+                aria-pressed={selected}
+                disabled={sc.streaming}
+                className={
+                  selected
+                    ? undefined
+                    : "border-transparent bg-transparent text-text-tertiary shadow-none hover:border-transparent hover:bg-background-primary-hover hover:text-text-primary"
+                }
+                title={t(sc.streaming ? "sidechat.modeBusyHint" : mode === "execute" ? "sidechat.executeHint" : "sidechat.readOnlyHint")}
+                onClick={() => useSidechatStore.getState().setSidechatMode(key, mode)}
+              >
+                {t(mode === "execute" ? "sidechat.execute" : "sidechat.readOnly")}
+              </Button>
+            );
+          })}
         </div>
         <p className="text-caption-1-regular text-text-tertiary">
           {t(sc.streaming ? "sidechat.modeBusyHint" : sc.mode === "execute" ? "sidechat.executeHint" : "sidechat.readOnlyHint")}

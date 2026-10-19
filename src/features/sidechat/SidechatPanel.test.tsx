@@ -98,9 +98,14 @@ describe("Sidechat panel resize integration", () => {
     const buttons = () => [...container.querySelectorAll<HTMLButtonElement>('[role="group"] button')];
     expect(buttons().map(b => b.textContent)).toEqual([readOnly, execute]);
     expect(buttons().map(b => b.getAttribute("aria-pressed"))).toEqual(["true", "false"]);
+    expect(buttons()[0].className).toContain("bg-button-primary");
+    expect(buttons()[1].className).toContain("bg-transparent");
+    expect(buttons()[1].className).not.toContain("bg-button-ghost-background");
     await act(async () => buttons()[1].click());
     expect(useSidechatStore.getState().sidechatBySession[sessionKey].mode).toBe("execute");
     expect(buttons().map(b => b.getAttribute("aria-pressed"))).toEqual(["false", "true"]);
+    expect(buttons()[1].className).toContain("bg-button-primary");
+    expect(buttons()[0].className).toContain("bg-transparent");
     await act(async () => useSidechatStore.setState((s) => ({ sidechatBySession: { ...s.sidechatBySession, [sessionKey]: {
       ...s.sidechatBySession[sessionKey], streaming: true, runId: "sidechat-mode", startedAt: Date.now(),
     } } })));
