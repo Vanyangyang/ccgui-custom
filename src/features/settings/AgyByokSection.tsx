@@ -38,6 +38,7 @@ import {
   AGY_VERTEX_GUARDRAIL,
   AGY_VERTEX_LINKS,
   agyVertexEndpoint,
+  useAgyVertexCredits,
 } from "./agy-vertex-guardrail";
 import { Badge } from "./CliChannelRow";
 import { BrandIcon, ROW, StatusDot, TEXT_BTN } from "./PiFamilyAuthShared";
@@ -65,6 +66,7 @@ export function AgyByokSection({ cli }: { cli: CliConfigState }) {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [officialFiles, setOfficialFiles] = useState<OfficialConfigFile[]>([]);
   const [quota, setQuota] = useState<AgyQuotaSnapshot | null>(null);
+  const { credits: vertexCredits, sync: syncVertexCredits } = useAgyVertexCredits();
   const [loadError, setLoadError] = useState<string | null>(null);
 
   // Inline mount / naming editor state
@@ -292,7 +294,7 @@ export function AgyByokSection({ cli }: { cli: CliConfigState }) {
               onClick={() => {
                 let failed = false;
                 void refreshFeedback.start(
-                  async () => { failed = !(await loadState(true)); },
+                  async () => { void syncVertexCredits(); failed = !(await loadState(true)); },
                   () => failed,
                 );
               }}
@@ -340,9 +342,21 @@ export function AgyByokSection({ cli }: { cli: CliConfigState }) {
                 {AGY_VERTEX_GUARDRAIL.projectName} · {AGY_VERTEX_GUARDRAIL.projectId}
               </code>
             </div>
-            <span className="max-w-72 text-body-2-regular text-text-secondary">
-              {t("settings.agyVertexBillingNotConnected")}
-            </span>
+            <div className="flex flex-wrap items-center justify-end gap-1.5">
+              <span className="rounded bg-background-tertiary px-2 py-0.5 font-mono text-body-2-medium text-notification-success-foreground">
+                {t("settings.agyByokFreeTrialBadge", {
+                  amount: `${vertexCredits.freeTrialCredit} / ${vertexCredits.freeTrialOriginalCredit} (${vertexCredits.freeTrialRemainingPercent}%)`,
+                })}
+              </span>
+              <span className="rounded bg-background-tertiary px-2 py-0.5 font-mono text-body-2-medium text-text-primary">
+                {t("settings.agyByokGdpBadge", {
+                  amount: `${vertexCredits.gdpMonthlyCredit} (${vertexCredits.gdpMonthlyRemainingPercent}%)`,
+                })}
+              </span>
+              <span className="rounded border border-border-button-default px-1.5 py-0.5 text-[11px] text-text-secondary">
+                {t("settings.agyByokCapBadge")}
+              </span>
+            </div>
           </div>
 
           {/* Antigravity Native AI Credits & Quota row */}

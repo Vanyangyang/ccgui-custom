@@ -341,6 +341,7 @@ pub(super) async fn run_with_parser(
     command.process_group(0);
     #[cfg(windows)]
     super::hide_console(&mut command);
+    crate::development_profile::enforce_homes(&mut command);
     let child = command.spawn().map_err(|e| {
         eprintln!("[side-call] {engine} spawn failed: {e}");
         SideCallError::Unavailable
@@ -432,6 +433,203 @@ fn parse_result(stdout: &[u8]) -> Result<SideCallOutput, SideCallError> {
     })
 }
 
+pub(crate) fn cleanup_cursor_side_call_workspace(cursor_home: &Path, workspace: &Path) {
+    let raw = workspace.to_string_lossy().to_string();
+    let trimmed = raw.trim_end_matches(['/', '\\']).to_string();
+    let mut slugs = Vec::new();
+    for spelling in [&raw, &trimmed] {
+        for lowercase in [true, false] {
+            let slug = crate::history::discovery::cursor_encode_project_slug(spelling, lowercase);
+            if !slug.is_empty() && !slugs.contains(&slug) {
+                slugs.push(slug);
+            }
+        }
+    }
+    let projects_base = cursor_home.join("projects");
+    for slug in slugs {
+        let proj_dir = projects_base.join(&slug);
+        if let Ok(entries) = std::fs::read_dir(proj_dir.join("agent-transcripts")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let sid = if path.is_dir() {
+                    path.file_name().and_then(|n| n.to_str()).map(str::to_string)
+                } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                    path.file_stem().and_then(|s| s.to_str()).map(str::to_string)
+                } else {
+                    None
+                };
+                if let Some(sid) = sid {
+                    super::sidechat::cleanup_cursor_session_in(cursor_home, &sid);
+                }
+            }
+        }
+        if proj_dir.is_dir() {
+            let _ = std::fs::remove_dir_all(&proj_dir);
+        }
+    }
+}
+
+struct CursorSideCallCleanup {
+    cursor_home: PathBuf,
+    workspace: PathBuf,
+}
+
+impl Drop for CursorSideCallCleanup {
+    fn drop(&mut self) {
+        cleanup_cursor_side_call_workspace(&self.cursor_home, &self.workspace);
+    }
+}
+
+/// One-shot Cursor CLI text call (`cursor-agent -p --output-format stream-json --mode ask`)
+/// running in `<app_home>/side-call`. Any session created by Cursor CLI is immediately
+/// removed from `~/.cursor/chats` and `~/.cursor/projects` upon completion or drop.
+pub(crate) async fn cursor_text_call(
+    model: &str,
+    input: &str,
+    timeout: Duration,
+) -> Result<String, SideCallError> {
+    let settings = crate::settings::read_settings().unwrap_or_default();
+    let bin = super::engine_bin(&settings, "cursor");
+    let cwd = crate::paths::app_home().join("side-call");
+    std::fs::create_dir_all(&cwd).map_err(|_| SideCallError::Unavailable)?;
+    let cursor_home = super::cursor::cursor_home();
+    let _cleanup_guard = CursorSideCallCleanup {
+        cursor_home,
+        workspace: cwd.clone(),
+    };
+    let mut command = command_for_binary(&bin);
+    crate::proxy::configure_cursor_command_proxy(&mut command);
+    let model_flag = super::cursor_picker::split_launch_model(model)
+        .map(|m| super::cursor_picker::cli_model_flag(&m.model_id).to_string())
+        .unwrap_or_else(|_| "grok-4.7".to_string());
+    command.args([
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--trust",
+        "--mode",
+        "ask",
+        "--model",
+        &model_flag,
+        "--workspace",
+    ]);
+    command.arg(cwd.as_os_str());
+    let output = run_with_parser(
+        "cursor",
+        command,
+        &cwd,
+        input,
+        timeout,
+        parse_cursor_text_result,
+    )
+    .await?;
+    output
+        .structured
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or(SideCallError::BadOutput)
+}
+
+fn parse_cursor_text_result(stdout: &[u8]) -> Result<SideCallOutput, SideCallError> {
+    parse_cursor_text_result_in(stdout, &super::cursor::cursor_home())
+}
+
+pub(crate) fn parse_cursor_text_result_in(
+    stdout: &[u8],
+    cursor_home: &Path,
+) -> Result<SideCallOutput, SideCallError> {
+    let text = String::from_utf8_lossy(stdout);
+    let mut assistant_chunks = String::new();
+    let mut result_text: Option<String> = None;
+    let mut usage: Option<Value> = None;
+    let mut saw_success = false;
+    let mut session_ids = Vec::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if let Some(sid) = value
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !session_ids.iter().any(|existing| existing == sid) {
+                session_ids.push(sid.to_string());
+            }
+        }
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        let subtype = value.get("subtype").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "assistant" => {
+                if let Some(blocks) = value.pointer("/message/content").and_then(Value::as_array) {
+                    let chunk: String = blocks
+                        .iter()
+                        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                        .filter_map(|b| b.get("text").and_then(Value::as_str))
+                        .collect();
+                    if !chunk.is_empty() {
+                        // Without --stream-partial-output each assistant event is a full block,
+                        // or if multiple arrive we keep the latest complete summary block.
+                        if value.get("timestamp_ms").is_none() {
+                            assistant_chunks = chunk;
+                        } else {
+                            assistant_chunks.push_str(&chunk);
+                        }
+                    }
+                }
+            }
+            "result" => {
+                let failed = value.get("is_error").and_then(Value::as_bool) == Some(true)
+                    || (!subtype.is_empty() && subtype != "success");
+                if failed {
+                    for sid in &session_ids {
+                        super::sidechat::cleanup_cursor_session_in(cursor_home, sid);
+                    }
+                    return Err(SideCallError::Failed);
+                }
+                saw_success = true;
+                usage = value.get("usage").cloned();
+                if let Some(res) = value
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    result_text = Some(res.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for sid in &session_ids {
+        super::sidechat::cleanup_cursor_session_in(cursor_home, sid);
+    }
+
+    let final_text = result_text
+        .or_else(|| {
+            let trimmed = assistant_chunks.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+        .filter(|_| saw_success || !assistant_chunks.trim().is_empty())
+        .ok_or(SideCallError::BadOutput)?;
+
+    Ok(SideCallOutput {
+        structured: serde_json::json!({ "text": final_text }),
+        usage,
+    })
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,7 +643,7 @@ mod tests {
         let schema = serde_json::json!({"type": "object"});
         let provider = serde_json::json!({"settingsConfig": {}});
         for (model, effort, resolved, expected_effort) in [
-            (None, None, "sonnet", Some("low")),
+            (None, None, "sonnet", Some("xhigh")),
             (
                 Some("opus"),
                 Some("xhigh"),
@@ -453,7 +651,7 @@ mod tests {
                 Some("xhigh"),
             ),
             (Some("opus"), Some("ultra"), "claude-opus-5-5", Some("max")),
-            (Some("bogus"), Some("bogus"), "sonnet", Some("low")),
+            (Some("bogus"), Some("bogus"), "sonnet", Some("xhigh")),
             (Some("haiku"), Some("max"), "claude-haiku-4-5", None),
             (Some("sonnet"), Some("high"), "claude-sonnet-4-5", None),
             (Some("opus"), Some("high"), "gemini-3.8-flash", None),
@@ -829,5 +1027,47 @@ mod tests {
             parse_result(b"not json").unwrap_err(),
             SideCallError::BadOutput
         );
+    }
+
+    #[test]
+    fn cursor_side_call_parses_text_and_cleans_up_ephemeral_sessions() {
+        let root = std::env::temp_dir().join(format!("ccgui-cursor-sidecall-{}", uuid::Uuid::new_v4()));
+        let cursor_home = root.join("cursor-home");
+        let side_ws = root.join("side-call");
+        std::fs::create_dir_all(&side_ws).unwrap();
+
+        let slug = crate::history::discovery::cursor_encode_project_slug(
+            &side_ws.to_string_lossy(),
+            true,
+        );
+        let sid = "ephemeral-sid-1234";
+        let chat_dir = cursor_home.join("chats/md5bucket").join(sid);
+        let transcript_dir = cursor_home
+            .join("projects")
+            .join(&slug)
+            .join("agent-transcripts")
+            .join(sid);
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        std::fs::create_dir_all(&transcript_dir).unwrap();
+        std::fs::write(transcript_dir.join(format!("{sid}.jsonl")), b"{}").unwrap();
+
+        let stream = format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({"type":"system","subtype":"init","session_id":sid,"model":"Grok 4.7"}),
+            serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":"- **目标与背景**：交接压缩"}]}}),
+            serde_json::json!({"type":"result","subtype":"success","is_error":false,"session_id":sid,"result":"- **目标与背景**：交接压缩"})
+        );
+        let parsed = parse_cursor_text_result_in(stream.as_bytes(), &cursor_home).unwrap();
+        assert_eq!(parsed.structured["text"], "- **目标与背景**：交接压缩");
+        assert!(!chat_dir.exists(), "chat dir should be removed immediately");
+        assert!(
+            !transcript_dir.exists(),
+            "transcript dir should be removed immediately"
+        );
+
+        cleanup_cursor_side_call_workspace(&cursor_home, &side_ws);
+        assert!(!cursor_home.join("projects").join(&slug).exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

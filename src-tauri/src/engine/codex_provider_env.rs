@@ -26,6 +26,7 @@ done
 "#;
 
 pub(crate) async fn apply(command: &mut Command) {
+    if crate::paths::is_dev_profile() { return; }
     let config_path = crate::engine::codex_home().join("config.toml");
     let contents = tokio::fs::read_to_string(config_path)
         .await

@@ -36,6 +36,22 @@ beforeEach(() => {
 afterEach(() => { drainPending(key); });
 
 describe("throughput sidecar lifecycle", () => {
+  it("accepts AGY measurements only for their own engine and run", () => {
+    const agy = { ...tab, engine: "agy" };
+    const agyKey = sessionKey(agy.engine, agy.sessionId, agy.workspacePath);
+    useChatStore.setState({ active: agy, openTabs: [agy], activeEngine: "agy", bySession: { [agyKey]: { ...EMPTY_SESSION, streaming: true, throughput: beginThroughput(run) } } });
+    runRouting.set(run, agyKey);
+    const reported = (seq: number, data: unknown): ChatEngineEvent => ({ ...agy, runId: run, seq, kind: "throughput", data });
+    emit(reported(2, sample));
+    expect(useChatStore.getState().bySession[agyKey].throughput?.sample).toBeNull();
+    emit(reported(3, { ...sample, source: "agy", status: "complete", generationReason: "unsupported" }));
+    expect(averageTps(useChatStore.getState().bySession[agyKey].throughput?.sample)).toBe(10);
+    emit({ ...agy, runId: run, seq: 4, kind: "done", data: { usage: null } });
+    const settled = useChatStore.getState().bySession[agyKey].throughput;
+    emit(reported(5, { ...sample, source: "agy", status: "running" }));
+    expect(useChatStore.getState().bySession[agyKey].throughput).toBe(settled);
+    drainPending(agyKey);
+  });
   it("changes only the sidecar, leaving text buffers, tools, routing and streaming untouched", () => {
     const tasks = [{ id: "tool", kind: "local_bash", description: "tool", status: "running" as const }];
     patch({ nativeTasks: tasks });

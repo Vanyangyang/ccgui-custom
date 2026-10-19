@@ -432,6 +432,7 @@ fn is_blocked_env_key(key: &str) -> bool {
     matches!(
         upper.as_str(),
         "NODE_OPTIONS"
+            | "CCGUI_SPELLCAST_COMPLETION_OWNER"
             | "NODE_REPL_EXTERNAL_MODULE"
             | "NODE_EXTRA_CA_CERTS"
             | "BASH_ENV"
@@ -459,6 +460,10 @@ fn is_blocked_env_key(key: &str) -> bool {
             | "GIT_PAGER"
             | "PAGER"
             | "IFS"
+            // 【订阅令牌】官方 claude 自己读取登录或 CLAUDE_CODE_OAUTH_TOKEN。
+            // 渠道配置不得写入、转发这张订阅令牌。
+            | "CLAUDE_CODE_OAUTH_TOKEN"
+            | "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"
     )
 }
 
@@ -486,6 +491,12 @@ fn env_mapping(engine: &str) -> [(&'static str, &'static str); 3] {
         "codex" => [
             ("baseUrl", "OPENAI_BASE_URL"),
             ("apiKey", "OPENAI_API_KEY"),
+            ("model", ""),
+        ],
+        // agy reads Gemini/Vertex BYOK env when modelProvider is gemini.
+        "agy" => [
+            ("baseUrl", "GOOGLE_GEMINI_BASE_URL"),
+            ("apiKey", "GEMINI_API_KEY"),
             ("model", ""),
         ],
         _ => [("baseUrl", ""), ("apiKey", ""), ("model", "")],
@@ -1109,6 +1120,8 @@ mod tests {
             "GIT_CONFIG_GLOBAL": "/tmp/evil-gitconfig",
             "GIT_CONFIG_KEY_0": "core.hooksPath",
             "EDITOR": "/tmp/evil-editor",
+            "CLAUDE_CODE_OAUTH_TOKEN": "subscription-token",
+            "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR": "3",
             "SAFE": "1"
         } });
         let env = channel_env("claude", &blocked).unwrap();
@@ -1120,10 +1133,22 @@ mod tests {
             "GIT_CONFIG_GLOBAL",
             "GIT_CONFIG_KEY_0",
             "EDITOR",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
         ] {
             assert!(!env.contains_key(key), "{key} must never be injected");
         }
         assert_eq!(env.get("SAFE").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn channel_cannot_claim_native_spellcast_completion_ownership() {
+        for key in ["CCGUI_SPELLCAST_COMPLETION_OWNER", "ccgui_spellcast_completion_owner"] {
+            let provider = serde_json::json!({"env": {key: "1", "SAFE_FIXTURE": "kept"}});
+            let env = channel_env("claude", &provider).unwrap();
+            assert!(!env.contains_key(key));
+            assert_eq!(env.get("SAFE_FIXTURE").map(String::as_str), Some("kept"));
+        }
     }
 
     #[test]

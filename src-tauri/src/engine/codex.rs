@@ -58,7 +58,8 @@ fn apply_computer_use(
         ),
         format!(
             "mcp_servers.{name}.args=[{}]",
-            toml_string("--computer-use-mcp")
+            crate::paths::service_args("--computer-use-mcp")
+                .iter().map(|arg| toml_string(arg)).collect::<Vec<_>>().join(",")
         ),
     ];
     // Overlay control channel: the child reports action targets so the main
@@ -225,7 +226,7 @@ pub(super) fn apply_channel(
                         .as_str()
                         .ok_or("Codex channel header env key must be a string")?;
                     // Preserve the CLI's env-header-over-literal-header precedence.
-                    if !env.contains_key(key) && std::env::var_os(key).is_none() {
+                    if !env.contains_key(key) && (crate::paths::is_dev_profile() || std::env::var_os(key).is_none()) {
                         command.env(key, value);
                     }
                 }
@@ -344,6 +345,9 @@ impl Engine for CodexEngine {
     fn supports_effort(&self) -> bool {
         true
     }
+    fn supports_compact(&self) -> bool {
+        true
+    }
     fn supports_auto_review(&self) -> bool {
         true
     }
@@ -364,6 +368,9 @@ impl Engine for CodexEngine {
     }
 
     fn build_command(&self, req: &SendRequest, bin: &str) -> Result<BuiltCommand, String> {
+        if super::parse_compact_prompt(&req.prompt).is_some() {
+            return Err("Codex 上下文压缩需要本机 app-server 传输，远程工作区（WSL）暂不支持".into());
+        }
         if super::codex_read_only::requested(req) {
             return Err("Codex read-only planning requires the local app-server; exec/WSL fallback is forbidden".into());
         }
@@ -693,6 +700,7 @@ mod tests {
         let mut built = CodexEngine.build_command(req, "fake-bin").unwrap();
         let env = crate::provider_files::channel_env("codex", provider).unwrap();
         built.command.envs(&env);
+        crate::development_profile::enforce_homes(&mut built.command);
         apply_channel(&mut built.command, provider, &env, req).unwrap();
         built.command
     }

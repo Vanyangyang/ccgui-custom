@@ -80,6 +80,12 @@ export interface AgentLimitsCardProps {
   context: {
     /** Window size in tokens (e.g. 1_000_000). */
     max: number;
+    /** Omitted preserves the legacy measured-context display. */
+    capacityKnown?: boolean;
+    occupancyKnown?: boolean;
+    /** 占用未知时仍显示已知窗口，不画百分比。 */
+    showCapacity?: boolean;
+    countsKnown?: boolean;
     segments: ContextSegment[];
     groups?: ContextGroup[];
   };
@@ -94,6 +100,7 @@ export interface AgentLimitsCardProps {
   /** Copy, already localized by the caller (i18n lives in feature code). */
   text: {
     contextWindow: string;
+    unknown?: string;
     freeSpace: string;
     planUsageLimits: string;
     /** aria-label for the plan link arrow (rendered only with `planHref`). */
@@ -135,12 +142,22 @@ function ContextHeader({
   label,
   used,
   max,
+  capacityKnown,
+  occupancyKnown,
+  showCapacity,
+  countsKnown,
+  unknown,
   expanded,
   onToggle,
 }: {
   label: string;
   used: number;
   max: number;
+  capacityKnown: boolean;
+  occupancyKnown: boolean;
+  showCapacity: boolean;
+  countsKnown: boolean;
+  unknown: string;
   expanded: boolean;
   onToggle: () => void;
 }) {
@@ -154,8 +171,8 @@ function ContextHeader({
       <span className="text-body-medium text-text-secondary">{label}</span>
       <span className="flex items-center gap-2">
         <span className="text-body-medium whitespace-nowrap text-text-secondary tabular-nums">
-          {formatTokens(used)} / {formatTokens(max)}{" "}
-          <span className="text-text-primary">({Math.round(shareOf(used, max))}%)</span>
+          {occupancyKnown ? <>{formatTokens(used)} / {capacityKnown ? formatTokens(max) : unknown}{" "}</> : showCapacity && capacityKnown ? <>{unknown} / {formatTokens(max)}{" "}</> : countsKnown ? formatTokens(used) : unknown}
+          {capacityKnown && occupancyKnown && <span className="text-text-primary">({Math.round(shareOf(used, max))}%)</span>}
         </span>
         <ChevronDown
           className={cx(
@@ -229,6 +246,7 @@ function SegmentLegend({
   max,
   free,
   freeSpace,
+  measured,
   groups,
   openGroups,
   onToggleGroup,
@@ -238,6 +256,7 @@ function SegmentLegend({
   max: number;
   free: number;
   freeSpace: string;
+  measured: boolean;
   groups?: ContextGroup[];
   openGroups: Set<string>;
   onToggleGroup: (label: string) => void;
@@ -253,18 +272,18 @@ function SegmentLegend({
           <span className="min-w-0 flex-1 truncate text-body-regular text-text-primary">{s.label}</span>
           <span className="text-body-regular text-text-tertiary tabular-nums">{formatTokens(s.tokens)}</span>
           <span className="w-14 text-right text-body-medium text-text-primary tabular-nums">
-            {s.deferred ? "—" : `${shareOf(s.tokens, max).toFixed(1)}%`}
+            {s.deferred || !measured ? "—" : `${shareOf(s.tokens, max).toFixed(1)}%`}
           </span>
         </div>
       ))}
-      <div className="flex items-center gap-2 py-[5px]">
+      {measured && <div className="flex items-center gap-2 py-[5px]">
         <span className="size-2.5 shrink-0 rounded-[3px] bg-chart-track" />
         <span className="min-w-0 flex-1 truncate text-body-regular text-text-primary">{freeSpace}</span>
         <span className="text-body-regular text-text-tertiary tabular-nums">{formatTokens(free)}</span>
         <span className="w-14 text-right text-body-medium text-text-primary tabular-nums">
           {shareOf(free, max).toFixed(1)}%
         </span>
-      </div>
+      </div>}
 
       {groups && groups.length > 0 && (
         <div className="mt-1.5 flex flex-col">
@@ -350,6 +369,7 @@ function ContextActions({
   compacting,
   refreshing,
   canCompact,
+  summary,
 }: {
   text: AgentLimitsCardProps["text"];
   onCompact?: () => void;
@@ -357,13 +377,17 @@ function ContextActions({
   compacting: boolean;
   refreshing: boolean;
   canCompact: boolean;
+  /** Free-space readout (only when occupancy and capacity are both known). */
+  summary?: string;
 }) {
   // Refresh mirrors the git panel's refresh: spin while the usage re-fetch
   // runs, check when it comes back.
   const refreshFeedback = useRunningFeedback(refreshing);
   if (!onCompact && !onRefresh) return null;
   return (
-    <div className="mt-2.5 flex items-center justify-end gap-2 border-t border-border-button-default/40 pt-2.5">
+    <div className="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+      {summary && <span className="text-body-regular text-text-secondary tabular-nums">{summary}</span>}
+      <div className="ml-auto flex items-center gap-2">
       {onCompact && (
         <CardActionButton
           testId="compact-context-btn"
@@ -391,6 +415,7 @@ function ContextActions({
           feedback={refreshFeedback}
         />
       )}
+      </div>
     </div>
   );
 }
@@ -474,6 +499,9 @@ export function AgentLimitsCard({
 }: AgentLimitsCardProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [openGroups, setOpenGroups] = useState<Set<string>>(new Set());
+  const capacityKnown = context.capacityKnown !== false && Number.isFinite(context.max) && context.max > 0;
+  const occupancyKnown = context.occupancyKnown !== false;
+  const measured = capacityKnown && occupancyKnown;
 
   const counted = useMemo(() => context.segments.filter((s) => !s.deferred), [context.segments]);
   const used = useMemo(() => counted.reduce((sum, s) => sum + s.tokens, 0), [counted]);
@@ -509,11 +537,16 @@ export function AgentLimitsCard({
         label={text.contextWindow}
         used={used}
         max={context.max}
+        capacityKnown={capacityKnown}
+        occupancyKnown={occupancyKnown}
+        showCapacity={context.showCapacity === true}
+        countsKnown={context.countsKnown === true}
+        unknown={text.unknown ?? "—"}
         expanded={expanded}
         onToggle={toggle}
       />
 
-      <Bar className="mt-1.5">
+      {measured && <Bar className="mt-1.5">
         {context.segments.map((s, i) =>
           s.deferred ? null : (
             <div
@@ -524,7 +557,18 @@ export function AgentLimitsCard({
             />
           ),
         )}
-      </Bar>
+      </Bar>}
+
+      {/* ------------------------------ free space + actions: compact & refresh */}
+      <ContextActions
+        text={text}
+        onCompact={onCompact}
+        onRefresh={onRefresh}
+        compacting={compacting}
+        refreshing={refreshing}
+        canCompact={canCompact}
+        summary={measured ? `${text.freeSpace} ${formatTokens(free)}` : undefined}
+      />
 
       <Collapsible
         open={expanded}
@@ -540,21 +584,12 @@ export function AgentLimitsCard({
           max={context.max}
           free={free}
           freeSpace={text.freeSpace}
+          measured={measured}
           groups={context.groups}
           openGroups={openGroups}
           onToggleGroup={toggleGroup}
         />
       </Collapsible>
-
-      {/* ---------------------------------------------- actions: compact & refresh */}
-      <ContextActions
-        text={text}
-        onCompact={onCompact}
-        onRefresh={onRefresh}
-        compacting={compacting}
-        refreshing={refreshing}
-        canCompact={canCompact}
-      />
 
       {/* ------------------------------------------------- plan limits */}
       <PlanLimitsSection

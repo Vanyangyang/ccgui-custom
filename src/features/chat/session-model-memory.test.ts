@@ -88,6 +88,20 @@ describe("a session's provider and model memory", () => {
     expect(session.activeModel).toBe(SENT);
   });
 
+  it("persists a Cursor pick before sending and restores it when the tab is reopened", async () => {
+    const cursorKey = sessionKey("cursor", SID, WS);
+    const tab = { engine: "cursor", sessionId: SID, workspacePath: WS };
+    useChatStore.setState({ active: tab, openTabs: [tab], sessions: [{ ...meta("grok-4.7"), engine: "cursor" }],
+      models: { cursor: "grok-4.7" }, bySession: { [cursorKey]: { ...EMPTY_SESSION, activeModel: "Grok 4.7 256K High Fast" } } });
+    await useChatStore.getState().setModel("cursor", "composer-2.5");
+    expect(ipc.rememberSessionModel).toHaveBeenCalledWith("cursor", SID, "composer-2.5");
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+    expect(useChatStore.getState().models.cursor).toBe("grok-4.7");
+    useChatStore.setState({ active: null, openTabs: [], bySession: {} });
+    await useChatStore.getState().selectSession("cursor", SID, WS);
+    expect(useChatStore.getState().bySession[cursorKey].activeModel).toBe("composer-2.5");
+  });
+
   it("falls back to the engine default for a session we never sent to", async () => {
     useChatStore.setState({ sessions: [meta()] });
 
@@ -257,5 +271,109 @@ describe("a session's provider and model memory", () => {
     );
 
     expect(vi.mocked(ipc.rememberSessionEffort)).toHaveBeenCalledWith("omp", SID, "high");
+  });
+
+  it("suppresses independent effort when an Antigravity model already encodes its tier", async () => {
+    const agyKey = sessionKey("agy", SID, WS);
+    const tab = { engine: "agy", sessionId: SID, workspacePath: WS };
+    useChatStore.setState({
+      active: tab,
+      openTabs: [tab],
+      sessions: [{ ...meta("gemini-4-argon-high", "medium"), engine: "agy" }],
+      models: { agy: "gemini-4-argon-high" },
+      efforts: { agy: "medium" },
+      bySession: {},
+    });
+
+    await useChatStore.getState().selectSession("agy", SID, WS);
+    expect(useChatStore.getState().bySession[agyKey]!.activeModel).toBe("gemini-4-argon-high");
+    expect(useChatStore.getState().bySession[agyKey]!.activeEffort).toBeNull();
+    expect(
+      resolveSessionEffort(
+        tab,
+        useChatStore.getState().bySession[agyKey],
+        "medium",
+        "gemini-4-argon-high",
+      ),
+    ).toBeUndefined();
+
+    await useChatStore.getState().send("继续", []);
+    expect(vi.mocked(ipc.sendMessage)).toHaveBeenCalledWith(
+      expect.objectContaining({
+        engine: "agy",
+        model: "gemini-4-argon-high",
+        effort: null,
+      }),
+    );
+    expect(vi.mocked(ipc.rememberSessionEffort)).not.toHaveBeenCalled();
+
+    handleEngineEvents(
+      [
+        { runId: "run-1", sessionId: SID, engine: "agy", seq: 1, kind: "effort", data: "medium" },
+        { runId: "run-1", sessionId: SID, engine: "agy", seq: 2, kind: "delta", data: "完成" },
+        {
+          runId: "run-1",
+          sessionId: SID,
+          engine: "agy",
+          seq: 3,
+          kind: "done",
+          data: { sessionId: SID, usage: { input_tokens: 10, output_tokens: 5 }, interrupted: false },
+        },
+      ],
+      deps(),
+    );
+
+    const session = useChatStore.getState().bySession[agyKey]!;
+    expect(session.activeEffort).toBeNull();
+    const assistant = session.messages.find((m) => m.role === "assistant");
+    expect(assistant?.model).toBe("gemini-4-argon-high");
+    expect(assistant?.effort ?? null).toBeNull();
+  });
+
+  it("allows switching from an encoded-tier AGY model to Vertex gemini-4-argon and changing effort before sending", async () => {
+    const agyKey = sessionKey("agy", SID, WS);
+    const tab = { engine: "agy", sessionId: SID, workspacePath: WS };
+    useChatStore.setState({
+      activeEngine: "agy",
+      active: tab,
+      openTabs: [tab],
+      sessions: [{ ...meta("gemini-4-argon-high"), engine: "agy" }],
+      models: { agy: "gemini-4-argon-high" },
+      efforts: { agy: "high" },
+      bySession: {
+        [agyKey]: {
+          ...EMPTY_SESSION,
+          activeModel: "gemini-4-argon-high",
+          activeEffort: null,
+          messages: [{ seq: 1, role: "assistant", text: "hi", ts: null, model: "gemini-4-argon-high", effort: "high" }],
+        },
+      },
+    });
+
+    await useChatStore.getState().setModel("agy", "gemini-4-argon");
+    expect(vi.mocked(ipc.rememberSessionModel)).toHaveBeenCalledWith("agy", SID, "gemini-4-argon");
+    expect(useChatStore.getState().bySession[agyKey]!.activeModel).toBe("gemini-4-argon");
+
+    await useChatStore.getState().setEffort("agy", "medium");
+    expect(vi.mocked(ipc.rememberSessionEffort)).toHaveBeenCalledWith("agy", SID, "medium");
+    expect(useChatStore.getState().bySession[agyKey]!.activeEffort).toBe("medium");
+
+    // Simulate the sessions_changed refresh that remember_session_effort emits:
+    // because remember_session_model was also written, list_sessions returns both.
+    vi.mocked(ipc.listSessions).mockResolvedValueOnce([
+      { ...meta("gemini-4-argon", "medium"), engine: "agy" },
+    ]);
+    await useChatStore.getState().refreshSessions();
+
+    expect(useChatStore.getState().bySession[agyKey]!.activeModel).toBe("gemini-4-argon");
+    expect(useChatStore.getState().bySession[agyKey]!.activeEffort).toBe("medium");
+    expect(
+      resolveSessionEffort(
+        useChatStore.getState().active,
+        useChatStore.getState().bySession[agyKey],
+        "high",
+        "gemini-4-argon",
+      ),
+    ).toBe("medium");
   });
 });

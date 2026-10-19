@@ -18,6 +18,7 @@ import {
   agyVertexEndpoint,
   agyVertexSampleCommand,
   agyVertexStreamEndpoint,
+  useAgyVertexCredits,
 } from "./agy-vertex-guardrail";
 
 /** 【Vertex 防护】只在 Antigravity 引擎设置里提供详细入口。 */
@@ -116,6 +117,7 @@ function AgyVertexGuardrailDialog({ onClose }: { onClose: () => void }) {
   const streamEndpoint = agyVertexStreamEndpoint();
   const sampleCommand = agyVertexSampleCommand();
   const guardrail = AGY_VERTEX_GUARDRAIL;
+  const { credits: vertexCredits } = useAgyVertexCredits();
   const copiedLabel = t("settings.agyVertexCopied");
 
   return (
@@ -155,7 +157,14 @@ function AgyVertexGuardrailDialog({ onClose }: { onClose: () => void }) {
         </div>
         <div className="flex flex-col gap-2 rounded-lg border border-border-button-default bg-background-secondary-default p-3">
           <Fact label={t("settings.agyVertexBillingAccount")} value={`${guardrail.billingAccountId} (SGD)`} />
-          <p className="text-body-2-regular text-text-secondary">{t("settings.agyVertexBillingNotConnected")}</p>
+          <Fact
+            label={t("settings.agyVertexCreditFreeTrial")}
+            value={`${vertexCredits.freeTrialCredit} / ${vertexCredits.freeTrialOriginalCredit} (${vertexCredits.freeTrialRemainingPercent}%)`}
+          />
+          <Fact
+            label={t("settings.agyVertexCreditGdp")}
+            value={`${vertexCredits.gdpMonthlyCredit} (${vertexCredits.gdpMonthlyRemainingPercent}%)`}
+          />
           <p className="mt-1 border-t border-border-button-default pt-2 text-caption-1-regular text-text-secondary">
             {t("settings.agyVertexCreditsApiNote")}
           </p>
@@ -263,7 +272,7 @@ function AgyVertexGuardrailDialog({ onClose }: { onClose: () => void }) {
         <p className="text-body-medium text-text-primary">{t("settings.agyVertexGuards")}</p>
         <Guard
           title={t("settings.agyVertexSpendTitle")}
-          body={t("settings.agyVertexSpendBody", { amount: guardrail.monthlyCapUsd })}
+          body={t("settings.agyVertexSpendBody")}
           actionLabel={t("settings.agyVertexOpenBudgets")}
           actionUrl={AGY_VERTEX_LINKS.budgets}
         />
@@ -275,7 +284,7 @@ function AgyVertexGuardrailDialog({ onClose }: { onClose: () => void }) {
         />
         <Guard
           title={t("settings.agyVertexAbuseTitle")}
-          body={t("settings.agyVertexAbuseBody", { rpm: guardrail.requestsPerMinute })}
+          body={t("settings.agyVertexAbuseBody")}
           actionLabel={t("settings.agyVertexOpenQuotas")}
           actionUrl={AGY_VERTEX_LINKS.quotas}
         />

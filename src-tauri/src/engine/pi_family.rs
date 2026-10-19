@@ -34,6 +34,45 @@ fn attach_context_window(mut usage: Value) -> Value {
     usage
 }
 
+/// Extract post-compaction token occupancy from a pi/omp compaction RPC result
+/// or session JSONL entry (`estimatedTokensAfter` → `usage.output` → summary length / 4).
+pub(crate) fn pi_compaction_usage(value: &Value) -> Option<Value> {
+    let tokens = value
+        .get("estimatedTokensAfter")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            value
+                .pointer("/usage/output")
+                .or_else(|| value.pointer("/usage/output_tokens"))
+                .and_then(Value::as_i64)
+        })
+        .or_else(|| {
+            value
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(|s| ((s.len() as i64) + 3) / 4)
+        })
+        .filter(|&n| n > 0)?;
+    let mut usage = serde_json::json!({
+        "input_tokens": tokens,
+        "output_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+    });
+    if let Some(window) = value
+        .get("usage")
+        .and_then(|u| {
+            u.get("model_context_window")
+                .or_else(|| u.get("context_window"))
+                .or_else(|| u.get("contextWindow"))
+        })
+        .cloned()
+    {
+        usage["model_context_window"] = window;
+    }
+    Some(attach_context_window(usage))
+}
+
 /// pi and omp are the same CLI protocol (omp is a fork of pi), but they
 /// diverge at spawn: pi runs one-shot `--print --mode json`, while omp runs
 /// `--mode rpc-ui` — the only headless mode where the CLI registers its `ask`
@@ -313,6 +352,10 @@ impl Engine for PiFamilyEngine {
 
     /// omp reads `.omp/mcp.json` from the workspace, which the send injects;
     /// pi's MCP discovery differs and is not wired up (honest no).
+    fn supports_compact(&self) -> bool {
+        true
+    }
+
     fn supports_computer_use(&self) -> bool {
         self.id == "omp"
     }
@@ -473,28 +516,47 @@ impl Engine for PiFamilyEngine {
                 }
             }
         }
+        let compact_instructions = super::parse_compact_prompt(&req.prompt);
+        if compact_instructions.is_some()
+            && req
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        {
+            return Err("当前会话尚未建立，无法压缩上下文".into());
+        }
         if rpc_mode {
-            // rpc 模式的 prompt 是 stdin 上的 NDJSON 命令(位置参数不派发)。
-            // 命令按序执行:get_state 拿 sessionId(json 模式的 session 头帧
-            // 在 rpc 没有等价物)→ 下发任务;omp 额外先协商 v2 分片。早写无
-            // 害:输入循环在 session 就绪后才启动,管道会缓冲这些行。
-            let mut prompt = serde_json::json!({
-                "id": "ccgui-prompt",
-                "type": "prompt",
-                "message": req.prompt,
-            });
-            if !req.images.is_empty() {
-                let mut payloads = Vec::new();
-                for raw in &req.images {
-                    let (mime, data) = images::load_image(raw, &req.workspace)?;
-                    payloads.push(serde_json::json!({
-                        "type": "image",
-                        "data": data,
-                        "mimeType": mime,
-                    }));
+            let prompt = if let Some(instructions) = compact_instructions {
+                let mut cmd_json = serde_json::json!({
+                    "id": "ccgui-compact",
+                    "type": "compact",
+                });
+                if let Some(text) = instructions {
+                    cmd_json["customInstructions"] = Value::String(text.to_string());
                 }
-                prompt["images"] = Value::Array(payloads);
-            }
+                cmd_json
+            } else {
+                let mut prompt = serde_json::json!({
+                    "id": "ccgui-prompt",
+                    "type": "prompt",
+                    "message": req.prompt,
+                });
+                if !req.images.is_empty() {
+                    let mut payloads = Vec::new();
+                    for raw in &req.images {
+                        let (mime, data) = images::load_image(raw, &req.workspace)?;
+                        payloads.push(serde_json::json!({
+                            "type": "image",
+                            "data": data,
+                            "mimeType": mime,
+                        }));
+                    }
+                    prompt["images"] = Value::Array(payloads);
+                }
+                prompt
+            };
             // v2 分片协商是 omp 的 fork 自加;pi 只有 v1(超大帧截断降级,
             // 不影响会话)。json 模式的 session 头帧在 rpc 没有等价物,
             // get_state 响应带回 sessionId。
@@ -697,6 +759,8 @@ fn parse_pi_family_line(line: &str, out: &mut Vec<EngineEvent>) {
             | "auto_retry_end"
             | "auto_compaction_start"
             | "auto_compaction_end"
+            | "compaction_start"
+            | "compaction_end"
             | "agent_settled"
             | "response"
             | "extension_ui_request"
@@ -742,6 +806,17 @@ fn parse_pi_family_line(line: &str, out: &mut Vec<EngineEvent>) {
                     {
                         out.push(EngineEvent::SessionId(id.to_string()));
                     }
+                } else if command == "compact"
+                    && value.get("id").and_then(Value::as_str) == Some("ccgui-compact")
+                {
+                    let usage = value.get("data").and_then(pi_compaction_usage);
+                    if let Some(u) = usage.clone() {
+                        out.push(EngineEvent::Usage(u));
+                    }
+                    out.push(EngineEvent::Done {
+                        session_id: None,
+                        usage,
+                    });
                 }
             } else {
                 let error = value
@@ -750,6 +825,11 @@ fn parse_pi_family_line(line: &str, out: &mut Vec<EngineEvent>) {
                     .unwrap_or("未知错误");
                 match command {
                     "prompt" => out.push(EngineEvent::Error(format!("omp 任务下发失败:{error}"))),
+                    "compact"
+                        if value.get("id").and_then(Value::as_str) == Some("ccgui-compact") =>
+                    {
+                        out.push(EngineEvent::Error(format!("上下文压缩失败:{error}")));
+                    }
                     "negotiate_protocol" => {}
                     _ => out.push(EngineEvent::Warn(format!(
                         "omp 命令 {command} 失败:{error}"
@@ -816,10 +896,8 @@ fn parse_pi_family_line(line: &str, out: &mut Vec<EngineEvent>) {
                 out.push(EngineEvent::Warn(error));
             }
         }
-        "auto_compaction_start" => {
-            // Forwarded by rpc-ui (omp) only — pi's rpc whitelist carries
-            // just the end event, which harmlessly clears a never-shown
-            // indicator.
+        "auto_compaction_start" | "compaction_start" => {
+            // Forwarded by rpc-ui (omp) or pi rpc manual compaction.
             out.push(EngineEvent::Compaction {
                 active: true,
                 reason: value
@@ -830,7 +908,7 @@ fn parse_pi_family_line(line: &str, out: &mut Vec<EngineEvent>) {
                     .map(str::to_string),
             });
         }
-        "auto_compaction_end" => {
+        "auto_compaction_end" | "compaction_end" => {
             out.push(EngineEvent::Compaction {
                 active: false,
                 reason: None,
@@ -1940,5 +2018,92 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|w| w[0] == "--extension" && w[1].ends_with("ccgui-ask-bridge.ts")));
+    }
+
+    #[test]
+    fn build_command_maps_compact_prompt_to_rpc_compact_and_requires_session() {
+        let engine = pi();
+        let mut req = SendRequest {
+            claude_ultracode: None,
+            host_instructions: None,
+            session_id: None,
+            prompt: "/compact".into(),
+            images: vec![],
+            workspace: std::path::PathBuf::from("/tmp"),
+            model: None,
+            effort: None,
+            service_tier: None,
+            permission: None,
+            additional_dirs: vec![],
+            provider_id: None,
+            computer_use: None,
+            allowed_tools: None,
+        };
+        assert!(engine.build_command(&req, "pi").is_err());
+
+        req.session_id = Some("sess-1".into());
+        req.prompt = "/compact 聚焦最近重构".into();
+        let built = engine.build_command(&req, "pi").unwrap();
+        let payload = built.stdin_payload.expect("rpc stdin payload");
+        let commands: Vec<serde_json::Value> = payload
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid RPC command JSON"))
+            .collect();
+        assert_eq!(
+            commands.last().cloned(),
+            Some(serde_json::json!({
+                "id": "ccgui-compact",
+                "type": "compact",
+                "customInstructions": "聚焦最近重构",
+            }))
+        );
+    }
+
+    #[test]
+    fn parse_pi_family_line_settles_ccgui_compact_response_and_compaction_events() {
+        let mut out = Vec::new();
+        for line in [
+            serde_json::json!({"type": "compaction_start", "reason": "manual"}),
+            serde_json::json!({"type": "compaction_end", "reason": "manual"}),
+            serde_json::json!({
+                "id": "ccgui-compact",
+                "type": "response",
+                "command": "compact",
+                "success": true,
+                "data": {
+                    "summary": "short summary",
+                    "tokensBefore": 48_000,
+                    "estimatedTokensAfter": 2_400,
+                },
+            }),
+        ] {
+            parse_pi_family_line(&line.to_string(), &mut out);
+        }
+        assert!(matches!(
+            &out[..],
+            [
+                EngineEvent::Compaction { active: true, reason: Some(r) },
+                EngineEvent::Compaction { active: false, reason: None },
+                EngineEvent::Usage(u),
+                EngineEvent::Done { usage: Some(done_u), .. },
+            ] if r == "manual" && u["input_tokens"] == 2_400 && done_u["input_tokens"] == 2_400
+        ), "got {out:?}");
+
+        let mut fail_out = Vec::new();
+        parse_pi_family_line(
+            &serde_json::json!({
+                "id": "ccgui-compact",
+                "type": "response",
+                "command": "compact",
+                "success": false,
+                "error": "No model selected",
+            })
+            .to_string(),
+            &mut fail_out,
+        );
+        assert!(
+            matches!(&fail_out[..], [EngineEvent::Error(msg)] if msg.contains("No model selected")),
+            "got {fail_out:?}"
+        );
     }
 }

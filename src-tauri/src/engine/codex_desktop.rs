@@ -72,7 +72,7 @@ pub(super) fn banner(code: &str, detail: Option<&str>) -> String {
     let text = match code {
         code::DISABLED => "Another execution host is using this thread. Codex Desktop hand-off is disabled in CC GUI, so the message was not handed over. Continue in that host, or close the thread there and retry.",
         code::IMAGES => "This thread is open in Codex Desktop, which can't take messages with images from CC GUI. Send it in Codex Desktop.",
-        code::SETTINGS => "This thread is open in Codex Desktop. Plan mode, Manual permission, Leader roles, computer use and tool limits only apply when CC GUI runs the thread itself, so the message was not handed over.",
+        code::SETTINGS => "This thread is open in Codex Desktop. Plan mode, Manual permission, managed task scope, computer use and tool limits only apply when CC GUI runs the thread itself, so the message was not handed over.",
         code::UNAVAILABLE => "Another Codex client is using this thread, and no running Codex Desktop could take the message. Continue in that client, or close the thread there and retry.",
         code::ELSEWHERE => "This thread is open in another Codex client, not Codex Desktop. Continue there, or close the thread there and retry.",
         code::WORKSPACE => "Codex Desktop has this thread in a different folder from this chat, so the message was not handed over.",
@@ -110,15 +110,16 @@ pub(super) fn unsupported(req: &SendRequest) -> Option<&'static str> {
     if !req.images.is_empty() {
         return Some(code::IMAGES);
     }
-    // Empty guidance only clears a disabled Leader role from this app's own
-    // launches; Desktop resumes the thread with its own instructions.
+    // Desktop owns its instructions. Only known optional host hints can be
+    // omitted; real managed-task scopes and custom guidance cannot be handed off.
     let restricted = matches!(req.permission.as_deref(), Some("manual" | "plan"))
+        || super::parse_compact_prompt(&req.prompt).is_some()
         // Desktop keeps its own permissions, which this bridge cannot prove
         // are Auto-review. An automatic handoff must not turn a sandboxed
         // auto run into a full-access run behind the user's selection.
         || super::codex_auto_review::enabled(req.permission.as_deref())
         || super::codex_read_only::requested(req)
-        || req.host_instructions.as_deref().is_some_and(|role| !role.is_empty())
+        || super::host_instructions::requires_local_host(req.host_instructions.as_deref())
         || req.allowed_tools.is_some()
         || req.computer_use == Some(true);
     restricted.then_some(code::SETTINGS)
@@ -142,12 +143,25 @@ pub(super) fn same_folder(desktop: &str, workspace: &Path) -> bool {
 /// Desktop keeps them unless its composer changed since that turn, and the
 /// rows can be labelled with what actually ran. The newest context sits near
 /// the end: only a long final turn pushes it out of the scanned tail, and
-/// then the whole file is read.
+/// then the whole file is read. Compressed cold rollouts are streamed because
+/// their compressed byte offsets cannot be used to seek to JSONL records.
 pub(super) fn recorded_settings(rollout: &Path) -> (Option<String>, Option<String>) {
     use std::io::{BufRead, Seek, SeekFrom};
     const TAIL: u64 = 4 * 1024 * 1024;
-    let Ok(mut file) = std::fs::File::open(rollout) else {
-        return (None, None);
+    let rollout = crate::history::codex_rollout::resolve_path(rollout);
+    let read_stream = || {
+        crate::history::codex_rollout::open_reader(&rollout)
+            .map(newest_turn_context)
+            .unwrap_or((None, None))
+    };
+    if crate::history::codex_rollout::is_compressed(&rollout) {
+        return read_stream();
+    }
+    let mut file = match std::fs::File::open(&rollout) {
+        Ok(file) => file,
+        // The compressor may publish .zst between resolution and open.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return read_stream(),
+        Err(_) => return (None, None),
     };
     let length = file.metadata().map(|meta| meta.len()).unwrap_or(0);
     if length > TAIL && file.seek(SeekFrom::Start(length - TAIL)).is_ok() {
@@ -167,7 +181,10 @@ pub(super) fn recorded_settings(rollout: &Path) -> (Option<String>, Option<Strin
 
 fn newest_turn_context(reader: impl std::io::BufRead) -> (Option<String>, Option<String>) {
     let mut found = (None, None);
-    for line in reader.lines().map_while(Result::ok) {
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            return (None, None);
+        };
         if !line.contains("\"turn_context\"") {
             continue;
         }
@@ -759,6 +776,8 @@ mod tests {
         };
         assert_eq!(unsupported(&base), None);
         assert_eq!(unsupported(&SendRequest { host_instructions: Some(String::new()), ..base.clone() }), None);
+        assert_eq!(unsupported(&SendRequest { host_instructions: crate::engine::host_instructions::with_chat_presentation("codex", true, None), ..base.clone() }), None);
+        assert_eq!(unsupported(&SendRequest { host_instructions: crate::engine::host_instructions::with_chat_presentation("codex", true, Some(crate::leader::unscoped_task_instructions())), ..base.clone() }), None);
         assert_eq!(unsupported(&SendRequest { images: vec!["shot.png".into()], ..base.clone() }), Some(code::IMAGES));
         for req in [
             SendRequest { permission: Some("auto".into()), ..base.clone() },
@@ -767,6 +786,7 @@ mod tests {
             SendRequest { permission: Some("plan".into()), ..base.clone() },
             SendRequest { permission: Some(super::super::codex_read_only::PERMISSION.into()), ..base.clone() },
             SendRequest { host_instructions: Some("You are this chat's Leader.".into()), ..base.clone() },
+            SendRequest { host_instructions: Some(crate::leader::owned_task_instructions()), ..base.clone() },
             SendRequest { allowed_tools: Some(Vec::new()), ..base.clone() },
             SendRequest { computer_use: Some(true), ..base.clone() },
         ] {
@@ -929,6 +949,30 @@ mod tests {
         ].join("\n")).unwrap();
         assert_eq!(recorded_settings(&rollout), (Some("gpt-6.1-sol".into()), Some("high".into())));
         assert_eq!(recorded_settings(&dir.join("missing.jsonl")), (None, None));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compressed_rollout_settings_follow_the_current_representation() {
+        let dir = std::env::temp_dir().join(format!("ccgui-desktop-zstd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let raw = dir.join("rollout.jsonl");
+        let compressed = dir.join("rollout.jsonl.zst");
+        let context = |model: &str, effort: &str| {
+            json!({"type": "turn_context", "payload": {"model": model, "effort": effort}}).to_string()
+        };
+        let input = [context("old", "low"), context("compressed", "high")].join("\n") + "\n";
+        let encoded = zstd::stream::encode_all(input.as_bytes(), 1).unwrap();
+        std::fs::write(&compressed, &encoded).unwrap();
+        let expected = (Some("compressed".into()), Some("high".into()));
+        assert_eq!(recorded_settings(&raw), expected);
+        assert_eq!(recorded_settings(&compressed), expected);
+
+        std::fs::write(&raw, context("resumed", "medium") + "\n").unwrap();
+        assert_eq!(recorded_settings(&compressed), (Some("resumed".into()), Some("medium".into())));
+        std::fs::remove_file(&raw).unwrap();
+        std::fs::write(&compressed, &encoded[..encoded.len() - 1]).unwrap();
+        assert_eq!(recorded_settings(&raw), (None, None));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1,8 +1,317 @@
-//! Bounded metadata only: no text retention, token estimation, IO or timers.
-//! CLI result accounting describes the whole reply; SSE accounting describes
-//! one model request. They deliberately never share a numerator or clock.
+//! Bounded metadata only: native usage-report intervals, never text/chunk timing.
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
+
+const MAX_MESSAGES: usize = 256;
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+fn safe_count(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|count| *count <= MAX_SAFE_INTEGER)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(t: &mut ClaudeThroughput, now: Instant, event: Value) -> Option<Value> {
+        t.observe(
+            &json!({"type":"stream_event","parent_tool_use_id":null,"event":event}),
+            now,
+        )
+    }
+    fn start(t: &mut ClaudeThroughput, now: Instant, id: &str, tokens: u64) {
+        event(
+            t,
+            now,
+            json!({"type":"message_start","message":{"id":id,"usage":{"output_tokens":tokens}}}),
+        );
+    }
+    fn delta(t: &mut ClaudeThroughput, now: Instant, tokens: u64) {
+        event(
+            t,
+            now,
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":tokens}}),
+        );
+    }
+    fn stop(t: &mut ClaudeThroughput, now: Instant, tokens: u64) {
+        delta(t, now, tokens);
+        event(t, now, json!({"type":"message_stop"}));
+    }
+    fn result(t: &mut ClaudeThroughput, now: Instant) -> Value {
+        t.observe(&json!({"type":"result","subtype":"success","usage":{"output_tokens":120},"duration_ms":4000,"duration_api_ms":500}), now).unwrap()
+    }
+    fn expected(tokens: u64, ms: u64, samples: u64, excluded: u64) -> Value {
+        json!({"basis":"usage_reports","outputTokens":tokens,"elapsedMs":ms,"samples":samples,"excludedSamples":excluded})
+    }
+
+    #[test]
+    fn native_baseline_and_final_report_are_independent_of_chunks() {
+        let now = Instant::now();
+        for chunks in [0, 1, 20] {
+            let mut t = ClaudeThroughput::default();
+            start(&mut t, now, "a", 7);
+            for i in 0..chunks {
+                event(
+                    &mut t,
+                    now + Duration::from_millis(i),
+                    json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"你🙂"}}),
+                );
+            }
+            stop(&mut t, now + Duration::from_millis(500), 27);
+            let value = result(&mut t, now);
+            assert_eq!(value["outputRate"], expected(20, 500, 1, 0));
+            assert!(value["generation"].is_null());
+            assert_eq!(value["generationReason"], "unavailable_timing");
+            assert_eq!(value["outputTokens"], 120);
+            assert_eq!(value["elapsedMs"], 4000);
+            assert!(value["turnReason"].is_null());
+        }
+    }
+
+    #[test]
+    fn thinking_and_client_tool_arguments_count_but_between_request_wait_does_not() {
+        let now = Instant::now();
+        let mut t = ClaudeThroughput::default();
+        start(&mut t, now, "a", 2);
+        for kind in ["thinking", "redacted_thinking", "tool_use"] {
+            event(
+                &mut t,
+                now,
+                json!({"type":"content_block_start","content_block":{"type":kind}}),
+            );
+        }
+        event(
+            &mut t,
+            now,
+            json!({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{}"}}),
+        );
+        delta(&mut t, now + Duration::from_millis(200), 12);
+        event(
+            &mut t,
+            now + Duration::from_millis(200),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}),
+        );
+        event(
+            &mut t,
+            now + Duration::from_millis(200),
+            json!({"type":"message_stop"}),
+        );
+        t.observe(
+            &json!({"type":"user","message":{"content":[{"type":"tool_result"}]}}),
+            now,
+        );
+        start(&mut t, now + Duration::from_secs(60), "b", 5);
+        stop(&mut t, now + Duration::from_millis(60300), 25);
+        assert_eq!(result(&mut t, now)["outputRate"], expected(30, 500, 2, 0));
+    }
+
+    #[test]
+    fn bad_later_requests_preserve_completed_samples() {
+        let now = Instant::now();
+        for bad in [
+            "incomplete",
+            "rollback",
+            "duplicate",
+            "retry",
+            "server",
+            "mismatch",
+            "missing_usage",
+            "missing_baseline",
+        ] {
+            let mut t = ClaudeThroughput::default();
+            start(&mut t, now, "a", 3);
+            stop(&mut t, now + Duration::from_millis(100), 13);
+            start(
+                &mut t,
+                now + Duration::from_secs(1),
+                if bad == "duplicate" { "a" } else { "b" },
+                5,
+            );
+            match bad {
+                "rollback" => {
+                    delta(&mut t, now + Duration::from_millis(1100), 20);
+                    delta(&mut t, now + Duration::from_millis(1200), 10);
+                }
+                "retry" => {
+                    t.observe(&json!({"type":"system","subtype":"api_retry"}), now);
+                }
+                "server" => {
+                    event(
+                        &mut t,
+                        now,
+                        json!({"type":"content_block_start","content_block":{"type":"server_tool_use"}}),
+                    );
+                }
+                "mismatch" => {
+                    event(
+                        &mut t,
+                        now,
+                        json!({"type":"message_delta","message_id":"other","usage":{"output_tokens":8}}),
+                    );
+                }
+                "missing_usage" => {
+                    event(&mut t, now, json!({"type":"message_delta","usage":{}}));
+                }
+                "missing_baseline" => {
+                    t.message.as_mut().unwrap().baseline = None;
+                }
+                _ => {}
+            }
+            if bad != "incomplete" {
+                stop(&mut t, now + Duration::from_millis(1500), 30);
+            }
+            assert_eq!(
+                result(&mut t, now)["outputRate"],
+                expected(10, 100, 1, 1),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn child_and_assistant_usage_never_supply_or_overwrite_reports() {
+        let now = Instant::now();
+        let mut t = ClaudeThroughput::default();
+        start(&mut t, now, "a", 8);
+        assert!(t.observe(&json!({"type":"stream_event","parent_tool_use_id":"child","event":{"type":"message_start","message":{"id":"child"}}}), now).is_none());
+        assert!(t.observe(&json!({"type":"result","parent_tool_use_id":"child","usage":{"output_tokens":999}}), now).is_none());
+        t.observe(
+            &json!({"type":"assistant","message":{"id":"a","usage":{"output_tokens":999}}}),
+            now,
+        );
+        delta(&mut t, now + Duration::from_millis(20), 10);
+        delta(&mut t, now + Duration::from_millis(30), 10);
+        stop(&mut t, now + Duration::from_millis(40), 18);
+        assert_eq!(result(&mut t, now)["outputRate"], expected(10, 40, 1, 0));
+    }
+
+    #[test]
+    fn turn_reasons_and_interrupt_are_independent_and_next_turn_resets() {
+        let now = Instant::now();
+        let mut t = ClaudeThroughput::default();
+        start(&mut t, now, "a", 1);
+        stop(&mut t, now + Duration::from_millis(100), 11);
+        start(&mut t, now, "b", 1);
+        t.observe(&json!({"type":"control_response","response":{"subtype":"success","request_id":format!("{}1", super::super::INTERRUPT_REQUEST_ID_PREFIX)}}), now);
+        let value = result(&mut t, now);
+        assert_eq!(value["status"], "partial");
+        assert_eq!(value["turnReason"], "interrupted");
+        assert_eq!(value["outputRate"], expected(10, 100, 1, 1));
+        start(&mut t, now, "a", 2);
+        stop(&mut t, now + Duration::from_millis(50), 5);
+        assert_eq!(result(&mut t, now)["outputRate"], expected(3, 50, 1, 0));
+        for (input, reason) in [
+            (
+                json!({"type":"result","duration_api_ms":50}),
+                "missing_usage",
+            ),
+            (
+                json!({"type":"result","usage":{"output_tokens":2},"duration_ms":0}),
+                "missing_timing",
+            ),
+            (json!({"type":"result","is_error":true}), "interrupted"),
+        ] {
+            assert_eq!(t.observe(&input, now).unwrap()["turnReason"], reason);
+        }
+    }
+
+    #[test]
+    fn zero_timing_missing_final_and_unsafe_counts_are_excluded() {
+        let now = Instant::now();
+        for bad in ["zero", "final", "unsafe", "identity", "backwards"] {
+            let mut t = ClaudeThroughput::default();
+            start(&mut t, now, if bad == "identity" { "" } else { "a" }, 1);
+            if bad == "final" {
+                event(
+                    &mut t,
+                    now + Duration::from_millis(100),
+                    json!({"type":"message_delta","usage":{"output_tokens":10}}),
+                );
+                event(&mut t, now, json!({"type":"message_stop"}));
+            } else {
+                stop(
+                    &mut t,
+                    if bad == "zero" {
+                        now
+                    } else if bad == "backwards" {
+                        now - Duration::from_millis(1)
+                    } else {
+                        now + Duration::from_millis(100)
+                    },
+                    if bad == "unsafe" {
+                        MAX_SAFE_INTEGER + 1
+                    } else {
+                        10
+                    },
+                );
+            }
+            assert_eq!(
+                result(&mut t, now)["outputRate"],
+                expected(0, 0, 0, 1),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn aggregate_overflow_excludes_only_new_sample_and_identity_storage_is_bounded() {
+        let now = Instant::now();
+        let mut t = ClaudeThroughput::default();
+        start(&mut t, now, "a", 0);
+        stop(&mut t, now + Duration::from_millis(1), MAX_SAFE_INTEGER);
+        start(&mut t, now, "b", 0);
+        stop(&mut t, now + Duration::from_millis(1), 1);
+        assert_eq!(
+            result(&mut t, now)["outputRate"],
+            expected(MAX_SAFE_INTEGER, 1, 1, 1)
+        );
+        for i in 0..MAX_MESSAGES + 5 {
+            start(&mut t, now, &i.to_string(), 0);
+            stop(&mut t, now + Duration::from_millis(1), 1);
+        }
+        assert_eq!(t.seen.len(), MAX_MESSAGES);
+        assert_eq!(
+            result(&mut t, now)["outputRate"],
+            expected(256, 256, 256, 5)
+        );
+    }
+
+    #[test]
+    fn late_server_tool_snapshot_revokes_only_its_own_sample() {
+        let now = Instant::now();
+        let mut t = ClaudeThroughput::default();
+        for id in ["a", "b"] {
+            start(&mut t, now, id, 1);
+            stop(&mut t, now + Duration::from_millis(100), 11);
+        }
+        t.observe(&json!({"type":"assistant","message":{"id":"a","content":[{"type":"server_tool_use"}]}}), now);
+        assert_eq!(result(&mut t, now)["outputRate"], expected(10, 100, 1, 1));
+    }
+
+    #[test]
+    fn live_emissions_are_throttled_and_terminal_flushes() {
+        let now = Instant::now();
+        let mut t = ClaudeThroughput::default();
+        start(&mut t, now, "a", 1);
+        for ms in 1..1000 {
+            assert!(event(
+                &mut t,
+                now + Duration::from_millis(ms),
+                json!({"type":"ping"})
+            )
+            .is_none());
+        }
+        let value = event(&mut t, now + Duration::from_secs(1), json!({"type":"ping"})).unwrap();
+        assert_eq!(value["status"], "running");
+        assert!(value["outputTokens"].is_null());
+        assert!(value["elapsedMs"].is_null());
+        assert_eq!(
+            result(&mut t, now + Duration::from_millis(1001))["status"],
+            "complete"
+        );
+    }
+}
 
 #[derive(Default)]
 pub(super) struct ClaudeThroughput {
@@ -10,445 +319,19 @@ pub(super) struct ClaudeThroughput {
     ended: bool,
     last_emitted: Option<Instant>,
     message: Option<Message>,
-    reason: Option<&'static str>,
+    seen: HashSet<String>,
+    samples: HashMap<String, (u64, u64)>,
+    excluded: u64,
     interrupted: bool,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn frame(event: Value) -> Value {
-        json!({"type":"stream_event", "parent_tool_use_id":null, "event":event})
-    }
-
-    fn start(tracker: &mut ClaudeThroughput, now: Instant, id: &str) {
-        tracker.observe(
-            &frame(json!({"type":"message_start", "message":{"id":id,
-            "usage":{"output_tokens":1}}})),
-            now,
-        );
-        tracker.observe(
-            &frame(json!({"type":"content_block_start", "index":0,
-            "content_block":{"type":"text","text":""}})),
-            now,
-        );
-    }
-
-    fn text(tracker: &mut ClaudeThroughput, now: Instant, content: &str) {
-        tracker.observe(
-            &frame(json!({"type":"content_block_delta", "index":0,
-            "delta":{"type":"text_delta","text":content}})),
-            now,
-        );
-    }
-
-    fn stop(tracker: &mut ClaudeThroughput, now: Instant, usage: Value) {
-        tracker.observe(&frame(json!({"type":"content_block_stop", "index":0})), now);
-        tracker.observe(
-            &frame(json!({"type":"message_delta",
-            "delta":{"stop_reason":"end_turn"},"usage":usage})),
-            now,
-        );
-        tracker.observe(&frame(json!({"type":"message_stop"})), now);
-    }
-
-    fn result(tracker: &mut ClaudeThroughput, now: Instant) -> Value {
-        tracker
-            .observe(
-                &json!({"type":"result","subtype":"success","is_error":false,
-            "duration_ms":4000,"duration_api_ms":500,"usage":{"output_tokens":120}}),
-                now,
-            )
-            .unwrap()
-    }
-
-    #[test]
-    fn result_pairs_cli_turn_tokens_with_turn_duration_only() {
-        let mut tracker = ClaudeThroughput::default();
-        let now = Instant::now();
-        start(&mut tracker, now, "msg_1");
-        text(&mut tracker, now + Duration::from_millis(100), "你");
-        text(&mut tracker, now + Duration::from_millis(600), "好🙂");
-        stop(
-            &mut tracker,
-            now + Duration::from_millis(700),
-            json!({"output_tokens":6,"thinking_tokens":0}),
-        );
-        let snapshot = result(&mut tracker, now + Duration::from_secs(4));
-        assert_eq!(snapshot["outputTokens"], 120);
-        assert_eq!(snapshot["elapsedMs"], 4000);
-        assert_eq!(
-            snapshot["generation"],
-            json!({"outputTokens":6,"elapsedMs":500})
-        );
-        assert!(snapshot["generationReason"].is_null());
-        assert_eq!(snapshot["status"], "complete");
-    }
-
-    #[test]
-    fn repeated_cumulative_usage_overwrites_and_assistant_is_not_added() {
-        let mut tracker = ClaudeThroughput::default();
-        let now = Instant::now();
-        start(&mut tracker, now, "msg_1");
-        text(&mut tracker, now, "a");
-        text(&mut tracker, now + Duration::from_millis(100), "b");
-        for tokens in [2, 8, 8] {
-            tracker.observe(
-                &frame(json!({"type":"message_delta","usage":{
-                "output_tokens":tokens,"thinking_tokens":0}})),
-                now,
-            );
-        }
-        stop(
-            &mut tracker,
-            now,
-            json!({"output_tokens":8,"thinking_tokens":0}),
-        );
-        tracker.observe(
-            &json!({"type":"assistant","message":{"id":"msg_1",
-            "stop_reason":"end_turn","content":[{"type":"text","text":"ab"}],
-            "usage":{"output_tokens":8,"thinking_tokens":0}}}),
-            now,
-        );
-        assert_eq!(result(&mut tracker, now)["generation"]["outputTokens"], 8);
-    }
-
-    #[test]
-    fn assistant_placeholders_never_supply_or_overwrite_final_stream_usage() {
-        let now = Instant::now();
-        for has_final_usage in [false, true] {
-            let mut tracker = ClaudeThroughput::default();
-            start(&mut tracker, now, "msg");
-            text(&mut tracker, now, "a");
-            text(&mut tracker, now + Duration::from_millis(100), "b");
-            stop(
-                &mut tracker,
-                now,
-                if has_final_usage {
-                    json!({"output_tokens":8,"thinking_tokens":0})
-                } else {
-                    json!({"thinking_tokens":0})
-                },
-            );
-            tracker.observe(
-                &json!({"type":"assistant","message":{
-                    "id":"msg", "stop_reason":"end_turn", "content":[{"type":"text","text":"ab"}],
-                    "usage":{"output_tokens":2,"thinking_tokens":0}
-                }}),
-                now,
-            );
-            let sample = result(&mut tracker, now);
-            assert_eq!(sample["outputTokens"], 120);
-            if has_final_usage {
-                assert_eq!(sample["generation"]["outputTokens"], 8);
-            } else {
-                assert!(sample["generation"].is_null());
-                assert_eq!(sample["generationReason"], "missing_usage");
-            }
-        }
-    }
-
-    #[test]
-    fn child_stream_and_result_cannot_contaminate_main_request() {
-        let mut tracker = ClaudeThroughput::default();
-        let now = Instant::now();
-        start(&mut tracker, now, "main");
-        text(&mut tracker, now, "a");
-        let mut child = frame(json!({"type":"content_block_start","index":0,
-            "content_block":{"type":"thinking"}}));
-        child["parent_tool_use_id"] = json!("tool_child");
-        assert!(tracker.observe(&child, now).is_none());
-        assert!(tracker
-            .observe(
-                &json!({"type":"result","parent_tool_use_id":"tool_child",
-            "duration_ms":999,"usage":{"output_tokens":999}}),
-                now
-            )
-            .is_none());
-        text(&mut tracker, now + Duration::from_millis(100), "b");
-        stop(
-            &mut tracker,
-            now,
-            json!({"output_tokens":8,"thinking_tokens":0}),
-        );
-        assert_eq!(result(&mut tracker, now)["generation"]["outputTokens"], 8);
-    }
-
-    #[test]
-    fn thinking_tools_unknown_blocks_and_missing_hidden_usage_are_unmeasurable() {
-        let now = Instant::now();
-        for (kind, reason) in [
-            ("thinking", "reasoning"),
-            ("redacted_thinking", "reasoning"),
-            ("tool_use", "tools"),
-            ("future_block", "ambiguous"),
-        ] {
-            let mut tracker = ClaudeThroughput::default();
-            start(&mut tracker, now, "msg");
-            tracker.observe(
-                &frame(json!({"type":"content_block_start","index":1,
-                "content_block":{"type":kind}})),
-                now,
-            );
-            let snapshot = result(&mut tracker, now);
-            assert!(snapshot["generation"].is_null());
-            assert_eq!(snapshot["generationReason"], reason);
-            assert_eq!(snapshot["outputTokens"], 120);
-        }
-        let mut tracker = ClaudeThroughput::default();
-        start(&mut tracker, now, "msg");
-        text(&mut tracker, now, "a");
-        text(&mut tracker, now + Duration::from_millis(100), "b");
-        stop(&mut tracker, now, json!({"output_tokens":8}));
-        assert_eq!(result(&mut tracker, now)["generationReason"], "reasoning");
-    }
-
-    #[test]
-    fn error_and_acknowledged_interrupt_force_partial() {
-        let now = Instant::now();
-        let mut tracker = ClaudeThroughput::default();
-        let snapshot = tracker
-            .observe(
-                &json!({"type":"result","subtype":"error_during_execution",
-            "is_error":true,"duration_ms":10,"usage":{"output_tokens":3}}),
-                now,
-            )
-            .unwrap();
-        assert_eq!(snapshot["status"], "partial");
-        assert_eq!(snapshot["outputTokens"], 3);
-        start(&mut tracker, now, "next");
-        tracker.observe(
-            &json!({"type":"control_response","response":{"subtype":"success",
-            "request_id":format!("{}1", super::super::INTERRUPT_REQUEST_ID_PREFIX)}}),
-            now,
-        );
-        assert_eq!(result(&mut tracker, now)["status"], "partial");
-    }
-
-    #[test]
-    fn same_process_next_reply_resets_samples_and_invalidations() {
-        let now = Instant::now();
-        let mut tracker = ClaudeThroughput::default();
-        start(&mut tracker, now, "old");
-        tracker.observe(&json!({"type":"system","subtype":"api_retry"}), now);
-        assert_eq!(result(&mut tracker, now)["generationReason"], "ambiguous");
-        start(&mut tracker, now, "new");
-        text(&mut tracker, now, "a");
-        text(&mut tracker, now + Duration::from_millis(100), "b");
-        stop(
-            &mut tracker,
-            now,
-            json!({"output_tokens":5,"thinking_tokens":0}),
-        );
-        assert_eq!(result(&mut tracker, now)["generation"]["outputTokens"], 5);
-    }
-
-    #[test]
-    fn missing_native_turn_fields_remain_null_and_timing_never_guesses() {
-        let now = Instant::now();
-        let mut tracker = ClaudeThroughput::default();
-        let snapshot = tracker
-            .observe(
-                &json!({"type":"result","duration_api_ms":50,
-            "modelUsage":{"model":{"outputTokens":12}}}),
-                now,
-            )
-            .unwrap();
-        assert!(snapshot["outputTokens"].is_null());
-        assert!(snapshot["elapsedMs"].is_null());
-        start(&mut tracker, now, "msg");
-        text(&mut tracker, now, "a");
-        text(&mut tracker, now, "b");
-        stop(
-            &mut tracker,
-            now,
-            json!({"output_tokens":8,"thinking_tokens":0}),
-        );
-        assert_eq!(
-            result(&mut tracker, now)["generationReason"],
-            "insufficient_timing"
-        );
-    }
-
-    #[test]
-    fn final_usage_and_complete_stop_are_required() {
-        let now = Instant::now();
-        for (usage, reason) in [
-            (json!({"thinking_tokens":0}), "missing_usage"),
-            (
-                json!({"output_tokens":1,"thinking_tokens":0}),
-                "insufficient_timing",
-            ),
-            (
-                json!({"output_tokens":8,"thinking_tokens":0,
-                "output_tokens_details":{"reasoning_tokens":2}}),
-                "reasoning",
-            ),
-        ] {
-            let mut tracker = ClaudeThroughput::default();
-            start(&mut tracker, now, "msg");
-            text(&mut tracker, now, "a");
-            text(&mut tracker, now + Duration::from_millis(100), "b");
-            stop(&mut tracker, now, usage);
-            assert_eq!(result(&mut tracker, now)["generationReason"], reason);
-        }
-        let mut tracker = ClaudeThroughput::default();
-        start(&mut tracker, now, "msg");
-        text(&mut tracker, now, "a");
-        text(&mut tracker, now + Duration::from_millis(100), "b");
-        stop(
-            &mut tracker,
-            now,
-            json!({"output_tokens":8,"thinking_tokens":0}),
-        );
-        tracker.observe(
-            &json!({"type":"assistant","message":{"id":"msg",
-            "stop_reason":"max_tokens","content":[{"type":"text","text":"ab"}],
-            "usage":{"output_tokens":8,"thinking_tokens":0}}}),
-            now,
-        );
-        assert_eq!(result(&mut tracker, now)["generationReason"], "ambiguous");
-    }
-
-    #[test]
-    fn separate_request_uses_only_its_own_tokens_and_text_window() {
-        let now = Instant::now();
-        let mut tracker = ClaudeThroughput::default();
-        start(&mut tracker, now, "first");
-        text(&mut tracker, now, "a");
-        text(&mut tracker, now + Duration::from_millis(100), "b");
-        stop(
-            &mut tracker,
-            now,
-            json!({"output_tokens":40,"thinking_tokens":0}),
-        );
-        start(&mut tracker, now + Duration::from_secs(2), "second");
-        text(&mut tracker, now + Duration::from_secs(2), "c");
-        text(&mut tracker, now + Duration::from_millis(2250), "d");
-        stop(
-            &mut tracker,
-            now + Duration::from_secs(3),
-            json!({"output_tokens":5,"thinking_tokens":0}),
-        );
-        let snapshot = result(&mut tracker, now + Duration::from_secs(4));
-        assert_eq!(
-            snapshot["generation"],
-            json!({"outputTokens":5,"elapsedMs":250})
-        );
-        assert_eq!(snapshot["outputTokens"], 120);
-    }
-
-    #[test]
-    fn no_stop_non_streaming_and_retry_cannot_report_generation() {
-        let now = Instant::now();
-        let mut tracker = ClaudeThroughput::default();
-        start(&mut tracker, now, "msg");
-        text(&mut tracker, now, "a");
-        text(&mut tracker, now + Duration::from_millis(100), "b");
-        assert_eq!(
-            result(&mut tracker, now)["generationReason"],
-            "insufficient_timing"
-        );
-        tracker.observe(&json!({"type":"assistant","message":{"id":"non_streaming",
-            "content":[{"type":"text","text":"ab"}],"usage":{"output_tokens":8,"thinking_tokens":0}}}), now);
-        assert_eq!(
-            result(&mut tracker, now)["generationReason"],
-            "non_streaming"
-        );
-    }
-
-    #[test]
-    fn live_emissions_are_rate_limited_but_result_always_flushes() {
-        let now = Instant::now();
-        let mut tracker = ClaudeThroughput::default();
-        start(&mut tracker, now, "msg");
-        for millis in 1..1000 {
-            assert!(tracker
-                .observe(
-                    &frame(json!({"type":"ping"})),
-                    now + Duration::from_millis(millis)
-                )
-                .is_none());
-        }
-        let snapshot = tracker
-            .observe(&frame(json!({"type":"ping"})), now + Duration::from_secs(1))
-            .unwrap();
-        assert_eq!(snapshot["status"], "running");
-        assert!(snapshot["outputTokens"].is_null());
-        assert!(snapshot["elapsedMs"].is_null());
-        assert!(tracker
-            .observe(
-                &frame(json!({"type":"ping"})),
-                now + Duration::from_millis(1001)
-            )
-            .is_none());
-        assert_eq!(
-            result(&mut tracker, now + Duration::from_millis(1002))["status"],
-            "complete"
-        );
-    }
-}
-
 struct Message {
-    id: String,
-    stopped: bool,
-    output_tokens: Option<u64>,
-    final_usage: bool,
-    complete: bool,
-    no_hidden_thinking: bool,
-    first_text: Option<Instant>,
-    last_text: Option<Instant>,
-    chunks: u64,
-    block: Option<(u64, bool)>,
-}
-
-impl Message {
-    fn new(id: &str) -> Self {
-        Self {
-            id: id.to_owned(),
-            stopped: false,
-            output_tokens: None,
-            final_usage: false,
-            complete: false,
-            no_hidden_thinking: false,
-            first_text: None,
-            last_text: None,
-            chunks: 0,
-            block: None,
-        }
-    }
-
-    fn usage(&mut self, usage: &Value, final_usage: bool) -> bool {
-        // message_delta reports cumulative output, including repeated frames.
-        // Do not add message_start, message_delta or assistant snapshots.
-        if let Some(tokens) = usage.get("output_tokens").and_then(Value::as_u64) {
-            self.output_tokens = Some(tokens);
-            self.final_usage |= final_usage;
-        }
-        let details = usage.get("output_tokens_details");
-        let thinking_fields = [
-            usage.get("thinking_tokens"),
-            details.and_then(|details| details.get("thinking_tokens")),
-            details.and_then(|details| details.get("reasoning_tokens")),
-        ];
-        let mut thinking = None;
-        let mut malformed = false;
-        for field in thinking_fields.into_iter().flatten() {
-            if let Some(tokens) = field.as_u64() {
-                thinking = Some(thinking.unwrap_or(0_u64).max(tokens));
-            } else {
-                malformed = true;
-            }
-        }
-        if final_usage {
-            // A start-frame zero cannot certify a later request's final usage.
-            self.no_hidden_thinking = !malformed && thinking == Some(0);
-        } else if let Some(tokens) = thinking {
-            self.no_hidden_thinking = !malformed && tokens == 0;
-        }
-        thinking.is_some_and(|tokens| tokens > 0)
-    }
+    id: Option<String>,
+    start: Instant,
+    baseline: Option<u64>,
+    latest: Option<(u64, Instant)>,
+    final_delta: bool,
+    invalid: bool,
 }
 
 impl ClaudeThroughput {
@@ -462,13 +345,46 @@ impl ClaudeThroughput {
         }
     }
 
-    fn invalidate(&mut self, reason: &'static str) {
-        // Preserve the most informative cause when later malformed frames arrive.
-        if self.reason.is_none()
-            || reason == "reasoning"
-            || (reason == "tools" && self.reason != Some("reasoning"))
-        {
-            self.reason = Some(reason);
+    fn invalidate(&mut self) {
+        if let Some(message) = &mut self.message {
+            message.invalid = true;
+        }
+    }
+
+    fn finish_message(&mut self, stopped: bool) {
+        let Some(message) = self.message.take() else {
+            return;
+        };
+        let sample = message
+            .baseline
+            .zip(message.latest)
+            .and_then(|(baseline, (end, at))| {
+                let tokens = end.checked_sub(baseline)?;
+                let millis =
+                    u64::try_from(at.checked_duration_since(message.start)?.as_millis()).ok()?;
+                (stopped && !message.invalid && message.final_delta && millis > 0)
+                    .then_some((tokens, millis))
+            });
+        let sample = sample.filter(|(tokens, millis)| {
+            self.samples
+                .values()
+                .try_fold(
+                    (*tokens, *millis),
+                    |(tokens, millis), (next_tokens, next_millis)| {
+                        Some((
+                            tokens.checked_add(*next_tokens)?,
+                            millis.checked_add(*next_millis)?,
+                        ))
+                    },
+                )
+                .is_some_and(|(tokens, millis)| {
+                    tokens <= MAX_SAFE_INTEGER && millis <= MAX_SAFE_INTEGER
+                })
+        });
+        if let Some((id, sample)) = message.id.zip(sample) {
+            self.samples.insert(id, sample);
+        } else {
+            self.excluded = self.excluded.saturating_add(1);
         }
     }
 
@@ -488,20 +404,25 @@ impl ClaudeThroughput {
                         .get("subtype")
                         .and_then(Value::as_str)
                         .is_some_and(|subtype| subtype.starts_with("error"));
-                if partial {
-                    self.invalidate("ambiguous");
-                }
-                let output = value
-                    .get("usage")
-                    .and_then(|usage| usage.get("output_tokens"))
-                    .and_then(Value::as_u64);
-                let elapsed = value.get("duration_ms").and_then(Value::as_u64);
+                self.finish_message(false);
+                let output = value.pointer("/usage/output_tokens").and_then(safe_count);
+                let elapsed = value.get("duration_ms").and_then(safe_count);
+                let reason = if partial {
+                    Some("interrupted")
+                } else if output.is_none() {
+                    Some("missing_usage")
+                } else if !elapsed.is_some_and(|ms| ms > 0) {
+                    Some("missing_timing")
+                } else {
+                    None
+                };
                 self.ended = true;
                 self.last_emitted = Some(now);
                 return Some(self.snapshot(
                     if partial { "partial" } else { "complete" },
                     output,
                     elapsed,
+                    reason,
                 ));
             }
             Some("stream_event") => {
@@ -512,42 +433,45 @@ impl ClaudeThroughput {
             }
             Some("assistant") => {
                 self.begin(now);
-                if let Some(message) = value.get("message") {
-                    self.assistant(message);
+                // Assistant usage may be a placeholder; never use it as a report.
+                if value
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| {
+                        blocks.iter().any(|block| {
+                            block.get("type").and_then(Value::as_str) == Some("server_tool_use")
+                        })
+                    })
+                {
+                    let id = value.pointer("/message/id").and_then(Value::as_str);
+                    if self
+                        .message
+                        .as_ref()
+                        .is_some_and(|message| message.id.as_deref() == id)
+                    {
+                        self.invalidate();
+                    }
+                    if let Some(id) = id {
+                        if self.samples.remove(id).is_some() {
+                            self.excluded = self.excluded.saturating_add(1);
+                        }
+                    }
                 }
             }
             Some("system") if self.active && !self.ended => {
                 if value.get("subtype").and_then(Value::as_str) == Some("api_retry") {
-                    self.invalidate("ambiguous");
-                }
-            }
-            Some("user") if self.active && !self.ended => {
-                if value
-                    .get("message")
-                    .and_then(|message| message.get("content"))
-                    .and_then(Value::as_array)
-                    .is_some_and(|blocks| {
-                        blocks.iter().any(|block| {
-                            block.get("type").and_then(Value::as_str) == Some("tool_result")
-                        })
-                    })
-                {
-                    self.invalidate("tools");
+                    self.finish_message(false);
                 }
             }
             Some("control_response") if self.active && !self.ended => {
-                let response = value.get("response");
-                if response
-                    .and_then(|r| r.get("subtype"))
-                    .and_then(Value::as_str)
-                    == Some("success")
-                    && response
-                        .and_then(|r| r.get("request_id"))
+                if value.pointer("/response/subtype").and_then(Value::as_str) == Some("success")
+                    && value
+                        .pointer("/response/request_id")
                         .and_then(Value::as_str)
                         .is_some_and(|id| id.starts_with(super::INTERRUPT_REQUEST_ID_PREFIX))
                 {
                     self.interrupted = true;
-                    self.invalidate("ambiguous");
+                    self.invalidate();
                 }
             }
             _ => return None,
@@ -559,219 +483,113 @@ impl ClaudeThroughput {
             })
         {
             self.last_emitted = Some(now);
-            Some(self.snapshot("running", None, None))
+            Some(self.snapshot("running", None, None, None))
         } else {
             None
         }
     }
 
     fn stream(&mut self, event: &Value, now: Instant) {
+        // Native deltas have no ID; the single open root message is their boundary.
+        // If an explicit ID is supplied it must agree with that boundary.
+        if event.get("type").and_then(Value::as_str) != Some("message_start") {
+            for id in [event.get("message_id"), event.pointer("/message/id")]
+                .into_iter()
+                .flatten()
+            {
+                if !self.message.as_ref().is_some_and(|message| {
+                    id.as_str().is_some() && id.as_str() == message.id.as_deref()
+                }) {
+                    self.invalidate();
+                    return;
+                }
+            }
+        }
         match event.get("type").and_then(Value::as_str) {
             Some("message_start") => {
-                let Some(id) = event
-                    .get("message")
-                    .and_then(|message| message.get("id"))
+                self.finish_message(false);
+                let id = event
+                    .pointer("/message/id")
                     .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty() && id.len() <= 4096)
-                else {
-                    self.invalidate("ambiguous");
-                    return;
-                };
-                if self
-                    .message
-                    .as_ref()
-                    .is_some_and(|message| !message.stopped || message.id == id)
-                {
-                    self.invalidate("ambiguous");
+                    .filter(|id| !id.is_empty() && id.len() <= 4096);
+                let id = id
+                    .filter(|id| self.seen.len() < MAX_MESSAGES && !self.seen.contains(*id))
+                    .map(str::to_owned);
+                if let Some(id) = &id {
+                    self.seen.insert(id.clone());
                 }
-                let mut message = Message::new(id);
-                if event
-                    .get("message")
-                    .and_then(|m| m.get("usage"))
-                    .is_some_and(|usage| message.usage(usage, false))
-                {
-                    self.invalidate("reasoning");
-                }
-                self.message = Some(message);
-            }
-            Some("content_block_start") => {
-                let kind = event
-                    .get("content_block")
-                    .and_then(|block| block.get("type"))
-                    .and_then(Value::as_str);
-                match kind {
-                    Some("text") => {}
-                    Some("thinking" | "redacted_thinking") => self.invalidate("reasoning"),
-                    Some("tool_use" | "server_tool_use") => self.invalidate("tools"),
-                    _ => self.invalidate("ambiguous"),
-                }
-                if let Some(message) = self.message.as_mut().filter(|m| !m.stopped) {
-                    if message.block.is_some() {
-                        self.invalidate("ambiguous");
-                        return;
-                    }
-                    message.block = event
-                        .get("index")
-                        .and_then(Value::as_u64)
-                        .map(|index| (index, kind == Some("text")));
-                    if message.block.is_none()
-                        || event
-                            .get("content_block")
-                            .and_then(|block| block.get("text"))
-                            .and_then(Value::as_str)
-                            .is_some_and(|text| !text.is_empty())
-                    {
-                        self.invalidate("ambiguous");
-                    }
-                } else {
-                    self.invalidate("ambiguous");
-                }
-            }
-            Some("content_block_delta") => {
-                let delta = event.get("delta");
-                match delta.and_then(|d| d.get("type")).and_then(Value::as_str) {
-                    Some("thinking_delta" | "signature_delta") => self.invalidate("reasoning"),
-                    Some("input_json_delta") => self.invalidate("tools"),
-                    Some("text_delta") => {
-                        if !delta
-                            .and_then(|d| d.get("text"))
-                            .and_then(Value::as_str)
-                            .is_some_and(|text| !text.is_empty())
-                        {
-                            return;
-                        }
-                        let index = event.get("index").and_then(Value::as_u64);
-                        if let Some(message) = self.message.as_mut().filter(|message| {
-                            !message.stopped
-                                && index.is_some_and(|index| message.block == Some((index, true)))
-                        }) {
-                            message.first_text.get_or_insert(now);
-                            message.last_text = Some(now);
-                            message.chunks = message.chunks.saturating_add(1);
-                        } else {
-                            self.invalidate("ambiguous");
-                        }
-                    }
-                    _ => self.invalidate("ambiguous"),
-                }
-            }
-            Some("content_block_stop") => {
-                let index = event.get("index").and_then(Value::as_u64);
-                if let Some(message) = self.message.as_mut().filter(|m| !m.stopped) {
-                    if message.block.map(|block| block.0) != index || index.is_none() {
-                        self.invalidate("ambiguous");
-                    } else {
-                        message.block = None;
-                    }
-                } else {
-                    self.invalidate("ambiguous");
-                }
+                self.message = Some(Message {
+                    invalid: id.is_none() || self.interrupted,
+                    id,
+                    start: now,
+                    baseline: event
+                        .pointer("/message/usage/output_tokens")
+                        .and_then(safe_count),
+                    latest: None,
+                    final_delta: false,
+                });
             }
             Some("message_delta") => {
-                if let Some(message) = self.message.as_mut().filter(|m| !m.stopped) {
-                    if let Some(reason) = event
-                        .get("delta")
-                        .and_then(|delta| delta.get("stop_reason"))
+                if let Some(message) = &mut self.message {
+                    let tokens = event.pointer("/usage/output_tokens").and_then(safe_count);
+                    if let Some(tokens) = tokens {
+                        let previous = message
+                            .latest
+                            .map(|(tokens, _)| tokens)
+                            .or(message.baseline);
+                        if previous.is_some_and(|previous| tokens < previous)
+                            || message.latest.is_some_and(|(_, previous)| now < previous)
+                        {
+                            message.invalid = true;
+                        }
+                        message.latest = Some((tokens, now));
+                    } else {
+                        message.invalid = true;
+                    }
+                    // A terminal delta (including tool_use/max_tokens) is required.
+                    message.final_delta = event
+                        .pointer("/delta/stop_reason")
                         .and_then(Value::as_str)
-                    {
-                        message.complete = reason == "end_turn";
-                    }
-                    if event
-                        .get("usage")
-                        .is_some_and(|usage| message.usage(usage, true))
-                    {
-                        self.invalidate("reasoning");
-                    }
-                } else {
-                    self.invalidate("ambiguous");
+                        .is_some_and(|reason| !reason.is_empty());
                 }
             }
-            Some("message_stop") => {
-                if let Some(message) = self.message.as_mut().filter(|m| !m.stopped) {
-                    message.stopped = true;
-                    if message.block.is_some() {
-                        self.invalidate("ambiguous");
-                    }
-                } else {
-                    self.invalidate("ambiguous");
-                }
+            Some("message_stop") => self.finish_message(true),
+            Some("content_block_start")
+                if event.pointer("/content_block/type").and_then(Value::as_str)
+                    == Some("server_tool_use") =>
+            {
+                self.invalidate()
             }
-            Some("ping") => {}
-            _ => self.invalidate("ambiguous"),
+            Some("error") => self.invalidate(),
+            _ => {}
         }
     }
 
-    fn assistant(&mut self, snapshot: &Value) {
-        let id = snapshot.get("id").and_then(Value::as_str);
-        if let Some(message) = self
-            .message
-            .as_mut()
-            .filter(|message| id == Some(message.id.as_str()))
-        {
-            if let Some(reason) = snapshot.get("stop_reason").and_then(Value::as_str) {
-                message.complete = reason == "end_turn";
-            }
-            // Assistant snapshots can be emitted before final message_delta;
-            // their output count is a placeholder, never final stream usage.
-        } else {
-            self.invalidate("non_streaming");
-        }
-        if let Some(blocks) = snapshot.get("content").and_then(Value::as_array) {
-            for block in blocks {
-                match block.get("type").and_then(Value::as_str) {
-                    Some("text") => {}
-                    Some("thinking" | "redacted_thinking") => self.invalidate("reasoning"),
-                    Some("tool_use" | "server_tool_use") => self.invalidate("tools"),
-                    _ => self.invalidate("ambiguous"),
-                }
-            }
-        } else {
-            self.invalidate("ambiguous");
-        }
-    }
-
-    fn generation(&self) -> (Option<Value>, Option<&'static str>) {
-        if let Some(reason) = self.reason {
-            return (None, Some(reason));
-        }
-        let Some(message) = self.message.as_ref() else {
-            return (None, Some("non_streaming"));
-        };
-        if !message.stopped {
-            return (None, Some("insufficient_timing"));
-        }
-        if !message.complete {
-            return (None, Some("ambiguous"));
-        }
-        let Some(tokens) = message.output_tokens.filter(|_| message.final_usage) else {
-            return (None, Some("missing_usage"));
-        };
-        if !message.no_hidden_thinking {
-            return (None, Some("reasoning"));
-        }
-        let elapsed = message
-            .first_text
-            .zip(message.last_text)
-            .map(|(first, last)| last.saturating_duration_since(first).as_millis());
-        if message.chunks < 2 || tokens <= 1 || !elapsed.is_some_and(|ms| ms > 0) {
-            return (None, Some("insufficient_timing"));
-        }
-        (
-            Some(json!({ "outputTokens": tokens, "elapsedMs": elapsed })),
-            None,
-        )
-    }
-
-    fn snapshot(&self, status: &str, output: Option<u64>, elapsed: Option<u64>) -> Value {
-        let (generation, reason) = self.generation();
+    fn snapshot(
+        &self,
+        status: &str,
+        output: Option<u64>,
+        elapsed: Option<u64>,
+        reason: Option<&str>,
+    ) -> Value {
+        let totals = self.samples.values().try_fold(
+            (0_u64, 0_u64),
+            |(tokens, ms), (next_tokens, next_ms)| {
+                Some((tokens.checked_add(*next_tokens)?, ms.checked_add(*next_ms)?))
+            },
+        );
+        let rate = totals
+            .filter(|_| !self.samples.is_empty() || self.excluded > 0)
+            .map(|(tokens, ms)| {
+                json!({
+                    "basis":"usage_reports", "outputTokens":tokens, "elapsedMs":ms,
+                    "samples":self.samples.len(), "excludedSamples":self.excluded,
+                })
+            });
         json!({
-            "version": 1,
-            "source": "claude",
-            "status": status,
-            "outputTokens": output,
-            "elapsedMs": elapsed,
-            "generation": generation,
-            "generationReason": reason,
+            "version":1, "source":"claude", "status":status,
+            "outputTokens":output, "elapsedMs":elapsed, "turnReason":reason,
+            "generation":null, "generationReason":"unavailable_timing", "outputRate":rate,
         })
     }
 }

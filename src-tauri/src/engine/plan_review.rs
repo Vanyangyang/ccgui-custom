@@ -152,6 +152,34 @@ impl PlanExecution {
     }
 }
 
+pub(crate) fn schema_contract_descriptor() -> Value {
+    serde_json::json!({
+        "reviewKinds": [
+            PlanReviewKind::NativeRequest.as_str(),
+            PlanReviewKind::NextTurn.as_str(),
+        ],
+        "statuses": [
+            PlanStatus::Draft.as_str(),
+            PlanStatus::AwaitingReview.as_str(),
+            PlanStatus::Submitting.as_str(),
+            PlanStatus::Approved.as_str(),
+            PlanStatus::ChangesRequested.as_str(),
+            PlanStatus::Deferred.as_str(),
+            PlanStatus::Cancelled.as_str(),
+            PlanStatus::Expired.as_str(),
+            PlanStatus::Superseded.as_str(),
+        ],
+        "executions": [
+            PlanExecution::NotStarted.as_str(),
+            PlanExecution::Starting.as_str(),
+            PlanExecution::Running.as_str(),
+            PlanExecution::Completed.as_str(),
+            PlanExecution::Failed.as_str(),
+            PlanExecution::Unknown.as_str(),
+        ],
+    })
+}
+
 /// 用户决策。前端只提交这个枚举 + 可选反馈文本；批准不携带任何原生参数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -26,29 +26,61 @@ describe("composer subscription quota status", () => {
     await act(async () => trigger.click());
     return document.querySelector('[role="dialog"]')!;
   }
+  it.each([[0, "100%"], [100, "0%"], [62.125, "37.88%"]])("shows weekly remaining quota for %s percent used in summary, aria and details", async (usedPercentage, remaining) => {
+    await render({ status: "ready", collectedAt: NOW, windows: { fiveHour: { usedPercentage: 35 }, sevenDay: { usedPercentage } } });
+    expect(container.textContent).toBe(`5h 35% · 7d remaining ${remaining}`);
+    expect(container.querySelector("button")?.getAttribute("aria-label")).toContain(`7d remaining ${remaining}`);
+    const details = await openDetails();
+    const weeklyLabel = [...details.querySelectorAll("dt")].find(node => node.textContent === "7-day remaining");
+    expect(weeklyLabel?.nextElementSibling?.textContent).toBe(remaining);
+    const fiveHourLabel = [...details.querySelectorAll("dt")].find(node => node.textContent === "5-hour usage");
+    expect(fiveHourLabel?.nextElementSibling?.textContent).toBe("35%");
+    const fills = [...details.querySelectorAll<HTMLElement>(".bg-chart-track > div")].map(node => node.style.width);
+    expect(fills).toEqual(["35%", `${100 - usedPercentage}%`]);
+  });
+  it.each([NaN, Infinity, -1, 101])("does not derive weekly remaining from invalid percentage %s", async usedPercentage => {
+    await render({ status: "ready", collectedAt: NOW, windows: { fiveHour: { usedPercentage: 35 }, sevenDay: { usedPercentage } } });
+    expect(container.textContent).toBe("5h 35% · 7d remaining —");
+    const details = await openDetails();
+    const weeklyLabel = [...details.querySelectorAll("dt")].find(node => node.textContent === "7-day remaining");
+    expect(weeklyLabel?.nextElementSibling?.textContent).toBe("—");
+  });
+  it("clears weekly remaining after reset, snapshot expiry and account changes", async () => {
+    const windows = { sevenDay: { usedPercentage: 14, resetsAt: NOW + 60 } };
+    await render({ status: "ready", collectedAt: NOW, windows });
+    const details = await openDetails();
+    const weeklyValue = () => [...details.querySelectorAll("dt")].find(node => node.textContent === "7-day remaining")?.nextElementSibling?.textContent;
+    expect(weeklyValue()).toBe("86%");
+    await render({ status: "ready", collectedAt: NOW + 60, windows }, false, NOW + 60);
+    expect(container.textContent).toContain("7d remaining 86%");
+    expect(weeklyValue()).toBe("86%");
+    await render({ status: "ready", collectedAt: NOW - 3600, windows });
+    expect(weeklyValue()).toBe("86%");
+    await render({ status: "unavailable", errorCode: "auth_changed", windows });
+    expect(weeklyValue()).toBe("—");
+  });
   it("shows real zero, fractional percent, and a missing window without false zeros", async () => {
     await render({ status: "ready", collectedAt: NOW, windows: { fiveHour: { usedPercentage: 0 } } });
-    expect(container.textContent).toBe("5h 0% · 7d —");
-    expect(container.querySelector("button")?.getAttribute("aria-label")).toContain("Claude subscription · 5h 0% · 7d —");
+    expect(container.textContent).toBe("5h 0% · 7d remaining —");
+    expect(container.querySelector("button")?.getAttribute("aria-label")).toContain("Claude subscription · 5h 0% · 7d remaining —");
     await render({ status: "ready", collectedAt: NOW, windows: { fiveHour: { usedPercentage: 0.8 }, sevenDay: { usedPercentage: 62 } } });
-    expect(container.textContent).toBe("5h 0.8% · 7d 62%");
-    await render(); expect(container.textContent).toBe("5h — · 7d —");
+    expect(container.textContent).toBe("5h 0.8% · 7d remaining 38%");
+    await render(); expect(container.textContent).toBe("5h — · 7d remaining —");
     expect(refresh).not.toHaveBeenCalled();
   });
-  it("opens independent details with exact local reset, countdown and collection time", async () => {
+  it("opens independent details with exact local reset and countdown", async () => {
     await render({ status: "ready", collectedAt: NOW - 30, windows: { fiveHour: { usedPercentage: 35, resetsAt: NOW + 3660 }, sevenDay: { usedPercentage: 62 } } });
     const details = await openDetails();
     expect(details).not.toBeNull();
     expect(details.textContent).toContain("5-hour usage");
-    expect(details.textContent).toContain("7-day usage");
+    expect(details.textContent).toContain("7-day remaining");
     expect(details.textContent).toContain(new Date((NOW + 3660) * 1000).toLocaleString("en"));
     expect(details.textContent).toContain("in 1h 1m");
     expect(details.textContent).toContain(new Date((NOW - 30) * 1000).toLocaleString("en"));
     expect(details.textContent).toContain("Reset time unavailable");
+    expect(details.textContent).not.toContain("Account");
+    expect(details.textContent).not.toContain("Update info");
     expect(refresh).not.toHaveBeenCalled();
-    const button = [...details.querySelectorAll("button")].find(button => button.textContent?.includes("Update info"))!;
-    await act(async () => button.click());
-    expect(refresh).toHaveBeenCalledOnce();
   });
   it("shows reset times beside percentages without opening details and clears invalidated times", async () => {
     await i18n.changeLanguage("zh");
@@ -62,34 +94,35 @@ describe("composer subscription quota status", () => {
     await render(snapshot, false, current);
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect([...container.querySelectorAll("time")].map(node => node.textContent)).toEqual(["5h 23:49 重置", "7d 10/5 03:59 重置"]);
-    expect(container.textContent).toContain("5h 31% · 7d 4%");
+    expect(container.textContent).toContain("5h 31% · 7d 剩余 96%");
     expect(container.querySelector("time")?.dateTime).toBe(new Date(fiveHourReset * 1000).toISOString());
     expect(container.querySelector("time")?.title).toContain(new Date(fiveHourReset * 1000).toLocaleString("zh"));
     expect(container.querySelector("button")?.getAttribute("aria-label")).toContain("5h 23:49 重置");
     expect(refresh).not.toHaveBeenCalled();
     await render({ ...snapshot, collectedAt: fiveHourReset + 1 }, false, fiveHourReset + 1);
     expect([...container.querySelectorAll("time")].map(node => node.textContent)).toEqual(["7d 10/5 03:59 重置"]);
-    expect(container.textContent).toContain("5h — · 7d 4%");
+    expect(container.textContent).toContain("5h 31% · 7d 剩余 96%");
     await render({ status: "unavailable", windows: {}, errorCode: "auth_changed" }, false, current);
     expect(container.querySelector("time")).toBeNull();
   });
-  it("exposes stale status accessibly and hides malformed or expired values", async () => {
+  it("hides stale labels and malformed values, and still explains an expired snapshot", async () => {
     await render({ status: "ready", collectedAt: NOW - 120, windows: { fiveHour: { usedPercentage: 35 }, sevenDay: { usedPercentage: Infinity } } });
-    expect(container.querySelector("button")?.getAttribute("aria-label")).toContain("Stale");
+    expect(container.querySelector("button")?.getAttribute("aria-label")).not.toContain("Stale");
     const details = await openDetails();
-    expect(details.textContent).toContain("Last known usage");
+    expect(details.textContent).not.toContain("Last known usage");
     expect(details.textContent).not.toContain("Infinity");
     await render({ status: "ready", collectedAt: NOW - 601, windows: { fiveHour: { usedPercentage: 35 } } });
     expect(container.textContent).toContain("5h 35%");
-    expect(details.textContent).toContain("Last usage received");
+    expect(details.textContent).toContain(new Date((NOW - 601) * 1000).toLocaleString("en"));
     await render({ status: "ready", collectedAt: NOW - 3600, windows: { fiveHour: { usedPercentage: 35 } } });
-    expect(container.textContent).toBe("5h — · 7d —");
-    expect(details.textContent).toContain("over an hour old");
+    expect(container.textContent).toContain("5h 35%");
+    expect(details.textContent).toContain(new Date((NOW - 3600) * 1000).toLocaleString("en"));
+    expect(details.textContent).not.toContain("over an hour old");
   });
   it("shows the CLI account and plan only inside details and clears them with a changed account", async () => {
     const account = { email: "long-account-name.with-extra-characters@example.com", plan: "Claude Team" };
     await render({ status: "ready", collectedAt: NOW, account, windows: { fiveHour: { usedPercentage: 0 } } });
-    expect(container.textContent).toBe("5h 0% · 7d —");
+    expect(container.textContent).toBe("5h 0% · 7d remaining —");
     const details = await openDetails();
     expect(details.textContent).toContain(account.email);
     expect(details.textContent).toContain("Claude Team");
@@ -98,7 +131,8 @@ describe("composer subscription quota status", () => {
     await render({ status: "unavailable", windows: {}, errorCode: "auth_changed" });
     expect(details.textContent).not.toContain(account.email);
     expect(details.textContent).not.toContain("Claude Team");
-    expect([...details.querySelectorAll("dd")].slice(0, 2).map(node => node.textContent)).toEqual(["Not available", "Not available"]);
+    expect(details.textContent).not.toContain("Account");
+    expect(details.textContent).not.toContain("Not available");
     await render({ status: "ready", collectedAt: NOW, account: { email: "other@example.com", plan: "Claude Max" }, windows: { fiveHour: { usedPercentage: 12 } } });
     expect(details.textContent).toContain("other@example.com");
     expect(details.textContent).toContain("Claude Max");
@@ -108,8 +142,9 @@ describe("composer subscription quota status", () => {
     await render({ status: "unavailable", account: { plan: "Claude Pro" }, windows: {} });
     const details = await openDetails();
     expect(details.textContent).toContain("Claude Pro");
-    expect(details.querySelector("dd")?.textContent).toBe("Not available");
-    expect(container.textContent).toBe("5h — · 7d —");
+    expect(details.textContent).not.toContain("Account");
+    expect(details.textContent).not.toContain("Not available");
+    expect(container.textContent).toBe("5h — · 7d remaining —");
     await render({ status: "unavailable", account: { email: "<img src=x onerror=alert(1)>", plan: "Claude Team" }, windows: {} });
     expect(details.textContent).toContain("<img src=x onerror=alert(1)>");
     expect(details.querySelector("img")).toBeNull();
@@ -118,7 +153,7 @@ describe("composer subscription quota status", () => {
     const collectedAt = NOW - 7200;
     await render({ status: "unavailable", collectedAt, errorCode: "quota_expired",
       account: { email: "reader@example.com", plan: "Claude Team" }, windows: {} });
-    expect(container.textContent).toBe("5h — · 7d —");
+    expect(container.textContent).toBe("5h — · 7d remaining —");
     const details = await openDetails();
     expect(details.textContent).toContain("reader@example.com");
     expect(details.textContent).toContain("Claude Team");
@@ -137,7 +172,7 @@ describe("composer subscription quota status", () => {
     });
     const details = document.querySelector('[role="dialog"]')!;
     expect(details).not.toBeNull();
-    expect(details.querySelector("button")?.disabled).toBe(true);
+    expect(details.textContent).not.toContain("Update info");
     await act(async () => details.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(refresh).not.toHaveBeenCalled();
@@ -151,7 +186,10 @@ describe("composer subscription quota status", () => {
     expect(details.textContent).toContain("订阅计划");
     expect(details.textContent).toContain("reader@example.com");
     expect(details.textContent).toContain("5 小时额度");
+    expect(details.textContent).toContain("7 天剩余额度");
     expect(details.textContent).toContain("1 小时 1 分钟后");
-    expect(details.textContent).toContain("旧数据");
+    expect(details.textContent).not.toContain("旧数据");
+    expect(details.textContent).not.toContain("更新信息");
+    expect(details.textContent).not.toContain("来自正常对话");
   });
 });

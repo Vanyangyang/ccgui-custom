@@ -268,6 +268,30 @@ pub fn kimi_prompt_with_images(prompt: &str, images: &[String], workspace: &Path
     out
 }
 
+/// Antigravity (`agy`) image injection: absolute image paths the CLI reads via
+/// `view_file` (binary image mode: `AbsolutePath` only, no `StartLine`/`EndLine`).
+/// Marker lets history parsing strip the instruction block and recover `images`.
+pub const AGY_IMAGE_MARKER: &str = "\n\n<!-- ccgui:agy-image-attachments -->\n";
+
+pub fn agy_prompt_with_images(prompt: &str, images: &[String], workspace: &Path) -> String {
+    let paths: Vec<PathBuf> = images
+        .iter()
+        .filter_map(|raw| absolutize_image_path(raw, workspace))
+        .collect();
+    if paths.is_empty() {
+        return prompt.to_string();
+    }
+    let mut out = prompt.trim_end().to_string();
+    out.push_str(AGY_IMAGE_MARKER);
+    out.push_str("The user attached the following image file(s). ");
+    out.push_str("You MUST call `view_file` (with `AbsolutePath` only, omitting `StartLine` and `EndLine`) on each path below before answering any question about visual content.\n");
+    for (index, path) in paths.iter().enumerate() {
+        out.push_str(&format!("{}. {}\n", index + 1, path.display()));
+        out.push_str(&format!("<image path=\"{}\"></image>\n", path.display()));
+    }
+    out
+}
+
 /// Grok ACP content blocks for `--prompt-file`; None when no images.
 pub fn grok_prompt_json(
     prompt: &str,

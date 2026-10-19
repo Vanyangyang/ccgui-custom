@@ -194,29 +194,35 @@ impl Engine for AgyEngine {
     fn supports_effort(&self) -> bool {
         true
     }
+    fn supports_compact(&self) -> bool {
+        true
+    }
 
     fn supported_permissions(&self) -> &'static [&'static str] {
         &["auto", "plan", "bypass"]
     }
 
     fn build_command(&self, req: &SendRequest, bin: &str) -> Result<BuiltCommand, String> {
+        let is_compact = super::parse_compact_prompt(&req.prompt).is_some();
+        let session_id = req
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if is_compact && session_id.is_none() {
+            return Err("当前会话尚未建立，无法压缩上下文".into());
+        }
         self.throughput
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .begin(
-                req.session_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-                Instant::now(),
-            );
+            .begin(session_id, Instant::now());
         let mut cmd = command_for_binary(bin);
         let bridged = req
             .model
             .as_deref()
             .map(str::trim)
             .is_some_and(super::agy_vertex::is_bridge_model);
-        if let Some(id) = req.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(id) = session_id {
             validate_resume(id, bridged)?;
         }
         if bridged {
@@ -234,7 +240,9 @@ impl Engine for AgyEngine {
 
         match self.resolve_permission(req.permission.as_deref()) {
             "bypass" => {
-                cmd.arg("--disable-slash-commands");
+                if !is_compact {
+                    cmd.arg("--disable-slash-commands");
+                }
                 cmd.arg("--dangerously-skip-permissions");
             }
             "plan" => {
@@ -242,7 +250,9 @@ impl Engine for AgyEngine {
                 cmd.arg("plan");
             }
             _ => {
-                cmd.arg("--disable-slash-commands");
+                if !is_compact {
+                    cmd.arg("--disable-slash-commands");
+                }
                 cmd.arg("--mode");
                 cmd.arg("accept-edits");
             }
@@ -300,18 +310,16 @@ impl Engine for AgyEngine {
             }
         }
 
-        if let Some(session_id) = req
-            .session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(session_id) = session_id {
             cmd.arg("--conversation");
             cmd.arg(session_id);
         }
 
-        let prompt_text =
-            super::images::agy_prompt_with_images(&req.prompt, &req.images, &req.workspace);
+        let prompt_text = if is_compact {
+            "/compact".to_string()
+        } else {
+            super::images::agy_prompt_with_images(&req.prompt, &req.images, &req.workspace)
+        };
         // `--print` is a string flag: the next token is the prompt. Keep it last
         // so a following option can never be swallowed as the prompt value.
         cmd.arg("--print");
@@ -369,13 +377,44 @@ impl Engine for AgyEngine {
                         super::agy_vertex::display_model(model).to_string(),
                     ));
                 }
+                if init
+                    .get("expanded_commands")
+                    .or_else(|| value.get("expanded_commands"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|cmds| {
+                        cmds.iter()
+                            .any(|c| string_field(c, "name") == Some("compact"))
+                    })
+                {
+                    out.push(EngineEvent::Compaction {
+                        active: true,
+                        reason: Some("manual".to_string()),
+                    });
+                }
             }
             "step_update" => {
                 let step = nested(&value, "step_update");
                 let id = string_field(&value, "conversation_id")
                     .or_else(|| string_field(step, "conversation_id"));
                 telemetry.step(step, id);
-                parse_step_update(step, out);
+                let emit_tool_call = step
+                    .get("tool_info")
+                    .is_some_and(Value::is_object)
+                    && telemetry.claim_tool_step(step);
+                parse_step_update(step, emit_tool_call, out);
+                if string_field(step, "step_type") == Some("checkpoint") {
+                    match string_field(step, "state") {
+                        Some("ACTIVE") => out.push(EngineEvent::Compaction {
+                            active: true,
+                            reason: None,
+                        }),
+                        Some("DONE") => out.push(EngineEvent::Compaction {
+                            active: false,
+                            reason: None,
+                        }),
+                        _ => {}
+                    }
+                }
                 // A multi-step turn used to show nothing until its very end.
                 // Each finished root model response refreshes the live rate.
                 if string_field(step, "step_type") == Some("agent_response")
@@ -394,11 +433,7 @@ impl Engine for AgyEngine {
                     attach_context_window(telemetry.usage(result.get("usage"))),
                     conversation_id,
                 ));
-                let status = string_field(result, "status").unwrap_or("");
-                let partial = !(status.is_empty()
-                    || status.eq_ignore_ascii_case("success")
-                    || status.eq_ignore_ascii_case("ok"))
-                    || result.get("error").is_some_and(|e| !e.is_null())
+                let partial = !result_succeeded(result)
                     || result.get("interrupted").and_then(Value::as_bool) == Some(true);
                 if let Some(sample) = telemetry.finish(partial, Instant::now()) {
                     out.push(EngineEvent::Throughput(sample));
@@ -475,7 +510,7 @@ fn push_conversation_id(value: &Value, out: &mut Vec<EngineEvent>) {
     }
 }
 
-fn parse_step_update(step: &Value, out: &mut Vec<EngineEvent>) {
+fn parse_step_update(step: &Value, emit_tool_call: bool, out: &mut Vec<EngineEvent>) {
     if let Some(delta) = step
         .get("text_delta")
         .and_then(Value::as_str)
@@ -498,7 +533,7 @@ fn parse_step_update(step: &Value, out: &mut Vec<EngineEvent>) {
         .get("parameters")
         .or_else(|| tool.get("args"))
         .or_else(|| tool.get("input"));
-    if args.is_some() || tool.get("output").is_none() {
+    if emit_tool_call && (args.is_some() || tool.get("output").is_none()) {
         out.push(tool_call_message(name, args));
     }
     if let Some(error) = tool.get("error").filter(|v| !v.is_null()) {
@@ -513,6 +548,19 @@ fn parse_step_update(step: &Value, out: &mut Vec<EngineEvent>) {
             out.push(tool_result_patch(name, Some(output)));
         }
     }
+}
+
+/// AGY's `BuildJSONOutput` copies `LastStepError(allSteps)` into `result.error`
+/// across the whole conversation trajectory (including earlier recovered retry
+/// `ERROR_MESSAGE` steps) before `EmitFinal` sets `status: "SUCCESS"`. An
+/// explicit `SUCCESS`/`OK` verdict means the turn recovered and completed;
+/// `result.error` alone is only terminal when `status` is absent or non-OK.
+fn result_succeeded(result: &Value) -> bool {
+    let status = string_field(result, "status").unwrap_or("");
+    if status.eq_ignore_ascii_case("success") || status.eq_ignore_ascii_case("ok") {
+        return true;
+    }
+    status.is_empty() && result.get("error").is_none_or(Value::is_null)
 }
 
 fn parse_result(result: &Value, usage: Option<Value>, out: &mut Vec<EngineEvent>) {
@@ -540,20 +588,13 @@ fn parse_result(result: &Value, usage: Option<Value>, out: &mut Vec<EngineEvent>
     if let Some(usage) = usage.clone() {
         out.push(EngineEvent::Usage(usage));
     }
-    let status = string_field(result, "status").unwrap_or("");
-    let ok = status.is_empty()
-        || status.eq_ignore_ascii_case("success")
-        || status.eq_ignore_ascii_case("ok");
-    if !ok {
+    if !result_succeeded(result) {
+        let status = string_field(result, "status").unwrap_or("agy error");
         let message = string_field(result, "error")
             .or_else(|| string_field(result, "message"))
             .unwrap_or(status)
             .to_string();
         out.push(EngineEvent::Error(message));
-        return;
-    }
-    if let Some(error) = string_field(result, "error") {
-        out.push(EngineEvent::Error(error.to_string()));
         return;
     }
     let session_id = string_field(result, "conversation_id").map(str::to_string);
@@ -850,16 +891,35 @@ mod tests {
 
     #[test]
     fn result_error_status_is_terminal_error() {
-        let ev = events(
+        for raw in [
             r#"{"event":"result","result":{"status":"ERROR","error":"RESOURCE_EXHAUSTED"}}"#,
-        );
-        match &ev[..] {
-            [EngineEvent::Throughput(sample), EngineEvent::Usage(_), EngineEvent::Error(msg)] => {
-                assert_eq!(msg, "RESOURCE_EXHAUSTED");
-                assert_eq!(sample["status"], "partial");
+            r#"{"event":"result","result":{"error":"RESOURCE_EXHAUSTED"}}"#,
+        ] {
+            let ev = events(raw);
+            match &ev[..] {
+                [EngineEvent::Throughput(sample), EngineEvent::Usage(_), EngineEvent::Error(msg)] => {
+                    assert_eq!(msg, "RESOURCE_EXHAUSTED");
+                    assert_eq!(sample["status"], "partial");
+                }
+                other => panic!("unexpected: {other:?}"),
             }
-            other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn success_result_ignores_recovered_trajectory_retry_error() {
+        let ev = events(
+            r#"{"event":"result","result":{"status":"SUCCESS","conversation_id":"abc-1","error":"API error (attempt 1): request failed: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse\": EOF","usage":{"input_tokens":10,"output_tokens":5}}}"#,
+        );
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            EngineEvent::Throughput(sample) if sample["status"] == "complete"
+        )));
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            EngineEvent::Done { session_id: Some(id), .. } if id == "abc-1"
+        )));
+        assert!(!ev.iter().any(|e| matches!(e, EngineEvent::Error(_))));
     }
 
     #[test]
@@ -1147,5 +1207,98 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].model.as_deref(), Some("gemini-4-argon-high"));
         assert_eq!(sessions[0].effort, None);
+    }
+
+    #[test]
+    fn compact_prompt_enables_slash_commands_requires_session_and_emits_compaction_events() {
+        let engine = AgyEngine::new();
+        assert!(engine.supports_compact());
+
+        let mut missing_session = req(Some("auto"));
+        missing_session.prompt = "/compact".into();
+        assert!(engine.build_command(&missing_session, "agy").is_err());
+
+        for permission in ["auto", "plan", "bypass"] {
+            let mut request = req(Some(permission));
+            request.session_id = Some("compact-session".into());
+            request.prompt = "/compact 聚焦改动".into();
+            let args = argv(&request);
+            assert!(
+                !args.contains(&"--disable-slash-commands".to_string()),
+                "compact must not disable slash commands in {permission} mode: {args:?}"
+            );
+            assert_eq!(&args[args.len() - 2..], &["--print", "/compact"]);
+        }
+
+        let mut request = req(Some("auto"));
+        request.session_id = Some("compact-session".into());
+        request.prompt = "/compact".into();
+        engine.build_command(&request, "agy").unwrap();
+
+        let mut out = Vec::new();
+        for line in [
+            serde_json::json!({
+                "event": "init",
+                "conversation_id": "compact-session",
+                "init": {
+                    "model": "gemini-api://ccgui-vertex/medium/models/gemini-4-argon",
+                    "expanded_commands": [{"name": "compact", "type": "system"}]
+                }
+            }),
+            serde_json::json!({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "compact-session",
+                    "step_index": 2,
+                    "state": "DONE",
+                    "step_type": "user_input"
+                }
+            }),
+            serde_json::json!({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "compact-session",
+                    "step_index": 4,
+                    "state": "ACTIVE",
+                    "step_type": "checkpoint"
+                }
+            }),
+            serde_json::json!({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "compact-session",
+                    "step_index": 4,
+                    "state": "DONE",
+                    "step_type": "checkpoint"
+                }
+            }),
+            serde_json::json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": "compact-session",
+                    "status": "SUCCESS",
+                    "usage": {"input_tokens": 500, "output_tokens": 100}
+                }
+            }),
+        ] {
+            engine.parse_line(&line.to_string(), &mut out);
+        }
+
+        assert!(out.iter().any(|e| matches!(e, EngineEvent::Model(m) if m == "gemini-4-argon")));
+        let compactions: Vec<_> = out
+            .iter()
+            .filter_map(|e| match e {
+                EngineEvent::Compaction { active, reason } => Some((*active, reason.as_deref())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            compactions,
+            vec![(true, Some("manual")), (true, None), (false, None)]
+        );
+        assert!(out.iter().any(|e| matches!(
+            e,
+            EngineEvent::Done { session_id: Some(id), .. } if id == "compact-session"
+        )));
     }
 }

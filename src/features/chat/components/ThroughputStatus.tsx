@@ -49,7 +49,7 @@ export function ThroughputStatus({ throughput, scope }: { throughput: Throughput
     <Button
       ref={triggerRef}
       aria-label={`${label} · ${t(`chat.throughputStatus.${status}`)} · ${t("chat.throughputAverageHint")}`}
-      className="flex min-w-0 max-w-full cursor-pointer flex-wrap items-center rounded-full px-1.5 py-1 text-caption-1-regular tabular-nums text-text-tertiary outline-none transition-colors duration-150 hover:bg-background-tertiary-default focus-visible:ring-2 focus-visible:ring-border-focus-ring motion-reduce:transition-none"
+      className="flex min-w-0 max-w-full cursor-pointer flex-wrap items-center rounded-full bg-background-secondary-default px-2.5 py-1 text-caption-1-regular tabular-nums text-text-tertiary outline-none transition-colors duration-150 hover:bg-background-tertiary-default focus-visible:ring-2 focus-visible:ring-border-focus-ring motion-reduce:transition-none"
     >
       {labels.map((text, index) => <span key={text} title={t(text === sessionLabel ? "chat.throughputAggregateHint" : text === turnLabel ? "chat.throughputAverageHint" : "chat.throughputGenerationHint")} className="whitespace-nowrap">{index > 0 ? " · " : ""}{text}</span>)}
     </Button>

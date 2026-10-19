@@ -11,6 +11,9 @@ pub enum EngineEvent {
     Delta(String),
     /// Reasoning/thinking delta (append).
     Thinking(String),
+    /// Completed generated/tool image attachments, emitted as a standalone
+    /// assistant message through the existing message wire contract.
+    AssistantImages(Vec<String>),
     /// A completed message block (role, text). `path` carries the target
     /// file of a tool call (read/edit/write/...) so the UI can render a
     /// file chip; None for everything else. `args` is the tool-call payload

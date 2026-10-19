@@ -53,6 +53,7 @@ const PERMISSION_POPOVER = cx(
 );
 
 export interface PermissionMenuProps {
+  engine?: string;
   /** Controlled mode. Left out, the picker keeps its own selection. */
   value?: ComposerPermission;
   defaultValue?: ComposerPermission;
@@ -70,6 +71,7 @@ export interface PermissionMenuProps {
 }
 
 export function PermissionMenu({
+  engine,
   value,
   defaultValue = "auto",
   onChange,
@@ -91,7 +93,11 @@ export function PermissionMenu({
   const current =
     COMPOSER_PERMISSIONS.find((option) => option.id === selected) ?? COMPOSER_PERMISSIONS[0];
   const CurrentIcon = current.icon;
-  const label = (option: typeof current) => t(`chat.${supportsAutoReview && option.id === "auto" ? "permissionAutoReview" : option.labelKey}`);
+  const keyFor = (option: typeof current, description = false) => engine === "agy"
+    ? `permissionAgy${option.id[0].toUpperCase()}${option.id.slice(1)}${description ? "Desc" : ""}`
+    : supportsAutoReview && option.id === "auto" ? `permissionAutoReview${description ? "Desc" : ""}`
+    : description ? option.descriptionKey : option.labelKey;
+  const label = (option: typeof current) => t(`chat.${keyFor(option)}`);
 
   const select = (next: ComposerPermission) => {
     setInternal(next);
@@ -173,7 +179,7 @@ export function PermissionMenu({
             {COMPOSER_PERMISSIONS.map((option) => {
               const Icon = option.icon;
               const checked = option.id === selected;
-              const disabled = supported !== undefined && !supported.includes(option.id);
+              const disabled = (engine === "agy" && option.id === "manual") || (supported !== undefined && !supported.includes(option.id));
               return (
                 <button
                   key={option.id}
@@ -207,7 +213,7 @@ export function PermissionMenu({
                       {label(option)}
                     </span>
                     <span className="truncate text-body-2-medium text-text-tertiary">
-                      {t(`chat.${supportsAutoReview && option.id === "auto" ? "permissionAutoReviewDesc" : option.descriptionKey}`)}
+                      {t(`chat.${keyFor(option, true)}`)}
                     </span>
                   </span>
                 </button>

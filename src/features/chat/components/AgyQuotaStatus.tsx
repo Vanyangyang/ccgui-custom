@@ -4,7 +4,10 @@ import { Button as AriaButton, Dialog, DialogTrigger, Popover } from "react-aria
 import { Button } from "@/components/base/buttons/button";
 import { ActionFeedbackIcon } from "@/components/base/action-feedback";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
+import ExternalLink from "lucide-react/dist/esm/icons/external-link";
 import type { AgyQuotaSnapshot } from "@/lib/ipc";
+import { openExternal } from "@/lib/platform";
+import { AGY_VERTEX_LINKS, useAgyVertexCredits } from "@/features/settings/agy-vertex-guardrail";
 import { useDismissOnOutsidePress, useTriggerToggle } from "@/utils/use-dismiss-on-outside-press";
 import { QuotaFact, QuotaMeter } from "./quota-meter";
 import { agyQuotaModelGroup, compactQuotaReset, quotaResetCountdown, validAgyQuotaSnapshot } from "../agy-quota";
@@ -18,6 +21,7 @@ export function AgyQuotaStatus({ snapshot, model, loading, refresh, now = Date.n
   const popoverRef = useRef<HTMLElement>(null);
   useDismissOnOutsidePress(open, () => setOpen(false), [triggerRef, popoverRef]);
   const allowOpenChange = useTriggerToggle(open, triggerRef);
+  const { credits: vertexCredits, sync: syncVertexCredits } = useAgyVertexCredits();
   const quota = snapshot ? validAgyQuotaSnapshot(snapshot, now) : undefined;
   const activeId = agyQuotaModelGroup(model);
   const active = quota?.groups.find(group => group.id === activeId);
@@ -35,7 +39,7 @@ export function AgyQuotaStatus({ snapshot, model, loading, refresh, now = Date.n
   const validTime = quota?.status !== "unavailable" && collectedAt !== undefined && Number.isFinite(collectedAt) && collectedAt > 0 && collectedAt <= now && Number.isFinite(new Date(collectedAt * 1000).getTime());
   return <DialogTrigger isOpen={open} onOpenChange={next => { if (allowOpenChange(next)) setOpen(next); }}>
     <AriaButton ref={triggerRef} aria-label={`${t("chat.agyQuotaPlan")} · ${summary}${resets.length ? ` · ${resets.map(reset => reset.label).join(" · ")}` : ""}${stale ? ` · ${t("chat.quotaStaleShort")}` : ""}`}
-      className="flex min-w-0 max-w-full cursor-pointer flex-wrap items-center justify-end gap-x-3 rounded-full px-1.5 py-1 text-caption-1-regular text-text-tertiary outline-none transition-colors duration-150 hover:bg-background-tertiary-default active:bg-background-tertiary-default focus-visible:ring-2 focus-visible:ring-border-focus-ring motion-reduce:transition-none">
+      className="flex min-w-0 max-w-full cursor-pointer flex-wrap items-center justify-end gap-x-3 rounded-full bg-background-secondary-default px-2.5 py-1 text-caption-1-regular text-text-tertiary outline-none transition-colors duration-150 hover:bg-background-tertiary-default active:bg-background-tertiary-default focus-visible:ring-2 focus-visible:ring-border-focus-ring motion-reduce:transition-none">
       <span>{summary}{stale && <span className="text-text-warning-primary" aria-hidden> · {t("chat.quotaStaleShort")}</span>}</span>
     </AriaButton>
     <Popover ref={popoverRef} isNonModal placement="top end" offset={8}
@@ -61,7 +65,7 @@ export function AgyQuotaStatus({ snapshot, model, loading, refresh, now = Date.n
             })}</dl>
           </section>;
         })}
-        {quota && quota.status !== "unavailable" && quota.credits && <dl><QuotaFact label={t("chat.quotaCredits")}
+        {quota && quota.status !== "unavailable" && quota.credits && <dl><QuotaFact label={t("chat.agyQuotaCredits")}
           value={new Intl.NumberFormat(i18n.language, { maximumFractionDigits: 2 }).format(quota.credits.remaining)} /></dl>}
         <div role="status" className="flex flex-col gap-1 text-caption-1-regular text-text-tertiary">
           {stale && <p>{t("chat.quotaStale")}</p>}
@@ -70,11 +74,44 @@ export function AgyQuotaStatus({ snapshot, model, loading, refresh, now = Date.n
         </div>
         <div className="flex items-center justify-between gap-2 border-t border-border-button-default pt-2">
           <span className="text-caption-1-regular text-text-tertiary">{t("chat.agyQuotaSource")}</span>
-          <Button size="xs" disabled={loading} onClick={() => { void refresh(); }}>
+          <Button size="xs" disabled={loading} onClick={() => { void refresh(); void syncVertexCredits(); }}>
             <ActionFeedbackIcon icon={RefreshCw} feedback={loading ? "running" : "idle"} spin iconClassName="size-3" />
             {t(loading ? "chat.quotaRefreshing" : "chat.quotaRefresh")}
           </Button>
         </div>
+        <section aria-label={t("chat.agyVertexCredits")} className="flex flex-col gap-2 border-t border-border-button-default pt-3">
+          <div className="flex items-center justify-between gap-2">
+            <h4 className="text-caption-1-medium text-text-secondary">{t("chat.agyVertexCredits")}</h4>
+            <span className="text-caption-1-regular text-text-tertiary">
+              {t("chat.agyQuotaPromoGuardrail")}
+            </span>
+          </div>
+          <dl className="flex flex-col gap-2">
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center justify-between gap-3 text-caption-1-regular text-text-secondary">
+                <dt>{t("chat.agyQuotaPromoTrial")}</dt>
+                <dd className="font-mono text-text-primary">
+                  {vertexCredits.freeTrialCredit} / {vertexCredits.freeTrialOriginalCredit} ({vertexCredits.freeTrialRemainingPercent}%)
+                </dd>
+              </div>
+              <QuotaMeter usedPercentage={100 - vertexCredits.freeTrialRemainingPercent} remaining />
+            </div>
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center justify-between gap-3 text-caption-1-regular text-text-secondary">
+                <dt>{t("chat.agyQuotaPromoGdp")}</dt>
+                <dd className="font-mono text-text-primary">
+                  {vertexCredits.gdpMonthlyCredit} ({vertexCredits.gdpMonthlyRemainingPercent}%)
+                </dd>
+              </div>
+              <QuotaMeter usedPercentage={100 - vertexCredits.gdpMonthlyRemainingPercent} remaining />
+            </div>
+          </dl>
+          <p className="text-caption-1-regular text-text-tertiary">{t("chat.agyVertexCreditsNote")}</p>
+          <Button size="xs" onClick={() => openExternal(AGY_VERTEX_LINKS.credits)}>
+            <ExternalLink className="size-3" aria-hidden />
+            {t("settings.agyVertexGuardrailOpenCredits")}
+          </Button>
+        </section>
       </Dialog>
     </Popover>
   </DialogTrigger>;

@@ -124,6 +124,7 @@ pub(super) const CLI_ALIASES: &[(&str, &str)] = &[
 
 /// The CLI's config root: $CLAUDE_CONFIG_DIR when set, else ~/.claude.
 fn claude_config_dir() -> PathBuf {
+    if let Some(home) = crate::development_profile::home() { return home.join(".claude"); }
     if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
         if !dir.is_empty() {
             return PathBuf::from(dir);

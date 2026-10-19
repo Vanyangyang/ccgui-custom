@@ -1,48 +1,12 @@
 import type { ClaudeQuotaSnapshot } from "@/lib/ipc";
+import { validSubscriptionQuotaSnapshot } from "./subscription-quota";
 
-export const CLAUDE_QUOTA_STALE_AGE = 120;
-export const CLAUDE_QUOTA_MAX_AGE = 3600;
-
-export function isClaudeNativeProvider(providerId?: string): boolean {
-  return !providerId || providerId === "__local_settings_json__" || providerId === "__local_config_toml__";
-}
-
-/** Native quota percentages are already in 0–100 units. Never synthesize a zero. */
-export function validClaudeQuotaSnapshot(snapshot: ClaudeQuotaSnapshot, now = Date.now() / 1000): ClaudeQuotaSnapshot {
-  const collectedAt = snapshot.collectedAt;
-  const validTime = collectedAt !== undefined && Number.isFinite(collectedAt) && collectedAt > 0 && collectedAt <= now;
-  if (validTime && now - collectedAt >= CLAUDE_QUOTA_MAX_AGE) {
-    return { ...snapshot, status: "unavailable", windows: {}, errorCode: snapshot.errorCode ?? "quota_expired" };
-  }
-  if (snapshot.status === "unavailable" || !validTime) {
-    return { ...snapshot, status: "unavailable", windows: {}, errorCode: snapshot.errorCode ?? "quota_not_available" };
-  }
-  const windows: ClaudeQuotaSnapshot["windows"] = {};
-  for (const name of ["fiveHour", "sevenDay"] as const) {
-    const window = snapshot.windows[name];
-    if (!window || !Number.isFinite(window.usedPercentage) || window.usedPercentage < 0 || window.usedPercentage > 100) continue;
-    if (window.resetsAt !== undefined && (!Number.isFinite(window.resetsAt) || window.resetsAt <= now || !Number.isFinite(new Date(window.resetsAt * 1000).getTime()))) continue;
-    windows[name] = window;
-  }
-  if (!Object.keys(windows).length) return { ...snapshot, status: "unavailable", windows, errorCode: snapshot.errorCode ?? "quota_not_available" };
-  return { ...snapshot, windows, status: snapshot.status === "stale" || now - collectedAt >= CLAUDE_QUOTA_STALE_AGE ? "stale" : "ready" };
-}
-
-export function quotaResetCountdown(resetsAt: number, now = Date.now() / 1000): { hours: number; minutes: number } {
-  const totalMinutes = Math.max(0, Math.ceil((resetsAt - now) / 60));
-  return { hours: Math.floor(totalMinutes / 60), minutes: totalMinutes % 60 };
-}
-
-/** Compact local reset label. Weekly and cross-day windows need a date. */
-export function compactQuotaReset(resetsAt: number | undefined, window: "fiveHour" | "sevenDay", locale: string, now = Date.now() / 1000): string | undefined {
-  if (resetsAt === undefined || !Number.isFinite(resetsAt) || !Number.isFinite(now) || resetsAt <= now) return undefined;
-  const reset = new Date(resetsAt * 1000);
-  const current = new Date(now * 1000);
-  if (!Number.isFinite(reset.getTime()) || !Number.isFinite(current.getTime())) return undefined;
-  const otherYear = reset.getFullYear() !== current.getFullYear();
-  const otherDay = otherYear || reset.getMonth() !== current.getMonth() || reset.getDate() !== current.getDate();
-  const time = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(reset);
-  if (window === "fiveHour" && !otherDay) return time;
-  const date = new Intl.DateTimeFormat(locale, { month: "numeric", day: "numeric", ...(otherYear ? { year: "numeric" as const } : {}) }).format(reset);
-  return `${date} ${time}`;
-}
+export {
+  QUOTA_STALE_AGE as CLAUDE_QUOTA_STALE_AGE,
+  QUOTA_MAX_AGE as CLAUDE_QUOTA_MAX_AGE,
+  isNativeSubscriptionProvider as isClaudeNativeProvider,
+  compactQuotaReset,
+  quotaResetCountdown,
+} from "./subscription-quota";
+export const validClaudeQuotaSnapshot = (snapshot: ClaudeQuotaSnapshot, now?: number) =>
+  validSubscriptionQuotaSnapshot(snapshot, now, { retainUntilNext: true });

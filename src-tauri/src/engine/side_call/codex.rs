@@ -679,6 +679,7 @@ async fn stock_snapshot(
     command.process_group(0);
     #[cfg(windows)]
     crate::engine::hide_console(&mut command);
+    crate::development_profile::enforce_homes(&mut command);
     let child = command.spawn().map_err(|_| SideCallError::Unavailable)?;
     let mut guard = ProcessGuard::new(child);
     let mut stdin = guard.child.stdin.take().ok_or(SideCallError::Failed)?;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cursorContextOccupancyKnown, mergeUsage, parseUsage, reportedContextWindow } from "./usage";
+import { cursorContextOccupancyKnown, mergeUsage, parseUsage, reportedContextWindow, selectCursorContext } from "./usage";
 import { usageBreakdown } from "./components/usage-breakdown";
 
 describe("cursor context occupancy", () => {
@@ -9,6 +9,35 @@ describe("cursor context occupancy", () => {
     expect(cursorContextOccupancyKnown(oneCall, 256_000)).toBe(true);
     expect(cursorContextOccupancyKnown(summed, 256_000)).toBe(false);
     expect(cursorContextOccupancyKnown(null, 256_000)).toBe(false);
+  });
+
+  it("uses the local conversation state's current occupancy instead of the summed run", () => {
+    const selected = selectCursorContext({
+      input_tokens: 1_200_000,
+      output_tokens: 80_000,
+      cache_read_input_tokens: 3_000_000,
+      context_usage_kind: "current_context",
+      context_usage: {
+        used_tokens: 143_356,
+        model_context_window: 256_000,
+        categories: [
+          { id: "conversation", tokens: 123_394 },
+          { id: "rules", tokens: 19_962 },
+          { id: "not a category", tokens: 10 },
+        ],
+      },
+    }, 500_000);
+    expect(selected).toMatchObject({
+      occupancyKnown: true,
+      max: 256_000,
+      used: 143_356,
+      pct: 56,
+    });
+    expect(selected.categories).toEqual([
+      { id: "conversation", tokens: 123_394 },
+      { id: "rules", tokens: 19_962 },
+    ]);
+    expect(selectCursorContext({ input_tokens: 1_200_000 }, 256_000).occupancyKnown).toBe(false);
   });
 });
 
@@ -96,6 +125,25 @@ describe("mergeUsage", () => {
       total_tokens: 12,
       model_context_window: 475_000,
     });
+  });
+
+  it("keeps Cursor's current occupancy when a later billing snapshot omits it", () => {
+    const context = {
+      used_tokens: 143_356,
+      model_context_window: 256_000,
+      categories: [{ id: "conversation", tokens: 143_356 }],
+    };
+    const merged = mergeUsage(
+      { input_tokens: 1_200_000, output_tokens: 80_000 },
+      { input_tokens: 20, context_usage_kind: "current_context", context_usage: context },
+    );
+    expect(merged).toMatchObject({
+      input_tokens: 1_200_000,
+      context_usage_kind: "current_context",
+      context_usage: context,
+    });
+    expect(selectCursorContext(merged, 256_000).pct).toBe(56);
+  });
 });
 
 describe("usageBreakdown", () => {
@@ -125,6 +173,5 @@ describe("usageBreakdown", () => {
       200000,
     );
     expect(breakdown?.pct).toBe(0);
-  });
   });
 });

@@ -1,4 +1,4 @@
-import { act } from "react";
+import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CliConfig, EngineCatalog, EngineInfo, ProviderSection } from "@/lib/ipc";
@@ -6,6 +6,7 @@ import { ipc } from "@/lib/ipc";
 import "@/lib/i18n";
 import i18n from "@/lib/i18n";
 import { useEngineModels, type EngineModelsState } from "./use-engine-models";
+import { CLI_CONFIG_CHANGED_EVENT } from "@/features/settings/providers";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
@@ -50,6 +51,8 @@ afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
   vi.mocked(ipc.listEngineModels).mockReset();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 function Harness({
@@ -111,6 +114,7 @@ describe("useEngineModels channel models", () => {
     opencode: EMPTY_SECTION,
     qoder: EMPTY_SECTION,
     "qoder-cn": EMPTY_SECTION,
+    cursor: EMPTY_SECTION,
   });
 
   it("切换渠道后别名行改指该渠道映射的模型", async () => {
@@ -180,6 +184,24 @@ describe("useEngineModels pin effect", () => {
 });
 
 describe("useEngineModels probe dispatch", () => {
+  it("StrictMode effect replay replaces invalidated probes and settles the spinner", async () => {
+    const old = Promise.withResolvers<EngineCatalog>();
+    vi.mocked(ipc.listEngineModels)
+      .mockReturnValueOnce(old.promise)
+      .mockResolvedValue({ models: [{ id: "fresh", provider: "pi" }], authoritative: true });
+    await act(async () => {
+      root.render(<StrictMode><Harness models={{}} pinModels={noopPin} /></StrictMode>);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(ipc.listEngineModels).toHaveBeenCalledTimes(2);
+    expect(latest.catalogs.omp.models[0].id).toBe("fresh");
+    expect(latest.pendingEngines).toEqual({});
+    await act(async () => { old.resolve({ models: [{ id: "stale", provider: "pi" }], authoritative: true }); });
+    expect(latest.catalogs.omp.models[0].id).toBe("fresh");
+    expect(latest.pendingEngines).toEqual({});
+  });
+
   it("探针失败只派发一次:不会被 pending 抖动反复重发", async () => {
     vi.mocked(ipc.listEngineModels).mockRejectedValue(new Error("DSH host 未运行"));
     await show([engineInfo("dsh", true)]);
@@ -288,5 +310,101 @@ describe("useEngineModels refresh scope", () => {
     // 回到本地工作区:本地目录同样刷新过,且没有被发行版目录污染。
     await show(null, "/ws-other");
     expect(latest.catalogs.omp?.models[0]?.id).toBe("local-new");
+  });
+});
+
+describe("AGY model catalog synchronization", () => {
+  const catalog = (id: string, authoritative = true): EngineCatalog => ({
+    models: [{ id, name: id, provider: "google", contextWindow: null }],
+    authoritative,
+  });
+
+  beforeEach(() => {
+    engines = [engineInfo("agy", true)];
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-10-12T10:00:00Z"));
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  });
+
+  it("refreshes the visible catalog periodically and on focus, but pauses while hidden", async () => {
+    vi.mocked(ipc.listEngineModels)
+      .mockResolvedValueOnce(catalog("first"))
+      .mockResolvedValueOnce(catalog("second"))
+      .mockResolvedValue(catalog("third"));
+    await render({ models: { agy: "first" }, pinModels: noopPin });
+    expect(ipc.listEngineModels).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(latest.catalogs.agy.models[0].id).toBe("second");
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+    expect(ipc.listEngineModels).toHaveBeenCalledTimes(2);
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(latest.catalogs.agy.models[0].id).toBe("third");
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(ipc.listEngineModels).toHaveBeenCalledTimes(3);
+  });
+
+  it("reprobes immediately after CLI configuration changes and coalesces automatic requests", async () => {
+    vi.mocked(ipc.listEngineModels).mockResolvedValueOnce(catalog("old"));
+    await render({ models: { agy: "old" }, pinModels: noopPin });
+    const pending = Promise.withResolvers<EngineCatalog>();
+    vi.mocked(ipc.listEngineModels).mockReturnValue(pending.promise);
+    await act(async () => { window.dispatchEvent(new Event(CLI_CONFIG_CHANGED_EVENT)); });
+    expect(ipc.listEngineModels).toHaveBeenCalledTimes(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+    expect(ipc.listEngineModels).toHaveBeenCalledTimes(2);
+    await act(async () => { pending.resolve(catalog("updated")); });
+    expect(latest.catalogs.agy.models[0].id).toBe("updated");
+    expect(latest.pendingEngines).toEqual({});
+  });
+
+  it("does not reset a stored model from an offline snapshot", async () => {
+    const pin = vi.fn(async () => {});
+    vi.mocked(ipc.listEngineModels).mockResolvedValue(catalog("snapshot", false));
+    await render({ models: { agy: "account-only-model" }, pinModels: pin });
+    expect(pin).not.toHaveBeenCalled();
+    expect(latest.modelsByEngine.agy.map((model) => model.id)).toContain("account-only-model");
+  });
+
+  it("an older probe cannot replace a newer manual refresh or clear its pending state", async () => {
+    const old = Promise.withResolvers<EngineCatalog>();
+    const fresh = Promise.withResolvers<EngineCatalog>();
+    vi.mocked(ipc.listEngineModels).mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise);
+    await render({ models: {}, pinModels: noopPin });
+    let refreshed: Promise<void>;
+    await act(async () => { refreshed = latest.refresh(); await Promise.resolve(); });
+    expect(ipc.listEngineModels).toHaveBeenCalledTimes(2);
+    await act(async () => { old.resolve(catalog("stale")); });
+    expect(latest.catalogs.agy).toBeUndefined();
+    expect(latest.pendingEngines).toEqual({ agy: true });
+    await act(async () => { fresh.resolve(catalog("fresh")); await refreshed!; });
+    expect(latest.catalogs.agy.models[0].id).toBe("fresh");
+    expect(latest.pendingEngines).toEqual({});
+  });
+
+  it("late local workspace answers cannot overwrite the shared newer catalog", async () => {
+    const old = Promise.withResolvers<EngineCatalog>();
+    vi.mocked(ipc.listEngineModels).mockReturnValueOnce(old.promise).mockResolvedValue(catalog("fresh"));
+    await render({ models: {}, pinModels: noopPin, workspacePath: "/ws-a" });
+    await render({ models: {}, pinModels: noopPin, workspacePath: "/ws-b" });
+    expect(latest.catalogs.agy.models[0].id).toBe("fresh");
+    await act(async () => { old.resolve(catalog("stale")); });
+    await render({ models: {}, pinModels: noopPin, workspacePath: "/ws-a" });
+    expect(latest.catalogs.agy.models[0].id).toBe("fresh");
+  });
+
+  it("removes automatic synchronization when AGY becomes unavailable", async () => {
+    vi.mocked(ipc.listEngineModels).mockResolvedValue(catalog("current"));
+    await render({ models: {}, pinModels: noopPin });
+    engines = [engineInfo("agy", false)];
+    await render({ models: {}, pinModels: noopPin });
+    vi.mocked(ipc.listEngineModels).mockClear();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+      window.dispatchEvent(new Event("focus"));
+      window.dispatchEvent(new Event(CLI_CONFIG_CHANGED_EVENT));
+    });
+    expect(ipc.listEngineModels).not.toHaveBeenCalled();
   });
 });

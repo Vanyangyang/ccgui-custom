@@ -114,14 +114,90 @@ export function cursorContextOccupancyKnown(usage: unknown, maxTokens: number): 
   return prompt <= maxTokens * 1.05;
 }
 
-/** Keep a previously reported context window when a later snapshot omits it. */
+export interface CursorContextCategory {
+  id: string;
+  tokens: number;
+}
+
+export interface CursorContextSelection {
+  occupancyKnown: boolean;
+  capacityKnown: boolean;
+  max?: number;
+  used?: number;
+  pct?: number;
+  categories: CursorContextCategory[];
+}
+
+const EMPTY_CURSOR_CONTEXT: CursorContextSelection = {
+  occupancyKnown: false,
+  capacityKnown: false,
+  categories: [],
+};
+
+function finiteCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined;
+}
+
+/**
+ * 【cursor上下文】优先用本机会话状态里的当前占用。没有这份读数时，不把整轮合计当成占用。
+ */
+export function selectCursorContext(usage: unknown, modelWindow?: number): CursorContextSelection {
+  const raw = asRecord(usage);
+  if (raw?.context_usage_kind !== "current_context") return EMPTY_CURSOR_CONTEXT;
+  const context = asRecord(raw.context_usage);
+  if (!context) return EMPTY_CURSOR_CONTEXT;
+  const used = finiteCount(context.used_tokens);
+  const reportedMax = reportedContextWindow(context);
+  const fallbackMax = typeof modelWindow === "number" && Number.isFinite(modelWindow) && modelWindow > 0
+    ? Math.round(modelWindow)
+    : undefined;
+  const max = reportedMax ?? fallbackMax;
+  if (used === undefined || max === undefined || used > max * 1.05) return EMPTY_CURSOR_CONTEXT;
+  const categories: CursorContextCategory[] = [];
+  if (Array.isArray(context.categories)) {
+    for (const item of context.categories) {
+      const category = asRecord(item);
+      const id = typeof category?.id === "string" ? category.id : "";
+      const tokens = finiteCount(category?.tokens);
+      if (!/^[a-z0-9_]{1,40}$/.test(id) || tokens === undefined || tokens === 0 || tokens > used) continue;
+      categories.push({ id, tokens });
+      if (categories.length === 32) break;
+    }
+  }
+  const summed = categories.reduce((sum, category) => sum + category.tokens, 0);
+  // 【cursor上下文】分类对不上当前占用时，用一条对话占用兜住总数，避免进度条超过窗口。
+  const parts = categories.length === 0
+    ? (used > 0 ? [{ id: "conversation", tokens: used }] : [])
+    : summed > used
+      ? [{ id: "conversation", tokens: used }]
+      : summed < used
+        ? [...categories, { id: "uncategorized", tokens: used - summed }]
+        : categories;
+  return {
+    occupancyKnown: true,
+    capacityKnown: true,
+    max,
+    used,
+    pct: Math.max(0, Math.min(100, Math.round((used / max) * 100))),
+    categories: parts.filter((part) => part.tokens > 0),
+  };
+}
+
+/** Keep a previously reported context window when a later snapshot omits it.
+ *  【cursor上下文】后到的计费合计如果没带当前占用，沿用上一份，避免仪表退回未知。 */
 export function mergeUsage(next: unknown, prev: unknown): unknown {
   if (!next) return prev ?? null;
   const nextObj = asRecord(next);
   const prevObj = asRecord(prev);
   if (!nextObj || !prevObj) return next;
-  if (reportedContextWindow(nextObj)) return next;
-  const window = reportedContextWindow(prevObj);
-  if (!window) return next;
-  return { ...nextObj, model_context_window: window };
+  const window = reportedContextWindow(nextObj) ? undefined : reportedContextWindow(prevObj);
+  const withWindow = window ? { ...nextObj, model_context_window: window } : nextObj;
+  if (withWindow.context_usage_kind || prevObj.context_usage_kind !== "current_context" || prevObj.context_usage == null) {
+    return withWindow;
+  }
+  return {
+    ...withWindow,
+    context_usage_kind: prevObj.context_usage_kind,
+    context_usage: prevObj.context_usage,
+  };
 }

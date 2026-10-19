@@ -161,7 +161,7 @@ describe("EngineModelPanel channel picker", () => {
     expect(trigger()).toBeNull();
   });
 
-  it("renders effort slider for all supported CLI engines", () => {
+  it("renders effort choices for all supported CLI engines", () => {
     // Supported engine: codex
     render("p1");
     expect(container.querySelector("[aria-label='推理强度']")).toBeTruthy();

@@ -1,24 +1,24 @@
-//! Experimental CLI control-protocol quota bridge. Never reads credential contents,
-//! issues model prompts, or forwards raw CLI output through logs/IPC.
+//! Conversation quota cache. Usage windows come from the official CLI stream.
+//! This module does not spawn a quota process or read credential contents.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use tokio::process::Command;
 
 const MAX_OUTPUT: usize = 256 * 1024;
 const COOLDOWN: Duration = Duration::from_secs(120);
+#[cfg(test)]
 const MAX_CACHE_AGE: u64 = 3600;
 const MAX_PERSISTED_BYTES: usize = 16 * 1024;
 const CACHE_SCHEMA_VERSION: u32 = 1;
 const PROXY: &str = "http://127.0.0.1:7897";
 const NO_PROXY: &str = "localhost,127.0.0.1,::1";
 
-// CLI 2.1.286 classifies get_usage as nonessential traffic. Permit the explicit
-// quota read only in its isolated worker; keep telemetry/reporting/updates off.
-// That CLI checks this switch for string truthiness, so "0" still blocks usage.
+// 额度子进程已停用。下面的环境只留在测试里，用来固定「如果再组装这个命令，
+// 也不能把订阅流量开关和遥测关掉」。生产路径不再启动它。
 const QUOTA_WORKER_ENV: &[(&str, &str)] = &[
     ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", ""),
     ("DISABLE_TELEMETRY", "1"),
@@ -44,14 +44,14 @@ fn configure_quota_worker(command: &mut Command) {
         .arg(serde_json::json!({"env": env}).to_string());
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, serde::Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct QuotaWindow {
     pub used_percentage: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<u64>,
 }
-#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, serde::Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct QuotaWindows {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -248,22 +248,7 @@ impl ClaudeQuotaSnapshot {
         }
     }
     fn expire(&mut self, now: u64) {
-        for window in [&mut self.windows.five_hour, &mut self.windows.seven_day] {
-            if window
-                .as_ref()
-                .and_then(|w| w.resets_at)
-                .is_some_and(|reset| reset <= now)
-            {
-                *window = None;
-            }
-        }
-        if self
-            .collected_at
-            .is_some_and(|at| now.saturating_sub(at) >= MAX_CACHE_AGE)
-        {
-            self.windows = QuotaWindows::default();
-            self.error_code.get_or_insert("quota_expired");
-        }
+        // 【对话额度】上次窗口一直留到下一次对话额度替换它。超过一小时或重置时间到了也不清空。
         if self.windows == QuotaWindows::default() {
             self.status = "unavailable";
             self.error_code.get_or_insert("quota_not_available");
@@ -316,12 +301,20 @@ pub struct ClaudeQuotaState {
     persistence_path: Option<std::path::PathBuf>,
     persistence_warned: std::sync::atomic::AtomicBool,
 }
+
+fn profile_persistence_path() -> Option<std::path::PathBuf> {
+    if crate::paths::is_dev_profile() || dirs::home_dir().is_some() {
+        Some(crate::paths::app_home().join("claude-quota-cache.json"))
+    } else {
+        None
+    }
+}
 pub static STATE: LazyLock<Arc<ClaudeQuotaState>> =
     LazyLock::new(|| Arc::new(ClaudeQuotaState {
         persistence_path: if cfg!(any(test, feature = "test-harness")) {
             None
         } else {
-            dirs::home_dir().map(|home| home.join(".ccgui-next/claude-quota-cache.json"))
+            profile_persistence_path()
         },
         ..ClaudeQuotaState::default()
     }));
@@ -329,10 +322,11 @@ pub static STATE: LazyLock<Arc<ClaudeQuotaState>> =
 /// Never emit quota values or account metadata on the global event channel.
 /// Every consumer re-reads through the account/project-validated cache command.
 pub(crate) fn install_events(app: &tauri::AppHandle) {
-    use tauri::Emitter;
-    let app = app.clone();
+    use crate::event_sink::Emit;
+    use tauri::Manager;
+    let emitters = Arc::clone(&app.state::<crate::AppState>().emitters);
     STATE.set_notifier(move || {
-        let _ = app.emit("claude-quota://changed", ());
+        emitters.emit_json("claude-quota://changed", "null");
     });
 }
 fn now_seconds() -> u64 {
@@ -363,6 +357,9 @@ pub(crate) fn native_provider(provider: Option<&str>) -> bool {
 /// Metadata only: changes to the native auth/config channel invalidate snapshots.
 /// No credential bytes, account names or tokens are read or returned.
 pub(crate) fn account_stamp() -> Option<String> {
+    // The native protected quota worker belongs to the user's stable auth
+    // channel. An independent dev profile must never consult or launch it.
+    if crate::paths::is_dev_profile() { return None; }
     let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from)?;
     if !default_auth_environment() || !settings_auth_is_default(&home.join(".claude/settings.json"))
     {
@@ -405,6 +402,48 @@ fn default_auth_environment() -> bool {
         .all(|key| std::env::var_os(key).is_none_or(|value| value.is_empty()))
 }
 
+fn env_override_present(skip_oauth_token: bool) -> bool {
+    AUTH_OVERRIDES.iter().any(|key| {
+        if skip_oauth_token && *key == "CLAUDE_CODE_OAUTH_TOKEN" {
+            return false;
+        }
+        std::env::var_os(key).is_some_and(|value| !value.is_empty())
+    })
+}
+
+/// 【对话额度】setup-token 只留下哈希。标记和缓存都不保存令牌原文。
+fn oauth_quota_stamp(token: &str) -> Option<String> {
+    let token = token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    Some(format!("oauth:{:x}", Sha256::digest(token.as_bytes())))
+}
+
+/// 原生 Claude 渠道的对话额度标记。浏览器登录沿用认证文件摘要；
+/// 只有 `CLAUDE_CODE_OAUTH_TOKEN` 挡住默认登录时，改用令牌哈希。
+/// 自定义渠道、云厂商和 API key 不进入这份订阅缓存。
+pub(crate) fn conversation_stamp() -> Option<String> {
+    if crate::paths::is_dev_profile() {
+        return None;
+    }
+    let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from)?;
+    if !settings_auth_is_default(&home.join(".claude/settings.json")) {
+        return None;
+    }
+    if let Some(stamp) = std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
+        .ok()
+        .as_deref()
+        .and_then(oauth_quota_stamp)
+    {
+        if env_override_present(true) {
+            return None;
+        }
+        return Some(stamp);
+    }
+    account_stamp()
+}
+
 fn auth_env_is_default(env: Option<&Value>) -> bool {
     env.and_then(Value::as_object).is_none_or(|env| {
         env.iter().all(|(key, value)| {
@@ -444,7 +483,8 @@ pub(crate) fn local_workspace_auth_is_default(workspace: &std::path::Path) -> bo
     true
 }
 pub(crate) fn ingest_stream(stamp: &str, value: &Value) {
-    if account_stamp().as_deref() != Some(stamp) {
+    // 【对话额度】用本次对话记下的标记核对。setup-token 的哈希也算同一条原生渠道。
+    if conversation_stamp().as_deref() != Some(stamp) {
         return;
     }
     let Some(windows) = parse_stream(value, now_seconds()) else {
@@ -453,7 +493,7 @@ pub(crate) fn ingest_stream(stamp: &str, value: &Value) {
     if windows == QuotaWindows::default() {
         return;
     }
-    STATE.ingest_bound_checked(stamp, windows, || account_stamp().as_deref() == Some(stamp));
+    STATE.ingest_bound_checked(stamp, windows, || conversation_stamp().as_deref() == Some(stamp));
 }
 fn window(value: &Value, fraction: bool, now: u64) -> Option<QuotaWindow> {
     let utilization = value.get("utilization")?.as_f64()?;
@@ -481,12 +521,46 @@ pub(crate) fn parse_stream(value: &Value, now: u64) -> Option<QuotaWindows> {
     if value.get("type")?.as_str()? != "rate_limit_event" {
         return None;
     }
-    let windows = value
-        .pointer("/rate_limit_info/unifiedWindows")?
-        .as_object()?;
-    Some(QuotaWindows {
-        five_hour: windows.get("five_hour").and_then(|v| window(v, true, now)),
-        seven_day: windows.get("seven_day").and_then(|v| window(v, true, now)),
+    // 【对话额度】优先沿用流里的 unifiedWindows。字段在场时即使比例无效也返回空窗口，
+    // 避免把 0–1 以外的利用率误当成百分比，或落到状态行字段。没有这份字段时，
+    // 改读 CLI 从响应头填给状态行的 rate_limits（used_percentage + Unix resets_at）。
+    if let Some(windows) = value.pointer("/rate_limit_info/unifiedWindows").and_then(Value::as_object) {
+        return Some(QuotaWindows {
+            five_hour: windows.get("five_hour").and_then(|v| window(v, true, now)),
+            seven_day: windows.get("seven_day").and_then(|v| window(v, true, now)),
+        });
+    }
+    value
+        .get("rate_limits")
+        .or_else(|| value.pointer("/rate_limit_info/rate_limits"))
+        .and_then(|limits| statusline_windows(limits, now))
+}
+
+/// ccstatusline 与本机 statusline-command.sh 使用的窗口：百分比 0–100，重置时间是 Unix 秒。
+fn statusline_windows(limits: &Value, now: u64) -> Option<QuotaWindows> {
+    let limits = limits.as_object()?;
+    let parsed = QuotaWindows {
+        five_hour: limits.get("five_hour").and_then(|v| statusline_window(v, now)),
+        seven_day: limits.get("seven_day").and_then(|v| statusline_window(v, now)),
+    };
+    (parsed != QuotaWindows::default()).then_some(parsed)
+}
+
+fn statusline_window(value: &Value, now: u64) -> Option<QuotaWindow> {
+    let used = value.get("used_percentage").and_then(Value::as_f64)?;
+    if !used.is_finite() || !(0.0..=100.0).contains(&used) {
+        return None;
+    }
+    let resets_at = match value.get("resets_at") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.as_u64().or_else(|| value.as_f64().map(|n| n as u64))?),
+    };
+    if resets_at.is_some_and(|at| at <= now) {
+        return None;
+    }
+    Some(QuotaWindow {
+        used_percentage: used,
+        resets_at,
     })
 }
 fn parse_control(data: &Value, now: u64) -> Result<QuotaWindows, &'static str> {
@@ -703,116 +777,6 @@ async fn run_guard(command: Command) -> Result<(), &'static str> {
     worker.finish().await;
     result
 }
-#[cfg(windows)]
-async fn protected_query() -> Result<QuotaQueryResult, &'static str> {
-    let home = std::env::var_os("USERPROFILE")
-        .map(std::path::PathBuf::from)
-        .ok_or("protection_unavailable")?;
-    let cli = home.join(".local/bin/claude.exe");
-    let node = std::path::PathBuf::from("C:/Program Files/nodejs/node.exe");
-    let powershell =
-        std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("protection_unavailable")?)
-            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    let preflight = home.join("agent-assets/scripts/ccgui-network-preflight.mjs");
-    let supervisor = home.join("plugins/claude-supervisor/scripts/firewall.ps1");
-    let app_firewall = home.join("agent-assets/scripts/ccgui-firewall.ps1");
-    if [
-        &cli,
-        &node,
-        &powershell,
-        &preflight,
-        &supervisor,
-        &app_firewall,
-    ]
-    .iter()
-    .any(|p| !p.is_file())
-    {
-        return Err("protection_unavailable");
-    }
-    let mut gate = Command::new(node);
-    gate.arg(preflight);
-    run_guard(gate).await?;
-    let mut gate = Command::new(&powershell);
-    gate.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-    ])
-    .arg(supervisor)
-    .args(["-Mode", "Check", "-ClaudeExe"])
-    .arg(&cli);
-    run_guard(gate).await?;
-    let mut gate = Command::new(powershell);
-    gate.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-    ])
-    .arg(app_firewall)
-    .args(["-Mode", "Check"]);
-    run_guard(gate).await?;
-    let mut command = Command::new(cli);
-    command.current_dir(&home).args([
-        "--print",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--no-session-persistence",
-        "--setting-sources",
-        "user",
-        "--strict-mcp-config",
-        "--mcp-config",
-        "{\"mcpServers\":{}}",
-    ]);
-    configure_quota_worker(&mut command);
-    let mut worker = OwnedWorker::spawn(command)?;
-    let result = async {
-        let mut stdin = worker.child.stdin.take().ok_or("unsupported_response")?;
-        let stdout = worker.child.stdout.take().ok_or("unsupported_response")?;
-        let mut reader = BufReader::new(stdout);
-        let mut budget = MAX_OUTPUT;
-        let mut account = None;
-        for (id, request) in [
-            ("quota-init", serde_json::json!({"subtype":"initialize"})),
-            (
-                "quota-read",
-                serde_json::json!({"subtype":"get_usage","skip_behaviors":true}),
-            ),
-        ] {
-            let frame =
-                serde_json::json!({"type":"control_request","request_id":id,"request":request});
-            stdin
-                .write_all(format!("{frame}\n").as_bytes())
-                .await
-                .map_err(|_| "unsupported_response")?;
-            stdin.flush().await.map_err(|_| "unsupported_response")?;
-            let data = matching_response(&mut reader, id, &mut budget).await;
-            if id == "quota-read" {
-                drop(stdin);
-                return Ok(QuotaQueryResult {
-                    account,
-                    windows: data.and_then(|data| parse_control(&data, now_seconds())),
-                });
-            }
-            account = parse_account(&data?);
-        }
-        Err("unsupported_response")
-    }
-    .await;
-    worker.finish().await;
-    result
-}
-#[cfg(not(windows))]
-async fn protected_query() -> Result<QuotaQueryResult, &'static str> {
-    Err("protection_unavailable")
-}
-
 async fn matching_response<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     id: &str,
@@ -984,20 +948,18 @@ impl ClaudeQuotaState {
         if !native_provider(provider) {
             return ClaudeQuotaSnapshot::unavailable("custom_channel");
         }
-        let Some(stamp) = account_stamp() else {
+        let Some(stamp) = conversation_stamp() else {
             return ClaudeQuotaSnapshot::unavailable("auth_metadata_unavailable");
         };
         let channel_unchanged = || {
             native_provider(provider)
-                && account_stamp().as_deref() == Some(stamp.as_str())
+                && conversation_stamp().as_deref() == Some(stamp.as_str())
                 && workspace.is_none_or(local_workspace_auth_is_default)
         };
-        // Cache-only reads never acquire the query lock or poll the CLI/API.
-        if cache_only {
-            return self.cached_bound(&stamp, channel_unchanged);
-        }
-        self.read_bound(&stamp, protected_query(), channel_unchanged)
-            .await
+        // 【对话额度】不再启动 get_usage 子进程。手动刷新和定时检查都只读
+        // 正常对话 rate_limit_event 写入的缓存。主对话代理仍由应用环境继承。
+        let _ = cache_only;
+        self.cached_bound(&stamp, channel_unchanged)
     }
     async fn read_bound(
         &self,
@@ -1171,6 +1133,31 @@ mod tests {
         assert!(ClaudeQuotaState::default().persistence_path.is_none());
         assert!(STATE.persistence_path.is_none());
     }
+
+    #[cfg(feature = "test-harness")]
+    #[tokio::test]
+    async fn development_profile_quota_cache_persists_only_in_selected_fixture_root() {
+        let fixture = crate::test_harness::TestHarness::new().unwrap();
+        let production = fixture.root().join(".ccgui-next/claude-quota-cache.json");
+        std::fs::write(&production, b"production-fixture-sentinel").unwrap();
+        let profile = dunce::simplified(fixture.root()).join("quota-development");
+        fixture.use_profile(&profile).unwrap();
+        crate::paths::ensure_dirs().unwrap();
+        let state = ClaudeQuotaState {
+            persistence_path: profile_persistence_path(),
+            ..ClaudeQuotaState::default()
+        };
+        assert_eq!(state.persistence_path.as_deref(), Some(profile.join("claude-quota-cache.json").as_path()));
+        let original = state.read_bound("fake-account", async { Ok(known_query()) }, || true).await;
+        assert!(profile.join("claude-quota-cache.json").is_file());
+        let restarted = ClaudeQuotaState {
+            persistence_path: profile_persistence_path(),
+            ..ClaudeQuotaState::default()
+        };
+        assert_eq!(restarted.cached_bound("fake-account", || true), original);
+        assert_eq!(std::fs::read(&production).unwrap(), b"production-fixture-sentinel");
+        assert!(STATE.persistence_path.is_none(), "global test quota state must stay non-persistent");
+    }
     #[test]
     fn restart_expires_numbers_but_keeps_identity_and_original_collection_time() {
         let scratch = QuotaScratch::new();
@@ -1179,11 +1166,11 @@ mod tests {
         record["collectedAt"] = json!(old);
         scratch.write(&record);
         let reply = scratch.state().cached_bound("account-a", || true);
-        assert_eq!(reply.status, "unavailable");
+        assert_eq!(reply.status, "stale");
         assert_eq!(reply.account, Some(known_account()));
-        assert_eq!(reply.windows, QuotaWindows::default());
+        assert!(reply.windows.five_hour.is_some());
         assert_eq!(reply.collected_at, Some(old));
-        assert_eq!(reply.error_code, Some("quota_expired"));
+        assert_eq!(reply.error_code, None);
         record["collectedAt"] = json!(now_seconds() - COOLDOWN.as_secs() - 1);
         scratch.write(&record);
         let stale = scratch.state().cached_bound("account-a", || true);
@@ -1192,7 +1179,7 @@ mod tests {
         record["windows"]["fiveHour"]["resetsAt"] = json!(now_seconds());
         scratch.write(&record);
         let reset = scratch.state().cached_bound("account-a", || true);
-        assert_eq!(reset.windows, QuotaWindows::default());
+        assert!(reset.windows.five_hour.is_some());
         assert_eq!(reset.account, Some(known_account()));
     }
     #[test]
@@ -1513,9 +1500,9 @@ mod tests {
         assert_eq!(aged.status, "stale");
         assert!(aged.windows.five_hour.is_some());
         aged.expire(at + MAX_CACHE_AGE);
-        assert_eq!(aged.status, "unavailable");
-        assert_eq!(aged.windows, QuotaWindows::default());
-        assert_eq!(aged.error_code, Some("quota_expired"));
+        assert_eq!(aged.status, "stale");
+        assert!(aged.windows.five_hour.is_some());
+        assert_eq!(aged.error_code, None);
     }
 
     #[test]
@@ -1704,6 +1691,30 @@ mod tests {
                 .used_percentage,
             0.0
         );
+    }
+    #[test]
+    fn statusline_rate_limits_use_header_percent_and_unix_reset() {
+        let event = json!({
+            "type": "rate_limit_event",
+            "rate_limits": {
+                "five_hour": {"used_percentage": 42.5, "resets_at": 2_000_000_000},
+                "seven_day": {"used_percentage": 15, "resets_at": 2_100_000_000}
+            }
+        });
+        let parsed = parse_stream(&event, 0).unwrap();
+        assert_eq!(parsed.five_hour.as_ref().unwrap().used_percentage, 42.5);
+        assert_eq!(parsed.five_hour.as_ref().unwrap().resets_at, Some(2_000_000_000));
+        assert_eq!(parsed.seven_day.as_ref().unwrap().used_percentage, 15.0);
+        let token = "sk-ant-oat01-test-token";
+        let stamp = oauth_quota_stamp(token).unwrap();
+        assert!(!stamp.contains(token));
+        assert_eq!(stamp.len(), "oauth:".len() + 64);
+        let scratch = QuotaScratch::new();
+        let state = scratch.state();
+        state.ingest_bound_checked(&stamp, parsed.clone(), || true);
+        assert_eq!(state.cached_bound(&stamp, || true).windows, parsed);
+        let raw = std::fs::read_to_string(scratch.path()).unwrap();
+        assert!(!raw.contains(token));
     }
     #[test]
     fn null_unknown_malformed_and_expired_windows_never_invent_zero() {
@@ -1951,12 +1962,12 @@ mod tests {
         assert_eq!(missing.windows, known.windows);
         let mut expired = missing.clone();
         expired.expire(now_seconds() + 3600);
-        assert_eq!(expired.windows, QuotaWindows::default());
-        assert_eq!(expired.status, "unavailable");
+        assert_eq!(expired.windows, known.windows);
+        assert_eq!(expired.status, "stale");
         let mut old = missing;
         old.collected_at = Some(0);
         old.expire(MAX_CACHE_AGE + 1);
-        assert_eq!(old.windows, QuotaWindows::default());
+        assert_eq!(old.windows, known.windows);
     }
     #[tokio::test(start_paused = true)]
     async fn query_deadline_returns_error_and_preserves_known_snapshot() {
@@ -2031,7 +2042,7 @@ pub async fn claude_quota_read(
     cache_only: Option<bool>,
     workspace_path: Option<String>,
 ) -> Result<ClaudeQuotaSnapshot, String> {
-    // Kept for IPC compatibility; manual callers cannot bypass the cooldown.
+    // 【对话额度】force 只保留 IPC 兼容，不能再触发 CLI。
     let _ = force;
     if workspace_path
         .as_ref()
@@ -2039,11 +2050,9 @@ pub async fn claude_quota_read(
     {
         return Ok(ClaudeQuotaSnapshot::unavailable("unsupported_auth_context"));
     }
-    // Bound coalescing waits too. Cancellation drops kill-on-close workers.
+    // 【对话额度】force 与 cache_only 都不再启动 CLI。调用方只拿到对话缓存。
     Ok(tokio::time::timeout(
         Duration::from_secs(29),
-        // `force` is retained for old callers; the active query cooldown is
-        // mandatory even for a manual refresh. Only cache_only controls I/O.
         state.read(
             provider_id.as_deref(),
             cache_only.unwrap_or(false),

@@ -20,6 +20,9 @@ import { cx } from "@/utils/cx";
 import { usePopoverState } from "@/utils/use-dismiss-on-outside-press";
 import { EFFORT_LABEL_KEYS, getDefaultEffort, getEffortLevels, normalizeEffortLevel, supportsEffort, type EffortLevel } from "./effort-levels";
 import { EngineFlyout, EngineModelPanel, type ChannelOption } from "./engine-model-panel";
+import { cursorTriggerLabel, useCursorModelPrefs } from "./cursor-model-picker";
+import type { CursorModel } from "./cursor-models";
+import { encodedModelEffort, modelBaseLabel } from "./model-effort";
 
 export type { EffortLevel } from "./effort-levels";
 
@@ -29,7 +32,7 @@ export type { EffortLevel } from "./effort-levels";
  * contents are props-driven:
  * - CliMenu — CLI + model switcher opened from the composer's engine
  *   button: each engine row flies out a model + effort panel to the right
- *   (search field over a "Models" radio group over the effort slider,
+ *   (search field over a "Models" radio group over the effort choices,
  *   Board UI node 4035:6925). */
 
 /** CLI picker panel: shadcn-style menu (reference: desktop-cc-gui's
@@ -67,6 +70,16 @@ export interface ModelOption {
 
 /** Hover-intent delay before a row hover opens its model flyout. */
 const HOVER_INTENT_MS = 200;
+
+type CliMenuOpenListener = () => void;
+const cliMenuOpenListeners = new Set<CliMenuOpenListener>();
+
+/** Programmatically open the active composer's CLI / provider / model picker panel. */
+export function requestCliMenuOpen(): void {
+  for (const listener of cliMenuOpenListeners) {
+    listener();
+  }
+}
 
 /* -------------------------------------------------------------- engine row */
 
@@ -201,12 +214,14 @@ function CliMenuTrigger({
   // shrink the trigger mid-session and slide the popover.
   const lockedMinWidth = useLockedMinWidth(isOpen, triggerRef);
   const hasEffort = supportsEffort(engine);
-  const displayEffort = normalizeEffortLevel(engine, effort);
+  const encodedEffort = encodedModelEffort(engine, modelId);
+  const displayEffort = encodedEffort ?? normalizeEffortLevel(engine, effort);
+  const modelLabel = model ? modelBaseLabel(engine, model) : undefined;
   const showUltracode = engine === "claude" && claudeUltracode;
   return (
     <AriaButton
       ref={triggerRef}
-      aria-label={`${engineName}${model ? ` / ${model.label}` : ""}${hasEffort ? ` · ${t(EFFORT_LABEL_KEYS[displayEffort])}` : ""}${showUltracode ? ` · ${t("chat.ultracode")}` : ""}`}
+      aria-label={`${engineName}${modelLabel ? ` / ${modelLabel}` : ""}${hasEffort ? ` · ${t(EFFORT_LABEL_KEYS[displayEffort])}` : ""}${showUltracode ? ` · ${t("chat.ultracode")}` : ""}`}
       style={lockedMinWidth ? { minWidth: lockedMinWidth } : undefined}
       className="group flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
     >
@@ -218,16 +233,16 @@ function CliMenuTrigger({
             <span aria-hidden className="shrink-0 text-text-tertiary max-md:hidden">
               /
             </span>
-            <span className="max-w-44 truncate max-md:max-w-28">{model.label}</span>
+            <span className="max-w-44 truncate max-md:max-w-28">{modelLabel}</span>
           </>
         )}
         {hasEffort && (
           <>
-            <span aria-hidden className="shrink-0 text-text-tertiary max-md:hidden">
+            <span aria-hidden className={cx("shrink-0 text-text-tertiary", !encodedEffort && "max-md:hidden")}>
               ·
             </span>
             {/* Reserve the widest localized level so the right-aligned popover stays put. */}
-            <span className="inline-grid shrink-0 max-md:hidden">
+            <span className={cx("inline-grid shrink-0", !encodedEffort && "max-md:hidden")}>
               {getEffortLevels(engine).map(level => (
                 <span key={level} aria-hidden={level !== displayEffort} className={cx("col-start-1 row-start-1", level !== displayEffort && "invisible")}>
                   {t(EFFORT_LABEL_KEYS[level])}
@@ -280,6 +295,7 @@ function EngineMenuBody({
   onCodexServiceTierChange,
   onRefreshModels,
   loadingEngines,
+  cursorModels,
 }: {
   options: MenuOption[];
   value: string;
@@ -312,6 +328,7 @@ function EngineMenuBody({
   onRefreshModels?: () => void | Promise<void>;
   /** Engine ids whose catalog probe has not returned yet. */
   loadingEngines?: readonly string[];
+  cursorModels?: CursorModel[];
 }) {
   const flyoutOption = options.find((o) => o.id === openEngine);
   return (
@@ -365,6 +382,7 @@ function EngineMenuBody({
             onCodexServiceTierChange={onCodexServiceTierChange}
             onRefresh={onRefreshModels}
             loading={loadingEngines?.includes(flyoutOption.id)}
+            cursorModels={flyoutOption.id === "cursor" ? cursorModels : undefined}
           />
         )}
       </div>
@@ -394,6 +412,7 @@ function EngineModelDialog({
   onCodexServiceTierChange,
   onRefreshModels,
   onClose,
+  cursorModels,
 }: {
   /** Engine being configured; undefined when the dialog is closed. */
   option: MenuOption | undefined;
@@ -415,6 +434,7 @@ function EngineModelDialog({
   onCodexServiceTierChange: (tier: OmpServiceTier) => Promise<void>;
   onRefreshModels?: () => void | Promise<void>;
   onClose: () => void;
+  cursorModels?: CursorModel[];
 }) {
   const { t } = useTranslation();
   if (!option) return null;
@@ -444,6 +464,7 @@ function EngineModelDialog({
         onCodexServiceTierChange={onCodexServiceTierChange}
         onRefresh={onRefreshModels}
         onClose={onClose}
+        cursorModels={option.id === "cursor" ? cursorModels : undefined}
       />
     </ModalShell>
   );
@@ -477,6 +498,7 @@ export function CliMenu({
   onCodexServiceTierChange,
   onRefreshModels,
   loadingEngines,
+  cursorModels,
 }: {
   options: MenuOption[];
   value: string;
@@ -503,6 +525,7 @@ export function CliMenu({
   onRefreshModels?: () => void | Promise<void>;
   /** Engine ids whose catalog probe has not returned yet (loading hint). */
   loadingEngines?: readonly string[];
+  cursorModels?: CursorModel[];
 }) {
   const { t } = useTranslation();
   const { isOpen, triggerRef, popoverRef, close, setOpen } = usePopoverState();
@@ -513,6 +536,12 @@ export function CliMenu({
   // only drops out when the engine has no model list at all.
   const selectedModelId = models[value] ?? "";
   const selectedModel = (modelsByEngine[value] ?? []).find((m) => m.id === selectedModelId);
+  const cursorPrefs = useCursorModelPrefs();
+  const cursorLabel = value === "cursor" && cursorModels ? cursorTriggerLabel(cursorModels, selectedModelId, cursorPrefs.params) : undefined;
+  // 【cursor模型】摘要用基础模型名加推理档和 Fast，即使当前记下的还是旧后缀 id。
+  const triggerModel = cursorLabel
+    ? { ...(selectedModel ?? { id: selectedModelId, label: cursorLabel }), label: cursorLabel }
+    : selectedModel;
   const engineName = CLI_DISPLAY_NAMES[value] ?? current?.label ?? value;
   const triggerEffort: EffortLevel = efforts[value] ?? getDefaultEffort(value);
 
@@ -537,6 +566,20 @@ export function CliMenu({
     setOpenEngine(o ? value : null);
     if (!o) setQuery("");
   };
+
+  useEffect(() => {
+    const openPanel = () => {
+      clearHoverTimer();
+      if (setOpen(true)) {
+        setOpenEngine(value);
+        setQuery("");
+      }
+    };
+    cliMenuOpenListeners.add(openPanel);
+    return () => {
+      cliMenuOpenListeners.delete(openPanel);
+    };
+  });
 
   const dialogOption = options.find((o) => o.id === dialogEngine);
   // Hover pre-opens the row's flyout after a short intent delay: long
@@ -585,19 +628,20 @@ export function CliMenu({
   };
 
   // Keep the menu open after a model pick so Fast / effort can be adjusted in
-  // the same panel (Codex desktop behavior). A model on another installed
-  // engine still switches the active CLI; the flyout stays on that engine.
+  // the same panel (Codex desktop behavior). Switch the active CLI first when
+  // picking on another installed engine so pending/handoff tabs retarget and
+  // stamp the chosen model/channel in sync.
   const pickModel = (engine: string, id: string) => {
-    onModelChange(engine, id);
     const target = options.find((o) => o.id === engine);
     if (engine !== value && target && !target.disabled) onChange(engine);
+    onModelChange(engine, id);
     if (!isMobile) setOpenEngine(engine);
   };
 
   const pickChannel = (engine: string, id: string) => {
-    onChannelChange?.(engine, id);
     const target = options.find((o) => o.id === engine);
     if (engine !== value && target && !target.disabled) onChange(engine);
+    onChannelChange?.(engine, id);
     if (!isMobile) setOpenEngine(engine);
   };
 
@@ -634,7 +678,7 @@ export function CliMenu({
         triggerRef={triggerRef}
         engine={value}
         engineName={engineName}
-        model={selectedModel}
+        model={triggerModel}
         effort={triggerEffort}
         claudeUltracode={claudeUltracode}
         ompServiceTier={ompServiceTier}
@@ -678,6 +722,7 @@ export function CliMenu({
             onCodexServiceTierChange={onCodexServiceTierChange}
             onRefreshModels={onRefreshModels}
             loadingEngines={loadingEngines}
+            cursorModels={cursorModels}
           />
         </AriaDialog>
       </AriaPopover>
@@ -703,6 +748,7 @@ export function CliMenu({
       onCodexServiceTierChange={onCodexServiceTierChange}
       onRefreshModels={onRefreshModels}
       onClose={() => setDialogEngine(null)}
+      cursorModels={cursorModels}
     />
     </>
   );

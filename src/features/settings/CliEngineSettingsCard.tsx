@@ -13,6 +13,8 @@
  *     their implicit ~/.<engine> homes).
  *   自定义模型 — AppSettings.customModels[engine] list, merged into the chat
  *     model picker by use-engine-models.
+ *   Vertex 接入与防护 — Antigravity only. Opens the local Vertex facts and
+ *     the spend / theft / abuse checklist. It does not store an API key.
  *
  * The official row's state lives in useCliConfig; the bin/models rows use
  * the local read-modify-write AppSettings funnel below (same discipline as
@@ -33,8 +35,9 @@ import { ipc, type AppSettings } from "@/lib/ipc";
 import { pickDirectory, pickFile } from "@/lib/platform";
 import { cx } from "@/utils/cx";
 import { Badge, ChannelAvatar, ROW } from "./CliChannelRow";
-import { notifyCliConfigChanged, PSEUDO_LOCAL, type EngineId } from "./providers";
+import { CLI_CONFIG_CHANGED_EVENT, notifyCliConfigChanged, PSEUDO_LOCAL, type EngineId } from "./providers";
 import type { CliConfigState } from "./useCliConfig";
+import { AgyVertexGuardrailRow } from "./AgyVertexGuardrailRow";
 import { CodexDesktopHandoffRow } from "./CodexDesktopHandoffRow";
 
 /** AppSettings bin-override field per engine (dsh's picker stays in
@@ -50,13 +53,19 @@ const BIN_FIELDS = {
   opencode: "opencodeBin",
   qoder: "qoderBin",
   "qoder-cn": "qoderCnBin",
+  cursor: "cursorBin",
 } as const;
 type BinEngine = keyof typeof BIN_FIELDS;
 
 function useEngineAppSettings() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   useEffect(() => {
-    void ipc.getAppSettings().then(setSettings).catch(() => {});
+    const reload = () => {
+      void ipc.getAppSettings().then(setSettings).catch(() => {});
+    };
+    reload();
+    window.addEventListener(CLI_CONFIG_CHANGED_EVENT, reload);
+    return () => window.removeEventListener(CLI_CONFIG_CHANGED_EVENT, reload);
   }, []);
   /** Patch onto a fresh read; returns the error message or null. */
   const save = useCallback(async (patch: Partial<AppSettings>): Promise<string | null> => {
@@ -419,6 +428,7 @@ function CustomModelsRow({ engine }: { engine: EngineId }) {
   const { settings, save } = useEngineAppSettings();
   const [open, setOpen] = useState(false);
   const models = settings?.customModels?.[engine] ?? [];
+  const labels = settings?.customModelLabels?.[engine] ?? {};
   return (
     <>
       <RowShell
@@ -438,6 +448,7 @@ function CustomModelsRow({ engine }: { engine: EngineId }) {
         <CustomModelsDialog
           engine={engine}
           models={models}
+          labels={labels}
           save={save}
           onClose={() => setOpen(false)}
         />
@@ -449,16 +460,20 @@ function CustomModelsRow({ engine }: { engine: EngineId }) {
 function CustomModelsDialog({
   engine,
   models,
+  labels,
   save,
   onClose,
 }: {
   engine: EngineId;
   models: string[];
+  labels: Record<string, string>;
   save: (patch: Partial<AppSettings>) => Promise<string | null>;
   onClose: () => void;
 }) {
   const { t } = useTranslation();
   const [draft, setDraft] = useState(models);
+  const [draftLabels, setDraftLabels] = useState<Record<string, string>>(labels);
+  const [newLabel, setNewLabel] = useState("");
   const [newModel, setNewModel] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -472,7 +487,12 @@ function CustomModelsDialog({
     }
     setError("");
     setDraft((list) => [...list, id]);
+    const alias = newLabel.trim();
+    if (alias && alias !== id) {
+      setDraftLabels((prev) => ({ ...prev, [id]: alias }));
+    }
     setNewModel("");
+    setNewLabel("");
   };
 
   const commit = async () => {
@@ -481,6 +501,12 @@ function CustomModelsDialog({
       const latest = await ipc.getAppSettings().catch(() => null);
       const failed = await save({
         customModels: { ...(latest?.customModels ?? {}), [engine]: draft },
+        customModelLabels: {
+          ...(latest?.customModelLabels ?? {}),
+          [engine]: Object.fromEntries(
+            Object.entries(draftLabels).filter(([k, v]) => draft.includes(k) && v.trim() && v.trim() !== k),
+          ),
+        },
       });
       if (failed) {
         setError(failed);
@@ -515,6 +541,11 @@ function CustomModelsDialog({
           >
             <span className="min-w-0 flex-1 truncate font-mono text-body-2-regular text-text-primary">
               {model}
+            </span>
+            {draftLabels[model] && (
+              <Badge>{draftLabels[model]}</Badge>
+            )}
+            <span className="hidden">
             </span>
             <button
               type="button"
@@ -582,6 +613,8 @@ export function CliEngineSettingsCard({
       {engine === "codex" && <CodexHomeRow />}
       {engine === "codex" && <CodexDesktopHandoffRow />}
       <CustomModelsRow engine={engine} />
+      {/* 【Vertex 防护】详细入口只属于 Antigravity，其他引擎不显示。 */}
+      {engine === "agy" && <AgyVertexGuardrailRow />}
     </SettingsCard>
   );
 }

@@ -209,12 +209,11 @@ describe("CliEngineSettingsCard official edit entry", () => {
     expect(page).toContain("gemini-4-argon");
     expect(page).toContain("project-1141a96f-5ab2-42b3-a5d");
     expect(page).toContain("01E559-FC92E9-D4E9E7");
-    expect(page).not.toContain("$383.45");
-    expect(page).not.toContain("$51.13");
-    expect(page).toContain(i18n.t("settings.agyVertexBillingNotConnected"));
+    expect(page).toContain("$348.01 / $383.45 (91%)");
+    expect(page).toContain("$51.13 (100%)");
     expect(page).toContain(":streamGenerateContent?alt=sse");
     expect(page).toContain("curl -X POST");
-    expect(page).toContain("$30");
+    expect(page).toContain(i18n.t("settings.agyVertexSpendBody"));
     expect(page).not.toContain("AQ.");
     expect(page).not.toContain("AIza");
 
@@ -238,9 +237,8 @@ describe("CliEngineSettingsCard official edit entry", () => {
     const section = container.querySelector("[data-testid='agy-byok-section']");
     expect(section).not.toBeNull();
     const text = section?.textContent ?? "";
-    expect(text).not.toContain("$383.45");
-    expect(text).not.toContain("$51.13");
-    expect(text).toContain(i18n.t("settings.agyVertexBillingNotConnected"));
+    expect(text).toContain("$348.01 / $383.45 (91%)");
+    expect(text).toContain("$51.13 (100%)");
     expect(text).toContain(i18n.t("settings.agyVertexBillingSourceNote"));
     expect(text).toContain("01E559-FC92E9-D4E9E7");
     expect(text).toContain(".gemini/vertex-gemini-4-argon.txt");

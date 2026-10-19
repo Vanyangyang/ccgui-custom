@@ -75,6 +75,9 @@ impl Engine for ClaudeEngine {
     fn supports_effort(&self) -> bool {
         true
     }
+    fn supports_compact(&self) -> bool {
+        true
+    }
     fn supported_permissions(&self) -> &'static [&'static str] {
         &["auto", "manual", "plan", "bypass"]
     }
@@ -100,15 +103,14 @@ impl Engine for ClaudeEngine {
         }
         *self.throughput.lock().unwrap_or_else(|p| p.into_inner()) =
             throughput::ClaudeThroughput::default();
-        // prepare_launch owns the resolved provider snapshot. An omitted id
-        // cannot be classified here without racing a current-channel switch.
-        // Explicit official ids always route natively; custom ids never do.
+        // 【对话额度】原生 Claude 渠道的每段对话都记标记。setup-token 用令牌哈希，
+        // 这样响应头带回的 rate_limit_event 不会因为登录摘要为空被丢掉。
         *self.quota_stamp.lock().unwrap_or_else(|p| p.into_inner()) =
             if matches!(
                 req.provider_id.as_deref(),
                 Some(crate::config::LOCAL_PROVIDER_ID | crate::config::LEGACY_LOCAL_CONFIG_TOML_ID)
             ) && crate::claude_quota::local_workspace_auth_is_default(&req.workspace) {
-                crate::claude_quota::account_stamp().map(|stamp| (stamp, req.workspace.clone()))
+                crate::claude_quota::conversation_stamp().map(|stamp| (stamp, req.workspace.clone()))
             } else {
                 None
             };
@@ -177,15 +179,15 @@ impl Engine for ClaudeEngine {
         let mut mcp_servers = serde_json::Map::new();
         if let Some(server) = host_chat_server {
             mcp_servers.insert(crate::host_chat::MCP_SERVER_NAME.to_string(), server.clone());
-            // These exact tools enforce human-enabled Leader scope and direct
+            // These exact tools enforce trusted local task scope and direct
             // parent ownership in the host. A headless permission denial would
             // otherwise prevent the authorized delegation from running. Do not
             // approve the whole server: ordinary cross-chat sends still require
             // their existing authorization path.
             preapproved.extend([
-                "mcp__ccgui__leader_spawn", "mcp__ccgui__leader_list",
-                "mcp__ccgui__leader_wait", "mcp__ccgui__leader_send",
-                "mcp__ccgui__leader_renew", "mcp__ccgui__leader_stop",
+                "mcp__ccgui__task_spawn", "mcp__ccgui__task_list",
+                "mcp__ccgui__task_wait", "mcp__ccgui__task_send",
+                "mcp__ccgui__task_renew", "mcp__ccgui__task_stop",
             ]);
         }
         if req.computer_use == Some(true) {
@@ -198,7 +200,7 @@ impl Engine for ClaudeEngine {
                 .map_err(|e| format!("resolve own exe for computer use: {e}"))?;
             let mut server = serde_json::json!({
                 "command": exe.to_string_lossy(),
-                "args": ["--computer-use-mcp"],
+                "args": crate::paths::service_args("--computer-use-mcp"),
             });
             // Overlay control channel: the child reports action targets so
             // the main app's virtual cursor can follow (absent in tests).
@@ -238,23 +240,9 @@ impl Engine for ClaudeEngine {
             let effort = normalize_effort(effort)?;
             cmd.arg("--effort");
             cmd.arg(effort);
+            // 【官方思考档位】只保留 CLI 自己的 --effort 与同名环境变量。
+            // 不再附加已弃用的 MAX_THINKING_TOKENS。
             cmd.env("CLAUDE_CODE_EFFORT_LEVEL", effort);
-            // Token budget is a side channel for older CLIs; it must not rewrite the effort string.
-            match effort {
-                "medium" => {
-                    cmd.env("MAX_THINKING_TOKENS", "16384");
-                }
-                "high" => {
-                    cmd.env("MAX_THINKING_TOKENS", "65536");
-                }
-                "xhigh" => {
-                    cmd.env("MAX_THINKING_TOKENS", "131072");
-                }
-                "max" => {
-                    cmd.env("MAX_THINKING_TOKENS", "262144");
-                }
-                _ => {}
-            }
         }
         // Granted directories ride every launch: the CLI cannot expand its
         // allowed-dirs mid-process, and each send is a fresh process anyway,
@@ -1878,6 +1866,7 @@ mod tests {
                 assert_eq!(built.command.as_std().get_envs()
                     .find(|(key, _)| *key == "CLAUDE_CODE_EFFORT_LEVEL").and_then(|(_, value)| value),
                     Some(std::ffi::OsStr::new(expected_effort)));
+                assert!(built.command.as_std().get_envs().all(|(key, _)| key != "MAX_THINKING_TOKENS"));
                 let overlay = args.windows(2).find(|w| w[0] == "--settings").unwrap();
                 assert_eq!(serde_json::from_str::<Value>(&overlay[1]).unwrap(),
                     serde_json::json!({"ultracode": enabled}));
@@ -1966,11 +1955,12 @@ mod tests {
         assert_eq!(configs.len(), 1, "one config must preserve both built-in servers");
         let config: Value = serde_json::from_str(&configs[0][1]).unwrap();
         assert_eq!(config["mcpServers"][crate::host_chat::MCP_SERVER_NAME], server);
-        for tool in ["leader_spawn", "leader_list", "leader_wait", "leader_send", "leader_renew", "leader_stop"] {
+        for tool in ["task_spawn", "task_list", "task_wait", "task_send", "task_renew", "task_stop"] {
             assert!(args.iter().any(|arg| arg == &format!("mcp__ccgui__{tool}")),
                 "{tool} must remain available to authorized Leader runs");
         }
         assert!(!args.iter().any(|arg| arg == "mcp__ccgui__leader_reclaim"));
+        assert!(!args.iter().any(|arg| arg.starts_with("mcp__ccgui__leader_")));
         assert!(!args.iter().any(|arg| arg == "mcp__ccgui__send_message"));
         assert!(config["mcpServers"]["ccgui-computer"].is_object());
         assert!(args.windows(2).any(|w| w == ["--permission-mode", "default"]));

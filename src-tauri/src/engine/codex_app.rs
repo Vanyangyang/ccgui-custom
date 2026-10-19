@@ -39,7 +39,7 @@
 //! the final plan item to prove it is unchanged, and atomically starts one
 //! execution (`mode:"default"`) or follow-up planning turn.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,6 +59,7 @@ use super::codex_auto_review;
 use super::codex_read_only;
 use super::codex_throughput::CodexThroughput;
 use super::images;
+use super::generated_images;
 use super::qoder_session::{
     encode_ndjson, jsonrpc_id_key, jsonrpc_request, jsonrpc_result_response, teardown, KILL_POLL,
     PROMPT_TIMEOUT, RPC_HANDSHAKE_TIMEOUT,
@@ -144,8 +145,12 @@ struct TurnView {
     /// Set only after this run's turn/start reply; cleared at settlement.
     /// Also gates content and terminal notifications, not just approvals.
     accepting_approvals: bool,
+    /// `thread/compact/start` replies `{}` with no turn id; the compact turn's
+    /// id is adopted from the first same-thread turn notification that follows.
+    awaiting_compact_turn: bool,
     auto_reviews: codex_auto_review::Reviews,
     file_changes: HashMap<String, Value>,
+    completed_image_tools: HashSet<String>,
 }
 
 /// A turn's JSON-RPC channel to one `codex app-server` child.
@@ -444,6 +449,13 @@ fn handle_notification(
     // requested turn may project content/usage or end the pump. Account-wide
     // events are handled independently in route; request resolution has its
     // own thread + parked-request identity check below.
+    if view.awaiting_compact_turn && belongs_to_thread(state, params) {
+        if let Some(id) = notification_turn_id(params).filter(|id| !id.is_empty()) {
+            view.turn_id = Some(id.to_string());
+            view.awaiting_compact_turn = false;
+            view.throughput.acknowledge(Some(id));
+        }
+    }
     if method == "turn/started" {
         // Only the start RPC reply can distinguish our new turn from a late
         // same-thread notification belonging to a previous turn.
@@ -539,7 +551,12 @@ fn handle_notification(
         // review, and it has no timeline row of its own.
         "thread/tokenUsage/updated" => {
             if let Some(usage) = params.get("tokenUsage") {
-                if let Some(payload) = usage_payload(usage, params.get("modelContextWindow")) {
+                if let Some(payload) = usage_payload(
+                    usage,
+                    params
+                        .get("modelContextWindow")
+                        .or_else(|| usage.get("modelContextWindow")),
+                ) {
                     view.last_usage = Some(payload);
                 }
             }
@@ -606,6 +623,11 @@ fn handle_item(
         return;
     };
     let item_id = item.get("id").and_then(Value::as_str);
+    if completed && matches!(kind, "imageGeneration" | "mcpToolCall" | "dynamicToolCall") {
+        if let Some(id) = item_id.filter(|id| !id.is_empty()) {
+            if !view.completed_image_tools.insert(id.to_string()) { return; }
+        }
+    }
     match kind {
         "agentMessage" => {
             if !completed || view.streamed_message.as_deref() == item_id {
@@ -752,8 +774,9 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch(name, Some(&pick(item, &["result", "error", "status"]))),
+                    tool_result_patch(name, Some(&generated_images::display_result(&pick(item, &["result", "error", "status"])))),
                 );
+                emit_tool_images(core, state, item);
             } else {
                 core.dispatch_event(
                     state,
@@ -770,8 +793,9 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch(name, Some(&pick(item, &["success", "contentItems"]))),
+                    tool_result_patch(name, Some(&generated_images::display_result(&pick(item, &["success", "status", "contentItems"])))),
                 );
+                emit_tool_images(core, state, item);
             } else {
                 core.dispatch_event(
                     state,
@@ -798,9 +822,11 @@ fn handle_item(
                     state,
                     tool_result_patch(
                         "image_generation",
-                        Some(&pick(item, &["status", "savedPath", "failure"])),
+                        Some(&generated_images::native_display_result(item)),
                     ),
                 );
+                let images = generated_images::native_images(item, true);
+                if !images.is_empty() { core.dispatch_event(state, EngineEvent::AssistantImages(images)); }
             } else {
                 core.dispatch_event(
                     state,
@@ -811,8 +837,23 @@ fn handle_item(
         // Plans, sub-agent activity, review mode and compaction have no row of
         // their own in this client's timeline; what they contain is outside
         // what the app renders, not lost by a missing arm.
+        "contextCompaction" => {
+            core.dispatch_event(
+                state,
+                EngineEvent::Compaction {
+                    active: !completed,
+                    reason: None,
+                },
+            );
+        }
         _ => {}
     }
+}
+
+fn emit_tool_images(core: &TurnCore, state: &mut TurnState, item: &Value) {
+    if generated_images::failed(item) { return; }
+    let images = generated_images::output_images(item, true);
+    if !images.is_empty() { core.dispatch_event(state, EngineEvent::AssistantImages(images)); }
 }
 
 fn belongs_to_thread(state: &TurnState, params: &Value) -> bool {
@@ -2056,6 +2097,16 @@ async fn handshake_and_start(
     decision: Option<&DecisionCheck>,
     ack_timeout: Duration,
 ) -> Result<Option<TurnStarted>, String> {
+    if super::parse_compact_prompt(&req.prompt).is_some()
+        && req
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        return Err("当前会话尚未建立，无法压缩上下文".into());
+    }
     let deadline = Instant::now() + RPC_HANDSHAKE_TIMEOUT;
     // collaborationMode and the plan items are EXPERIMENTAL in the 0.154.0
     // schema: the client must opt into the experimental API to negotiate
@@ -2157,14 +2208,13 @@ async fn handshake_and_start(
     };
     let (method, deadline) = match super::sidechat::codex_spec(&core.run_id) {
         Some(spec) => {
-            if spec.ephemeral {
-                params["ephemeral"] = json!(true);
-            }
             if let Some(parent_id) = spec.fork_from {
-                params["threadId"] = json!(parent_id);
-                params["deferGoalContinuation"] = json!(true);
+                params = sidechat_codex::fork_params(&parent_id, spec.ephemeral);
                 ("thread/fork", Instant::now() + RESUME_TIMEOUT)
             } else {
+                if spec.ephemeral {
+                    params["ephemeral"] = json!(true);
+                }
                 (method, deadline)
             }
         }
@@ -2314,7 +2364,119 @@ async fn handshake_and_start(
         return Err("Codex launch was stopped before turn/start".into());
     }
     view.throughput.begin(&thread_id, req.session_id.is_none());
+    if super::parse_compact_prompt(&req.prompt).is_some() {
+        return start_compact_turn(server, core, state, view, &thread_id, ack_timeout, killed).await;
+    }
     start_requested_turn(server, core, state, view, turn_params, ack_timeout, killed).await
+}
+
+/// Start a manual context compaction turn via `thread/compact/start`.
+/// Unlike `turn/start`, `thread/compact/start` replies `{}` and announces the
+/// non-steerable compact turn's id via `turn/started` (and subsequent turn
+/// notifications) on the same thread.
+async fn start_compact_turn(
+    server: &mut AppServer,
+    core: &TurnCore,
+    state: &mut TurnState,
+    view: &mut TurnView,
+    thread_id: &str,
+    ack_timeout: Duration,
+    killed: &AtomicBool,
+) -> Result<Option<TurnStarted>, String> {
+    let mut early = Vec::new();
+    let mut early_bytes = 0usize;
+    let mut overflow = false;
+    let key = server
+        .request("thread/compact/start", json!({ "threadId": thread_id }))
+        .await?;
+    let result = server
+        .pump(
+            "thread/compact/start",
+            Expect::Reply(&key),
+            Some(Instant::now() + ack_timeout),
+            killed,
+            None,
+            &mut |value| {
+                if value.pointer("/params/threadId").and_then(Value::as_str) == Some(thread_id) {
+                    early_bytes = early_bytes.saturating_add(value.to_string().len());
+                    if early_bytes > MAX_LINE_BYTES {
+                        overflow = true;
+                        return Handled::Ended;
+                    }
+                    early.push(value.clone());
+                    Handled::Ignore
+                } else {
+                    route(core, state, view, value)
+                }
+            },
+        )
+        .await?;
+    if overflow {
+        return Err("codex emitted too much data before acknowledging thread/compact/start".into());
+    }
+    let result = result
+        .ok_or("the codex app-server ended before thread/compact/start was answered")?;
+    let reply_turn_id = result
+        .pointer("/turn/id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let started_idx = early.iter().position(|value| {
+        let method = value.get("method").and_then(Value::as_str).unwrap_or("");
+        matches!(
+            method,
+            "turn/started"
+                | "item/started"
+                | "item/completed"
+                | "thread/compacted"
+                | "turn/completed"
+                | "turn/failed"
+        ) || reply_turn_id
+            .as_deref()
+            .is_some_and(|id| notification_turn_id(&value["params"]) == Some(id))
+    });
+    for value in early.iter().take(started_idx.unwrap_or(early.len())) {
+        if value["method"] == "thread/tokenUsage/updated" && value.get("id").is_none_or(Value::is_null) {
+            view.throughput.observe("thread/tokenUsage/updated", &value["params"]);
+        }
+    }
+    let turn_id = reply_turn_id.or_else(|| {
+        started_idx.and_then(|idx| {
+            notification_turn_id(&early[idx]["params"])
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        })
+    });
+    view.turn_id = turn_id;
+    view.awaiting_compact_turn = view.turn_id.is_none();
+    view.accepting_approvals = true;
+    if let Some(id) = view.turn_id.as_deref() {
+        view.throughput.acknowledge(Some(id));
+    }
+    core.dispatch_event(
+        state,
+        EngineEvent::Compaction {
+            active: true,
+            reason: Some("manual".to_string()),
+        },
+    );
+    let replay_from = started_idx.unwrap_or_else(|| {
+        if view.turn_id.is_some() { 0 } else { early.len() }
+    });
+    for value in early.into_iter().skip(replay_from) {
+        match route(core, state, view, &value) {
+            Handled::Ended => {
+                server.control.close();
+                return Ok(None);
+            }
+            Handled::Answer(frame) => server.write(&frame).await?,
+            _ => {}
+        }
+    }
+    Ok(Some(TurnStarted {
+        thread_id: thread_id.to_string(),
+        turn_id: view.turn_id.clone(),
+    }))
 }
 
 /// Notifications can precede turn/start's reply, including late notifications
@@ -2591,6 +2753,8 @@ pub(crate) async fn run_plan_decision(
             req.permission.as_deref(),
         )?;
         super::mark_leader_child(&mut built.command, &run_id);
+        let local=crate::auto_title::origin::local_workspace(&state.db,&review.workspace_path);
+        super::mark_native_completion(&mut built.command,&run_id,"codex",&req,local,&killed);
         Ok(())
     })();
     if let Err(error) = role_setup {
@@ -3797,6 +3961,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn generated_images_emit_in_order_without_base64_tool_details_or_replays() {
+        let (core, _registry, emitter) = test_core();
+        let (mut state, mut view) = active_test_turn();
+        let image = "data:image/png;base64,AA==";
+        route(&core, &mut state, &mut view, &json!({"method":"item/agentMessage/delta",
+            "params":{"threadId":"t1","turnId":"turn-1","itemId":"before","delta":"before"}}));
+        let completed = json!({"method":"item/completed","params":{"threadId":"t1","turnId":"turn-1",
+            "item":{"id":"image-tool","type":"dynamicToolCall","tool":"imagegen","success":true,
+                "contentItems":[{"type":"inputText","text":"retained text"},{"type":"inputImage","imageUrl":image}]}}});
+        route(&core, &mut state, &mut view, &completed);
+        route(&core, &mut state, &mut view, &completed);
+        route(&core, &mut state, &mut view, &json!({"method":"item/agentMessage/delta",
+            "params":{"threadId":"t1","turnId":"turn-1","itemId":"after","delta":"after"}}));
+        let events = flushed(&core, &emitter);
+        assert_eq!(events.iter().map(|(kind, _)| kind.as_str()).collect::<Vec<_>>(), ["delta","message","message","delta"]);
+        assert_eq!(events[2].1["images"], json!([image]));
+        assert_eq!(events[2].1["text"], "");
+        assert!(events[1].1["result"].to_string().contains("retained text"));
+        assert!(!events[1].1.to_string().contains("base64"));
+        // Existing turn gate must reject a late completion after settlement.
+        view.accepting_approvals = false;
+        let mut late = completed;
+        late["params"]["item"]["id"] = json!("late-image");
+        route(&core, &mut state, &mut view, &late);
+        assert_eq!(flushed(&core, &emitter).len(), events.len());
+    }
+
+    #[tokio::test]
+    async fn generated_images_native_saved_path_and_failed_mcp_results() {
+        let (core, _registry, emitter) = test_core();
+        let (mut state, mut view) = active_test_turn();
+        let path = std::env::temp_dir().join("generated-image.png").to_string_lossy().to_string();
+        for item in [
+            json!({"id":"native","type":"imageGeneration","status":"completed","savedPath":path}),
+            json!({"id":"failed","type":"mcpToolCall","tool":"imagegen","status":"failed",
+                "error":{"message":"failed"},"result":{"content":[{"type":"image","mimeType":"image/png","data":"AA=="}]}}),
+            json!({"id":"mcp","type":"mcpToolCall","tool":"imagegen","status":"completed",
+                "result":{"content":[{"type":"image","mimeType":"image/png","data":"AA=="}]}}),
+        ] {
+            route(&core, &mut state, &mut view, &json!({"method":"item/completed",
+                "params":{"threadId":"t1","turnId":"turn-1","item":item}}));
+        }
+        let events = flushed(&core, &emitter);
+        let attachments: Vec<_> = events.iter().filter(|(_, payload)| payload.get("images").is_some()).collect();
+        assert_eq!(attachments.len(), 2);
+        assert_eq!(attachments[0].1["images"], json!([path]));
+        assert_eq!(attachments[1].1["images"], json!(["data:image/png;base64,AA=="]));
+        assert!(events.iter().any(|(_, payload)| payload.pointer("/result/error/message") == Some(&json!("failed"))));
+    }
+
+    #[tokio::test]
     async fn a_streamed_message_is_not_repeated_by_its_completed_item() {
         let (core, _registry, emitter) = test_core();
         let (mut state, mut view) = active_test_turn();
@@ -4283,5 +4498,111 @@ mod tests {
         assert_eq!(events[0].0, "warn");
         assert_eq!(events[0].1, json!("upstream 502"));
         assert!(!state.saw_error, "a retry must not settle the run");
+    }
+
+    #[tokio::test]
+    async fn compact_turn_adopts_turn_id_from_notifications_and_tracks_compaction_and_usage() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(Some("t1".into()));
+        let mut view = TurnView {
+            accepting_approvals: true,
+            awaiting_compact_turn: true,
+            ..TurnView::default()
+        };
+        assert!(matches!(
+            route(
+                &core,
+                &mut state,
+                &mut view,
+                &json!({
+                    "method": "turn/started",
+                    "params": { "threadId": "t1", "turn": { "id": "turn-compact-1", "status": "inProgress" } },
+                }),
+            ),
+            Handled::Ignore
+        ));
+        assert_eq!(view.turn_id.as_deref(), Some("turn-compact-1"));
+        assert!(!view.awaiting_compact_turn);
+
+        route(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "method": "item/started",
+                "params": {
+                    "threadId": "t1",
+                    "turnId": "turn-compact-1",
+                    "item": { "id": "c1", "type": "contextCompaction" },
+                },
+            }),
+        );
+        route(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "method": "thread/tokenUsage/updated",
+                "params": {
+                    "threadId": "t1",
+                    "turnId": "turn-compact-1",
+                    "tokenUsage": {
+                        "last": { "inputTokens": 0, "outputTokens": 0, "totalTokens": 19_974 },
+                        "modelContextWindow": 1_000_000,
+                    },
+                },
+            }),
+        );
+        route(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": "t1",
+                    "turnId": "turn-compact-1",
+                    "item": { "id": "c1", "type": "contextCompaction" },
+                },
+            }),
+        );
+        let ended = route(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "method": "turn/completed",
+                "params": { "threadId": "t1", "turn": { "id": "turn-compact-1", "status": "completed" } },
+            }),
+        );
+        assert!(matches!(ended, Handled::Ended));
+        assert_eq!(
+            view.last_usage,
+            Some(json!({
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 19_974,
+                "model_context_window": 1_000_000,
+            }))
+        );
+        let events = flushed(&core, &emitter);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0].0, "compaction");
+        assert_eq!(events[0].1["active"], json!(true));
+        assert_eq!(events[1].0, "compaction");
+        assert_eq!(events[1].1["active"], json!(false));
+    }
+
+    #[test]
+    fn parse_compact_prompt_extracts_optional_instructions() {
+        use crate::engine::parse_compact_prompt;
+        assert_eq!(parse_compact_prompt("/compact"), Some(None));
+        assert_eq!(parse_compact_prompt("  /compact  "), Some(None));
+        assert_eq!(
+            parse_compact_prompt("/compact 保留改动摘要"),
+            Some(Some("保留改动摘要"))
+        );
+        assert_eq!(parse_compact_prompt("/compactor"), None);
+        assert_eq!(parse_compact_prompt("hello /compact"), None);
     }
 }

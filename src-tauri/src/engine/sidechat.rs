@@ -56,13 +56,15 @@ pub fn begin_run(
     Ok(())
 }
 
-pub fn cancel_run(run_id: &str) {
-    if let Some(run) = SIDE_RUNS
+pub fn cancel_run(key: &str) {
+    for (run_id, run) in SIDE_RUNS
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .get_mut(run_id)
+        .iter_mut()
     {
-        run.cancelled = true;
+        if run_id == key || run.sessions.contains(key) {
+            run.cancelled = true;
+        }
     }
 }
 
@@ -137,6 +139,7 @@ pub fn register_owned_session(
         let mut runs = SIDE_RUNS.lock().unwrap_or_else(|p| p.into_inner());
         if runs.iter().any(|(other_id, run)| {
             other_id != run_id
+                && !run.cancelled
                 && run.owner.engine == owner.engine
                 && run.sessions.contains(session_id)
         }) {
@@ -468,7 +471,16 @@ pub fn claude_session_exists(
     false
 }
 
-/// Check if a Codex parent session rollout `.jsonl` file exists on disk.
+fn matches_codex_session_file(path: &Path, session_id: &str) -> bool {
+    let plain = crate::history::codex_rollout::plain_path(path);
+    let suffix = format!("{session_id}.jsonl");
+    plain
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == suffix || name.ends_with(&format!("-{suffix}")))
+}
+
+/// Check if a Codex parent session rollout exists in either disk representation.
 pub fn codex_session_exists(session_id: &str, db: Option<&crate::db::Db>) -> bool {
     if !is_safe_session_id(session_id) {
         return false;
@@ -482,14 +494,9 @@ pub fn codex_session_exists(session_id: &str, db: Option<&crate::db::Db>) -> boo
             }
         }
     }
-    let suffix = format!("{session_id}.jsonl");
     crate::history::discovery::codex_candidates()
         .into_iter()
-        .any(|cand| {
-            cand.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| name == suffix || name.ends_with(&format!("-{suffix}")))
-        })
+        .any(|cand| matches_codex_session_file(&cand, session_id))
 }
 
 fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Option<Vec<u8>> {
@@ -685,7 +692,7 @@ pub fn fork_agy_conversation_in(home: &Path, parent_id: &str) -> Result<String, 
     Ok(fork_id)
 }
 
-fn find_cursor_chat_dir(home: &Path, session_id: &str) -> Option<PathBuf> {
+pub(crate) fn find_cursor_chat_dir(home: &Path, session_id: &str) -> Option<PathBuf> {
     if !is_safe_session_id(session_id) {
         return None;
     }
@@ -704,7 +711,7 @@ fn find_cursor_chat_dir(home: &Path, session_id: &str) -> Option<PathBuf> {
     None
 }
 
-fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+pub(crate) fn hex_decode(hex: &str) -> Option<Vec<u8>> {
     let bytes = hex.trim().as_bytes();
     if bytes.len() % 2 != 0 {
         return None;
@@ -718,7 +725,7 @@ fn hex_decode(hex: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
         use std::fmt::Write;
@@ -914,15 +921,17 @@ pub fn cleanup_codex_session(session_id: &str) {
     if !is_safe_session_id(session_id) {
         return;
     }
+    cleanup_codex_candidates(session_id, crate::history::discovery::codex_candidates());
+}
+
+fn cleanup_codex_candidates(session_id: &str, candidates: impl IntoIterator<Item = PathBuf>) {
+    if !is_safe_session_id(session_id) {
+        return;
+    }
     let sid = session_id.trim();
-    let suffix = format!("{sid}.jsonl");
-    for path in crate::history::discovery::codex_candidates() {
-        let matches = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| name == suffix || name.ends_with(&format!("-{suffix}")));
-        if matches {
-            let _ = std::fs::remove_file(&path);
+    for path in candidates {
+        if matches_codex_session_file(&path, sid) {
+            let _ = crate::history::codex_rollout::remove_files(&path);
         }
     }
 }
@@ -1017,6 +1026,50 @@ pub fn spawn_ephemeral_cleanup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compressed_codex_session_is_found_through_a_stale_plain_index() {
+        let dir = std::env::temp_dir().join(format!("ccgui-sidechat-zstd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open_at(&dir.join("app.db")).unwrap();
+        let sid = uuid::Uuid::new_v4().to_string();
+        let raw = dir.join(format!("rollout-2026-10-01T00-00-00-{sid}.jsonl"));
+        let compressed = raw.with_extension("jsonl.zst");
+        std::fs::write(&compressed, zstd::stream::encode_all(b"{}\n".as_slice(), 1).unwrap()).unwrap();
+        db.0.lock().execute(
+            "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, title)
+             VALUES('codex', ?1, '/workspace', ?2, 1, 1, 'compressed')",
+            rusqlite::params![sid, raw.to_string_lossy()],
+        ).unwrap();
+        assert!(codex_session_exists(&sid, Some(&db)));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn codex_cleanup_removes_both_representations_of_only_the_owned_session() {
+        let dir = std::env::temp_dir().join(format!("ccgui-sidechat-clean-zstd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sid = uuid::Uuid::new_v4().to_string();
+        let raw = dir.join(format!("rollout-2026-10-01T00-00-00-{sid}.jsonl"));
+        let compressed = raw.with_extension("jsonl.zst");
+        let foreign = dir.join(format!("rollout-2026-10-01T00-00-00-foreign{sid}.jsonl.zst"));
+        let backup = dir.join(format!("rollout-2026-10-01T00-00-00-{sid}.jsonl.zst.tmp"));
+        for path in [&raw, &compressed, &foreign, &backup] {
+            std::fs::write(path, b"test fixture").unwrap();
+        }
+        // Discovery prefers raw when both representations exist.
+        cleanup_codex_candidates(&sid, [raw.clone(), foreign.clone(), backup.clone()]);
+        assert!(!raw.exists());
+        assert!(!compressed.exists());
+        assert!(foreign.exists());
+        assert!(backup.exists());
+        // A compressed-only candidate has the same exact session identity.
+        std::fs::write(&compressed, b"test fixture").unwrap();
+        cleanup_codex_candidates(&sid, [compressed.clone()]);
+        assert!(!compressed.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn session_ownership_rejects_parent_foreign_workspace_and_cancelled_runs() {

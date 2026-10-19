@@ -93,6 +93,15 @@ impl std::fmt::Display for StdinWriteError {
 }
 
 impl ChildEntry {
+    pub(crate) fn worker_proxy(run_id: &str, pid: u32) -> Self {
+        Self {
+            child: None, pid, run_id:run_id.into(),
+            killed:Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reader_abort:Arc::new(std::sync::OnceLock::new()), stdin:None,
+            questions:Arc::new(Mutex::new(HashMap::new())), plans:Arc::new(Mutex::new(HashMap::new())),
+            native_tasks:Default::default(), codex_control:None,
+        }
+    }
     /// Integration fixtures route synthetic runs without exposing private
     /// native-control state as a production construction API.
     #[cfg(feature = "test-harness")]
@@ -167,9 +176,22 @@ pub(crate) fn active_run_count(map: &HashMap<String, ChildEntry>) -> usize {
 /// Two concurrent runs of one session must never evict each other's entries:
 /// an evicted child leaks (no key routes an interrupt to it).
 impl ProcessRegistry {
+    pub(crate) fn active_run_count_from_map(&self, map:&HashMap<String, ChildEntry>) -> usize { active_run_count(map) }
     /// Clone the entry registered under `key` (run id or session id).
     pub(crate) fn get(&self, key: &str) -> Option<ChildEntry> {
         self.0.lock().ok().and_then(|map| map.get(key).cloned())
+    }
+
+    /// Presence, including pre-spawn reservations and virtual transports, is
+    /// the host's run-lifetime authority. Silence and missing OS pids are not.
+    pub(crate) fn active_run_ids(&self, run_ids: &[String]) -> Result<Vec<String>, String> {
+        if run_ids.len() > 256 || run_ids.iter().any(|id| id.is_empty() || id.len() > 256) {
+            return Err("Expected at most 256 bounded run IDs".into());
+        }
+        let map = self.0.lock().map_err(|_| "Process registry unavailable".to_string())?;
+        Ok(run_ids.iter().filter(|id| {
+            map.get(*id).is_some_and(|entry| entry.run_id == **id)
+        }).cloned().collect())
     }
 
     /// Number of in-flight runs, ignoring the run-id/session-id alias
@@ -333,8 +355,10 @@ impl ProcessRegistry {
         match map.get(&to) {
             // The same child already keyed there (a preassigned resume alias).
             Some(existing) if existing.run_id == entry.run_id && existing.pid == entry.pid => Ok(()),
-            Some(_) => Err("Engine announced a native session owned by another live run".into()),
-            None => {
+            Some(existing) if !existing.killed.load(std::sync::atomic::Ordering::SeqCst) => {
+                Err("Engine announced a native session owned by another live run".into())
+            }
+            _ => {
                 map.insert(to, entry);
                 Ok(())
             }
@@ -833,6 +857,31 @@ mod registry_tests {
             native_tasks: Default::default(),
             codex_control: None,
         }
+    }
+
+    #[test]
+    fn active_run_ids_include_virtual_and_reserved_runs_but_not_aliases() {
+        let registry = ProcessRegistry::default();
+        registry.insert("virtual".into(), stub_entry("virtual", 101));
+        registry.insert_alias("session".into(), stub_entry("virtual", 101));
+        registry.insert("reserved".into(), stub_entry("reserved", 0));
+        let ids = ["virtual", "session", "reserved", "missing"].map(str::to_string);
+        assert_eq!(registry.active_run_ids(&ids).unwrap(), vec!["virtual", "reserved"]);
+        registry.remove_run_if_pid("virtual", 101);
+        assert_eq!(registry.active_run_ids(&ids).unwrap(), vec!["reserved"]);
+        assert!(registry.active_run_ids(&vec!["run".into(); 257]).is_err());
+        assert!(registry.active_run_ids(&[String::new()]).is_err());
+    }
+
+    #[test]
+    fn active_run_ids_registry_failure_is_not_reported_as_no_active_runs() {
+        let registry = Arc::new(ProcessRegistry::default());
+        let poison = Arc::clone(&registry);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.0.lock().unwrap();
+            panic!("poison fixture");
+        }).join();
+        assert!(registry.active_run_ids(&["run".into()]).is_err());
     }
 
     /// The concurrency limit counts RUNS, not map entries: a run keyed

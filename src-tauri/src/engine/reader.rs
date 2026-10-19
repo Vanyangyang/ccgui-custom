@@ -527,6 +527,7 @@ impl TurnCore {
         }
         crate::host_chat::adopt_session(&self.run_id, id);
         crate::auto_title::origin::adopt_session(&self.run_id, &self.engine_id, id);
+        crate::assistant_notices::completion_outbox::adopt_session(&self.run_id, &self.engine_id, id);
         if let Some(db) = &self.db {
             match crate::throughput_stats::bind_session(db, &self.engine_id, &self.run_id, id) {
                 Ok(true) => self.sink.emit_throughput_changed(),
@@ -612,6 +613,13 @@ impl TurnCore {
                     state.gen_begin(true);
                 } else {
                     state.gen_end();
+                }
+            }
+            EngineEvent::AssistantImages(images) => {
+                if !images.is_empty() {
+                    if !state.gen_explicit { state.gen_end(); }
+                    state.push(&self.sink, &run_id, &self.engine_id, "message",
+                        serde_json::json!({"role":"assistant", "text":"", "images":images}));
                 }
             }
             EngineEvent::Message {
@@ -1069,6 +1077,7 @@ fn opens_turn(event: &EngineEvent) -> bool {
         EngineEvent::Delta(_)
             | EngineEvent::Thinking(_)
             | EngineEvent::Message { .. }
+            | EngineEvent::AssistantImages(_)
             | EngineEvent::Generation { active: true }
             | EngineEvent::Compaction { active: true, .. }
             | EngineEvent::Retry { .. }

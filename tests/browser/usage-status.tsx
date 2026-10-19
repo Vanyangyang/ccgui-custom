@@ -30,7 +30,7 @@ function Footer({sessionId}: {sessionId:string}) {
     return <StatusBar branch="main" folders={["Workspace"]} selectedFolder="Workspace"
       contextMax={context.max} contextMaxKnown={context.capacityKnown} contextOccupancyKnown={context.occupancyKnown} contextShowCapacity
       quotaStatus={<AgyQuotaStatus model="gemini-pro" now={1_900_000_000} loading={false} refresh={async () => {}}
-        snapshot={{status:"ready",collectedAt:1_900_000_000,groups:[{id:"gemini",windows:{fiveHour:{usedPercentage:42.83,resetsAt:1_900_003_600},sevenDay:{usedPercentage:86.28,resetsAt:1_900_086_400}}}]}} />}
+        snapshot={params.get("quota") === "unavailable" ? {status:"unavailable",groups:[],errorCode:"cli_unavailable"} : {status:"ready",collectedAt:1_900_000_000,...(params.get("credits") === "0" ? {credits:{remaining:0}} : {}),groups:[{id:"gemini",windows:{fiveHour:{usedPercentage:42.83,resetsAt:1_900_003_600},sevenDay:{usedPercentage:86.28,resetsAt:1_900_086_400}}}]}} />}
       throughputStatus={<ThroughputStatus throughput={null} />} />;
   }
   return <StatusBar branch="main" folders={["Workspace"]} selectedFolder="Workspace" usagePct={30} contextMax={760000}

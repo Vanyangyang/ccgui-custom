@@ -11,15 +11,11 @@ pub(super) struct CodexThroughput {
     thread: Option<String>,
     turn: Option<String>,
     baseline: Option<u64>,
+    /// Resume sends its restored usage after the RPC reply, before the next
+    /// turn lifecycle. Accept that same-thread replay until start is observed.
+    awaiting_resume_baseline: bool,
     total: Option<u64>,
-    last_output: Option<u64>,
-    reasoning: Option<u64>,
-    reports: u32,
     last_emit_ms: Option<u64>,
-    first_delta_ms: Option<u64>,
-    last_delta_ms: Option<u64>,
-    text_item: Option<String>,
-    text_complete: bool,
     reason: Option<&'static str>,
     invalid: bool,
     finished: bool,
@@ -39,15 +35,17 @@ impl CodexThroughput {
             started: Some(Instant::now()),
             thread: Some(thread.to_string()),
             baseline,
+            awaiting_resume_baseline: !fresh,
             ..Self::default()
         };
     }
 
     pub(super) fn acknowledge(&mut self, turn: Option<&str>) {
+        self.awaiting_resume_baseline = false;
         if let Some(turn) = turn {
             if self.turn.as_deref().is_some_and(|id| id != turn) {
                 self.invalid = true;
-                self.reason = Some("ambiguous");
+                self.reason = Some("invalid_identity");
             } else {
                 self.turn = Some(turn.to_string());
             }
@@ -85,7 +83,15 @@ impl CodexThroughput {
             .get("turnId")
             .and_then(Value::as_str)
             .or_else(|| params.pointer("/turn/id").and_then(Value::as_str));
+        if self.awaiting_resume_baseline && method == "thread/tokenUsage/updated" {
+            // The restored counter is not output produced by this turn. Once
+            // turn/started or its RPC acknowledgement arrives, old-turn frames
+            // remain rejected by the normal identity gate below.
+            self.baseline = count(params.pointer("/tokenUsage/total/outputTokens"));
+            return None;
+        }
         if method == "turn/started" && self.turn.is_none() {
+            self.awaiting_resume_baseline = false;
             self.acknowledge(turn);
         }
         // Usage cannot adopt an identity: resume may still deliver an old turn.
@@ -94,40 +100,14 @@ impl CodexThroughput {
         }
         match method {
             "thread/tokenUsage/updated" => self.usage(params),
-            "item/started" | "item/completed" => {
-                self.item(
-                    params.get("item").unwrap_or(&Value::Null),
-                    method == "item/completed",
-                );
-            }
-            "item/agentMessage/delta" => {
-                if params
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-                {
-                    self.text(params.get("itemId").and_then(Value::as_str));
-                    self.first_delta_ms.get_or_insert(now_ms);
-                    self.last_delta_ms = Some(now_ms);
-                }
-                return None; // Deltas never cause IPC telemetry.
-            }
-            "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
-                self.reason = Some("reasoning");
-                return None;
-            }
-            "error" => {
-                // A retry can join deltas from different model attempts under
-                // one item. Keep turn throughput, but do not claim decode TPS.
-                self.reason = Some("ambiguous");
-                return None;
-            }
             "turn/completed" | "turn/failed" => {
                 let turn = params.get("turn").unwrap_or(&Value::Null);
                 let partial = method == "turn/failed"
                     || turn.get("status").and_then(Value::as_str) != Some("completed")
                     || turn.get("error").is_some_and(|e| !e.is_null());
-                let elapsed = count(turn.get("durationMs")).unwrap_or(now_ms);
+                let elapsed = count(turn.get("durationMs"))
+                    .filter(|ms| *ms > 0)
+                    .unwrap_or(now_ms);
                 return self.finish_at(partial, elapsed);
             }
             _ => return None,
@@ -153,53 +133,10 @@ impl CodexThroughput {
             || self.baseline.is_some_and(|base| total < base)
         {
             self.invalid = true; // Reset/decreasing totals cannot be silently rebased.
-            self.reason = Some("ambiguous");
+            self.reason = Some("counter_reset");
             return;
-        }
-        if self
-            .total
-            .or(self.baseline)
-            .is_some_and(|previous| total > previous)
-        {
-            self.reports = self.reports.saturating_add(1);
         }
         self.total = Some(total);
-        self.last_output = count(params.pointer("/tokenUsage/last/outputTokens"));
-        self.reasoning = count(params.pointer("/tokenUsage/last/reasoningOutputTokens"));
-        if self.reasoning.is_some_and(|n| n > 0) {
-            self.reason = Some("reasoning");
-        }
-    }
-
-    fn text(&mut self, item: Option<&str>) {
-        let Some(item) = item else {
-            self.reason = Some("ambiguous");
-            return;
-        };
-        if self.text_item.as_deref().is_some_and(|old| old != item) {
-            self.reason = Some("ambiguous");
-        } else if self.text_item.is_none() {
-            self.text_item = Some(item.to_string());
-        }
-    }
-
-    fn item(&mut self, item: &Value, completed: bool) {
-        match item.get("type").and_then(Value::as_str) {
-            Some("agentMessage") => {
-                self.text(item.get("id").and_then(Value::as_str));
-                if completed {
-                    self.text_complete = true;
-                    if self.first_delta_ms.is_none() {
-                        self.reason = Some("non_streaming");
-                    }
-                }
-            }
-            Some("userMessage") => {}
-            Some("reasoning") => self.reason = Some("reasoning"),
-            Some("plan") => self.reason = Some("non_streaming"),
-            Some(_) => self.reason = Some("tools"),
-            None => self.reason = Some("ambiguous"),
-        }
     }
 
     pub(super) fn finish(&mut self, partial: bool) -> Option<Value> {
@@ -212,18 +149,16 @@ impl CodexThroughput {
         }
         self.finished = true;
         if self.started.is_none() {
-            self.reason = Some("unsupported");
-            return Some(
-                json!({"version":1,"source":"codex_app_server","status":"partial",
-                "outputTokens":null,"elapsedMs":null,"generation":null,"generationReason":"unsupported"}),
-            );
+            return Some(json!({"version":1,"source":"codex_app_server",
+                "status":if partial { "partial" } else { "complete" },
+                "outputTokens":null,"elapsedMs":null,"generation":null,
+                "generationReason":"unavailable_timing","turnReason":"unsupported"}));
         }
-        let status = if partial || self.output().is_none() {
-            "partial"
-        } else {
-            "complete"
-        };
-        Some(self.payload(status, elapsed_ms, !partial))
+        Some(self.payload(
+            if partial { "partial" } else { "complete" },
+            elapsed_ms,
+            partial,
+        ))
     }
 
     fn output(&self) -> Option<u64> {
@@ -233,43 +168,27 @@ impl CodexThroughput {
         self.total?.checked_sub(self.baseline?)
     }
 
-    fn payload(&self, status: &str, elapsed_ms: u64, complete: bool) -> Value {
+    fn payload(&self, status: &str, elapsed_ms: u64, partial: bool) -> Value {
         let output = self.output();
-        let mut reason = self.reason;
-        let generation = if complete && reason.is_none() {
-            if output.is_none() || self.last_output.is_none() {
-                reason = Some("missing_usage");
-                None
-            } else if self.reasoning.is_none() || self.reports != 1 || output != self.last_output {
-                reason = Some("ambiguous");
-                None
-            } else if !self.text_complete || self.first_delta_ms.is_none() {
-                reason = Some("non_streaming");
-                None
-            } else {
-                let duration = self
-                    .last_delta_ms
-                    .unwrap_or(0)
-                    .saturating_sub(self.first_delta_ms.unwrap_or(0));
-                if duration == 0 || output.unwrap_or(0) <= 1 {
-                    reason = Some("insufficient_timing");
-                    None
-                } else {
-                    Some(json!({"outputTokens":output,"elapsedMs":duration}))
-                }
-            }
+        let reason = if partial {
+            Some("interrupted")
+        } else if let Some(reason) = self.reason {
+            Some(reason)
+        } else if self.baseline.is_none() {
+            Some("missing_baseline")
+        } else if self.total.is_none() {
+            Some("missing_usage")
+        } else if elapsed_ms == 0 {
+            Some("missing_timing")
         } else {
             None
         };
-        if generation.is_none() && reason.is_none() {
-            reason = Some(if output.is_none() {
-                "missing_usage"
-            } else {
-                "insufficient_timing"
-            });
-        }
+        // App-server exposes turn totals and wall time, not a matched model
+        // request token count and decode interval. Text chunks cannot supply it.
         json!({"version":1,"source":"codex_app_server","status":status,
-            "outputTokens":output,"elapsedMs":elapsed_ms,"generation":generation,"generationReason":reason})
+            "outputTokens":output,"elapsedMs":if elapsed_ms > 0 { Some(elapsed_ms) } else { None },
+            "generation":null,"generationReason":"unavailable_timing",
+            "turnReason":if status == "running" { None } else { reason }})
     }
 }
 
@@ -303,6 +222,49 @@ mod tests {
     }
 
     #[test]
+    fn terminal_reasons_preserve_success_and_duration_fallback() {
+        let mut missing = tracker(true);
+        let report = missing.finish_at(false, 10).unwrap();
+        assert_eq!(report["status"], "complete");
+        assert_eq!(report["turnReason"], "missing_usage");
+
+        let mut reset = tracker(true);
+        reset.observe_at("thread/tokenUsage/updated", &usage(10, 10), 1);
+        reset.observe_at("thread/tokenUsage/updated", &usage(9, 9), 2);
+        let report = reset.finish_at(false, 10).unwrap();
+        assert_eq!(report["turnReason"], "counter_reset");
+        assert!(report["outputTokens"].is_null());
+
+        let mut identity = tracker(true);
+        identity.acknowledge(Some("different"));
+        assert_eq!(
+            identity.finish_at(false, 10).unwrap()["turnReason"],
+            "invalid_identity"
+        );
+
+        for native in [Value::Null, json!(0), json!(-1)] {
+            let mut t = tracker(true);
+            t.observe_at("thread/tokenUsage/updated", &usage(10, 10), 1);
+            let terminal = json!({"threadId":"thread","turn":{
+                "id":"turn","status":"completed","durationMs":native}});
+            let report = t.observe_at("turn/completed", &terminal, 20).unwrap();
+            assert_eq!(report["elapsedMs"], 20);
+            assert!(report["turnReason"].is_null());
+        }
+        let mut no_time = tracker(true);
+        no_time.observe_at("thread/tokenUsage/updated", &usage(0, 0), 0);
+        let report = no_time.finish_at(false, 0).unwrap();
+        assert_eq!(report["status"], "complete");
+        assert_eq!(report["turnReason"], "missing_timing");
+        assert!(report["elapsedMs"].is_null());
+        let mut interrupted = tracker(true);
+        assert_eq!(
+            interrupted.finish_at(true, 10).unwrap()["turnReason"],
+            "interrupted"
+        );
+    }
+
+    #[test]
     fn retry_between_deltas_invalidates_generation_without_losing_turn_totals() {
         let mut t = tracker(true);
         text("item/started", &mut t, 0);
@@ -324,7 +286,7 @@ mod tests {
         assert_eq!(sample["status"], "complete");
         assert_eq!(sample["outputTokens"], 10);
         assert!(sample["generation"].is_null());
-        assert_eq!(sample["generationReason"], "ambiguous");
+        assert_eq!(sample["generationReason"], "unavailable_timing");
     }
 
     #[test]
@@ -357,7 +319,52 @@ mod tests {
         unknown.observe_at("thread/tokenUsage/updated", &usage(130, 30), 100);
         let final_report = unknown.finish_at(false, 2000).unwrap();
         assert!(final_report["outputTokens"].is_null());
-        assert_eq!(final_report["status"], "partial");
+        assert_eq!(final_report["status"], "complete");
+        assert_eq!(final_report["turnReason"], "missing_baseline");
+    }
+
+    #[test]
+    fn resumed_usage_replay_after_reply_precedes_new_turn_and_counts_only_new_requests() {
+        let mut t = CodexThroughput::default();
+        t.begin("thread", false);
+        let mut replay = usage(100, 40);
+        replay["turnId"] = json!("previous-turn");
+        assert!(t
+            .observe_at("thread/tokenUsage/updated", &replay, 1)
+            .is_none());
+        let mut foreign = replay.clone();
+        foreign["threadId"] = json!("another-thread");
+        foreign["tokenUsage"]["total"]["outputTokens"] = json!(900);
+        assert!(t
+            .observe_at("thread/tokenUsage/updated", &foreign, 2)
+            .is_none());
+        t.observe_at(
+            "turn/started",
+            &json!({"threadId":"thread","turn":{"id":"turn"}}),
+            3,
+        );
+        t.observe_at("thread/tokenUsage/updated", &usage(130, 30), 100);
+        // A replay trailing the new lifecycle cannot replace its frozen baseline.
+        assert!(t
+            .observe_at("thread/tokenUsage/updated", &replay, 1100)
+            .is_none());
+        t.observe_at("thread/tokenUsage/updated", &usage(150, 20), 1200);
+        let final_report = t.finish_at(false, 2000).unwrap();
+        assert_eq!(final_report["status"], "complete");
+        assert_eq!(final_report["outputTokens"], 50);
+        assert_eq!(final_report["elapsedMs"], 2000);
+
+        let mut unknown = CodexThroughput::default();
+        unknown.begin("thread", false);
+        unknown.acknowledge(Some("turn"));
+        assert!(unknown
+            .observe_at("thread/tokenUsage/updated", &replay, 1)
+            .is_none());
+        unknown.observe_at("thread/tokenUsage/updated", &usage(130, 30), 100);
+        assert_eq!(
+            unknown.finish_at(false, 2000).unwrap()["turnReason"],
+            "missing_baseline"
+        );
     }
 
     #[test]
@@ -374,7 +381,7 @@ mod tests {
     }
 
     #[test]
-    fn pure_text_generation_uses_first_and_last_delta_and_native_duration() {
+    fn pure_text_has_no_generation_metric_and_uses_native_turn_duration() {
         let mut t = tracker(true);
         text("item/started", &mut t, 0);
         text("item/agentMessage/delta", &mut t, 100);
@@ -384,10 +391,8 @@ mod tests {
         let terminal = json!({"threadId":"thread","turn":{"id":"turn","status":"completed","durationMs":1700}});
         let final_report = t.observe_at("turn/completed", &terminal, 9000).unwrap();
         assert_eq!(final_report["elapsedMs"], 1700);
-        assert_eq!(
-            final_report["generation"],
-            json!({"outputTokens":10,"elapsedMs":1000})
-        );
+        assert!(final_report["generation"].is_null());
+        assert_eq!(final_report["generationReason"], "unavailable_timing");
         assert!(t.finish_at(false, 10000).is_none());
     }
 
@@ -399,20 +404,16 @@ mod tests {
         t.observe_at("thread/tokenUsage/updated", &initial, 0);
         initial["tokenUsage"]["total"]["inputTokens"] = json!(200);
         t.observe_at("thread/tokenUsage/updated", &initial, 1000);
-        assert_eq!(t.reports, 0);
         text("item/started", &mut t, 1100);
         text("item/agentMessage/delta", &mut t, 1200);
         text("item/agentMessage/delta", &mut t, 2200);
         text("item/completed", &mut t, 2300);
         t.observe_at("thread/tokenUsage/updated", &usage(10, 10), 2400);
         t.observe_at("thread/tokenUsage/updated", &usage(10, 10), 2500);
-        assert_eq!(t.reports, 1);
         let final_report = t.finish_at(false, 3000).unwrap();
         assert_eq!(final_report["outputTokens"], 10);
-        assert_eq!(
-            final_report["generation"],
-            json!({"outputTokens":10,"elapsedMs":1000})
-        );
+        assert!(final_report["generation"].is_null());
+        assert_eq!(final_report["generationReason"], "unavailable_timing");
     }
 
     #[test]
@@ -428,7 +429,7 @@ mod tests {
         let report = t.finish_at(false, 2000).unwrap();
         assert_eq!(report["outputTokens"], 30);
         assert!(report["generation"].is_null());
-        assert_eq!(report["generationReason"], "tools");
+        assert_eq!(report["generationReason"], "unavailable_timing");
     }
 
     #[test]
@@ -490,24 +491,27 @@ mod tests {
             let final_report = t.finish_at(false, 2000).unwrap();
             assert_eq!(final_report["outputTokens"], 10);
             assert!(final_report["generation"].is_null());
-            assert_eq!(final_report["generationReason"], reason);
+            assert_eq!(final_report["generationReason"], "unavailable_timing");
         }
     }
 
     #[test]
-    fn missing_final_usage_and_conflicting_ack_are_partial_and_handoff_is_unsupported() {
+    fn missing_usage_and_conflicting_identity_do_not_change_successful_lifecycle() {
         let mut t = tracker(true);
         t.observe_at("thread/tokenUsage/updated", &usage(10, 10), 100);
         let mut missing = usage(20, 10);
         missing["tokenUsage"]["total"] = Value::Null;
         t.observe_at("thread/tokenUsage/updated", &missing, 1100);
-        assert_eq!(t.finish_at(false, 2000).unwrap()["status"], "partial");
+        let report = t.finish_at(false, 2000).unwrap();
+        assert_eq!(report["status"], "complete");
+        assert_eq!(report["turnReason"], "missing_usage");
         let mut t = tracker(true);
         t.observe_at("thread/tokenUsage/updated", &usage(10, 10), 100);
         t.acknowledge(Some("different"));
         assert!(t.finish_at(false, 2000).unwrap()["outputTokens"].is_null());
         let report = CodexThroughput::default().finish_at(true, 0).unwrap();
         assert!(report["elapsedMs"].is_null());
-        assert_eq!(report["generationReason"], "unsupported");
+        assert_eq!(report["generationReason"], "unavailable_timing");
+        assert_eq!(report["turnReason"], "unsupported");
     }
 }

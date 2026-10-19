@@ -14,6 +14,7 @@ export const ENGINE_IDS = [
   "opencode",
   "qoder",
   "qoder-cn",
+  "cursor",
 ] as const;
 export type EngineId = (typeof ENGINE_IDS)[number];
 /** Official docs per engine — the CLI 管理 header "官方文档" link. */
@@ -29,6 +30,7 @@ export const ENGINE_DOCS_URLS: Record<EngineId, string> = {
   opencode: "https://opencode.ai/docs/",
   qoder: "https://docs.qoder.com/en/cli/using-cli",
   "qoder-cn": "https://docs.qoder.com/zh/cli/using-cli",
+  cursor: "https://cursor.com/docs/cli/overview",
 };
 
 export const PSEUDO_LOCAL = "__local_settings_json__";
@@ -117,6 +119,7 @@ const ENV_CONVENTION_KEYS: Partial<Record<EngineId, string[]>> = {
   kimi: ["KIMI_BASE_URL", "KIMI_API_KEY", "KIMI_MODEL_NAME"],
   grok: ["GROK_BASE_URL", "GROK_API_KEY", "GROK_MODEL"],
   codex: ["OPENAI_BASE_URL", "OPENAI_API_KEY"],
+  agy: ["GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"],
 };
 
 /** Copy `raw` with the convention env keys removed (empty maps/objects

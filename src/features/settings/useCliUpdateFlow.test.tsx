@@ -169,6 +169,31 @@ describe("useCliUpdateFlow", () => {
     expect(mocks.cliVersionStatus.mock.calls.length).toBeGreaterThan(1);
   });
 
+  it("does not report success when installer exits cleanly but effective version verification fails", async () => {
+    mocks.cliUpdatePlan.mockResolvedValue(plan("codex"));
+    const run = Promise.withResolvers<{ ok: boolean; version: string | null }>();
+    mocks.cliUpdate.mockReturnValue(run.promise);
+    await render("codex");
+    await act(async () => { await latest.begin(); });
+    let confirmation: Promise<void>;
+    await act(async () => { confirmation = latest.confirm(); });
+    const runId = mocks.cliUpdate.mock.calls[0][1] as string;
+    await act(async () => {
+      progressListener?.([
+        { runId, engine: "codex", phase: "finished", line: null, exitOk: true },
+      ]);
+    });
+    expect(latest.state.status).toBe("running");
+    const error = "Effective Codex version is still 0.159.2; expected 0.163.0";
+    await act(async () => {
+      run.reject(new Error(error));
+      await confirmation;
+    });
+    expect(latest.state.status).toBe("error");
+    expect(latest.state.error).toBe(error);
+    expect(latest.state.plan).not.toBeNull();
+  });
+
   it("a failed run surfaces the error and offers retry", async () => {
     mocks.cliUpdatePlan.mockResolvedValue(plan("omp"));
     mocks.cliUpdate.mockRejectedValue(new Error("npm boom"));

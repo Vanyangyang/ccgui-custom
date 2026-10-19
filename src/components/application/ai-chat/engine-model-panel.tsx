@@ -7,7 +7,6 @@ import Check from "lucide-react/dist/esm/icons/check";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import Search from "lucide-react/dist/esm/icons/search";
 import X from "lucide-react/dist/esm/icons/x";
-import { m } from "motion/react";
 import { ActionFeedbackIcon, useActionFeedback } from "@/components/base/action-feedback";
 import { Switch } from "@/components/base/switch/switch";
 import { CLI_DISPLAY_NAMES, inferModelEngine } from "@/components/foundations/icons/engine-brands";
@@ -18,7 +17,10 @@ import { cx } from "@/utils/cx";
 import { OmpSpeedSection } from "./omp-speed-section";
 import { filterModels, groupModelsByProvider, type ModelGroup } from "./model-list";
 import { EFFORT_LABEL_KEYS, getEffortLevels, normalizeEffortLevel, supportsEffort, type EffortLevel } from "./effort-levels";
-import { EffortSlider } from "./effort-slider";
+import { EffortPicker } from "./effort-picker";
+import { encodedModelEffort, modelChoiceRows, type ModelChoiceRow } from "./model-effort";
+import { CursorModelList } from "./cursor-model-picker";
+import type { CursorModel } from "./cursor-models";
 import type { MenuOption, ModelOption } from "./cli-menu";
 
 export interface ChannelOption {
@@ -249,8 +251,37 @@ function ModelRow({
   );
 }
 
-/** The flyout's effort section: label with a keyed blur-in value, the
- *  faster/smarter captions, and the engine's effort stops. */
+function ModelVariantsRow({ row, selectedModelId, engineId, onPick }: {
+  row: ModelChoiceRow;
+  selectedModelId: string;
+  engineId: string;
+  onPick: (engine: string, id: string) => void;
+}) {
+  const { t } = useTranslation();
+  const selected = row.variants!.some(({ model }) => model.id === selectedModelId);
+  return <div className={cx("flex w-full items-center gap-2 rounded-md px-2 py-1.5", selected && "bg-background-primary-hover")}>
+    <EngineIcon engine={inferModelEngine(row.model.label) ?? engineId} size={18} className="shrink-0 text-foreground-icon-primary" />
+    <span className="min-w-0 flex-1" title={row.model.label}>
+      <span className="block truncate text-body-medium text-text-primary">{row.model.label}</span>
+      {row.model.description && <span className="block truncate text-body-2-regular text-text-secondary">{row.model.description}</span>}
+    </span>
+    <span className="flex shrink-0 gap-0.5">
+      {row.variants!.map(({ model, effort }) => <button
+        key={model.id} type="button" role="radio" aria-checked={model.id === selectedModelId}
+        aria-label={`${row.model.label} · ${t(EFFORT_LABEL_KEYS[effort])}`}
+        title={model.label}
+        onClick={() => onPick(engineId, model.id)}
+        className={cx(
+          "min-h-8 min-w-8 cursor-pointer rounded-md border px-1.5 text-body-2-medium outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+          model.id === selectedModelId ? "border-border-button-default bg-background-primary-default text-text-primary shadow-xs"
+            : "border-transparent text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary",
+        )}
+      >{t(EFFORT_LABEL_KEYS[effort])}</button>)}
+    </span>
+  </div>;
+}
+
+/** The model's independent effort choices, when the protocol supports them. */
 function FlyoutEffortSection({
   levels,
   effort,
@@ -265,29 +296,9 @@ function FlyoutEffortSection({
   const { t } = useTranslation();
   return (
     <div className="flex w-full flex-col">
-      {header ?? <span className="pl-2 text-body-medium text-text-secondary">
-        {t("chat.effort")}{" "}
-        {/* Keyed on the value so each change remounts and blurs in. */}
-        <m.span
-          key={effort}
-          initial={{ opacity: 0, filter: "blur(4px)" }}
-          animate={{ opacity: 1, filter: "blur(0px)" }}
-          transition={{ duration: 0.35, ease: "easeOut" }}
-          className="inline-block text-text-primary"
-        >
-          {t(EFFORT_LABEL_KEYS[effort])}
-        </m.span>
-      </span>}
-      <div className={cx("flex w-full items-center justify-between px-2 pb-[3px]", header ? "pt-0" : "pt-2")}>
-        <span className="text-body-2-medium whitespace-nowrap text-text-secondary">
-          {t("chat.effortFaster")}
-        </span>
-        <span className="text-body-2-medium whitespace-nowrap text-text-secondary">
-          {t("chat.effortSmarter")}
-        </span>
-      </div>
+      {header ?? <span className="px-2 pb-2 text-body-medium text-text-secondary">{t("chat.effort")}</span>}
       <div className="w-full px-2 pb-2">
-        <EffortSlider levels={levels} value={effort} onChange={onChange} />
+        <EffortPicker levels={levels} value={effort} onChange={onChange} />
       </div>
     </div>
   );
@@ -382,11 +393,13 @@ function ModelGroupList({
               {group.key}
             </span>
           )}
-          {group.rows.map((model) => (
+          {modelChoiceRows(engineId, group.rows).map((row) => row.variants ? (
+            <ModelVariantsRow key={row.key} row={row} selectedModelId={selectedModelId} engineId={engineId} onPick={onPickModel} />
+          ) : (
             <ModelRow
-              key={model.id || "__default__"}
-              option={model}
-              selected={model.id === selectedModelId}
+              key={row.key || "__default__"}
+              option={row.model}
+              selected={row.model.id === selectedModelId}
               engineId={engineId}
               onPick={onPickModel}
             />
@@ -511,7 +524,7 @@ function EffortFooter({
       value={fastTier}
       onChange={onFastChange}
     >
-      <span className="text-body-medium text-text-primary">{t(EFFORT_LABEL_KEYS[displayEffort])}</span>
+      <span className="text-body-medium text-text-secondary">{t("chat.effort")}</span>
     </OmpSpeedSection>
   ) : undefined;
   return (
@@ -574,6 +587,7 @@ export function EngineModelPanel({
   onRefresh,
   onClose,
   loading,
+  cursorModels,
 }: {
   option: MenuOption;
   models: ModelOption[];
@@ -597,6 +611,8 @@ export function EngineModelPanel({
   onClose?: () => void;
   /** This engine's catalog probe is still running. */
   loading?: boolean;
+  /** Cursor 的基础模型。有它时不再按努力档铺开文本目录。 */
+  cursorModels?: CursorModel[];
 }) {
   const { t } = useTranslation();
   const { groups, empty } = useOrderedModelGroups(models, query, selectedModelId);
@@ -632,6 +648,14 @@ export function EngineModelPanel({
         />
       )}
       <ModelSearchField query={query} onQueryChange={onQueryChange} />
+      {option.id === "cursor" && cursorModels && cursorModels.length > 0 ? (
+        <CursorModelList
+          models={cursorModels}
+          selectedModelId={selectedModelId}
+          query={query}
+          onPick={(id) => onPickModel(option.id, id)}
+        />
+      ) : (
       <ModelGroupList
         groups={groups}
         empty={empty}
@@ -640,7 +664,8 @@ export function EngineModelPanel({
         engineId={option.id}
         onPickModel={onPickModel}
       />
-      {supportsEffort(option.id) && (
+      )}
+      {option.id !== "cursor" && supportsEffort(option.id) && !encodedModelEffort(option.id, selectedModelId) && (
         <EffortFooter
           engineId={option.id}
           selectedModelId={selectedModelId}

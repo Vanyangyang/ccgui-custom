@@ -1,6 +1,6 @@
 export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
 
-/** The six effort stops, in slider order (Codex Astra catalog order). */
+/** The six effort choices, in Codex Astra catalog order. */
 export const EFFORT_LEVELS: readonly EffortLevel[] = [
   "low",
   "medium",
@@ -14,20 +14,28 @@ const CLAUDE_EFFORT_LEVELS: readonly EffortLevel[] = [
   "low", "medium", "high", "xhigh", "max",
 ];
 
+const AGY_EFFORT_LEVELS: readonly EffortLevel[] = [
+  "low", "medium", "high",
+];
+
 export function getEffortLevels(engineId: string): readonly EffortLevel[] {
-  return engineId === "claude" ? CLAUDE_EFFORT_LEVELS : EFFORT_LEVELS;
+  if (engineId === "claude") return CLAUDE_EFFORT_LEVELS;
+  if (engineId === "agy") return AGY_EFFORT_LEVELS;
+  return EFFORT_LEVELS;
 }
 
 export function getDefaultEffort(engineId: string): EffortLevel {
   return engineId === "claude" ? "xhigh" : "medium";
 }
 
-/** Older Claude selections used ultra for the highest effort stop. */
+/** Older Claude selections used ultra for the highest effort stop; AGY models only support low/medium/high. */
 export function normalizeEffortLevel<T extends string | null | undefined>(
   engineId: string,
   effort: T,
-): T | "max" {
-  return engineId === "claude" && effort === "ultra" ? "max" : effort;
+): T | "max" | "high" {
+  if (engineId === "claude" && effort === "ultra") return "max";
+  if (engineId === "agy" && (effort === "xhigh" || effort === "max" || effort === "ultra")) return "high";
+  return effort;
 }
 
 /** i18n label key per effort stop. */
@@ -41,7 +49,7 @@ export const EFFORT_LABEL_KEYS: Record<EffortLevel, string> = {
 };
 
 /** Engines known to support reasoning effort configuration (all supported engines). */
-export const EFFORT_SUPPORTED_ENGINES: Record<string, true> = {
+export const EFFORT_SUPPORTED_ENGINES: Record<string, boolean> = {
   claude: true,
   codex: true,
   omp: true,
@@ -49,6 +57,7 @@ export const EFFORT_SUPPORTED_ENGINES: Record<string, true> = {
   agy: true,
   qoder: true,
   "qoder-cn": true,
+  cursor: false,
   grok: true,
   opencode: true,
   kimi: true,

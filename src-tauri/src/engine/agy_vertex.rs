@@ -35,6 +35,8 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod observer;
+
 /// Model argument handed to `agy --model`. The segment after the scheme is
 /// ignored by agy (it only needs `…/models/<name>`); it carries the effort.
 pub(crate) const BRIDGE_PREFIX: &str = "gemini-api://ccgui-vertex/";

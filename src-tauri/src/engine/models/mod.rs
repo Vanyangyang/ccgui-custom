@@ -28,8 +28,9 @@
 //! tables in $GROK_HOME/config.toml with `[models].default` leading — the
 //! same entries the CLI's own /model menu lists. The CLI-maintained
 //! models_cache.json holds the relay's /v1/models ids, which `-m` cannot
-//! resolve, so it is deliberately not a source. agy is `agy models` TSV
-//! (`id<TAB>name`). OpenCode lists `provider/model` ids via `opencode
+//! resolve, so it is deliberately not a source. agy probes structured JSON
+//! (`agy --output-format json models`), with legacy TSV compatibility and
+//! non-authoritative last-success/offline snapshots. OpenCode lists `provider/model` ids via `opencode
 //! models` (ANSI table), with a generated fallback catalog when the probe
 //! cannot run. Qoder has no list subcommand: its catalog only exists on the
 //! ACP session/new result, so a temp-dir handshake probes it on demand and
@@ -39,6 +40,7 @@
 mod agy;
 mod claude;
 mod codex;
+mod cursor;
 mod grok;
 mod kimi;
 mod opencode;
@@ -69,6 +71,7 @@ const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// ("models --json").
 pub(super) async fn run_probe(bin: &str, args: &[&str], probe: &str) -> Result<String, String> {
     let mut cmd = super::command_for_binary(bin);
+    crate::proxy::configure_cursor_command_proxy(&mut cmd);
     for arg in args {
         cmd.arg(arg);
     }
@@ -183,6 +186,7 @@ pub(crate) async fn local_catalog(engine: &str) -> Result<EngineCatalog, String>
         "pi" | "omp" => Ok(pi_family_catalog(engine).await),
         "dsh" => dsh_catalog().await,
         "agy" => Ok(agy_catalog().await),
+        "cursor" => Ok(cursor_catalog().await),
         "opencode" => Ok(opencode_catalog().await),
         "qoder" => qoder_catalog("qoder").await,
         "qoder-cn" => qoder_catalog("qoder-cn").await,
@@ -331,15 +335,18 @@ async fn run_probe_with_env(
         .map(|result| result.structured.as_str().unwrap_or_default().to_string())
 }
 
-/// DSH has no CLI-side catalog: the model list lives on the running host
-/// (`session/modelCatalog` RPC — 0.1.2 removed `llm.models`), grouped by
-/// provider with `default` carrying the host's current model. Never spawns
-/// the host — a down host is an error so the frontend keeps whatever catalog
-/// it already has instead of blanking the picker.
+/// Use the selected AGY binary for the live catalog; offline fallback never
+/// asserts that a saved model has become invalid.
 async fn agy_catalog() -> EngineCatalog {
     let settings = crate::settings::read_settings().unwrap_or_default();
     let bin = super::engine_bin(&settings, "agy");
     agy::agy_catalog(&bin).await
+}
+
+async fn cursor_catalog() -> EngineCatalog {
+    let settings = crate::settings::read_settings().unwrap_or_default();
+    let bin = super::engine_bin(&settings, "cursor");
+    cursor::cursor_catalog(&bin).await
 }
 
 async fn opencode_catalog() -> EngineCatalog {

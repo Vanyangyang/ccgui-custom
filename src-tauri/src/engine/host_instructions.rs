@@ -5,6 +5,29 @@ use std::path::{Path, PathBuf};
 
 pub(super) const STAGING_DIRECTORY: &str = "leader-role-staging";
 
+const CHAT_PRESENTATION: &str = include_str!("../../../src/features/interactive-answer/capability-instructions.txt");
+
+/// Only the ordinary Codex chat renderer supports this protocol. Compose with
+/// the existing role context; the adapter still preserves configured developer
+/// instructions when starting or resuming the thread.
+pub(super) fn with_chat_presentation(engine: &str, ordinary_chat: bool, role: Option<String>) -> Option<String> {
+    if engine != "codex" || !ordinary_chat { return role; }
+    Some(match role.filter(|text| !text.is_empty()) {
+        Some(text) => format!("{text}\n\n{CHAT_PRESENTATION}"),
+        None => CHAT_PRESENTATION.to_string(),
+    })
+}
+
+/// Built-in availability/presentation hints carry no task ownership. They may
+/// be omitted when another host takes an ordinary conversation; managed task
+/// instructions and any unknown custom guidance still require this host.
+pub(super) fn requires_local_host(instructions: Option<&str>) -> bool {
+    let Some(text) = instructions.filter(|text| !text.is_empty()) else { return false; };
+    let ordinary = crate::leader::unscoped_task_instructions();
+    text != CHAT_PRESENTATION && text != ordinary
+        && text != format!("{ordinary}\n\n{CHAT_PRESENTATION}")
+}
+
 fn stage(root: &Path, instructions: &str) -> Result<PathBuf, String> {
     if std::fs::symlink_metadata(root).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err("Leader instruction staging root must not be a symlink".into());
@@ -41,6 +64,29 @@ pub(super) fn append_claude(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_host_hints_do_not_impersonate_a_managed_task_scope() {
+        for hints in [None, Some(String::new()), Some(CHAT_PRESENTATION.into()),
+            Some(crate::leader::unscoped_task_instructions()),
+            with_chat_presentation("codex", true, Some(crate::leader::unscoped_task_instructions()))] {
+            assert!(!requires_local_host(hints.as_deref()));
+        }
+        for role in ["Keep this private task scope".into(), crate::leader::owned_task_instructions()] {
+            assert!(requires_local_host(Some(&role)));
+            assert!(requires_local_host(with_chat_presentation("codex", true, Some(role)).as_deref()));
+        }
+    }
+
+    #[test]
+    fn presentation_context_is_scoped_and_preserves_role_guidance() {
+        assert_eq!(with_chat_presentation("claude", true, None), None);
+        assert_eq!(with_chat_presentation("codex", false, Some("role".into())), Some("role".into()));
+        let plain = with_chat_presentation("codex", true, None).unwrap();
+        assert!(plain.contains("ccgui-ui"));
+        assert_eq!(with_chat_presentation("codex", true, Some(String::new())).unwrap(), plain);
+        assert_eq!(with_chat_presentation("codex", true, Some("Leader 🧭".into())).unwrap(), format!("Leader 🧭\n\n{plain}"));
+    }
 
     #[test]
     fn staged_instructions_preserve_multiline_unicode_and_shell_text() {

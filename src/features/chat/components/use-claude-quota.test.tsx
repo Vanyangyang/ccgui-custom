@@ -47,7 +47,7 @@ describe("Claude quota route isolation", () => {
     expect(ipc.claudeQuotaRead).toHaveBeenCalledTimes(4);
     expect(vi.mocked(ipc.claudeQuotaRead).mock.calls.every(([options]) => options?.cacheOnly === true && options.force === false)).toBe(true);
     await act(async () => controls.refresh());
-    expect(ipc.claudeQuotaRead).toHaveBeenLastCalledWith({ cacheOnly: false, force: true, providerId: undefined, workspacePath: "C:/project" });
+    expect(ipc.claudeQuotaRead).toHaveBeenLastCalledWith({ cacheOnly: true, force: false, providerId: undefined, workspacePath: "C:/project" });
   });
   it("does not query custom channels, remote accounts or other engines", async () => {
     for (const path of ["wsl://Ubuntu/project", "ssh://host/project", "\\\\wsl.localhost\\Ubuntu\\project"]) await render(undefined, path);
@@ -107,7 +107,7 @@ describe("Claude quota route isolation", () => {
     await act(async () => { changed(); changed(); });
     await act(async () => { manual.resolve(quota(60)); await refresh; });
     expect(ipc.claudeQuotaRead).toHaveBeenCalledTimes(4);
-    expect(vi.mocked(ipc.claudeQuotaRead).mock.calls[2][0]?.cacheOnly).toBe(false);
+    expect(vi.mocked(ipc.claudeQuotaRead).mock.calls[2][0]?.cacheOnly).toBe(true);
     expect(vi.mocked(ipc.claudeQuotaRead).mock.calls[3][0]?.cacheOnly).toBe(true);
     expect(container.textContent).toBe("75 ready");
   });
@@ -117,14 +117,21 @@ describe("Claude quota route isolation", () => {
     vi.mocked(ipc.claudeQuotaRead).mockResolvedValueOnce(quota(0));
     await act(async () => controls.refresh()); expect(container.textContent).toBe("0 ready");
   });
-  it("drops previous percentages when IPC cannot revalidate the account", async () => {
+  it("clears the last percentages when the identity cache is no longer loaded", async () => {
+    await render(); expect(container.textContent).toBe("20 ready");
+    vi.mocked(ipc.claudeQuotaRead).mockResolvedValueOnce({ status: "unavailable", windows: {}, errorCode: "not_loaded" });
+    await act(async () => controls.refresh());
+    expect(container.textContent).toBe("unknown unavailable");
+    expect(controls.snapshot?.windows.fiveHour).toBeUndefined();
+  });
+  it("keeps the last percentages when a later read fails", async () => {
     await render(); expect(container.textContent).toBe("20 ready");
     expect(controls.snapshot?.account?.email).toBe("reader@example.com");
     vi.mocked(ipc.claudeQuotaRead).mockRejectedValueOnce(new Error("transport unavailable"));
     await act(async () => controls.refresh());
-    expect(container.textContent).toBe("unknown unavailable");
-    expect(controls.snapshot?.collectedAt).toBeUndefined();
-    expect(controls.snapshot?.account).toBeUndefined();
+    expect(container.textContent).toBe("20 ready");
+    expect(controls.snapshot?.collectedAt).toBe(NOW);
+    expect(controls.snapshot?.account?.email).toBe("reader@example.com");
   });
   it("does not postpone a reset when the streaming parent rerenders", async () => {
     vi.mocked(ipc.claudeQuotaRead).mockResolvedValueOnce({ ...quota(), windows: { fiveHour: { usedPercentage: 20, resetsAt: NOW + 5 } } });
@@ -133,20 +140,20 @@ describe("Claude quota route isolation", () => {
     await render();
     expect(container.textContent).toBe("20 ready");
     await act(async () => vi.advanceTimersByTimeAsync(1_000));
-    expect(container.textContent).toBe("unknown unavailable");
+    expect(container.textContent).toBe("20 ready");
     expect(ipc.claudeQuotaRead).toHaveBeenCalledOnce();
   });
-  it("retains native-validated stale data, expires reset windows and clears old cache", async () => {
+  it("retains native-validated stale data until a newer snapshot arrives", async () => {
     vi.mocked(ipc.claudeQuotaRead).mockResolvedValueOnce({ ...quota(), windows: { fiveHour: { usedPercentage: 20, resetsAt: NOW + 5 } } });
     await render();
     vi.mocked(ipc.claudeQuotaRead).mockResolvedValue({ ...quota(), status: "stale", errorCode: "protection_unavailable", windows: { fiveHour: { usedPercentage: 20, resetsAt: NOW + 5 } } });
     await act(async () => controls.refresh());
     expect(container.textContent).toBe("20 stale");
     await act(async () => vi.advanceTimersByTimeAsync(5_000));
-    expect(container.textContent).toBe("unknown unavailable");
+    expect(container.textContent).toBe("20 stale");
     await act(async () => vi.advanceTimersByTimeAsync(595_000));
-    expect(container.textContent).toBe("unknown unavailable");
-    expect(vi.mocked(ipc.claudeQuotaRead).mock.calls.filter(([options]) => options?.cacheOnly === false)).toHaveLength(1);
+    expect(container.textContent).toBe("20 stale");
+    expect(vi.mocked(ipc.claudeQuotaRead).mock.calls.every(([options]) => options?.cacheOnly === true && options.force === false)).toBe(true);
   });
   it("keeps idle usage visibly stale beyond ten minutes and clears it at one hour without active queries", async () => {
     await render();
@@ -155,8 +162,8 @@ describe("Claude quota route isolation", () => {
     await act(async () => vi.advanceTimersByTimeAsync(2_998_000));
     expect(container.textContent).toBe("20 stale");
     await act(async () => vi.advanceTimersByTimeAsync(1_000));
-    expect(container.textContent).toBe("unknown unavailable");
-    expect(controls.snapshot?.errorCode).toBe("quota_expired");
+    expect(container.textContent).toBe("20 stale");
+    expect(controls.snapshot?.windows.fiveHour?.usedPercentage).toBe(20);
     expect(vi.mocked(ipc.claudeQuotaRead).mock.calls.every(([options]) => options?.cacheOnly === true)).toBe(true);
   });
 });

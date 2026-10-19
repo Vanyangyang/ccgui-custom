@@ -7,6 +7,9 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 
+// 自定义渠道用空值盖住用户 settings.json 里的同名键，避免订阅令牌跟着
+// 第三方 BASE_URL 发出去。这里只清空，不写入令牌。原生渠道不走这份覆盖，
+// 官方 claude 继续读它自己的登录。
 const ROUTING_KEYS: &[&str] = &[
     "ANTHROPIC_BASE_URL",
     "ANTHROPIC_AUTH_TOKEN",

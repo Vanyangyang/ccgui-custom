@@ -5,6 +5,18 @@ import { CLAUDE_QUOTA_MAX_AGE, CLAUDE_QUOTA_STALE_AGE, isClaudeNativeProvider, v
 
 const EMPTY: ClaudeQuotaSnapshot = { status: "unavailable", windows: {}, errorCode: "not_loaded" };
 
+function hasQuotaWindows(snapshot: ClaudeQuotaSnapshot): boolean {
+  return Object.values(snapshot.windows).some(window => window !== undefined && Number.isFinite(window.usedPercentage));
+}
+
+// 【对话额度】空结果和过期结果不盖掉已显示的窗口。账号、渠道或令牌变化后缓存会变成 not_loaded，必须立刻换成新结果。
+function keepUntilNextQuota(previous: ClaudeQuotaSnapshot, next: ClaudeQuotaSnapshot): ClaudeQuotaSnapshot {
+  if (next.errorCode && /auth|provider|custom_channel|^not_loaded$/.test(next.errorCode)) return next;
+  if (hasQuotaWindows(next)) return next;
+  if (hasQuotaWindows(previous)) return previous;
+  return next;
+}
+
 export function useClaudeQuota(engine: string, providerId: string | undefined, workspacePath?: string) {
   const enabled = engine === "claude" && isClaudeNativeProvider(providerId) && !/^(wsl:|ssh:|\\\\wsl)/i.test(workspacePath ?? "");
   const route = JSON.stringify([engine, providerId, workspacePath]);
@@ -21,7 +33,11 @@ export function useClaudeQuota(engine: string, providerId: string | undefined, w
     let queued = false;
     let unlisten: (() => void) | undefined;
     const current = () => !disposed && currentRoute.current === route;
-    setState({ route, snapshot: EMPTY, loading: false });
+    setState(previous => (
+      previous.route === route && hasQuotaWindows(previous.snapshot)
+        ? { ...previous, loading: false }
+        : { route, snapshot: EMPTY, loading: false }
+    ));
     if (!enabled) { request.current = undefined; return; }
 
     const read = async (cacheOnly = true): Promise<void> => {
@@ -33,12 +49,17 @@ export function useClaudeQuota(engine: string, providerId: string | undefined, w
         const snapshot = await ipc.claudeQuotaRead({ cacheOnly, force: !cacheOnly, providerId, workspacePath });
         if (current()) {
           setNow(Date.now() / 1000);
-          setState({ route, snapshot, loading: true });
+          setState(previous => ({ route, snapshot: keepUntilNextQuota(previous.snapshot, snapshot), loading: true }));
         }
       } catch {
         // A transport failure cannot confirm that the account still matches.
         // Native validated stale replies may retain values; an IPC rejection may not.
-        if (current()) setState({ route, snapshot: { ...EMPTY, errorCode: "read_failed" }, loading: true });
+        // 【对话额度】读取失败时留下上次窗口，等下一次成功的额度再替换。
+        if (current()) setState(previous => ({
+          route,
+          snapshot: hasQuotaWindows(previous.snapshot) ? previous.snapshot : { ...EMPTY, errorCode: "read_failed" },
+          loading: true,
+        }));
       } finally {
         inFlight = false;
         if (current()) {
@@ -48,7 +69,8 @@ export function useClaudeQuota(engine: string, providerId: string | undefined, w
         }
       }
     };
-    request.current = { route, refresh: () => read(false) };
+    // 【对话额度】手动刷新也只重读缓存。额度来自正常对话里的 CLI 事件，不另起进程。
+    request.current = { route, refresh: () => read(true) };
     const refreshCache = () => { if (current()) { setNow(Date.now() / 1000); void read(); } };
     // Subscribe before reading to avoid missing an update during mount.
     void listenClaudeQuotaChanged(refreshCache).then(stop => {

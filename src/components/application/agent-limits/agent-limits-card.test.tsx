@@ -81,6 +81,33 @@ describe("AgentLimitsCard", () => {
     expect(container.textContent).toContain("空闲910k91.0%");
   });
 
+  it("shows a known window without a percentage when occupancy is not a window fill", async () => {
+    await renderCard({ defaultExpanded: true, context: { max: 256_000, occupancyKnown: false, showCapacity: true, segments: [] }, text: { ...baseText, unknown: "—" } });
+    expect(container.textContent).toContain("— / 256k");
+    expect(container.textContent).not.toMatch(/%|空闲/);
+    expect(container.querySelector('[style*="width"]')).toBeNull();
+  });
+
+  it.each([false, true])("hides percentages, remaining space and progress when occupancy is unknown (capacity known: %s)", async (capacityKnown) => {
+    await renderCard({ defaultExpanded: true, context: { max: 200000, capacityKnown, occupancyKnown: false, segments: [] }, text: { ...baseText, unknown: "Unknown" } });
+    expect(container.textContent).toContain("Unknown");
+    expect(container.textContent).not.toMatch(/%|200k|空闲/);
+    expect(container.querySelector('[style*="width"]')).toBeNull();
+  });
+
+  it("shows labelled latest-request counts without a context percentage", async () => {
+    await renderCard({ defaultExpanded: true, context: { max: 200000, capacityKnown: false, occupancyKnown: false, countsKnown: true, segments: [{ label: "Input", tokens: 120 }] }, text: { ...baseText, contextWindow: "Latest model request" } });
+    expect(container.textContent).toContain("Latest model request120");
+    expect(container.textContent).toContain("Input120");
+    expect(container.textContent).not.toMatch(/%|200k|空闲/);
+  });
+
+  it("keeps measured counts but hides guessed capacity and shares", async () => {
+    await renderCard({ defaultExpanded: true, context: { max: 200000, capacityKnown: false, occupancyKnown: true, segments: [{ label: "Input", tokens: 120 }] }, text: { ...baseText, unknown: "Unknown" } });
+    expect(container.textContent).toContain("120 / Unknown");
+    expect(container.textContent).not.toMatch(/%|200k|空闲/);
+  });
+
   it("disables compact button when compacting is true or canCompact is false", async () => {
     const onCompact = vi.fn();
 

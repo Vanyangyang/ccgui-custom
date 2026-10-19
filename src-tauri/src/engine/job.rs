@@ -23,8 +23,36 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
 };
+
+/// A GUI-owned inner launch scope. Explicitly detached workers/supervisors can
+/// leave it while remaining subject to any restrictive outer launcher Job.
+/// Do not add KILL_ON_JOB_CLOSE here: ordinary external apps opened by the GUI
+/// keep their existing lifetime semantics; CLI cleanup has its separate guard.
+pub(crate) struct GuiServiceScope(HANDLE);
+
+impl GuiServiceScope {
+    pub(crate) fn acquire() -> Result<Self, String> {
+        unsafe {
+            let job = CreateJobObjectW(None, None)
+                .map_err(|error| format!("create GUI service launch scope: {error}"))?;
+            let guard = Self(job);
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            SetInformationJobObject(job, JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _, std::mem::size_of_val(&info) as u32)
+                .map_err(|error| format!("configure GUI service launch scope: {error}"))?;
+            AssignProcessToJobObject(job, windows::Win32::System::Threading::GetCurrentProcess())
+                .map_err(|error| format!("enter GUI service launch scope: {error}"))?;
+            Ok(guard)
+        }
+    }
+}
+
+impl Drop for GuiServiceScope {
+    fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } }
+}
 
 /// Owning handle to a kill-on-close job. The handle is only ever closed
 /// (from `Drop`); nothing reads or writes it concurrently.

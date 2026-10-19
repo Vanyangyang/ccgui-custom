@@ -109,7 +109,7 @@ pub(crate) async fn ensure_server(
     }
 
     let default_origin = format!("http://127.0.0.1:{probe_port}");
-    if healthy(&default_origin).await {
+    if crate::development_profile::automatic_integrations_allowed() && healthy(&default_origin).await {
         *lock(&state.origin) = Some(default_origin.clone());
         return Ok(default_origin);
     }

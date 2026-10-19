@@ -8,10 +8,21 @@ import "../../src/lib/i18n";
 
 const frame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
 const params = new URLSearchParams(location.search);
-const engine = params.get("engine") === "claude" ? "claude" : "omp";
+const engine = ["claude", "codex", "agy"].includes(params.get("engine") ?? "") ? params.get("engine")! : "omp";
 const manual = params.get("manual") === "1";
+const catalog = engine === "agy" ? [
+  { id: "claude-opus-5-5-low", label: "Claude Opus 5.5 (Low)", provider: "anthropic" },
+  { id: "claude-opus-5-5-medium", label: "Claude Opus 5.5 (Medium)", provider: "anthropic" },
+  { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)", provider: "anthropic" },
+  { id: "gemini-3-8-flash-low", label: "Gemini 3.8 Flash (Low)", provider: "google" },
+  { id: "gemini-3-8-flash-high", label: "Gemini 3.8 Flash (High)", provider: "google" },
+  { id: "gpt-oss-120b-medium", label: "GPT-OSS 120B (Medium)", provider: "openai" },
+  { id: "custom-model", label: "Custom model" },
+] : [engine === "claude" ? { id: "claude-opus-4-8", label: "Claude Opus 4.8" } : { id: "openai-codex/gpt-5.4", label: "GPT-5.4", provider: "openai-codex" }];
 function Test() {
   const [effort, setEffort] = useState<EffortLevel>("low");
+  const [modelId, setModelId] = useState(catalog[0].id);
+  const [modelChanges, setModelChanges] = useState(0);
   const [ultracode, setUltracode] = useState(false);
   const [effortChanges, setEffortChanges] = useState(0);
   const [ultracodeChanges, setUltracodeChanges] = useState(0);
@@ -41,13 +52,12 @@ function Test() {
     void run();
     return () => { cancelled = true; };
   }, []);
-  const model = engine === "claude" ? { id: "claude-opus-4-8", label: "Claude Opus 4.8" } : { id: "openai-codex/gpt-5.4", label: "GPT-5.4", provider: "openai-codex" };
-  return <><pre id="result" className="whitespace-pre-wrap break-words p-3 text-caption-1-regular text-text-primary">{manual ? JSON.stringify({ engine, effort, ultracode, effortChanges, ultracodeChanges }, null, 2) : "Running…"}</pre>
+  return <><pre id="result" className="whitespace-pre-wrap break-words p-3 text-caption-1-regular text-text-primary">{manual ? JSON.stringify({ engine, modelId, modelChanges, effort, ultracode, effortChanges, ultracodeChanges }, null, 2) : "Running…"}</pre>
     <div data-composer className="fixed bottom-[30px] flex items-center gap-2 rounded-lg border border-border-button-default bg-background-primary-default p-2" style={{ left: manual ? 16 : 300, maxWidth: "calc(100vw - 32px)" }}>
     <div data-trigger className="min-w-0">
-    <CliMenu options={[{ id: engine, label: engine === "claude" ? "Claude Code" : "OMP", available: true }]} value={engine} onChange={() => {}}
-      modelsByEngine={{ [engine]: [model] }}
-      models={{ [engine]: model.id }} onModelChange={() => {}}
+    <CliMenu options={[{ id: engine, label: engine, available: true }]} value={engine} onChange={() => {}}
+      modelsByEngine={{ [engine]: catalog }}
+      models={{ [engine]: modelId }} onModelChange={(_, id) => { setModelId(id); setModelChanges((value) => value + 1); }}
       efforts={{ [engine]: effort }} onEffortChange={(_, level) => { setEffort(level); setEffortChanges((value) => value + 1); }}
       claudeUltracode={ultracode} onClaudeUltracodeChange={(enabled) => { setUltracode(enabled); setUltracodeChanges((value) => value + 1); }}
       ompServiceTier={null} onOmpServiceTierChange={async () => {}}

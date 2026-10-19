@@ -1,6 +1,6 @@
 pub mod agy;
 mod agy_throughput;
-mod agy_vertex;
+pub(crate) mod agy_vertex;
 pub mod claude;
 mod claude_haiku_assist;
 mod claude_lifecycle;
@@ -12,6 +12,7 @@ mod claude_channel;
 pub mod codex;
 pub mod cursor;
 pub mod cursor_picker;
+pub(crate) mod cursor_context;
 pub(crate) mod codex_app;
 mod codex_auto_review;
 mod codex_control;
@@ -25,6 +26,7 @@ pub mod dsh;
 mod dsh_images;
 mod dsh_session;
 mod events;
+pub(crate) mod generated_images;
 pub mod grok;
 mod grok_acp;
 pub mod images;
@@ -102,6 +104,35 @@ pub(crate) fn mark_leader_child(command: &mut Command, run_id: &str) {
         command.env_remove(LEADER_CHILD_ENV);
     }
 }
+
+// Existing CLI hooks use this ownership marker to suppress duplicate notices.
+// Keep the wire name for that de-duplication contract; it does not connect to a service.
+const NATIVE_COMPLETION_OWNER: &str = "CCGUI_SPELLCAST_COMPLETION_OWNER";
+
+/// Native completion capture depends on the GUI source and durable admission,
+/// not on the CLI's home directory or its independent project hooks.
+fn mark_native_completion_with_admission(
+    command: &mut Command,
+    eligible: bool,
+    managed_child: bool,
+    register: impl FnOnce() -> bool,
+) -> bool {
+    command.env_remove(NATIVE_COMPLETION_OWNER);
+    if !eligible || managed_child || !register() {
+        return false;
+    }
+    command.env(NATIVE_COMPLETION_OWNER, "1");
+    true
+}
+
+pub(crate) fn mark_native_completion(command:&mut Command, run_id:&str, engine:&str, req:&SendRequest, eligible:bool, killed:&Arc<std::sync::atomic::AtomicBool>) -> bool {
+    mark_native_completion_with_admission(command, eligible, crate::leader::is_managed_child(run_id), || {
+        crate::assistant_notices::completion_outbox::register_run(run_id,engine,&req.workspace.to_string_lossy(),req.session_id.as_deref(),&req.prompt,killed)
+    })
+}
+
+#[cfg(test)]
+mod completion_capture_tests;
 
 #[derive(Clone)]
 pub struct SendRequest {
@@ -251,6 +282,10 @@ pub trait Engine: Send + Sync {
     fn supports_effort(&self) -> bool {
         false
     }
+    /// Whether this engine supports manual context compaction (/compact).
+    fn supports_compact(&self) -> bool {
+        false
+    }
     /// `auto` delegates eligible permission requests to the engine's own
     /// automatic reviewer, with its sandbox still enforced.
     fn supports_auto_review(&self) -> bool {
@@ -386,6 +421,7 @@ pub struct EngineInfo {
     pub supports_computer_use: bool,
     /// Whether this engine supports reasoning effort configuration.
     pub supports_effort: bool,
+    pub supports_compact: bool,
     pub supports_auto_review: bool,
     /// Whether this engine can enforce a per-call tool whitelist (mission
     /// read-only nodes); the workbench blocks read-only nodes otherwise.
@@ -473,6 +509,7 @@ fn list_engines_blocking() -> Vec<EngineInfo> {
                 supports_images: engine.supports_images(),
                 supports_computer_use: engine.supports_computer_use(),
                 supports_effort: engine.supports_effort(),
+                supports_compact: engine.supports_compact(),
                 supports_auto_review: engine.supports_auto_review(),
                 supports_tool_constraints: engine.supports_tool_constraints(),
                 permissions: engine
@@ -523,6 +560,20 @@ async fn wait_for_previous_process(
 /// 降级——auto/bypass、resolve_permission 的静默回退和自动批准参数
 /// (如 --plan-yolo)都不能代替用户批准(PRD §1 原则 1/4、§3.1)。
 /// prepare_launch 在构建命令与 spawn 之前调用;Typed/Legacy 路径放行。
+/// Parse a manual `/compact` prompt and optional custom instructions.
+pub(crate) fn parse_compact_prompt(prompt: &str) -> Option<Option<&str>> {
+    let trimmed = prompt.trim();
+    if trimmed == "/compact" {
+        return Some(None);
+    }
+    let rest = trimmed.strip_prefix("/compact")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let instructions = rest.trim();
+    Some((!instructions.is_empty()).then_some(instructions))
+}
+
 fn ensure_plan_approval(
     engine: &str,
     engine_impl: &dyn Engine,
@@ -567,6 +618,19 @@ fn prepare_launch(
     // native CLI files remain the official configuration.
     crate::config::ensure_engine_enabled(engine)?;
     ensure_plan_approval(engine, engine_impl.as_ref(), permission.as_deref())?;
+    if parse_compact_prompt(&prompt).is_some() {
+        if !engine_impl.supports_compact() {
+            return Err(format!("引擎 {engine} 不支持手动压缩上下文（/compact）"));
+        }
+        if session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            return Err("当前会话尚未建立，无法压缩上下文".into());
+        }
+    }
     // 工具白名单是硬约束：引擎不能兑现就直接拒绝启动（不降级为无约束）。
     let allowed_tools = match allowed_tools {
         Some(tools) if !tools.is_empty() => {
@@ -753,97 +817,12 @@ pub async fn send_message(
         run_id,
         computer_use,
         None,
-        false,
         claude_ultracode,
         claude_haiku_assist,
     )
     .await
 }
 
-/// First-turn Leader selection from the native main window. The authenticated
-/// web dispatcher shares the validated body; public send/MCP/plugins cannot opt in.
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub async fn send_leader_message(
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, crate::AppState>,
-    engine: String,
-    workspace_path: String,
-    session_id: Option<String>,
-    prompt: String,
-    image_paths: Option<Vec<String>>,
-    model: Option<String>,
-    effort: Option<String>,
-    permission: Option<String>,
-    provider_id: Option<String>,
-    run_id: Option<String>,
-    computer_use: Option<bool>,
-    claude_ultracode: Option<bool>,
-    claude_haiku_assist: Option<bool>,
-) -> Result<SendResult, String> {
-    send_leader_message_inner(
-        &state, window.label(), engine, workspace_path, session_id, prompt,
-        image_paths, model, effort, permission, provider_id, run_id, computer_use,
-        claude_ultracode,
-        claude_haiku_assist,
-    ).await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn send_leader_message_inner(
-    state: &crate::AppState,
-    window_label: &str,
-    engine: String,
-    workspace_path: String,
-    session_id: Option<String>,
-    prompt: String,
-    image_paths: Option<Vec<String>>,
-    model: Option<String>,
-    effort: Option<String>,
-    permission: Option<String>,
-    provider_id: Option<String>,
-    run_id: Option<String>,
-    computer_use: Option<bool>,
-    claude_ultracode: Option<bool>,
-    claude_haiku_assist: Option<bool>,
-) -> Result<SendResult, String> {
-    if window_label != "main" {
-        return Err("Leader controls are available only in the main local window".into());
-    }
-    send_leader_message_authorized(state, engine, workspace_path, session_id, prompt,
-        image_paths, model, effort, permission, provider_id, run_id, computer_use, claude_ultracode, claude_haiku_assist).await
-}
-
-/// Caller must authenticate the human control surface before entering here.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn send_leader_message_authorized(
-    state: &crate::AppState,
-    engine: String,
-    workspace_path: String,
-    session_id: Option<String>,
-    prompt: String,
-    image_paths: Option<Vec<String>>,
-    model: Option<String>,
-    effort: Option<String>,
-    permission: Option<String>,
-    provider_id: Option<String>,
-    run_id: Option<String>,
-    computer_use: Option<bool>,
-    claude_ultracode: Option<bool>,
-    claude_haiku_assist: Option<bool>,
-) -> Result<SendResult, String> {
-    if session_id.is_some() {
-        return Err("First-turn Leader selection requires a fresh chat".into());
-    }
-    crate::leader::validate_first_root_workspace(&state.db, &engine, &workspace_path)?;
-    send_message_inner_with_sink(
-        state, Arc::clone(&state.sink), engine, workspace_path, None, prompt,
-        image_paths, model, effort, permission, provider_id, run_id, computer_use,
-        None, true,
-        claude_ultracode,
-        claude_haiku_assist,
-    ).await
-}
 /// Body of the `send_message` command, taking the state directly: integration
 /// tests drive the real spawn/read pipeline without a Tauri app (the mock
 /// runtime links the GUI crates into the test exe, which then cannot load
@@ -884,7 +863,6 @@ pub(crate) async fn plugin_agent_send(
         Some(run_id),
         None,
         allowed_tools,
-        false,
         None,
         None,
     )
@@ -946,7 +924,6 @@ pub(crate) async fn mission_agent_send(
         Some(run_id),
         None,
         allowed_tools,
-        false,
         None,
         None,
     )
@@ -976,7 +953,6 @@ pub mod isolated_send_test_support {
             Source::ConstrainedChat => send_message_inner_with_sink(
                 state, Arc::clone(&state.sink), engine, workspace, session, "fixture".into(),
                 None, None, None, None, None, Some(run), None, Some(vec!["Read".into()]),
-                false,
                 None,
                 None,
             ).await,
@@ -988,7 +964,7 @@ pub mod isolated_send_test_support {
 /// Test-only; absent from production and every external dispatcher.
 #[cfg(feature = "test-harness")]
 #[doc(hidden)]
-pub async fn first_root_test_send(
+pub async fn ordinary_task_test_send(
     state: &crate::AppState,
     window_label: &str,
     engine: String,
@@ -996,12 +972,12 @@ pub async fn first_root_test_send(
     session: Option<String>,
     run: String,
 ) -> Result<SendResult, String> {
-    send_leader_message_inner(
-        state, window_label, engine, workspace, session, "first root task".into(),
-        None, None, None, None, None, Some(run), None,
-        None,
-        None,
-    ).await
+    if window_label != "main" { return Err("Task controls are available only in the main local window".into()); }
+    if session.is_some() { return Err("This first-turn fixture requires a fresh chat".into()); }
+    crate::leader::validate_first_root_workspace(&state.db, &engine, &workspace)?;
+    send_message_inner_with_sink(state, Arc::clone(&state.sink), engine, workspace, None,
+        "first root task".into(), None, None, None, None, None, Some(run), None,
+        None, None, None).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1035,7 +1011,6 @@ pub async fn send_message_inner(
         run_id,
         computer_use,
         None,
-        false,
         claude_ultracode,
         None,
     )
@@ -1068,7 +1043,7 @@ pub(crate) async fn worker_send_message(
     DETACHED_WORKER_REQUEST.scope(true, send_message_inner_with_sink(
         state, Arc::clone(&state.sink), engine, workspace_path, session_id,
         prompt, image_paths, model, effort, permission, provider_id, run_id,
-        computer_use, None, false, claude_ultracode, claude_haiku_assist,
+        computer_use, None, claude_ultracode, claude_haiku_assist,
     )).await
 }
 
@@ -1088,7 +1063,6 @@ async fn send_message_inner_with_sink(
     run_id: Option<String>,
     computer_use: Option<bool>,
     allowed_tools: Option<Vec<String>>,
-    root_on_start: bool,
     claude_ultracode: Option<bool>,
     claude_haiku_assist: Option<bool>,
 ) -> Result<SendResult, String> {
@@ -1104,9 +1078,10 @@ async fn send_message_inner_with_sink(
     if !DETACHED_WORKER_REQUEST.try_with(|value| *value).unwrap_or(false)
         && crate::worker_host::enabled()
         && Arc::ptr_eq(&sink, &state.sink)
-        && allowed_tools.is_none() && !root_on_start && !sidechat::is_side_run_id(&run_id)
+        && allowed_tools.is_none() && !sidechat::is_side_run_id(&run_id)
+        && !crate::leader::is_managed_child(&run_id)
         && computer_use != Some(true)
-        && matches!(engine.as_str(), "claude" | "codex" | "agy")
+        && matches!(engine.as_str(), "claude" | "codex" | "agy" | "cursor")
         && wsl_transport::transport_for_workspace(&state.db, &workspace_path).is_none()
         && crate::leader::validate_worker_session(&state.db, &engine, session_id.as_deref()).is_ok()
     {
@@ -1159,6 +1134,7 @@ async fn send_message_inner_with_sink(
         run_id: reserved,
         committed: false,
         leader_registered: std::sync::atomic::AtomicBool::new(false),
+        completion_registered: std::sync::atomic::AtomicBool::new(false),
     };
     let result = send_reserved(
         state,
@@ -1177,8 +1153,8 @@ async fn send_message_inner_with_sink(
         reader_abort,
         computer_use,
         allowed_tools,
-        root_on_start,
         &reservation.leader_registered,
+        &reservation.completion_registered,
         claude_ultracode,
         claude_haiku_assist,
     )
@@ -1197,6 +1173,7 @@ struct SendReservation {
     // must not retire the previous run's ledger entry: that would admit the
     // next retry early and let the old run's late finish retire the new one.
     leader_registered: std::sync::atomic::AtomicBool,
+    completion_registered: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for SendReservation {
@@ -1205,6 +1182,12 @@ impl Drop for SendReservation {
             if self.leader_registered.load(std::sync::atomic::Ordering::SeqCst) {
                 crate::host_chat::finish_run(&self.run_id);
             } else {
+                // Detached workers do not register a Leader role, but may have
+                // durably reserved a completion slot before their launch fails.
+                if self.completion_registered.load(std::sync::atomic::Ordering::SeqCst)
+                    && crate::assistant_notices::completion_outbox::finish_run(&self.run_id).is_err() {
+                    eprintln!("[assistant-notices] completion launch cleanup failed");
+                }
                 crate::host_chat::abandon_launch(&self.run_id);
             }
             self.processes.remove_reservation(&self.run_id);
@@ -1233,8 +1216,8 @@ async fn send_reserved(
     reader_abort: Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
     computer_use: Option<bool>,
     allowed_tools: Option<Vec<String>>,
-    root_on_start: bool,
     leader_registered: &std::sync::atomic::AtomicBool,
+    completion_registered: &std::sync::atomic::AtomicBool,
     claude_ultracode: Option<bool>,
     claude_haiku_assist: Option<bool>,
 ) -> Result<SendResult, String> {
@@ -1254,9 +1237,6 @@ async fn send_reserved(
     let local_title_source = !is_side_run && wsl_tp.is_none() && allowed_tools.is_none()
         && Arc::ptr_eq(&sink, &state.sink)
         && crate::auto_title::origin::local_workspace(&state.db, &workspace_path);
-    if root_on_start && (!ordinary_local_chat || session_id.is_some()) {
-        return Err("First-turn Leader selection requires an ordinary fresh local chat".into());
-    }
     let session_id = session_id.filter(|session| !session.trim().is_empty());
     let detached_worker = DETACHED_WORKER_REQUEST.try_with(|value| *value).unwrap_or(false);
     if detached_worker {
@@ -1320,23 +1300,20 @@ async fn send_reserved(
         }
         claude_haiku_assist::apply(&mut launch.built.command);
     }
-    if ordinary_local_chat && !detached_worker {
-        let instructions = if root_on_start {
-            crate::leader::prepare_first_root_run(
-                &state.db, &run_id, &engine, &workspace_path,
-                launch.req.permission.as_deref(), &killed,
-            ).map(Some)
+    if ordinary_local_chat {
+        let instructions = if detached_worker {
+            Ok(crate::host_chat::worker_task_instructions())
         } else {
             crate::leader::prepare_run(
-            &state.db,
-            &run_id,
-            &engine,
-            launch.req.session_id.as_deref(),
-            &workspace_path,
-            launch.req.permission.as_deref(),
+                &state.db,
+                &run_id,
+                &engine,
+                launch.req.session_id.as_deref(),
+                &workspace_path,
+                launch.req.permission.as_deref(),
             )
         };
-        if instructions.is_ok() {
+        if !detached_worker && instructions.is_ok() {
             leader_registered.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         let instructions = instructions.and_then(|instructions| {
@@ -1364,12 +1341,18 @@ async fn send_reserved(
             }
         }
     }
+    launch.req.host_instructions = host_instructions::with_chat_presentation(
+        &engine, ordinary_local_chat, launch.req.host_instructions.take(),
+    );
     if local_title_source {
         crate::auto_title::origin::register_run(
             &run_id, &engine, &workspace_path, launch.req.session_id.as_deref(), &killed,
         );
     }
     mark_leader_child(&mut launch.built.command, &run_id);
+    if mark_native_completion(&mut launch.built.command, &run_id, &engine, &launch.req, local_title_source, &killed) {
+        completion_registered.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     // Host-stream engines drive their own transport: no child process — the
     // registry entry only routes interrupts to the transport task. Their
     // drivers spawn locally, so a remote workspace either keeps the CLI
@@ -1720,6 +1703,7 @@ pub(crate) async fn send_side_message_inner(
     parent_session_id: Option<String>,
     side_session_id: Option<String>,
     prompt: String,
+    image_paths: Option<Vec<String>>,
     ephemeral: bool,
     fallback_transcript: Option<String>,
     model: Option<String>,
@@ -1732,7 +1716,9 @@ pub(crate) async fn send_side_message_inner(
             "引擎 {engine} 暂不支持 /btw 与 /sidechat（目前仅支持 claude、codex、agy、cursor）"
         ));
     }
-    if prompt.trim().is_empty() { return Err("Sidechat question is empty".into()); }
+    if prompt.trim().is_empty() && image_paths.as_ref().is_none_or(Vec::is_empty) {
+        return Err("Sidechat question is empty".into());
+    }
     let prefix = if ephemeral {
         sidechat::BTW_RUN_PREFIX
     } else {
@@ -1763,7 +1749,7 @@ pub(crate) async fn send_side_message_inner(
     };
     if let Some(sid) = side_session_id.as_deref() {
         sidechat::validate_session_owner(&owner, sid, Some(&state.db))?;
-        if state.processes.get(sid).is_some() { return Err("Sidechat session is already running".into()); }
+        if state.processes.get(sid).is_some_and(|e| !e.killed.load(std::sync::atomic::Ordering::SeqCst)) { return Err("Sidechat session is already running".into()); }
     }
     sidechat::begin_run(&run_id, owner, Some(Arc::clone(&state.db)))?;
     if let Some(sid) = side_session_id.as_deref() {
@@ -1891,7 +1877,7 @@ pub(crate) async fn send_side_message_inner(
         workspace_path,
         effective_session_id,
         formatted_prompt,
-        None,
+        image_paths,
         model,
         effort,
         permission,
@@ -1899,7 +1885,6 @@ pub(crate) async fn send_side_message_inner(
         Some(run_id.clone()),
         Some(false),
         None,
-        false,
         Some(false),
         Some(false),
     )
@@ -1941,6 +1926,7 @@ pub async fn send_side_message(
     parent_session_id: Option<String>,
     side_session_id: Option<String>,
     prompt: String,
+    image_paths: Option<Vec<String>>,
     ephemeral: bool,
     fallback_transcript: Option<String>,
     model: Option<String>,
@@ -1955,6 +1941,7 @@ pub async fn send_side_message(
         parent_session_id,
         side_session_id,
         prompt,
+        image_paths,
         ephemeral,
         fallback_transcript,
         model,
@@ -2039,7 +2026,7 @@ pub async fn interrupt_session(
     state: tauri::State<'_, crate::AppState>,
     session_id: String,
 ) -> Result<bool, String> {
-    if sidechat::is_side_run_id(&session_id) { sidechat::cancel_run(&session_id); }
+    sidechat::cancel_run(&session_id);
     if let Some(outcome) = crate::worker_host::control(&session_id, &uuid::Uuid::new_v4().to_string(), crate::task_worker::Command::Interrupt).await {
         return outcome.and_then(|value| serde_json::from_value(value).map_err(|_| "Invalid worker interrupt result".into()));
     }
@@ -3017,6 +3004,7 @@ mod permission_tests {
             supports_images: true,
             supports_computer_use: true,
             supports_effort: true,
+            supports_compact: true,
             supports_auto_review: false,
             supports_tool_constraints: false,
             permissions: vec!["auto".into()],

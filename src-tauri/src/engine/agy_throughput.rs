@@ -14,6 +14,7 @@ pub(super) struct AgyThroughput {
     invalid_reason: Option<&'static str>,
     steps: BTreeMap<u64, (String, Value)>,
     pending_responses: BTreeSet<u64>,
+    tool_steps: BTreeSet<u64>,
     latest_response_index: Option<u64>,
     context: Option<(u64, Value)>,
 }
@@ -68,6 +69,15 @@ impl AgyThroughput {
             .as_deref()
             .zip(id)
             .is_some_and(|(root, id)| root != id)
+    }
+    pub(super) fn claim_tool_step(&mut self, step: &Value) -> bool {
+        let Some(index) = step.get("step_index").and_then(Value::as_u64) else {
+            return true;
+        };
+        if self.tool_steps.len() >= 4096 && !self.tool_steps.contains(&index) {
+            return true;
+        }
+        self.tool_steps.insert(index)
     }
     pub(super) fn begin(&mut self, root: Option<&str>, now: Instant) {
         *self = Self {

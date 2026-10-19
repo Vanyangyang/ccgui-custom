@@ -122,6 +122,19 @@ pub(super) fn validate_thread(response: &Value) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn fork_params(parent_id: &str, ephemeral: bool) -> Value {
+    let mut params = json!({"threadId": parent_id});
+    // Native forks reject deferGoalContinuation with ephemeral threads,
+    // which cannot store goals. Persistent branches still need deferral
+    // until the inherited goal is cleared before the first side turn.
+    if ephemeral {
+        params["ephemeral"] = json!(true);
+    } else {
+        params["deferGoalContinuation"] = json!(true);
+    }
+    params
+}
+
 pub(super) fn requires_goal_clear(response: &Value, ephemeral: bool) -> Result<bool, String> {
     if response.pointer("/thread/ephemeral") != Some(&json!(ephemeral)) {
         return Err("Codex did not create the requested Sidechat persistence mode".into());
@@ -173,6 +186,22 @@ mod tests {
             &json!({"approvalPolicy":"never","sandbox":{"type":"readOnly","networkAccess":true}})
         )
         .is_err());
+    }
+
+    #[test]
+    fn btw_fork_does_not_defer_goal_continuation() {
+        let params = fork_params("parent", true);
+        assert_eq!(params["threadId"], "parent");
+        assert_eq!(params["ephemeral"], true);
+        assert!(params.get("deferGoalContinuation").is_none());
+    }
+
+    #[test]
+    fn persistent_sidechat_fork_defers_inherited_goals() {
+        let params = fork_params("parent", false);
+        assert_eq!(params["threadId"], "parent");
+        assert_eq!(params["deferGoalContinuation"], true);
+        assert!(params.get("ephemeral").is_none());
     }
 
     #[test]

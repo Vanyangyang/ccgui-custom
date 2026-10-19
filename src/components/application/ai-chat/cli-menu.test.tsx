@@ -52,6 +52,23 @@ function Harness({ initialEngine = "claude" }: { initialEngine?: string }) {
   );
 }
 
+function VariantHarness() {
+  const [engine, setEngine] = useState("codex");
+  const [models, setModels] = useState<Record<string, string>>({ codex: "gpt-6-astra", agy: "claude-opus-5-5-high" });
+  return <CliMenu
+    options={[...OPTIONS, { id: "agy", label: "Antigravity CLI", available: true }]}
+    value={engine} onChange={setEngine}
+    modelsByEngine={{ ...MODELS, agy: [
+      { id: "claude-opus-5-5-medium", label: "Claude Opus 5.5 (Medium)" },
+      { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)" },
+    ] }}
+    models={models} onModelChange={(id, model) => setModels((previous) => ({ ...previous, [id]: model }))}
+    efforts={{ codex: "xhigh", agy: "medium" }} onEffortChange={() => {}}
+    ompServiceTier={null} onOmpServiceTierChange={async () => {}}
+    codexServiceTier={null} onCodexServiceTierChange={async () => {}}
+  />;
+}
+
 describe("CliMenu flyout switching", () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -213,5 +230,25 @@ describe("CliMenu flyout switching", () => {
 
     await click(engineRow("Claude")!);
     expect(flyoutTitle()).toBe("Claude Code 引擎");
+  });
+
+  it.each([false, true])("选择变体后切换正确引擎，摘要跟随模型等级（mobile=%s）", async (mobile) => {
+    if (mobile) {
+      vi.stubGlobal("matchMedia", (media: string) => ({
+        matches: media.includes("max-width"), media,
+        addEventListener() {}, removeEventListener() {},
+      }));
+    }
+    act(() => root.render(<VariantHarness />));
+    await openMenu();
+    await click(engineRow("Antigravity")!);
+    // Browsing another engine must leave the active Codex selection intact.
+    expect(container.querySelector("button")?.getAttribute("aria-label")).toContain("Codex CLI");
+    const high = document.querySelector('[aria-label="Claude Opus 5.5 · 高"]')!;
+    expect(high.getAttribute("aria-checked")).toBe("true");
+    await click(high);
+    expect(container.querySelector("button")?.getAttribute("aria-label")).toBe("Antigravity CLI / Claude Opus 5.5 · 高");
+    await click(document.querySelector('[aria-label="Claude Opus 5.5 · 中"]')!);
+    expect(container.querySelector("button")?.getAttribute("aria-label")).toBe("Antigravity CLI / Claude Opus 5.5 · 中");
   });
 });

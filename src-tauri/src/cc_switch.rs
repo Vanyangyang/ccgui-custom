@@ -35,6 +35,7 @@ fn ccs_app_key(engine: &str) -> Option<&'static str> {
 const IMPORT_ENGINES: [&str; 3] = ["claude", "codex", "grok"];
 
 fn ccs_dir() -> PathBuf {
+    if let Some(home) = crate::development_profile::home() { return home.join(".cc-switch"); }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".cc-switch")

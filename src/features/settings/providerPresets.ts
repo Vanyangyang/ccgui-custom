@@ -74,7 +74,6 @@ export function buildDefaultClaudeSettings(): Record<string, unknown> & {
       DISABLE_ERROR_REPORTING: "1",
       DISABLE_TELEMETRY: "1",
       ENABLE_TOOL_SEARCH: "1",
-      MAX_THINKING_TOKENS: "31999",
       MCP_TIMEOUT: "60000",
     },
     hasCompletedOnboarding: true,

@@ -3,7 +3,9 @@ import { buildDefaultClaudeSettings, claudeTemplateJson } from "./providerPreset
 
 describe("Claude channel defaults", () => {
   it("starts new channels with Sonnet and xhigh", () => {
-    expect(buildDefaultClaudeSettings()).toMatchObject({ model: "sonnet", effortLevel: "xhigh" });
+    const settings = buildDefaultClaudeSettings();
+    expect(settings).toMatchObject({ model: "sonnet", effortLevel: "xhigh" });
+    expect(settings.env.MAX_THINKING_TOKENS).toBeUndefined();
   });
 
   it("keeps explicit provider model mappings when generating a new channel", () => {

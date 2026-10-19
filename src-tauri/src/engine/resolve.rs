@@ -273,6 +273,8 @@ fn build_windows_extra_search_paths(
     if let Some(local_app_data) = local_app_data {
         // Official OMP CLI Windows installer layout: %LOCALAPPDATA%\omp\omp.exe.
         paths.push(local_app_data.join("omp"));
+        // Official Cursor Agent installer: %LOCALAPPDATA%\cursor-agent\cursor-agent.cmd.
+        paths.push(local_app_data.join("cursor-agent"));
         // Hermes prefixes also live under %LOCALAPPDATA% (per-shell layout);
         // dsh ships as a Node-global bin there.
         paths.push(local_app_data.join("hermes\\node"));
@@ -343,6 +345,7 @@ fn build_unix_extra_search_paths() -> Vec<PathBuf> {
         paths.push(home.join(".bun/bin"));
         paths.push(home.join(".volta/bin"));
         paths.push(home.join(".omp/bin"));
+        paths.push(home.join(".cursor/bin"));
         // nvm: globally installed CLIs land in the active version's bin.
         let nvm_root = home.join(".nvm/versions/node");
         if let Ok(entries) = std::fs::read_dir(nvm_root) {
@@ -651,12 +654,16 @@ pub(crate) fn command_for_binary(bin: &str) -> Command {
         cmd.args(leading);
         #[cfg(feature = "test-harness")]
         crate::test_harness::configure_command(&mut cmd);
+        crate::development_profile::configure_command(&mut cmd);
+        cmd.env_remove(super::NATIVE_COMPLETION_OWNER);
         return cmd;
     }
     #[allow(unused_mut)]
     let mut command = Command::new(bin);
     #[cfg(feature = "test-harness")]
     crate::test_harness::configure_command(&mut command);
+    crate::development_profile::configure_command(&mut command);
+    command.env_remove(super::NATIVE_COMPLETION_OWNER);
     command
 }
 
@@ -747,6 +754,16 @@ pub(crate) fn resolve_launchable_cli_binary(name_or_path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_cli_command_clears_inherited_spellcast_completion_ownership() {
+        for binary in ["fixture.exe", "fixture.cmd", "fixture.ps1"] {
+            let command = command_for_binary(binary);
+            let marker = command.as_std().get_envs()
+                .find(|(key, _)| *key == crate::engine::NATIVE_COMPLETION_OWNER);
+            assert_eq!(marker, Some((std::ffi::OsStr::new(crate::engine::NATIVE_COMPLETION_OWNER), None)));
+        }
+    }
 
     #[cfg(unix)]
     fn fake_npm(script: &str) -> PathBuf {
