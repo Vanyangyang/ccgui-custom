@@ -156,12 +156,14 @@ interface ConfirmDialogProps {
   onCancel: () => void;
   /** Extra body content (e.g. the file list of the switch confirmation). */
   children?: ReactNode;
+  confirmDisabled?: boolean;
+  className?: string;
 }
 
-export function ConfirmDialog({ message, danger = false, confirmLabel, onConfirm, onCancel, children }: ConfirmDialogProps) {
+export function ConfirmDialog({ message, danger = false, confirmLabel, onConfirm, onCancel, children, confirmDisabled = false, className }: ConfirmDialogProps) {
   const { t } = useTranslation();
   return (
-    <ModalShell onClose={onCancel} label={message}>
+    <ModalShell onClose={onCancel} label={message} className={className}>
       <p className="text-body-medium text-text-primary">{message}</p>
       {children}
       <div className="mt-4 flex justify-end gap-2">
@@ -170,7 +172,13 @@ export function ConfirmDialog({ message, danger = false, confirmLabel, onConfirm
         </Button>
         {/* The confirm button takes the dialog's initial focus so Enter
          *  confirms instead of cancelling. */}
-        <Button variant={danger ? "danger" : "primary"} size="small" autoFocus onClick={onConfirm}>
+        <Button
+          variant={danger ? "danger" : "primary"}
+          size="small"
+          autoFocus={!confirmDisabled}
+          disabled={confirmDisabled}
+          onClick={onConfirm}
+        >
           {confirmLabel ?? t("common.confirm")}
         </Button>
       </div>

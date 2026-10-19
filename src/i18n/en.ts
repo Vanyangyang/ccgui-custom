@@ -530,6 +530,17 @@ export const en: Messages = {
       "Delete this session? The native session file will be removed.",
     confirmRemoveWorkspace:
       "Remove this workspace? Only the record is removed, files stay on disk.",
+    selfDevBadge: "Self-Dev",
+    selfDevBadgeHint:
+      "CC GUI dedicated self-development workspace (client source & live update)",
+    removeSelfDevWorkspace: "Remove self-dev workspace (requires consent)",
+    confirmRemoveSelfDevWorkspaceTitle:
+      'Remove CC GUI self-dev workspace "{{name}}" from the workspace list?',
+    confirmRemoveSelfDevWorkspaceNotice:
+      "Notice: This directory is CC GUI's dedicated self-development workspace for maintaining source code and live updates. Removing it from the workspace list will not delete files on disk. You can reopen it anytime in Settings → Workspaces → CC GUI Self-Dev Workspace (or Settings → Check for Updates → Live Update).",
+    confirmRemoveSelfDevWorkspaceConsent:
+      "I understand this is CC GUI's dedicated self-development workspace and can be reopened in Settings → Workspaces → CC GUI Self-Dev Workspace",
+    confirmRemoveSelfDevWorkspaceConfirm: "Confirm removal",
     setWorkspaceAlias: "Set alias",
     workspaceAliasTitle: "Set workspace alias",
     workspaceAliasPlaceholder: "e.g. Payments backend",
@@ -1058,6 +1069,20 @@ export const en: Messages = {
     restoreSession: "Restore",
     confirmDeleteArchivedSession:
       'Permanently delete session "{{name}}"? Its native session file will be removed.',
+    selfDevWorkspace: "CC GUI Self-Dev Workspace",
+    selfDevWorkspaceDesc:
+      "Dedicated source directory for client maintenance and live updates; reopen it here anytime",
+    selfDevWorkspaceRowLabel: "Engineering directory",
+    selfDevWorkspaceNoPath:
+      "No self-dev directory bound yet (select your ccgui-custom source folder)",
+    selfDevWorkspaceStatusActive: "Active in workspaces",
+    selfDevWorkspaceStatusArchived: "Archived",
+    selfDevWorkspaceStatusRemoved: "Removed from workspaces",
+    selfDevWorkspaceReopen: "Open in Workspaces",
+    selfDevWorkspaceFocus: "Go to Workspace",
+    selfDevWorkspaceReveal: "Reveal in Folder",
+    selfDevWorkspacePickDir: "Select Directory…",
+    selfDevWorkspaceChangeDir: "Change Directory…",
     workspaceGroups: "Groups",
     workspaceGroupsDesc:
       "Create groups for related projects; the sidebar nests them under collapsible headers",

@@ -17,10 +17,12 @@ const SELECT_TRIGGER = "h-8 w-auto gap-1 rounded-lg px-2 py-1.5";
 export function WorkspaceProjectsCard({
   workspaces,
   groups,
+  selfDevWorkspaceId,
   onAssign,
 }: {
   workspaces: Workspace[];
   groups: WorkspaceGroup[];
+  selfDevWorkspaceId?: string | null;
   onAssign: (workspaceId: string, key: Key | null) => void;
 }) {
   const { t } = useTranslation();
@@ -38,6 +40,13 @@ export function WorkspaceProjectsCard({
           <SettingsRow
             key={workspace.id}
             label={workspace.name}
+            labelAdornment={
+              selfDevWorkspaceId === workspace.id ? (
+                <span className="inline-flex h-4 shrink-0 items-center rounded-sm border border-status-purple-border bg-status-purple-bg px-1.5 text-caption-2-medium text-status-purple-text">
+                  {t("chat.selfDevBadge")}
+                </span>
+              ) : undefined
+            }
             description={workspace.path}
           >
             <Select

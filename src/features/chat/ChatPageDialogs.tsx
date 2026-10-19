@@ -1,11 +1,14 @@
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import { ConfirmDialog, ConfirmPopover, PromptDialog } from "@/components/dialogs";
 import { fileName, useFilesStore } from "@/features/files/store";
+import { writeStoredSelfDevWorkspacePath } from "@/features/update/self-dev-workspace";
+import { useSelfDevWorkspace } from "@/features/update/use-self-dev-workspace";
 import { WorktreeCreateDialog } from "@/features/worktree/WorktreeCreateDialog";
 import { DeleteWorktreeDialog } from "@/features/worktree/DeleteWorktreeDialog";
 import { useTerminalStore } from "@/features/terminal/store";
-import { worktreeMetaOf, type SessionMeta } from "@/lib/ipc";
+import { worktreeMetaOf, type SessionMeta, type Workspace } from "@/lib/ipc";
 import { RenameSessionDialog } from "./RenameSessionDialog";
 import { useChatStore } from "./store";
 
@@ -48,6 +51,7 @@ export function ChatPageDialogs({
   const workspaceAliases = useChatStore((s) => s.workspaceAliases);
   const closeFile = useFilesStore((s) => s.closeFile);
   const removeTerminalWorkspace = useTerminalStore((s) => s.removeWorkspace);
+  const selfDev = useSelfDevWorkspace();
 
   return (
     <>
@@ -114,6 +118,28 @@ export function ChatPageDialogs({
             if (target) removeTerminalWorkspace(target.path);
             await removeWorkspace(id);
           };
+          // 自开发工程目录受保护：移除前展示「须知」并要求勾选知情同意。
+          if (parent && selfDev.workspace?.id === parent.id) {
+            return (
+              <RemoveSelfDevWorkspaceConfirm
+                key={parent.id}
+                workspace={parent}
+                childrenWorkspaces={children}
+                onConfirm={() => {
+                  writeStoredSelfDevWorkspacePath(parent.path);
+                  onClose();
+                  void (async () => {
+                    await children.reduce(
+                      (chain, child) => chain.then(() => removeOne(child.id)),
+                      Promise.resolve(),
+                    );
+                    await removeOne(parent.id);
+                  })();
+                }}
+                onCancel={onClose}
+              />
+            );
+          }
           // 级联提示（确认决策）：父行带 worktree 子项时列出受影响分支，
           // 确认后先移除子项登记再移除父行；磁盘目录不动。
           if (parent && children.length > 0) {
@@ -207,5 +233,65 @@ function DeleteSessionConfirm({
     <ConfirmPopover anchor={dialog.anchor} {...props} />
   ) : (
     <ConfirmDialog {...props} />
+  );
+}
+
+/**
+ * 自开发工程目录移除确认：显示「须知」说明（专属工程目录用途、不会删除本地文件、
+ * 下次可在「设置 → 工作区 → CC GUI 自开发工程目录」重新打开），并要求用户勾选同意后才可移除。
+ */
+function RemoveSelfDevWorkspaceConfirm({
+  workspace,
+  childrenWorkspaces,
+  onConfirm,
+  onCancel,
+}: {
+  workspace: Workspace;
+  childrenWorkspaces: Workspace[];
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  const { t } = useTranslation();
+  const [consented, setConsented] = useState(false);
+
+  return (
+    <ConfirmDialog
+      danger
+      className="w-104"
+      confirmLabel={t("chat.confirmRemoveSelfDevWorkspaceConfirm")}
+      confirmDisabled={!consented}
+      message={t("chat.confirmRemoveSelfDevWorkspaceTitle", { name: workspace.name })}
+      onConfirm={onConfirm}
+      onCancel={onCancel}
+    >
+      <div
+        className="mt-3 rounded-lg border border-status-purple-border bg-status-purple-bg p-3 text-body-2-regular text-text-primary"
+        data-testid="self-dev-remove-notice"
+      >
+        <p className="text-body-2-medium text-status-purple-text">
+          {t("chat.confirmRemoveSelfDevWorkspaceNotice")}
+        </p>
+        <p className="mt-1.5 break-all font-mono text-caption-1-regular text-text-secondary">
+          {workspace.path}
+        </p>
+      </div>
+      {childrenWorkspaces.length > 0 && (
+        <ul className="mt-2 flex flex-col gap-0.5 text-caption-1-regular text-text-secondary">
+          {childrenWorkspaces.map((child) => (
+            <li key={child.id}>{worktreeMetaOf(child)?.branch ?? child.name}</li>
+          ))}
+        </ul>
+      )}
+      <label className="mt-3 flex cursor-pointer select-none items-start gap-2 rounded-lg border border-border-default bg-background-secondary px-3 py-2 text-body-2-regular text-text-primary">
+        <input
+          type="checkbox"
+          checked={consented}
+          onChange={(e) => setConsented(e.target.checked)}
+          className="mt-0.5 size-4 shrink-0 rounded border-border-button-default accent-brand-primary"
+          data-testid="self-dev-remove-consent-checkbox"
+        />
+        <span>{t("chat.confirmRemoveSelfDevWorkspaceConsent")}</span>
+      </label>
+    </ConfirmDialog>
   );
 }

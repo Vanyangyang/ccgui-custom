@@ -5,13 +5,19 @@ import { useShallow } from "zustand/react/shallow";
 import Plus from "lucide-react/dist/esm/icons/plus";
 import {
   SettingsCard,
+  SettingsRow,
   SettingsSectionLabel,
 } from "@/components/application/settings/settings-rows";
 import { WorkspaceSortableList } from "@/components/application/ai-chat/workspace-sortable-list";
 import { Button } from "@/components/base/buttons/button";
 import { ConfirmDialog } from "@/components/dialogs";
-import type { WorkspaceGroup } from "@/lib/ipc";
+import { ipc, type WorkspaceGroup } from "@/lib/ipc";
+import { pickDirectory } from "@/lib/platform";
+import { isWeb } from "@/lib/transport";
 import { useChatStore, sortedWorkspaceGroups } from "@/features/chat/store";
+import { writeStoredSelfDevWorkspacePath } from "@/features/update/self-dev-workspace";
+import { useSelfDevWorkspace } from "@/features/update/use-self-dev-workspace";
+import { IS_CUSTOM_DISTRIBUTION } from "@/version/distribution";
 import { ROW } from "./CliChannelRow";
 import { GrantedRootsCard } from "./GrantedRootsCard";
 import { GroupNameEditor, GroupRow } from "./WorkspaceGroupRow";
@@ -34,6 +40,7 @@ export function WorkspacesSection() {
     })),
   );
   const {
+    addWorkspace,
     createWorkspaceGroup,
     renameWorkspaceGroup,
     reorderWorkspaceGroups,
@@ -41,6 +48,7 @@ export function WorkspacesSection() {
     assignWorkspaceGroup,
   } = useChatStore(
     useShallow((s) => ({
+      addWorkspace: s.addWorkspace,
       createWorkspaceGroup: s.createWorkspaceGroup,
       renameWorkspaceGroup: s.renameWorkspaceGroup,
       reorderWorkspaceGroups: s.reorderWorkspaceGroups,
@@ -48,6 +56,7 @@ export function WorkspacesSection() {
       assignWorkspaceGroup: s.assignWorkspaceGroup,
     })),
   );
+  const selfDev = useSelfDevWorkspace();
 
   const [adding, setAdding] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -108,12 +117,93 @@ export function WorkspacesSection() {
     void assignWorkspaceGroup(workspaceId, groupId || null).catch(reportFailure);
   };
 
+  const handlePickSelfDevDir = async () => {
+    setError(null);
+    try {
+      const picked = await pickDirectory(t("settings.selfDevWorkspacePickDir"));
+      if (!picked) return;
+      writeStoredSelfDevWorkspacePath(picked);
+      await addWorkspace(picked);
+    } catch (e) {
+      reportFailure(e);
+    }
+  };
+
+  const selfDevStatusLabel = selfDev.inWorkspaces
+    ? selfDev.archived
+      ? t("settings.selfDevWorkspaceStatusArchived")
+      : t("settings.selfDevWorkspaceStatusActive")
+    : t("settings.selfDevWorkspaceStatusRemoved");
+
   return (
     <div className="flex w-full flex-col gap-6">
       {error && (
         <p role="alert" className="text-body-regular text-text-error-primary">
           {t("common.error")}: {error}
         </p>
+      )}
+
+      {IS_CUSTOM_DISTRIBUTION && (
+        <div className="flex w-full flex-col gap-2" data-testid="settings-self-dev-card">
+          <SettingsSectionLabel anchor="selfDevWorkspace">
+            {t("settings.selfDevWorkspace")}
+            <span className="ml-2 text-body-2-regular font-normal text-text-tertiary">
+              {t("settings.selfDevWorkspaceDesc")}
+            </span>
+          </SettingsSectionLabel>
+          <SettingsCard>
+            <SettingsRow
+              label={t("settings.selfDevWorkspaceRowLabel")}
+              labelAdornment={
+                <span
+                  className="inline-flex h-4 shrink-0 items-center rounded-sm border border-status-purple-border bg-status-purple-bg px-1.5 text-caption-2-medium text-status-purple-text"
+                  data-testid="settings-self-dev-status"
+                >
+                  {selfDevStatusLabel}
+                </span>
+              }
+              description={selfDev.path ?? t("settings.selfDevWorkspaceNoPath")}
+            >
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                {selfDev.path && (
+                  <Button
+                    size="small"
+                    variant={selfDev.inWorkspaces && !selfDev.archived ? "secondary" : "primary"}
+                    onClick={() => void selfDev.openAndFocusInChat().catch(reportFailure)}
+                    data-testid="settings-self-dev-open"
+                  >
+                    {selfDev.inWorkspaces && !selfDev.archived
+                      ? t("settings.selfDevWorkspaceFocus")
+                      : t("settings.selfDevWorkspaceReopen")}
+                  </Button>
+                )}
+                {!isWeb && selfDev.path && (
+                  <Button
+                    size="small"
+                    variant="secondary"
+                    onClick={() =>
+                      void ipc.revealInFileManager(selfDev.path!).catch(reportFailure)
+                    }
+                  >
+                    {t("settings.selfDevWorkspaceReveal")}
+                  </Button>
+                )}
+                {!isWeb && (
+                  <Button
+                    size="small"
+                    variant={selfDev.path ? "secondary" : "primary"}
+                    onClick={() => void handlePickSelfDevDir()}
+                    data-testid="settings-self-dev-pick"
+                  >
+                    {selfDev.path
+                      ? t("settings.selfDevWorkspaceChangeDir")
+                      : t("settings.selfDevWorkspacePickDir")}
+                  </Button>
+                )}
+              </div>
+            </SettingsRow>
+          </SettingsCard>
+        </div>
       )}
 
       <div className="flex w-full flex-col gap-2">
@@ -183,6 +273,7 @@ export function WorkspacesSection() {
       <WorkspaceProjectsCard
         workspaces={workspaces}
         groups={orderedGroups}
+        selfDevWorkspaceId={selfDev.workspace?.id ?? null}
         onAssign={handleAssign}
       />
 

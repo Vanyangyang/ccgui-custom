@@ -9,6 +9,7 @@ import Pencil from "lucide-react/dist/esm/icons/pencil";
 import Trash2 from "lucide-react/dist/esm/icons/trash-2";
 import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import { useChatStore } from "@/features/chat/store";
+import { useSelfDevWorkspace } from "@/features/update/use-self-dev-workspace";
 import { useWorktreeStore } from "@/features/worktree/store";
 import { ipc, worktreeMetaOf, type Workspace } from "@/lib/ipc";
 
@@ -37,6 +38,7 @@ interface WorkspaceMenuEntriesOptions {
   menu: WorkspaceMenuState;
   workspace: Workspace | undefined;
   isWorktree: boolean;
+  isSelfDev?: boolean;
   /** git-level lock reason; `undefined` = deletable, `""` = locked, no reason. */
   lockReason: string | undefined;
   t: TFunction;
@@ -52,6 +54,7 @@ function buildWorkspaceMenuEntries({
   menu,
   workspace,
   isWorktree,
+  isSelfDev = false,
   lockReason,
   t,
   onSetAlias,
@@ -76,13 +79,15 @@ function buildWorkspaceMenuEntries({
       onSelect: () => onSetAlias(menu.workspaceId),
     });
   }
-  if (isWorktree && workspace) {
+  if ((isWorktree || isSelfDev) && workspace) {
     entries.push({
       id: "reveal-worktree",
       label: revealLabel(t),
       icon: <FolderOpen className="size-4" aria-hidden />,
       onSelect: () => void ipc.revealInFileManager(workspace.path).catch(() => undefined),
     });
+  }
+  if (isWorktree && workspace) {
     if (onDeleteWorktree) {
       entries.push("separator");
       entries.push({
@@ -138,7 +143,9 @@ export function WorkspaceContextMenu({
   // Worktree 子行与普通行共用此菜单：worktree 行多出「在访达中显示」
   // 与「删除 Worktree…」，隐藏归档（子行不支持归档/分组/拖拽）。
   const workspace = useChatStore((s) => s.workspaces.find((w) => w.id === menu.workspaceId));
+  const selfDev = useSelfDevWorkspace();
   const isWorktree = workspace != null && (worktreeMetaOf(workspace) != null || workspace.parentId != null);
+  const isSelfDev = workspace != null && !isWorktree && selfDev.workspace?.id === workspace.id;
   // git 层面 locked 的 worktree 禁删（原因进 title，不谎报可点）。
   const lockReason = useWorktreeStore((s) =>
     workspace ? s.lockedPaths[workspace.path] : undefined,
@@ -148,6 +155,7 @@ export function WorkspaceContextMenu({
     menu,
     workspace,
     isWorktree,
+    isSelfDev,
     lockReason,
     t,
     onSetAlias,

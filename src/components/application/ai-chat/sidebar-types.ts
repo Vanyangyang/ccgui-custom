@@ -49,6 +49,8 @@ export interface AiChatRepo {
   /** Plugin-provided badge text (e.g. "WSL") rendered as a chip after the
    *  label; styling comes from the plugin's injected CSS. */
   labelSuffix?: string;
+  /** True when this workspace is CC GUI's dedicated self-development directory. */
+  isSelfDev?: boolean;
   /** Expanded on first render (folder-open icon + visible threads). */
   defaultOpen?: boolean;
   /** Worktree child workspaces attached under this repo, each carrying its

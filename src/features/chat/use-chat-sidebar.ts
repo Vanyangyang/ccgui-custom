@@ -21,6 +21,7 @@ import { groupLeaderThreads } from "@/features/leader/tree";
 import { isLeaderGroupMember } from "@/features/leader/types";
 import { isManagedLeaderSession } from "@/features/leader/event-state";
 import { sameLeaderWorkspace } from "@/features/leader/workspace-path";
+import { useSelfDevWorkspace } from "@/features/update/use-self-dev-workspace";
 
 /** Sidebar data and actions: the workspace/thread repo list plus thread
  * selection, pin/rename/delete dispatch, workspace add/remove/reorder, and
@@ -42,6 +43,8 @@ export function useChatSidebar({
 }) {
   const { t, i18n } = useTranslation();
   const leaderSnapshot = useLeaderStore((s) => s.snapshot);
+  const selfDev = useSelfDevWorkspace();
+  const selfDevWorkspaceId = selfDev.workspace?.id ?? null;
   const { active, openTabs, workspaces, sessions, threadLimit, workspaceGroups, workspaceAliases, archivedWorkspaces, unseen } = useChatStore(
     useShallow((s) => ({
       active: s.active,
@@ -127,6 +130,7 @@ export function useChatSidebar({
         labelSuffix: suffix ?? undefined,
         defaultOpen,
         threadLimit,
+        isSelfDev: !meta && !w.parentId && selfDevWorkspaceId === w.id,
         worktree: meta ? { branch: meta.branch, prNumber: meta.prNumber ?? undefined } : undefined,
         worktrees: children?.map((c) => buildRepo(c, false)),
         threads: groupLeaderThreads([
@@ -167,7 +171,7 @@ export function useChatSidebar({
       };
     };
     return parentWorkspaces.map((w, index) => buildRepo(w, index === 0));
-  }, [parentWorkspaces, childrenByParent, workspaceAliases, sessions, openTabs, threadLimit, threadStreaming, threadRetrying, unseen, i18n.language, uiHooks, t, leaderSnapshot]);
+  }, [parentWorkspaces, childrenByParent, workspaceAliases, sessions, openTabs, threadLimit, threadStreaming, threadRetrying, unseen, i18n.language, uiHooks, t, leaderSnapshot, selfDevWorkspaceId]);
   // 工作区二级分类: bucket repos by their workspace's group assignment.
   // Ungrouped repos come first (no header), then groups in settings order.
   // Empty groups stay in the tree — the sidebar renders them like populated
@@ -211,10 +215,11 @@ export function useChatSidebar({
         label: alias || w.name,
         originalLabel: alias ? w.name : undefined,
         threads: [],
+        isSelfDev: selfDevWorkspaceId === w.id,
       });
     }
     return result;
-  }, [workspaces, archivedIds, workspaceAliases]);
+  }, [workspaces, archivedIds, workspaceAliases, selfDevWorkspaceId]);
 
   const handleAddWorkspace = useCallback(() => {
     void pickDirectory(t("chat.addWorkspace"))

@@ -1,5 +1,6 @@
 import { IS_WINDOWS, isWeb } from "@/lib/platform";
 import { shortcutActions } from "@/features/shortcuts/actions";
+import { IS_CUSTOM_DISTRIBUTION } from "@/version/distribution";
 import { BETA_FEATURES } from "./beta-features";
 import { ENGINE_IDS, type EngineId } from "./providers";
 import type { SettingsSearchEntry } from "./settings-search";
@@ -301,6 +302,16 @@ const skillsEntries: SettingsSearchEntry[] = (
  *  已授权目录 only render once there is something to show — a hit then still
  *  opens the page, it just has nothing to flash. */
 const workspaceEntries: SettingsSearchEntry[] = [
+  ...(IS_CUSTOM_DISTRIBUTION
+    ? [
+        {
+          page: "workspaces",
+          anchor: "selfDevWorkspace",
+          labelKey: "settings.selfDevWorkspace",
+          keywords: ["self-dev", "ccgui-custom", "engineering", "自开发", "工程目录", "源码"],
+        } satisfies SettingsSearchEntry,
+      ]
+    : []),
   {
     page: "workspaces",
     anchor: "workspaceGroups",

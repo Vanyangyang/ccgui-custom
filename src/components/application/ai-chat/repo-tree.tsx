@@ -5,6 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useTranslation } from "react-i18next";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
 import FolderOpen from "lucide-react/dist/esm/icons/folder-open";
+import FolderCode from "lucide-react/dist/esm/icons/folder-code";
 import FolderSymlink from "lucide-react/dist/esm/icons/folder-symlink";
 import GitBranch from "lucide-react/dist/esm/icons/git-branch";
 import Menu from "lucide-react/dist/esm/icons/menu";
@@ -541,12 +542,16 @@ function RepoHeaderRow({
   onContextMenu?: (event: ReactMouseEvent<HTMLElement>) => void;
 }) {
   const { t } = useTranslation();
-  const Icon = expanded ? FolderOpen : FolderSymlink;
+  const Icon = repo.isSelfDev ? FolderCode : expanded ? FolderOpen : FolderSymlink;
   const collapseLabel = expanded ? t("chat.collapseWorkspace") : t("chat.expandWorkspace");
   return (
     <div
       onContextMenu={onContextMenu}
-      className="group flex w-full cursor-pointer items-center gap-2 rounded-2lg p-2 transition-colors duration-150 ease hover:bg-background-secondary-hover"
+      data-self-dev-workspace={repo.isSelfDev ? "true" : undefined}
+      className={cx(
+        "group flex w-full cursor-pointer items-center gap-2 rounded-2lg p-2 transition-colors duration-150 ease hover:bg-background-secondary-hover",
+        repo.isSelfDev && "bg-status-purple-background/20 hover:bg-status-purple-background/35",
+      )}
     >
       <button
         type="button"
@@ -584,7 +589,12 @@ function RepoHeaderRow({
           )}
           aria-hidden
         >
-          <Icon className="size-4 text-foreground-icon-secondary" />
+          <Icon
+            className={cx(
+              "size-4",
+              repo.isSelfDev ? "text-status-purple-text" : "text-foreground-icon-secondary",
+            )}
+          />
         </span>
         {dragHandleProps && (
           <span
@@ -605,10 +615,22 @@ function RepoHeaderRow({
       >
         <span
           title={repo.originalLabel}
-          className="truncate text-body-2-medium whitespace-nowrap text-text-secondary"
+          className={cx(
+            "truncate text-body-2-medium whitespace-nowrap",
+            repo.isSelfDev ? "text-text-primary" : "text-text-secondary",
+          )}
         >
           {repo.label}
         </span>
+        {repo.isSelfDev && (
+          <span
+            data-testid="self-dev-workspace-badge"
+            title={t("chat.selfDevWorkspaceHint")}
+            className="ml-1.5 inline-flex shrink-0 items-center rounded-sm bg-status-purple-background px-1.5 py-px text-caption-2-medium text-status-purple-text"
+          >
+            {t("chat.selfDevWorkspaceBadge")}
+          </span>
+        )}
         {repo.labelSuffix && (
           <span className="ws-label-badge ml-1.5 shrink-0">
             {repo.labelSuffix}
@@ -635,7 +657,7 @@ function RepoHeaderRow({
             <button
               type="button"
               aria-label={t("chat.removeWorkspace")}
-              title={t("chat.removeWorkspace")}
+              title={repo.isSelfDev ? t("chat.removeSelfDevWorkspace") : t("chat.removeWorkspace")}
               onClick={(event) => {
                 event.stopPropagation();
                 onRemove(repo.id!);

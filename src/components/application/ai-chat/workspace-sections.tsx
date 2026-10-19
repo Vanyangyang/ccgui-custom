@@ -121,6 +121,7 @@ function ArchivedRepoRow({
   repo: AiChatRepo;
   onContextMenu?: (event: ReactMouseEvent<HTMLElement>) => void;
 }) {
+  const { t } = useTranslation();
   return (
     <div
       onContextMenu={onContextMenu}
@@ -135,6 +136,15 @@ function ArchivedRepoRow({
       >
         {repo.label}
       </span>
+      {repo.isSelfDev && (
+        <span
+          data-testid="self-dev-workspace-badge"
+          title={t("chat.selfDevWorkspaceHint")}
+          className="inline-flex shrink-0 items-center rounded-sm bg-status-purple-background px-1.5 py-px text-caption-2-medium text-status-purple-text"
+        >
+          {t("chat.selfDevWorkspaceBadge")}
+        </span>
+      )}
     </div>
   );
 }

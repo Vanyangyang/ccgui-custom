@@ -10,6 +10,10 @@ import { SettingsCard, SettingsRow, SettingsSectionLabel } from "@/components/ap
 import { pickDirectory } from "@/lib/platform";
 import { IS_CUSTOM_DISTRIBUTION } from "@/version/distribution";
 import { useLiveUpdateStore, type LiveUpdateBlocker } from "@/features/update/live-update";
+import {
+  extractChannelSourceRoot,
+  useStoredSelfDevWorkspacePath,
+} from "@/features/update/self-dev-workspace";
 import { formatLiveUpdateBlocker } from "@/features/update/SelfUpdateStatusChip";
 import { SelfUpdateDetails } from "@/features/update/SelfUpdateDetails";
 
@@ -21,6 +25,8 @@ function Blocker({ blocker }: { blocker: LiveUpdateBlocker }) {
 export function LiveUpdateSection() {
   const { t } = useTranslation();
   const state = useLiveUpdateStore();
+  const storedSelfDevPath = useStoredSelfDevWorkspacePath();
+  const selfDevPath = extractChannelSourceRoot(state.channel) ?? storedSelfDevPath;
   const [source, setSource] = useState("");
   const [digest, setDigest] = useState("");
   const [picking, setPicking] = useState(false);
@@ -89,6 +95,30 @@ export function LiveUpdateSection() {
           )}
         </SettingsRow>
         <div className="min-w-0 px-3 pb-3"><SelfUpdateDetails state={state} /></div>
+        {selfDevPath && (
+          <SettingsRow
+            label={t("settings.selfDevWorkspace")}
+            labelAdornment={
+              <span className="inline-flex h-4 shrink-0 items-center rounded-sm border border-status-purple-border bg-status-purple-bg px-1.5 text-caption-2-medium text-status-purple-text">
+                {t("chat.selfDevBadge")}
+              </span>
+            }
+            description={selfDevPath}
+          >
+            <Button
+              size="small"
+              variant="secondary"
+              onClick={() =>
+                void import("@/features/update/use-self-dev-workspace").then((m) =>
+                  m.reopenSelfDevWorkspaceInChat(selfDevPath),
+                )
+              }
+              data-testid="live-update-self-dev-open"
+            >
+              {t("settings.selfDevWorkspaceReopen")}
+            </Button>
+          </SettingsRow>
+        )}
       </SettingsCard>
       <SettingsCard>
         <SettingsRow label={t("settings.liveUpdateLocalPackage")} description={t("settings.liveUpdateDescription")} />
