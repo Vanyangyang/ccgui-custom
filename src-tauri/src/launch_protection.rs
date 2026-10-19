@@ -67,9 +67,68 @@ pub(crate) fn arm(mode: &Mode) {
     }
 }
 
+/// Resolve whether launch proxy & firewall protection is enabled:
+/// - Explicit `Some(true)` / `Some(false)` in `settings.json` always wins.
+/// - `None` (unset in `settings.json`) automatically checks whether this machine
+///   already has the reviewed proxy configuration AND local protection scripts
+///   installed: existing protected machines inherit `true` (so self-update and
+///   launch protection stay active without interruption), while fresh/general
+///   user installs default to `false` (no forced protection).
+pub(crate) fn resolve_launch_proxy_protection_for_profile(
+    settings: &crate::settings::AppSettings,
+    profile: Option<&Path>,
+) -> bool {
+    if let Some(explicit) = settings.launch_proxy_protection_enabled {
+        return explicit;
+    }
+    let Some(profile) = profile else {
+        return false;
+    };
+    let claude = profile.join(".local").join("bin").join("claude.exe");
+    if reviewed_configuration(
+        settings.system_proxy_enabled,
+        settings.system_proxy_url.as_deref(),
+        settings.bin_override("claude").map(Path::new),
+        &claude,
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let preflight = profile
+        .join("agent-assets")
+        .join("scripts")
+        .join("ccgui-network-preflight.mjs");
+    let claude_firewall = profile
+        .join("plugins")
+        .join("claude-supervisor")
+        .join("scripts")
+        .join("firewall.ps1");
+    let gui_firewall = profile
+        .join("agent-assets")
+        .join("scripts")
+        .join("ccgui-firewall.ps1");
+    let webview = profile
+        .join("agent-assets")
+        .join("scripts")
+        .join("ccgui-webview-proxy.ps1");
+    [preflight, claude_firewall, gui_firewall, webview, claude]
+        .iter()
+        .all(|path| path.is_file())
+}
+
+pub(crate) fn resolve_launch_proxy_protection_enabled(
+    settings: &crate::settings::AppSettings,
+) -> bool {
+    let profile = std::env::var_os("USERPROFILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    resolve_launch_proxy_protection_for_profile(settings, profile.as_deref())
+}
+
 pub(crate) fn is_launch_proxy_protection_enabled() -> bool {
     crate::settings::read_settings()
-        .map(|s| s.launch_proxy_protection_enabled)
+        .map(|s| resolve_launch_proxy_protection_enabled(&s))
         .unwrap_or(false)
 }
 
@@ -761,9 +820,67 @@ mod tests {
     }
 
     #[test]
-    fn launch_proxy_protection_defaults_to_disabled() {
-        let defaults = crate::settings::AppSettings::default();
-        assert!(!defaults.launch_proxy_protection_enabled);
+    fn launch_proxy_protection_auto_detects_protected_machine_and_defaults_off_for_general_user() {
+        let mut settings = crate::settings::AppSettings::default();
+        assert_eq!(settings.launch_proxy_protection_enabled, None);
+        // General user without claudeBin override / protection scripts defaults to false.
+        assert!(!resolve_launch_proxy_protection_for_profile(&settings, None));
+
+        // Create a temporary profile directory with the reviewed scripts + claude.exe
+        let temp = std::env::temp_dir().join(format!(
+            "ccgui-launch-prot-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let claude = temp.join(".local").join("bin").join("claude.exe");
+        let preflight = temp
+            .join("agent-assets")
+            .join("scripts")
+            .join("ccgui-network-preflight.mjs");
+        let claude_fw = temp
+            .join("plugins")
+            .join("claude-supervisor")
+            .join("scripts")
+            .join("firewall.ps1");
+        let gui_fw = temp
+            .join("agent-assets")
+            .join("scripts")
+            .join("ccgui-firewall.ps1");
+        let webview = temp
+            .join("agent-assets")
+            .join("scripts")
+            .join("ccgui-webview-proxy.ps1");
+        for file in [&claude, &preflight, &claude_fw, &gui_fw, &webview] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"ok").unwrap();
+        }
+
+        // Still false when claudeBin is not configured to match reviewed path
+        assert!(!resolve_launch_proxy_protection_for_profile(
+            &settings,
+            Some(&temp)
+        ));
+
+        // Existing protected machine (proxy = 7897, claudeBin = ~/.local/bin/claude.exe, scripts present)
+        // automatically inherits true even when launchProxyProtectionEnabled is None!
+        settings.bin_overrides.insert(
+            "claudeBin".into(),
+            serde_json::Value::String(claude.to_string_lossy().into_owned()),
+        );
+        assert!(resolve_launch_proxy_protection_for_profile(
+            &settings,
+            Some(&temp)
+        ));
+
+        // Explicit user toggle (Some(false) or Some(true)) always overrides auto-detection
+        settings.launch_proxy_protection_enabled = Some(false);
+        assert!(!resolve_launch_proxy_protection_for_profile(
+            &settings,
+            Some(&temp)
+        ));
+        settings.launch_proxy_protection_enabled = Some(true);
+        assert!(resolve_launch_proxy_protection_for_profile(&settings, None));
+
+        let _ = std::fs::remove_dir_all(&temp);
     }
 
     #[test]

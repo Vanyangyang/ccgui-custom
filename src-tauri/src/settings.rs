@@ -191,9 +191,11 @@ pub struct AppSettings {
     #[serde(default = "default_system_proxy_url")]
     pub system_proxy_url: Option<String>,
     /// Optional strict launch proxy & firewall gate (Windows release install).
-    /// Off by default (`false`) so fresh installs never force-block startup or lock the proxy port.
-    #[serde(default)]
-    pub launch_proxy_protection_enabled: bool,
+    /// `None` auto-detects whether the machine already has the reviewed proxy config
+    /// and local protection scripts installed (`true` on existing protected machines,
+    /// `false` on fresh/general user installs); `Some(bool)` respects explicit user toggle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_proxy_protection_enabled: Option<bool>,
     /// Whether the always-on-top desktop pet is visible at startup.
     #[serde(default)]
     pub pet_enabled: bool,
@@ -442,7 +444,7 @@ impl Default for AppSettings {
             dsh_auto_start: None,
             system_proxy_enabled: default_system_proxy_enabled(),
             system_proxy_url: default_system_proxy_url(),
-            launch_proxy_protection_enabled: false,
+            launch_proxy_protection_enabled: None,
             pet_enabled: false,
             pet_id: default_pet_id(),
             pet_scale: default_pet_scale(),
@@ -611,6 +613,10 @@ pub fn read_settings() -> Result<AppSettings, String> {
     normalize_pet_settings(&mut settings);
     normalize_sidebar_chat_list_mode(&mut settings);
     crate::auto_title::config::normalize(&mut settings);
+    if settings.launch_proxy_protection_enabled.is_none() {
+        settings.launch_proxy_protection_enabled =
+            Some(crate::launch_protection::resolve_launch_proxy_protection_enabled(&settings));
+    }
     Ok(settings)
 }
 
