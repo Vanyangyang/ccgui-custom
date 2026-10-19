@@ -198,6 +198,7 @@ pub async fn terminal_open(
     rows: u16,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let _handoff = crate::handoff::activity("terminal-opening")?;
     if id.is_empty() {
         return Err("terminal id is required".to_string());
     }
@@ -228,6 +229,10 @@ pub async fn terminal_open(
         .map_err(|e| format!("failed to open pty: {e}"))?;
 
     let mut cmd = CommandBuilder::new(resolve_shell_path());
+    if let Some(env) = crate::development_profile::child_environment() {
+        cmd.env_clear();
+        for (key, value) in env { cmd.env(key, value); }
+    }
     cmd.cwd(cwd_path);
     // `-i` for an interactive shell (aliases, prompt). N/A for cmd.exe.
     #[cfg(not(windows))]

@@ -7,11 +7,18 @@
 //! launch-time environment first, so disabling returns the process to exactly
 //! what the user had outside the app.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 
 use parking_lot::Mutex;
 
 use crate::settings::AppSettings;
+
+/// 【启动保护】已审核的本机代理。专用入口和正式程序启动门闩都固定使用它。
+pub(crate) const APPROVED_LAUNCH_PROXY: &str = "http://127.0.0.1:7897";
+/// 【启动保护】在创建 WebView 之前写入，使界面流量走同一代理；进程起来后再改对已创建的界面无效。
+pub(crate) const WEBVIEW_PROXY_ARGUMENTS: &str =
+    "--proxy-server=http://127.0.0.1:7897 --proxy-bypass-list=localhost;127.0.0.1;[::1] --disable-quic";
 
 const PROXY_ENV_KEYS: [&str; 8] = [
     "HTTP_PROXY",
@@ -32,6 +39,8 @@ type ProxyEnvSnapshot = Vec<(&'static str, Option<String>)>;
 /// Launch-time proxy env, captured on first apply; disabling restores it.
 static INITIAL_PROXY_ENV: LazyLock<Mutex<Option<ProxyEnvSnapshot>>> =
     LazyLock::new(|| Mutex::new(None));
+/// 【启动保护】正式安装程序置位后，后续应用代理不再把启动时带来的 NO_PROXY 绕过合并进来。
+static STRICT_LAUNCH_PROXY: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 static PROXY_ENV_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -112,6 +121,15 @@ fn normalized_proxy_url(value: Option<&str>) -> Option<String> {
 }
 
 pub(crate) fn validate_proxy_settings(settings: &AppSettings) -> Result<(), String> {
+    if strict_launch_proxy()
+        && (!settings.system_proxy_enabled
+            || normalized_proxy_url(settings.system_proxy_url.as_deref()).as_deref() != Some(APPROVED_LAUNCH_PROXY))
+    {
+        let catalog: serde_json::Value = serde_json::from_str(include_str!("../../src/i18n/native-startup.json"))
+            .expect("valid bundled startup translations");
+        let language = if settings.language.starts_with("en") { "en" } else { "zh" };
+        return Err(catalog[language]["proxy_not_approved"].as_str().expect("proxy protection message").to_string());
+    }
     if !settings.system_proxy_enabled {
         return Ok(());
     }
@@ -136,7 +154,11 @@ pub(crate) fn validate_proxy_settings(settings: &AppSettings) -> Result<(), Stri
 pub(crate) fn apply_app_proxy_settings(settings: &AppSettings) -> Result<(), String> {
     validate_proxy_settings(settings)?;
     let inherited_env = initial_proxy_env_snapshot();
-    restore_proxy_env_snapshot(&inherited_env);
+    // Strict reapplication must not briefly restore inherited bypasses such as NO_PROXY=*.
+    // Ordinary unprotected processes retain their existing restore behavior.
+    if !strict_launch_proxy() {
+        restore_proxy_env_snapshot(&inherited_env);
+    }
     if !settings.system_proxy_enabled {
         return Ok(());
     }
@@ -155,15 +177,71 @@ pub(crate) fn apply_app_proxy_settings(settings: &AppSettings) -> Result<(), Str
         std::env::set_var(key, &proxy_url);
     }
 
-    let no_proxy = merged_no_proxy_value(&inherited_env);
+    // 【启动保护】已安装正式程序只保留回环绕过，避免外部 NO_PROXY=* 把流量放出代理。
+    let no_proxy = if strict_launch_proxy() {
+        DEFAULT_NO_PROXY.to_string()
+    } else {
+        merged_no_proxy_value(&inherited_env)
+    };
     std::env::set_var("NO_PROXY", &no_proxy);
     std::env::set_var("no_proxy", &no_proxy);
     Ok(())
 }
 
+fn strict_launch_proxy() -> bool {
+    STRICT_LAUNCH_PROXY.load(Ordering::Acquire)
+}
+
+fn force_approved_proxy_env() {
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        std::env::set_var(key, APPROVED_LAUNCH_PROXY);
+    }
+    std::env::set_var("NO_PROXY", DEFAULT_NO_PROXY);
+    std::env::set_var("no_proxy", DEFAULT_NO_PROXY);
+    std::env::set_var(
+        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+        WEBVIEW_PROXY_ARGUMENTS,
+    );
+}
+
+/// 【启动保护】先记下进程原有代理环境，再强制已审核代理。
+/// 保护进程拒绝关闭或改动代理，且重用设置时不会恢复外部绕过。
+pub(crate) fn begin_strict_launch_proxy() {
+    let _ = initial_proxy_env_snapshot();
+    STRICT_LAUNCH_PROXY.store(true, Ordering::Release);
+    force_approved_proxy_env();
+}
+
+
+fn is_socks_proxy_url(raw: &str) -> bool {
+    raw.trim()
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("socks5") || scheme.eq_ignore_ascii_case("socks5h"))
+}
+
+/// Cursor CLI's Node HTTP/2 proxy client rejects `socks5://` in `HTTP_PROXY` /
+/// `HTTPS_PROXY` with `Unsupported proxy protocol for HTTPS_PROXY: socks5:`.
+/// Strip those four env vars from the child command when they carry a SOCKS5
+/// scheme while keeping `ALL_PROXY` / `NO_PROXY` intact.
+pub(crate) fn configure_cursor_command_proxy(cmd: &mut tokio::process::Command) {
+    for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+        if std::env::var(key).ok().is_some_and(|val| is_socks_proxy_url(&val)) {
+            cmd.env_remove(key);
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn reset_initial_proxy_env_for_tests() {
     *lock_proxy_env_state() = None;
+    STRICT_LAUNCH_PROXY.store(false, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -220,7 +298,7 @@ mod tests {
         let no_proxy = std::env::var("NO_PROXY").unwrap_or_default();
         assert!(no_proxy.contains("127.0.0.1"));
 
-        apply_app_proxy_settings(&AppSettings::default()).expect("disable proxy");
+        apply_app_proxy_settings(&proxy_settings(false, None)).expect("disable proxy");
         assert!(std::env::var("HTTP_PROXY").is_err());
         assert!(std::env::var("NO_PROXY").is_err());
 
@@ -248,7 +326,7 @@ mod tests {
         assert!(merged.contains("corp.local"));
         assert!(merged.contains("127.0.0.1"));
 
-        apply_app_proxy_settings(&AppSettings::default()).expect("disable proxy");
+        apply_app_proxy_settings(&proxy_settings(false, None)).expect("disable proxy");
         assert_eq!(
             std::env::var("HTTP_PROXY").ok().as_deref(),
             Some("http://corp-gateway:8080")
@@ -257,6 +335,77 @@ mod tests {
             std::env::var("NO_PROXY").ok().as_deref(),
             Some("corp.local,internal.example")
         );
+
+        restore_proxy_env_snapshot(&original_env);
+        reset_initial_proxy_env_for_tests();
+    }
+
+    #[test]
+    fn strict_launch_rejects_proxy_changes_without_restoring_inherited_bypass() {
+        let _guard = PROXY_ENV_TEST_LOCK.lock();
+        let original_env = snapshot_current_proxy_env();
+        let original_webview = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok();
+        clear_proxy_env();
+        std::env::set_var("NO_PROXY", "*");
+        std::env::set_var("no_proxy", "*");
+        reset_initial_proxy_env_for_tests();
+
+        begin_strict_launch_proxy();
+        assert_eq!(
+            std::env::var("HTTP_PROXY").ok().as_deref(),
+            Some(APPROVED_LAUNCH_PROXY)
+        );
+        assert_eq!(
+            std::env::var("NO_PROXY").ok().as_deref(),
+            Some(DEFAULT_NO_PROXY)
+        );
+        assert_eq!(
+            std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok().as_deref(),
+            Some(WEBVIEW_PROXY_ARGUMENTS)
+        );
+
+        apply_app_proxy_settings(&proxy_settings(true, Some(APPROVED_LAUNCH_PROXY)))
+            .expect("reapply approved proxy");
+        assert_eq!(
+            std::env::var("NO_PROXY").ok().as_deref(),
+            Some(DEFAULT_NO_PROXY)
+        );
+        assert!(!std::env::var("NO_PROXY").unwrap_or_default().contains('*'));
+
+        for settings in [proxy_settings(false, None), proxy_settings(true, Some("http://127.0.0.1:7890"))] {
+            let before = snapshot_current_proxy_env();
+            assert!(validate_proxy_settings(&settings).is_err());
+            assert!(apply_app_proxy_settings(&settings).is_err());
+            assert_eq!(snapshot_current_proxy_env(), before);
+        }
+        assert_eq!(std::env::var("NO_PROXY").ok().as_deref(), Some(DEFAULT_NO_PROXY));
+
+        restore_proxy_env_snapshot(&original_env);
+        match original_webview {
+            Some(value) => std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", value),
+            None => std::env::remove_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"),
+        }
+        reset_initial_proxy_env_for_tests();
+    }
+
+    #[test]
+    fn cursor_command_proxy_strips_socks5_from_http_https_proxy() {
+        let _guard = PROXY_ENV_TEST_LOCK.lock();
+        let original_env = snapshot_current_proxy_env();
+        clear_proxy_env();
+        reset_initial_proxy_env_for_tests();
+
+        apply_app_proxy_settings(&proxy_settings(true, Some("socks5://127.0.0.1:1080")))
+            .expect("enable socks5 proxy");
+        let mut cmd = tokio::process::Command::new("cursor-agent");
+        configure_cursor_command_proxy(&mut cmd);
+        let envs: Vec<_> = cmd.as_std().get_envs().collect();
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            assert!(
+                envs.iter().any(|(k, v)| k.eq_ignore_ascii_case(key) && v.is_none()),
+                "expected {key} to be removed for cursor-agent under socks5 proxy"
+            );
+        }
 
         restore_proxy_env_snapshot(&original_env);
         reset_initial_proxy_env_for_tests();

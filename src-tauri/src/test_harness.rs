@@ -19,6 +19,7 @@ static CONTEXT: Mutex<Option<Context>> = Mutex::new(None);
 #[derive(Clone)]
 struct Context {
     root: PathBuf,
+    profile: Option<PathBuf>,
     binaries: HashMap<String, PathBuf>,
     /// The only Codex Desktop channels a fixture may reach; never discovered.
     desktop_pipes: Vec<String>,
@@ -158,6 +159,7 @@ impl TestHarness {
         }
         *CONTEXT.lock().unwrap_or_else(|error| error.into_inner()) = Some(Context {
             root: guard.root.clone(),
+            profile: None,
             binaries: HashMap::new(),
             desktop_pipes: Vec::new(),
             search_path,
@@ -178,6 +180,35 @@ impl TestHarness {
     pub fn root(&self) -> &Path {
         &self.root
     }
+
+    /// Use the real startup resolver, scoped to this fixture and removed at drop.
+    pub fn use_profile(&self, path: &Path) -> Result<(), String> {
+        crate::paths::initialize_profile(Some(path))
+    }
+
+    /// One-shot integration test of real, non-cfg(test) profile branches.
+    /// Registered binaries are checked before suspending the fixture resolver;
+    /// HOME remains synthetic, and the actual product environment code runs.
+    pub fn with_ordinary_profile<T>(&self, path: &Path, cli: &str, test: impl FnOnce(PathBuf) -> T) -> Result<T, String> {
+        let mut context = CONTEXT.lock().unwrap_or_else(|error| error.into_inner());
+        let saved = context.take().ok_or("fixture context is inactive")?;
+        let binary = registered_binary(&saved, cli);
+        struct Restore(Option<Context>);
+        impl Drop for Restore {
+            fn drop(&mut self) { *CONTEXT.lock().unwrap_or_else(|error| error.into_inner()) = self.0.take(); }
+        }
+        let restore = Restore(Some(saved));
+        drop(context);
+        let binary = binary.ok_or("ordinary profile test requires a registered fake CLI")?;
+        let canonical = crate::paths::resolve_dev_profile(path, &self.root)?;
+        if !canonical.starts_with(dunce::simplified(&self.root)) { return Err("ordinary fixture profile escapes its root".into()); }
+        crate::paths::initialize_ordinary_profile(&canonical, &self.root)?;
+        let result = test(dunce::simplified(&binary).to_path_buf());
+        drop(restore);
+        Ok(result)
+    }
+
+    pub fn set_fixture_env(&mut self, key: &'static str, value: Option<OsString>) { self.set_env(key, value); }
 
     /// Teardown also kills fixture children if an assertion unwinds before
     /// the normal terminal-event/process-drain wait completes.
@@ -316,6 +347,20 @@ fn context() -> Option<Context> {
 pub(crate) fn home_dir() -> Option<PathBuf> {
     context().map(|context| context.root)
 }
+
+pub(crate) fn profile() -> Option<Option<PathBuf>> {
+    context().map(|context| context.profile)
+}
+
+pub(crate) fn set_profile(path: &Path) -> Option<Result<(), String>> {
+    let mut context = CONTEXT.lock().unwrap_or_else(|error| error.into_inner());
+    let context = context.as_mut()?;
+    if !path.starts_with(dunce::simplified(&context.root)) {
+        return Some(Err("fixture profile must stay inside its owned scratch root".into()));
+    }
+    context.profile = Some(path.to_path_buf());
+    Some(Ok(()))
+}
 /// Outer None means ordinary runtime; inside a fixture only registered fakes.
 pub(crate) fn codex_desktop_pipes() -> Option<Vec<String>> {
     context().map(|context| context.desktop_pipes)
@@ -400,3 +445,44 @@ pub(crate) fn configure_command(command: &mut tokio::process::Command) {
         command.env(key, context.root.join(relative));
     }
 }
+
+/// Calls the shared ordinary-runtime implementation, without a fake substitute.
+pub mod profile_runtime_support {
+    use std::path::{Path, PathBuf};
+    pub fn command(bin: &str) -> tokio::process::Command { crate::engine::resolve::command_for_binary(bin) }
+    pub fn engine_home(key: Option<&str>, suffix: &str) -> PathBuf { crate::engine::engine_home(key, suffix) }
+    pub fn codex_home() -> PathBuf { crate::engine::codex_home() }
+    pub fn apply_codex_home(settings: &crate::settings::AppSettings) { crate::settings::apply_codex_home(settings); }
+    pub fn enforce_homes(command: &mut tokio::process::Command) { crate::development_profile::enforce_homes(command); }
+    pub async fn login_environment(command: &mut tokio::process::Command) { crate::engine::codex_provider_env::apply(command).await; }
+    pub fn quota_account_stamp() -> Option<String> { crate::claude_quota::account_stamp() }
+    pub fn history_roots(workspace: &Path) -> Vec<PathBuf> { crate::history::discovery::opencode_data_roots(workspace) }
+    pub fn webview_dir() -> Option<PathBuf> { crate::development_profile::webview_dir() }
+    pub fn automatic(action: impl FnOnce()) { crate::development_profile::run_automatic(action); }
+    pub fn relay_scope() -> Option<String> { crate::development_profile::relay_scope() }
+    pub fn bridge_binding(discover_lan: impl FnOnce() -> Option<String>) -> (std::net::SocketAddr, String) {
+        crate::web::bridge_binding(crate::paths::is_dev_profile(), discover_lan)
+    }
+    pub async fn relay_gate<F, Fut>(development: bool, protocol: Option<&str>, target: &str, probe: F) -> Result<(), String>
+    where F: FnOnce() -> Fut, Fut: std::future::Future<Output = Result<serde_json::Value, String>> {
+        crate::relay::validate_profile_worker(development, protocol, target, probe).await
+    }
+}
+
+/// Existing production protocol exposed only by the opt-in debug harness, so
+/// process fixtures can exercise the actual --task-worker binary without GUI.
+pub mod worker_process_support {
+    pub use crate::leader::initialize_worker_fixture_schema as initialize_worker_schema;
+    pub use crate::task_worker::{schema_hash, Command, Outcome, Request, Response, StartArgs,
+        WorkerClient, WorkerConfig, WorkerManifest, PROTOCOL};
+    pub use crate::worker_archive::{open as open_archive, Archive};
+}
+
+/// Explicit hermetic GUI fixtures may start profile-local coordinators. This
+/// module is absent from release builds and requires an isolated profile.
+pub fn runtime_fixture_enabled() -> bool {
+    crate::paths::is_dev_profile() && std::env::var("CCGUI_RUNTIME_FIXTURE").as_deref() == Ok("1")
+}
+
+mod runtime_fixture_bridge;
+pub use runtime_fixture_bridge::install_runtime_fixture_bridge;

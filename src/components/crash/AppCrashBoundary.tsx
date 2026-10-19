@@ -1,5 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { CrashScreen } from "./CrashScreen";
+import { isRuntimeSubmissionPaused } from "@/lib/runtime-checkpoint";
 import {
   createCrashReport,
   dismissCrash,
@@ -60,5 +61,5 @@ export class AppCrashBoundary extends Component<
 function CrashHost() {
   const report = useCrashReport();
   if (!report || report.source === "render" || report.source === "boot") return null;
-  return <CrashScreen report={report} dismissible onDismiss={dismissCrash} />;
+  return <CrashScreen report={report} dismissible={!isRuntimeSubmissionPaused()} onDismiss={dismissCrash} />;
 }

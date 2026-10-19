@@ -14,6 +14,7 @@ import { compareByOrder, pluginIdFromRegistryKey, statusBarRegistry, useRegistry
 import { PluginBoundary } from "@/features/plugins/boundary/PluginBoundary";
 import { dismissCenterSurfaces } from "@/features/chat/center-surfaces";
 import { useReleaseNotesTabStore } from "@/features/update/notes-tab";
+import { SelfUpdateStatusChip } from "@/features/update/SelfUpdateStatusChip";
 import { registerShortcutHandler } from "@/features/shortcuts/runtime";
 import { PerformanceDiagnosticsDialog } from "@/features/settings/PerformanceDiagnostics";
 
@@ -264,6 +265,7 @@ export function AppStatusBar() {
             </button>
           </>
         )}
+        <SelfUpdateStatusChip />
         {showDiagnostics && <PerformanceDiagnosticsDialog onClose={() => setShowDiagnostics(false)} />}
       </div>
     </div>

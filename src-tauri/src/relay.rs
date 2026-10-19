@@ -183,6 +183,10 @@ enum OutFrame {
 
 /// `https://host` → `wss://host/agent?key=…`, `http://host` → `ws://…`.
 fn agent_url(base: &str, key: &str) -> Result<String, String> {
+    agent_url_scoped(base, key, crate::development_profile::relay_scope().as_deref())
+}
+
+fn agent_url_scoped(base: &str, key: &str, scope: Option<&str>) -> Result<String, String> {
     let base = base.trim().trim_end_matches('/');
     if base.is_empty() {
         return Err("relay address is empty".into());
@@ -196,13 +200,25 @@ fn agent_url(base: &str, key: &str) -> Result<String, String> {
     } else {
         format!("wss://{base}")
     };
-    Ok(format!("{ws}/agent?key={}", urlencode(key)))
+    if let Some(scope) = scope {
+        use sha2::{Digest, Sha256};
+        // A legacy worker rejects this domain-separated credential before
+        // selecting its stable room; never fall back to the legacy agent URL.
+        let credential = format!("ccgui-dev-{:x}", Sha256::digest(format!("{scope}\0{key}").as_bytes()));
+        Ok(format!("{ws}/agent?key={}&profile={scope}", urlencode(&credential)))
+    } else {
+        Ok(format!("{ws}/agent?key={}", urlencode(key)))
+    }
 }
 
 /// The address the phone opens. No token: through the relay the pairing key
 /// is what authorizes a device, so the bare worker address is enough.
 fn phone_url(base: &str) -> String {
-    format!("{}/", base.trim().trim_end_matches('/'))
+    let base = base.trim().trim_end_matches('/');
+    match crate::development_profile::relay_scope() {
+        Some(scope) => format!("{base}/.ccgui-dev/{scope}/"),
+        None => format!("{base}/"),
+    }
 }
 
 fn urlencode(value: &str) -> String {
@@ -222,6 +238,7 @@ fn urlencode(value: &str) -> String {
 /// relaunch (update, crash, reboot) has to bring it back — losing it there
 /// would need a human to notice and click.
 pub fn autostart_target(settings: &crate::settings::AppSettings) -> Option<(String, String)> {
+    if !crate::development_profile::automatic_integrations_allowed() { return None; }
     if settings.web_relay_on != Some(true) {
         return None;
     }
@@ -273,6 +290,10 @@ pub async fn web_relay_start(
     key: String,
 ) -> Result<RelayInfo, String> {
     let url = url.trim().to_string();
+    if crate::paths::is_dev_profile() {
+        let settings = crate::settings::read_settings()?;
+        validate_profile_worker(true, settings.web_relay_profile_protocol.as_deref(), &url, || profile_worker_capabilities(&url)).await?;
+    }
     let key = key.trim().to_string();
     let agent = agent_url(&url, &key)?;
     let state = app.state::<crate::AppState>();
@@ -325,10 +346,71 @@ pub async fn web_relay_start(
     }
 
     let handle = app.clone();
+    let development_target = crate::paths::is_dev_profile().then_some(url);
     tokio::spawn(async move {
-        run_agent(handle, agent, bridge_port, stop_rx, generation).await;
+        run_agent(handle, agent, bridge_port, stop_rx, generation, development_target).await;
     });
     Ok(info)
+}
+
+pub(crate) async fn validate_profile_worker<F, Fut>(development: bool, configured: Option<&str>, target: &str, probe: F) -> Result<(), String>
+where F: FnOnce() -> Fut, Fut: std::future::Future<Output = Result<serde_json::Value, String>> {
+    if !development { return Ok(()); }
+    if configured != Some("ccgui-profile-v2") {
+        return Err("[dev-profile-relay:protocol-required] Explicit ccgui-profile-v2 independent-origin configuration is required".into());
+    }
+    let target_origin = relay_http_origin(target)?;
+    // This unauthenticated declaration is a compatibility/routing precondition,
+    // not proof of Worker identity or of a browser's storage context.
+    let capabilities = probe().await?;
+    if capabilities.get("protocol").and_then(serde_json::Value::as_str) != Some("ccgui-profile-v2")
+        || capabilities.get("profilePrefix").and_then(serde_json::Value::as_str) != Some("/.ccgui-dev/")
+        || capabilities.get("independentCredentials").and_then(serde_json::Value::as_bool) != Some(true)
+        || capabilities.get("independentOrigin").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err("[dev-profile-relay:unsupported-worker] Worker profile protocol is unknown or unsupported".into());
+    }
+    let origin = |name| capabilities.get(name).and_then(serde_json::Value::as_str).and_then(|value| {
+        // Capability origins are absolute HTTP(S) origins, never aliases/paths.
+        if !value.starts_with("http://") && !value.starts_with("https://") { return None; }
+        relay_http_origin(value).ok()
+    });
+    let stable = origin("stableOrigin");
+    let dev = origin("developmentOrigin");
+    if dev.as_deref() != Some(target_origin.as_str()) || stable.is_none() || stable == dev {
+        return Err("[dev-profile-relay:unsupported-worker] Worker must enforce distinct stable and development origins".into());
+    }
+    Ok(())
+}
+
+fn relay_http_origin(base: &str) -> Result<String, String> {
+    let base = base.trim();
+    let http = if let Some(rest) = base.strip_prefix("wss://") { format!("https://{rest}") }
+        else if let Some(rest) = base.strip_prefix("ws://") { format!("http://{rest}") }
+        else if base.starts_with("http://") || base.starts_with("https://") { base.to_owned() }
+        else { format!("https://{base}") };
+    let invalid = || "[dev-profile-relay:unsupported-worker] Development relay requires an origin without credentials, path or query".to_owned();
+    let url = reqwest::Url::parse(&http).map_err(|_| invalid())?;
+    if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some()
+        || url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid());
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+async fn profile_worker_capabilities(base: &str) -> Result<serde_json::Value, String> {
+    // No key, Authorization, proxy or redirect is involved in this explicit
+    // capability check. It runs before any local bridge or agent is created.
+    let base = base.trim().trim_end_matches('/');
+    let http = if let Some(rest) = base.strip_prefix("wss://") { format!("https://{rest}") }
+        else if let Some(rest) = base.strip_prefix("ws://") { format!("http://{rest}") }
+        else if base.starts_with("http://") || base.starts_with("https://") { base.to_owned() }
+        else { format!("https://{base}") };
+    reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(5)).build().map_err(|_| "[dev-profile-relay:unsupported-worker] Cannot prepare Worker capability check".to_owned())?
+        .get(format!("{http}/.well-known/ccgui-relay-profile"))
+        .send().await.and_then(reqwest::Response::error_for_status)
+        .map_err(|_| "[dev-profile-relay:unsupported-worker] Worker capability check failed".to_owned())?
+        .json().await.map_err(|_| "[dev-profile-relay:unsupported-worker] Worker capabilities are not valid JSON".to_owned())
 }
 
 #[tauri::command]
@@ -874,6 +956,7 @@ async fn run_agent(
     port: u16,
     mut stop: watch::Receiver<bool>,
     generation: u64,
+    development_target: Option<String>,
 ) {
     loop {
         if *stop.borrow() {
@@ -883,6 +966,7 @@ async fn run_agent(
             &mut stop,
             || {
                 let agent = agent.clone();
+                let development_target = development_target.clone();
                 async move {
                     // A bad address used to end the session; it is a
                     // configuration error the user sees in the switch's tooltip,
@@ -895,6 +979,12 @@ async fn run_agent(
                     // directly or infer a fallback from process proxy env.
                     let settings = crate::settings::read_settings()
                         .map_err(|_| "无法读取中继所需的网络代理设置".to_string())?;
+                    // A reconnect must not send a credential to a Worker that
+                    // downgraded to shared-origin/v1 behavior since startup.
+                    if let Some(target) = development_target {
+                        validate_profile_worker(true, settings.web_relay_profile_protocol.as_deref(), &target,
+                            || profile_worker_capabilities(&target)).await?;
+                    }
                     proxy_connect::connect(
                         request,
                         settings.system_proxy_enabled,
@@ -1364,25 +1454,22 @@ fn bytes_to_b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+fn update_generation(slot: &Mutex<Option<Running>>, generation: u64, update: impl FnOnce(&mut RelayInfo)) -> bool {
+    let mut guard = slot.lock();
+    let Some(running) = guard.as_mut().filter(|running| running.generation == generation) else { return false; };
+    update(&mut running.info);
+    true
+}
+
 fn set_connected(app: &tauri::AppHandle, generation: u64, connected: bool) {
     let state = app.state::<crate::AppState>();
-    {
-        let mut guard = state.relay.inner.lock();
-        if let Some(running) = guard.as_mut().filter(|r| r.generation == generation) {
-            running.info.connected = connected;
-        }
-    }
+    update_generation(&state.relay.inner, generation, |info| info.connected = connected);
     broadcast_relay(app);
 }
 
 fn set_error(app: &tauri::AppHandle, generation: u64, message: String) {
     let state = app.state::<crate::AppState>();
-    {
-        let mut guard = state.relay.inner.lock();
-        if let Some(running) = guard.as_mut().filter(|r| r.generation == generation) {
-            running.info.error = (!message.is_empty()).then_some(message);
-        }
-    }
+    update_generation(&state.relay.inner, generation, |info| info.error = (!message.is_empty()).then_some(message));
     broadcast_relay(app);
 }
 
@@ -1397,6 +1484,58 @@ fn broadcast_relay(app: &tauri::AppHandle) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn development_relay_namespaces_preserve_legacy_wire_and_separate_profiles() {
+        use super::*;
+        let base = "https://relay.fixture";
+        let key = "synthetic-key-not-live";
+        let a = format!("dev-{}", "a".repeat(64));
+        let b = format!("dev-{}", "b".repeat(64));
+        assert_eq!(agent_url_scoped(base, key, None).unwrap(), "wss://relay.fixture/agent?key=synthetic-key-not-live");
+        let scoped = agent_url_scoped(base, key, Some(&a)).unwrap();
+        let parsed = reqwest::Url::parse(&scoped).unwrap();
+        let credential = parsed.query_pairs().find(|(name, _)| name == "key").unwrap().1.into_owned();
+        assert_ne!(credential, key, "legacy worker rejects before selecting its stable room");
+        assert!(credential.starts_with("ccgui-dev-"));
+        assert_eq!(parsed.query_pairs().find(|(name, _)| name == "profile").unwrap().1, a);
+        assert_ne!(scoped, agent_url_scoped(base, key, Some(&b)).unwrap());
+        assert_eq!(scoped, agent_url_scoped(base, key, Some(&a)).unwrap(), "reconnect retains its namespace");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn development_relay_mock_reconnect_and_stop_do_not_mutate_stable_instance() {
+        use super::*;
+        let (stable_stop, stable_receiver) = watch::channel(false);
+        let (dev_stop, mut dev_receiver) = watch::channel(false);
+        let info = |name: &str| RelayInfo { url: name.into(), agent_url: name.into(), connected: true, error: None };
+        let stable = Mutex::new(Some(Running { info: info("synthetic-stable"), stop: stable_stop, generation: 1 }));
+        let development = Mutex::new(Some(Running { info: info("synthetic-dev"), stop: dev_stop, generation: 2 }));
+        let attempts = AtomicU64::new(0);
+        let credentialed_dials = AtomicU64::new(0);
+        let reconnected = redial_until_connected(&mut dev_receiver, || async {
+            let protocol = if attempts.fetch_add(1, Ordering::SeqCst) == 0 { "ccgui-profile-v1" } else { "ccgui-profile-v2" };
+            validate_profile_worker(true, Some("ccgui-profile-v2"), "https://dev.fixture", || async {
+                Ok(serde_json::json!({"protocol":protocol, "profilePrefix":"/.ccgui-dev/",
+                    "independentCredentials":true, "independentOrigin":true,
+                    "stableOrigin":"https://stable.fixture", "developmentOrigin":"https://dev.fixture"}))
+            }).await?;
+            credentialed_dials.fetch_add(1, Ordering::SeqCst);
+            Ok("synthetic-dev-session")
+        }, |_, _| {}).await;
+        assert_eq!(reconnected, Some("synthetic-dev-session"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(credentialed_dials.load(Ordering::SeqCst), 1, "v1 retry must not reach credentialed dialing");
+        assert!(!update_generation(&development, 1, |info| info.error = Some("late frame".into())));
+        assert!(update_generation(&development, 2, |info| info.connected = false));
+        stop_relay_after_persist(|| Ok(None), || development.lock().take()).unwrap();
+        assert!(*dev_receiver.borrow());
+        assert!(!*stable_receiver.borrow());
+        let stable = stable.lock();
+        let stable = stable.as_ref().unwrap();
+        assert!(stable.info.connected);
+        assert_eq!(stable.info.url, "synthetic-stable");
+        assert!(stable.info.error.is_none());
+    }
     #[tokio::test]
     async fn spellcast_origin_provenance_is_bound_to_the_actual_local_tcp_hop() {
         use super::*;

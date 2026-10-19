@@ -10,6 +10,7 @@ import { getAppVersion } from "@/lib/platform";
 import { useUpdateStore, type UpdateStage } from "@/features/update/store";
 import { useUpdateDescription } from "@/features/update/stage-message";
 import { CUSTOM_UPSTREAM_RELEASE, IS_CUSTOM_DISTRIBUTION } from "@/version/distribution";
+import { LiveUpdateSection } from "./LiveUpdateSection";
 
 /** Update page: app identity + version and the check-for-updates row. */
 export function UpdateSection() {
@@ -76,6 +77,7 @@ export function UpdateSection() {
           </SettingsRow>
         </SettingsCard>
       </div>
+      {IS_CUSTOM_DISTRIBUTION && <LiveUpdateSection />}
     </div>
   );
 }

@@ -79,7 +79,8 @@ export function WebRelayCard({
       refreshRelay();
       onInfoRefresh();
     } catch (e) {
-      setRelayError(String(e));
+      const error = String(e);
+      setRelayError(error.includes("[dev-profile-relay:") ? t("settings.devProfileRelayProtocolRequired") : error);
     } finally {
       setRelayBusy(false);
     }

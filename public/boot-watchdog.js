@@ -16,7 +16,18 @@
 
   function lastCrashReason() {
     try {
-      var raw = localStorage.getItem(LAST_CRASH_KEY);
+      // The watchdog precedes the module that partitions all storage globals.
+      // Read only the development crash key; never fall back to stable data.
+      var key = LAST_CRASH_KEY;
+      var pathname = location.pathname;
+      if (pathname === "/.ccgui-dev" || pathname.indexOf("/.ccgui-dev/") === 0) {
+        var profile = /^\/(\.ccgui-dev\/dev-[a-f0-9]{64})(?:\/|$)/.exec(pathname);
+        if (!profile) return "";
+        key = "ccgui-profile:/" + profile[1] + ":" + key;
+        // After module evaluation localStorage already applies the prefix.
+        if (window.__ccguiStorageProfile === "/" + profile[1]) key = LAST_CRASH_KEY;
+      }
+      var raw = localStorage.getItem(key);
       if (!raw) return "";
       var report = JSON.parse(raw);
       if (!report || !report.message) return "";

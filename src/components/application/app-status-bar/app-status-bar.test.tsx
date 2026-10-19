@@ -27,6 +27,7 @@ vi.mock("@/lib/platform", () => ({
 import { AppStatusBar } from "./app-status-bar";
 import { getAppVersion } from "@/lib/platform";
 import { useReleaseNotesTabStore } from "@/features/update/notes-tab";
+import { useLiveUpdateStore } from "@/features/update/live-update";
 import { statusBarRegistry } from "@ccgui/plugin-sdk";
 import type { Disposer } from "@ccgui/plugin-sdk";
 
@@ -172,6 +173,96 @@ describe("AppStatusBar version chip", () => {
       expect(chip!.getAttribute("title")).toBe(i18n.t("commands.openReleaseNotes"));
     } finally {
       await act(async () => {
+        root.unmount();
+      });
+      container.remove();
+    }
+  });
+
+  it("displays self-update background progress next to the version chip and navigates to update settings on click", async () => {
+    vi.mocked(getAppVersion).mockResolvedValue("1.1.1+protected.34");
+    useLiveUpdateStore.setState({
+      support: "supported",
+      stage: "idle",
+      transaction: null,
+      channel: {
+        version: 1,
+        ready: [],
+        batch: {
+          id: "batch-1",
+          requestId: "req-1",
+          sourceRoot: "g:\\vibeproj\\ccgui-custom",
+          phase: "Building",
+          changes: [
+            { id: "c1", changeId: "fix-1", summary: "Fix handoff", sourceRoot: "g:\\vibeproj\\ccgui-custom" },
+            { id: "c2", changeId: "fix-2", summary: "Add comms panel", sourceRoot: "g:\\vibeproj\\ccgui-custom" },
+          ],
+          autoBuild: true,
+        },
+      },
+      blockers: [],
+      errorCode: undefined,
+      error: undefined,
+    });
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(<AppStatusBar />);
+      });
+
+      const progressChip = container.querySelector<HTMLButtonElement>('[data-testid="statusbar-self-update-chip"]');
+      expect(progressChip).not.toBeNull();
+      expect(progressChip?.getAttribute("data-self-update-kind")).toBe("building");
+      expect(progressChip?.textContent).toContain(i18n.t("statusbar.selfUpdateBuilding", { count: 2 }));
+      expect(progressChip?.getAttribute("title")).toContain("fix-1: Fix handoff");
+      expect(progressChip?.getAttribute("title")).toContain("fix-2: Add comms panel");
+
+      // Transition to staged waiting with blocker
+      await act(async () => {
+        useLiveUpdateStore.setState({
+          stage: "waiting",
+          transaction: {
+            id: "tx-1",
+            phase: "Preparing",
+            candidate: {
+              manifestSha256: "a".repeat(64),
+              channel: "protected-custom",
+              releaseId: "auto-123",
+              version: "1.1.1+protected.35",
+              workerProtocol: 1,
+              checkpointSchema: 1,
+              schemaHash: "hash",
+              executable: "ccgui.exe",
+            },
+            previous: null,
+          },
+          blockers: [{ reason: "terminal-sessions" }],
+        });
+      });
+
+      expect(progressChip?.getAttribute("data-self-update-kind")).toBe("waiting-switch");
+      expect(progressChip?.textContent).toContain(`${i18n.t("statusbar.selfUpdateWaitingSwitch")} (1)`);
+      expect(progressChip?.getAttribute("title")).toContain("1.1.1+protected.35");
+      expect(progressChip?.getAttribute("title")).toContain(i18n.t("settings.liveUpdateBlockers.terminals"));
+
+      await act(async () => {
+        progressChip!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      expect(window.location.hash).toBe("#/settings?page=update");
+    } finally {
+      await act(async () => {
+        useLiveUpdateStore.setState({
+          support: "web",
+          stage: "idle",
+          transaction: null,
+          channel: null,
+          blockers: [],
+          errorCode: undefined,
+          error: undefined,
+        });
         root.unmount();
       });
       container.remove();

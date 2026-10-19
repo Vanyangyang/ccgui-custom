@@ -589,6 +589,31 @@ mod tests {
         assert_ne!(profile_key(&a.0).unwrap(), profile_key(&b.0).unwrap());
     }
 
+    #[cfg(feature = "test-harness")]
+    #[test]
+    fn development_profile_roots_have_shared_alias_locks_and_independent_root_locks() {
+        let fixture = crate::test_harness::TestHarness::new().unwrap();
+        let a = fixture.root().join("development-a");
+        let b = fixture.root().join("development-b");
+        fixture.use_profile(&a).unwrap();
+        let Outcome::Primary(owner) = Gate::acquire(&crate::paths::app_home()).unwrap() else {
+            panic!("fresh fixture profile must own its gate");
+        };
+        fixture.use_profile(&a.join(".")).unwrap();
+        let alias_key = profile_key(&crate::paths::app_home()).unwrap();
+        fixture.use_profile(&b).unwrap();
+        let other_key = profile_key(&crate::paths::app_home()).unwrap();
+        // Another thread tests the real mutex without invoking activation,
+        // windows, listeners, application startup or any engine process.
+        let result = thread::spawn(move || {
+            let mut alias = open_gate(&alias_key).unwrap();
+            let mut other = open_gate(&other_key).unwrap();
+            (try_ownership(&mut alias).unwrap(), try_ownership(&mut other).unwrap())
+        }).join().unwrap();
+        assert_eq!(result, (false, true));
+        drop(owner);
+    }
+
     #[test]
     fn concurrent_owner_blocks_same_profile_but_allows_other_profiles() {
         let a = Profile::new();

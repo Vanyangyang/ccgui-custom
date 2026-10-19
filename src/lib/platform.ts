@@ -4,6 +4,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { isWeb, serverVersion, webToken } from "./transport";
 import i18n from "./i18n";
+import { relayProfilePath } from "./relay-profile";
 
 export { isWeb } from "./transport";
 
@@ -43,7 +44,7 @@ export function getAppVersion(): Promise<string | null> {
  */
 export function fileUrl(path: string): string {
   if (isWeb) {
-    return `/file?path=${encodeURIComponent(path)}&token=${encodeURIComponent(webToken ?? "")}`;
+    return `${relayProfilePath("/file")}?path=${encodeURIComponent(path)}&token=${encodeURIComponent(webToken ?? "")}`;
   }
   return convertFileSrc(path);
 }

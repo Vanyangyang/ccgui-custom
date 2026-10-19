@@ -11,8 +11,8 @@ import {
 } from "@/components/application/settings/settings-rows";
 import { ipc, type AppSettings } from "@/lib/ipc";
 
-/** Shown as the draft when no proxy URL has been configured yet. */
-export const DEFAULT_PROXY_URL = "http://127.0.0.1:7890";
+/** Matches the backend default; also used as the draft for an unset URL. */
+export const DEFAULT_PROXY_URL = "http://127.0.0.1:7897";
 
 type ProxyPatch = Pick<AppSettings, "systemProxyEnabled" | "systemProxyUrl">;
 
@@ -25,7 +25,7 @@ type ProxyPatch = Pick<AppSettings, "systemProxyEnabled" | "systemProxyUrl">;
 export function ProxySection() {
   const { t } = useTranslation();
   const [settings, setSettings] = useState<AppSettings | null>(null);
-  const [enabledDraft, setEnabledDraft] = useState(false);
+  const [enabledDraft, setEnabledDraft] = useState(true);
   const [urlDraft, setUrlDraft] = useState(DEFAULT_PROXY_URL);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -38,7 +38,7 @@ export function ProxySection() {
       .then((s) => {
         if (cancelled) return;
         setSettings(s);
-        setEnabledDraft(s.systemProxyEnabled ?? false);
+        setEnabledDraft(s.systemProxyEnabled ?? true);
         setUrlDraft(s.systemProxyUrl ?? DEFAULT_PROXY_URL);
       })
       .catch((e) => {
@@ -87,7 +87,7 @@ export function ProxySection() {
     [],
   );
 
-  const persistedEnabled = settings?.systemProxyEnabled ?? false;
+  const persistedEnabled = settings?.systemProxyEnabled ?? true;
   const persistedUrl = settings?.systemProxyUrl ?? DEFAULT_PROXY_URL;
 
   // The switch applies immediately; the URL only rides along when it is valid.

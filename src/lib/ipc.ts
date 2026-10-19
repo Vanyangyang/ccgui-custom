@@ -55,6 +55,16 @@ export interface CursorQuotaSnapshot {
   errorCode?: string;
 }
 
+export interface AgyVertexCreditsSnapshot {
+  freeTrialCredit: string;
+  freeTrialOriginalCredit: string;
+  freeTrialRemainingPercent: number;
+  gdpMonthlyCredit: string;
+  gdpMonthlyRemainingPercent: number;
+  collectedAt?: number;
+  errorCode?: string;
+}
+
 export interface AgyQuotaSnapshot {
   status: "ready" | "unavailable" | "stale";
   groups: Array<{ id: "gemini" | "third_party"; windows: ClaudeQuotaSnapshot["windows"] }>;
@@ -84,7 +94,21 @@ export interface ThroughputStatsScope {
   workspacePath?: string;
 }
 
+export interface PromptCacheWindow {
+  ttlSeconds: number;
+  startedAt: number;
+  observedAt: number;
+  source: "anthropic-usage" | "anthropic-mixed" | "openai-policy" | "agy-gemini-reference" | "agy-vertex-reference" | "agy-anthropic-reference";
+  reference?: {
+    maxTtlSeconds: number;
+    cacheReadTokens: number;
+    promptTokens: number;
+  };
+}
+
 export interface SessionMeta {
+  promptCache?: PromptCacheWindow | null;
+  auxiliaryKind?: "cursor_cce" | "cursor_do" | null;
   engine: string;
   sessionId: string;
   workspacePath: string;
@@ -356,6 +380,8 @@ export interface EngineInfo {
   enabled: boolean;
   supportsImages: boolean;
   supportsEffort?: boolean;
+  /** Whether the engine supports manual context compaction (`/compact`). */
+  supportsCompact?: boolean;
   /** Whether the engine can mount the app's computer-use driver (an MCP
    *  server it accepts at launch). The composer's `/ccgui-cua` refuses on
    *  engines that answer false instead of sending a text-only turn. */
@@ -503,6 +529,25 @@ export interface AutoTitleModel {
   effortLevels?: string[];
 }
 
+export interface AppCacheSummary {
+  runtimeUpdatesBytes: number;
+  runtimeUpdatesCount: number;
+  backupsBytes: number;
+  backupsCount: number;
+  mediaAndRemoteBytes: number;
+  mediaAndRemoteCount: number;
+  stagingBytes: number;
+  stagingCount: number;
+  dbWalBytes: number;
+  totalReclaimableBytes: number;
+}
+
+export interface PruneAppCacheResult {
+  freedBytes: number;
+  deletedEntries: number;
+  remaining: AppCacheSummary;
+}
+
 export interface SendResult {
   runId: string;
   sessionId: string | null;
@@ -600,8 +645,6 @@ export interface AppSettings {
   codexHome?: string | null;
   /** Allow writer-conflict routing to Codex Desktop. Legacy absent = off. */
   codexDesktopHandoffEnabled?: boolean;
-  /** Local Spellcast connection; omitted defaults on, explicit false persists. */
-  spellcastConnectionEnabled?: boolean | null;
   /** Max sessions listed per workspace in the sidebar (default 5). */
   sidebarThreadLimit: number;
   /** Sidebar session list mode ("workspace" | "recent"); absent/null = not yet saved in settings. */
@@ -907,6 +950,7 @@ export interface BranchInfo {
   /** Remote-tracking branch (`origin/x`): checking it out materializes (or
    *  switches to) the local branch of the same short name. */
   isRemote: boolean;
+  isCurrent?: boolean;
 }
 export interface AppMetrics {
   /** Resident memory of the app process, bytes. */
@@ -1223,6 +1267,8 @@ export const ipc = {
     invoke<CodexContextWindowSettings>("codex_context_window_write", options),
   agyQuotaRead: (options: { force?: boolean; cacheOnly?: boolean; providerId?: string; workspacePath?: string } = {}) =>
     invoke<AgyQuotaSnapshot>("agy_quota_read", options),
+  agyVertexCreditsRead: (options: { force?: boolean } = {}) =>
+    invoke<AgyVertexCreditsSnapshot>("agy_vertex_credits_read", options),
   cursorQuotaRead: (options: { force?: boolean } = {}) =>
     invoke<CursorQuotaSnapshot>("cursor_quota_read", options),
   // config
@@ -1342,18 +1388,14 @@ export const ipc = {
     /** 电脑操控: hand the agent the app's screenshot/input driver for this
      *  turn (see features/chat/computer-use.ts). */
     computerUse?: boolean;
-    /** Explicit local draft opt-in; native validates fresh session and caller authority. */
-    leaderOnStart?: boolean;
-  }) => {
-    const { leaderOnStart, ...payload } = args;
-    return invoke<SendResult>(leaderOnStart ? "send_leader_message" : "send_message", payload);
-  },
+  }) => invoke<SendResult>("send_message", args),
   sendSideMessage: (args: {
     engine: string;
     workspacePath: string;
     parentSessionId?: string | null;
     sideSessionId?: string | null;
     prompt: string;
+    imagePaths?: string[] | null;
     ephemeral: boolean;
     fallbackTranscript?: string | null;
     model?: string | null;
@@ -1488,6 +1530,14 @@ export const ipc = {
   suggestSessionTitle: (engine: string, sessionId: string) =>
     invoke<SuggestedSessionTitle>("suggest_session_title", { engine, sessionId }),
   autoTitleModels: () => invoke<AutoTitleModel[]>("auto_title_models"),
+  summarizeSessionHandoff: (args: {
+    engine: string;
+    sessionId: string;
+    title?: string | null;
+    transcriptExcerpt?: string | null;
+  }) => invoke<string>("summarize_session_handoff", args),
+  inspectAppCache: () => invoke<AppCacheSummary>("inspect_app_cache"),
+  pruneAppCache: () => invoke<PruneAppCacheResult>("prune_app_cache"),
   /** Remember the model id this session ran ("provider/model", as the picker
    * spells it) — the engine's own transcript keeps only the bare name, so
    * this is what survives a restart or another client. */

@@ -5,6 +5,7 @@ import path from "node:path";
 
 // https://vitejs.dev/config/
 export default defineConfig(() => ({
+  base: "./",
   plugins: [
     react(),
     tailwindcss(),
@@ -24,6 +25,8 @@ export default defineConfig(() => ({
   ],
   resolve: {
     alias: {
+      // Same React runtime exports, without OpenUI's automatic remote devtools loader.
+      "@openuidev/react-lang": path.resolve(__dirname, "./node_modules/@openuidev/react-lang/dist/index.native.mjs"),
       "@": path.resolve(__dirname, "./src"),
     },
   },
@@ -37,7 +40,7 @@ export default defineConfig(() => ({
       allow: [".."],
     },
     watch: {
-      ignored: ["**/src-tauri/**"],
+      ignored: ["**/src-tauri/**", "**/artifacts/**", "**/.artifacts/**"],
     },
   },
 }));

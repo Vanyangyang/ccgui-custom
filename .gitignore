@@ -3,6 +3,7 @@ node_modules
 
 # Build output
 dist
+*.tsbuildinfo
 src-tauri/target
 src-tauri/gen
 
@@ -39,3 +40,5 @@ CLAUDE.md
 # Local verification artifacts (CI bundles, screenshots) — distribute via
 # CI artifact attachments or release assets, never the git history.
 artifacts/
+.artifacts/
+.tmp/

@@ -32,17 +32,17 @@ it("notifies snapshot consumers on initial and reconnected handshakes and remove
   const connected = vi.fn();
   const changed = vi.fn();
   const off = await listen("transport://connected", connected);
-  const offChanged = await listen("leader://changed", changed);
+  const offChanged = await listen("task://changed", changed);
   const first = Socket.instances[0];
   first.open();
   expect(connected).not.toHaveBeenCalled();
   first.message({ type: "hello", version: "1" });
   expect(connected).toHaveBeenCalledTimes(1);
-  first.message({ type: "event", name: "leader://changed", payload: null });
+  first.message({ type: "event", name: "task://changed", payload: null });
   expect(changed).toHaveBeenCalledWith({ payload: null });
 
-  const pending = invoke("leader_snapshot");
-  const rejected = expect(pending).rejects.toMatchObject({ code: "request-uncertain", command: "leader_snapshot" });
+  const pending = invoke("task_snapshot");
+  const rejected = expect(pending).rejects.toMatchObject({ code: "request-uncertain", command: "task_snapshot" });
   await Promise.resolve();
   first.close();
   await rejected;
@@ -53,7 +53,7 @@ it("notifies snapshot consumers on initial and reconnected handshakes and remove
   expect(connected).toHaveBeenCalledTimes(2);
   off(); offChanged();
   second.message({ type: "hello", version: "1" });
-  second.message({ type: "event", name: "leader://changed", payload: null });
+  second.message({ type: "event", name: "task://changed", payload: null });
   expect(connected).toHaveBeenCalledTimes(2);
   expect(changed).toHaveBeenCalledTimes(1);
 });

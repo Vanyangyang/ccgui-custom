@@ -101,9 +101,30 @@ export function listenUsageChanged(cb: () => void): Promise<UnlistenFn> {
   return listen("usage://changed", () => cb());
 }
 
+/** A persisted terminal TPS observation or its native session binding changed. */
+export function listenThroughputChanged(cb: () => void): Promise<UnlistenFn> {
+  return listen("throughput://changed", () => cb());
+}
+
+/** Reconcile read-only observers after a bridge reconnects. */
+export function listenTransportConnected(cb: () => void): Promise<UnlistenFn> {
+  return listen("transport://connected", () => cb());
+}
+
 /** Invalidation only: read through scoped IPC to validate account and workspace. */
 export function listenClaudeQuotaChanged(cb: () => void): Promise<UnlistenFn> {
   return listen("claude-quota://changed", () => cb());
+}
+/** Invalidation only: account data is read through scoped IPC. */
+export function listenCodexQuotaChanged(cb: () => void): Promise<UnlistenFn> {
+  return listen("codex-quota://changed", () => cb());
+}
+/** Invalidation only: quota values are read through the scoped AGY command. */
+export function listenAgyQuotaChanged(cb: () => void): Promise<UnlistenFn> {
+  return listen("agy-quota://changed", () => cb());
+}
+export function listenAgyVertexCreditsChanged(cb: () => void): Promise<UnlistenFn> {
+  return listen("agy-vertex-credits://changed", () => cb());
 }
 export interface ScanProgress {
   done: number;
