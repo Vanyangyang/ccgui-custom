@@ -115,6 +115,7 @@ export function AppStatusBar() {
 
   return (
     <div
+      data-onboarding-target="status-bar"
       className="flex h-7 shrink-0 items-center justify-end border-t border-separator-border bg-background-primary-default px-3 text-caption-1-medium text-text-tertiary select-none max-md:hidden"
     >
       {startItems.length > 0 && (

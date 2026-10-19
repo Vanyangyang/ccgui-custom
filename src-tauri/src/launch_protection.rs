@@ -67,9 +67,15 @@ pub(crate) fn arm(mode: &Mode) {
     }
 }
 
+pub(crate) fn is_launch_proxy_protection_enabled() -> bool {
+    crate::settings::read_settings()
+        .map(|s| s.launch_proxy_protection_enabled)
+        .unwrap_or(false)
+}
+
 #[cfg(windows)]
 fn windows_arm(mode: &Mode) {
-    if crate::paths::is_dev_profile() {
+    if crate::paths::is_dev_profile() || !is_launch_proxy_protection_enabled() {
         return;
     }
     let Ok(current) = std::env::current_exe() else {
@@ -208,7 +214,7 @@ fn install_candidate_gui_firewall(executable: &Path) -> Result<(), ()> {
 
 pub(crate) fn update_protection_required() -> bool {
     #[cfg(windows)]
-    if !crate::paths::is_dev_profile() {
+    if !crate::paths::is_dev_profile() && is_launch_proxy_protection_enabled() {
         if let (Ok(current), Some(installed)) = (std::env::current_exe(), reviewed_gui_executable())
         {
             return launch_gate(
@@ -752,6 +758,12 @@ mod tests {
             utf16.extend_from_slice(&unit.to_le_bytes());
         }
         assert!(stdout_reports_ready(&utf16));
+    }
+
+    #[test]
+    fn launch_proxy_protection_defaults_to_disabled() {
+        let defaults = crate::settings::AppSettings::default();
+        assert!(!defaults.launch_proxy_protection_enabled);
     }
 
     #[test]

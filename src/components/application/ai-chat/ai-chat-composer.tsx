@@ -289,6 +289,7 @@ export function Composer({
   return (
     <div
       ref={wrapperRef}
+      data-onboarding-target="composer"
       className={cx(
         "relative flex w-full flex-col gap-1 rounded-2xl border p-2 shadow-xs",
         isCollapsed
@@ -545,7 +546,10 @@ export function StatusBar({
           ? 0
           : undefined;
   return (
-    <div className="flex min-h-[26px] w-full flex-wrap items-center justify-between gap-x-2 gap-y-1.5 select-none">
+    <div
+      data-onboarding-target="composer-status"
+      className="flex min-h-[26px] w-full flex-wrap items-center justify-between gap-x-2 gap-y-1.5 select-none"
+    >
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
         {folders && folders.length > 0 && (
           <ProjectFolderMenu

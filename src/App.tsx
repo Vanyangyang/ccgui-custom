@@ -21,6 +21,7 @@ import { startLeaderRuntime } from "@/features/leader/runtime";
 import { startCollaborationRuntime } from "@/features/chat/collaboration-runtime";
 import { startWorktreeRuntime } from "@/features/worktree/store";
 import { LeaderManagementHost } from "@/features/leader/LeaderManagementHost";
+import { OnboardingTourHost } from "@/features/onboarding/OnboardingTour";
 
 // Settings is a rare route; load it on demand so startup ships less JS.
 // Warm the chunk shortly after startup so the first click has no fetch gap.
@@ -105,6 +106,7 @@ function MainApp() {
       <CloseConfirmDialogHost />
       <ShortcutsGuideModal />
       <LeaderManagementHost />
+      <OnboardingTourHost />
       <PetRuntime />
     </LazyMotion>
   );

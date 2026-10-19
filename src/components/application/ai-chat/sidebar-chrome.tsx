@@ -27,6 +27,7 @@ import { needsWindowControls, useTitlebarStyle } from "@/features/settings/title
 import { WindowControls } from "@/components/application/window-controls";
 import { useRemoteControl } from "@/hooks/use-remote-control";
 import { compareByOrder, sidebarNavRegistry, useRegistry } from "@ccgui/plugin-sdk";
+import { OnboardingEntryButton } from "@/features/onboarding/OnboardingTour";
 
 type IconComponent = ComponentType<{
   className?: string;
@@ -160,6 +161,7 @@ export function SidebarDragStrip({
     >
       <div className="flex min-w-0 items-center">
         {needsWindowControls(titlebarStyle) && <WindowControls />}
+        <OnboardingEntryButton />
       </div>
       <div className="flex items-center gap-1">
         <SearchPaletteButton onOpen={onOpenSearch} />
@@ -185,7 +187,10 @@ export function SidebarBrandRow({ onOpenSearch }: { onOpenSearch?: () => void })
         <img src="/app-icon.png" alt="CC GUI" className="size-7 rounded-lg" />
         <span className="text-headline-medium text-text-primary">CC GUI</span>
       </span>
-      <SearchPaletteButton onOpen={onOpenSearch} />
+      <div className="flex items-center gap-1">
+        <OnboardingEntryButton />
+        <SearchPaletteButton onOpen={onOpenSearch} />
+      </div>
     </div>
   );
 }
@@ -235,7 +240,7 @@ export function SidebarFooter({ onOpenSettings }: { onOpenSettings?: () => void 
   const remoteActive = useRemoteControl();
   return (
     <div className="flex w-full shrink-0 flex-col gap-3 px-3 pb-3">
-      <div className="relative flex w-full items-center">
+      <div data-onboarding-target="sidebar-settings" className="relative flex w-full items-center">
         <nav className="flex w-full flex-col gap-1">
           <NavItem icon={Settings} label={t("settings.title")} onClick={onOpenSettings} />
         </nav>

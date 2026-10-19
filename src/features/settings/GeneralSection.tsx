@@ -30,6 +30,7 @@ import { changeZoom, onZoomChange, readZoomPct, ZOOM_MAX, ZOOM_MIN, ZOOM_STEP } 
 import { PromptHistoryManager, PromptHistoryToggleRow } from "./PromptHistorySettings";
 import { useChatStore } from "@/features/chat/store";
 import { AutoTitleModelSettings } from "./AutoTitleModelSettings";
+import { useOnboardingStore } from "@/features/onboarding/store";
 
 export const LANGUAGE_STORAGE_KEY = "ccgui-next.language";
 
@@ -422,8 +423,39 @@ function AppearanceCard({
             onKeyDown={onThreadLimitKeyDown}
           />
         </SettingsRow>
+        <OnboardingEntryRow />
       </SettingsCard>
     </div>
+  );
+}
+
+function OnboardingEntryRow() {
+  const { t } = useTranslation();
+  const showEntry = useOnboardingStore((s) => s.showEntry);
+  const setShowEntry = useOnboardingStore((s) => s.setShowEntry);
+  const openTour = useOnboardingStore((s) => s.openTour);
+  return (
+    <SettingsRow
+      anchor="onboardingEntry"
+      label={t("settings.onboardingEntry")}
+      description={t("settings.onboardingEntryDesc")}
+    >
+      <div className="flex items-center gap-2">
+        <Button
+          size="small"
+          variant="secondary"
+          onClick={() => openTour()}
+        >
+          {t("settings.onboardingOpenTour")}
+        </Button>
+        <Switch
+          size="sm"
+          aria-label={t("settings.onboardingEntry")}
+          isSelected={showEntry}
+          onChange={setShowEntry}
+        />
+      </div>
+    </SettingsRow>
   );
 }
 

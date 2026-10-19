@@ -190,6 +190,10 @@ pub struct AppSettings {
     /// Proxy URL (http/https/socks5); missing = local default, None/empty = unset.
     #[serde(default = "default_system_proxy_url")]
     pub system_proxy_url: Option<String>,
+    /// Optional strict launch proxy & firewall gate (Windows release install).
+    /// Off by default (`false`) so fresh installs never force-block startup or lock the proxy port.
+    #[serde(default)]
+    pub launch_proxy_protection_enabled: bool,
     /// Whether the always-on-top desktop pet is visible at startup.
     #[serde(default)]
     pub pet_enabled: bool,
@@ -438,6 +442,7 @@ impl Default for AppSettings {
             dsh_auto_start: None,
             system_proxy_enabled: default_system_proxy_enabled(),
             system_proxy_url: default_system_proxy_url(),
+            launch_proxy_protection_enabled: false,
             pet_enabled: false,
             pet_id: default_pet_id(),
             pet_scale: default_pet_scale(),

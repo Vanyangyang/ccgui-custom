@@ -311,7 +311,7 @@ export function WorkspaceSection({
     );
 
   return (
-    <div className="flex w-full flex-col gap-2.5">
+    <div data-onboarding-target="workspace-section" className="flex w-full flex-col gap-2.5">
       <div
         {...{ [WORKSPACE_DROP_TARGET_ATTR]: "" }}
         className="flex w-full items-center justify-between rounded-2lg transition-colors duration-150 data-[drop-hover=true]:bg-background-secondary-hover data-[drop-hover=true]:ring-1 data-[drop-hover=true]:ring-border-button-active"

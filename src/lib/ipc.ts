@@ -706,6 +706,8 @@ export interface AppSettings {
   systemProxyEnabled: boolean;
   /** Proxy URL (http/https/socks5); null = unset. */
   systemProxyUrl: string | null;
+  /** Optional strict launch proxy & firewall gate; off by default (`false`). */
+  launchProxyProtectionEnabled?: boolean;
   /** Always-on-top desktop pet switch; off by default. */
   petEnabled?: boolean;
   /** Selected pet package id. */

@@ -31,6 +31,7 @@ import { SplitDragProvider } from "./split/drag";
 import { useComposerBridge } from "./split/composer-bridge";
 import { resolvePanelLayout } from "./panel-layout";
 import { ReminderPopover } from "@/features/assistant-notices/ReminderPopover";
+import { OnboardingEntryButton } from "@/features/onboarding/OnboardingTour";
 // Side-effect import: registers the builtin files/changes tabs into
 // panelTabRegistry (plan §4.2 #4).
 import "./panel-tabs";
@@ -260,15 +261,18 @@ export default function ChatPage() {
           trafficLightInset={sidebarCollapsed && !isWeb}
           leading={
             sidebarCollapsed ? (
-              <button
-                type="button"
-                title={t("chat.expandSidebar")}
-                aria-label={t("chat.expandSidebar")}
-                onClick={toggleSidebarCollapsed}
-                className={PANEL_TOGGLE_CLASSES}
-              >
-                <PanelLeftOpen className="size-4" aria-hidden />
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  title={t("chat.expandSidebar")}
+                  aria-label={t("chat.expandSidebar")}
+                  onClick={toggleSidebarCollapsed}
+                  className={PANEL_TOGGLE_CLASSES}
+                >
+                  <PanelLeftOpen className="size-4" aria-hidden />
+                </button>
+                <OnboardingEntryButton />
+              </div>
             ) : undefined
           }
           actions={
@@ -300,6 +304,7 @@ export default function ChatPage() {
 
         <div
           id="center-tabpanel"
+          data-onboarding-target="chat-center"
           role="tabpanel"
           ref={centerRowRef}
           className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden"

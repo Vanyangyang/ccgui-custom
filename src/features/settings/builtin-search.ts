@@ -79,6 +79,13 @@ const generalEntries: SettingsSearchEntry[] = [
     labelKey: "settings.sidebarThreadLimit",
     sectionKey: "settings.appearance",
   },
+  {
+    page: "general",
+    anchor: "onboardingEntry",
+    labelKey: "settings.onboardingEntry",
+    sectionKey: "settings.appearance",
+    keywords: ["onboarding", "guide", "tour", "引导", "教程", "新手"],
+  },
   // 行为
   {
     page: "general",
@@ -339,6 +346,13 @@ export const builtinSearchEntries: SettingsSearchEntry[] = [
     anchor: "proxyAddress",
     labelKey: "settings.proxyAddress",
     sectionKey: "settings.proxy",
+  },
+  {
+    page: "proxy",
+    anchor: "proxyLaunchProtection",
+    labelKey: "settings.proxyLaunchProtection",
+    sectionKey: "settings.proxy",
+    keywords: ["firewall", "protection", "launch", "启动保护", "防火墙", "门禁"],
   },
 
   ...shortcutEntries,

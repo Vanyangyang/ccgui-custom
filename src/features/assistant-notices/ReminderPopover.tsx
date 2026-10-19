@@ -30,7 +30,7 @@ export function ReminderPopover() {
   const completions = notices.filter(notice => notice.kind === "completion" && !notice.read).sort((a, b) => b.createdAtMs - a.createdAtMs);
   const asides = notices.filter(notice => notice.kind === "aside").sort((a, b) => b.createdAtMs - a.createdAtMs).slice(0, 10);
   return <DialogTrigger isOpen={open} onOpenChange={value => { setOpen(value); if (value) reload(); }}>
-    <Button aria-label={status?.enabled === false ? t("assistantNotices.disabledStatus") : t("assistantNotices.inboxLabel", { count: completions.length })}
+    <Button data-onboarding-target="assistant-notices" aria-label={status?.enabled === false ? t("assistantNotices.disabledStatus") : t("assistantNotices.inboxLabel", { count: completions.length })}
       className="assistant-notices-bell shrink-0 cursor-pointer rounded-md p-1.5 text-text-secondary outline-none transition-colors duration-150 hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring">
       <Bell size={16} aria-hidden />
       {status?.enabled && completions.length > 0 && <span className="assistant-notices-count" aria-hidden>{completions.length > 99 ? "99+" : completions.length}</span>}
