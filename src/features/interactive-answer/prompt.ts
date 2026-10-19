@@ -1,8 +1,16 @@
 const START = "\n\n<ccgui-interactive-answer-v1>\n";
 const END = "\n</ccgui-interactive-answer-v1>";
 
-/** Per-request instructions; no provider configuration or hidden model call. */
-export const INTERACTIVE_ANSWER_INSTRUCTIONS = `For this response, provide an interactive answer inside the current chat. Do not create files, open a browser, run commands, install packages, or call another model to build it.
+/** Engines whose ordinary chats receive the capability instructions and render
+ *  `ccgui-ui` fences; keep aligned with `PRESENTATION_ENGINES` in
+ *  `src-tauri/src/engine/host_instructions.rs`. */
+export function supportsInteractiveAnswer(engine: string | undefined): boolean {
+  return engine === "codex" || engine === "claude";
+}
+
+/** Instructions the retired `/ui` command appended to a request. Kept verbatim
+ *  only so history from that period still hides them; nothing sends them now. */
+export const LEGACY_REQUEST_INSTRUCTIONS = `For this response, provide an interactive answer inside the current chat. Do not create files, open a browser, run commands, install packages, or call another model to build it.
 Use the user's language for all visible labels and explanations (Chinese for a Chinese request). Answer the actual question with a brief useful explanation, one fenced code block labelled ccgui-ui, and a short plain-text summary of assumptions/results so the response remains useful without the UI. This request changes only this answer's presentation.
 The code block uses the following closed subset of OpenUI Lang, NOT JavaScript, HTML, JSX, JSON or DIL. One assignment per line; double-quoted strings; no comments or semicolons. Put root = Stack([...]) first; forward references are supported. Define every referenced name once. Keep the whole program small (at most 80 declarations / 16 controls / 32 KB). Only literal number, string or boolean defaults are allowed for $state variables. No recursive definitions.
 The available components, with POSITIONAL arguments in this exact order, are:
@@ -34,12 +42,8 @@ average = $people > 0 ? total / $people : 0
 controls = Card([Heading("预算参数", "sm"), Slider($people, "人数", 1, 50, 1, "人"), NumberInput($meal, "人均餐费", 0, 2000, 10, "元"), NumberInput($venue, "场地费用", 0, 20000, 100, "元")], "subtle")
 results = Card([Metric("预算总额", @Round(total, 0), "元"), Metric("人均预算", @Round(average, 2), "元"), BarChart("费用构成", [{label: "餐饮", value: food}, {label: "场地", value: $venue}], "元")], "accent")`;
 
-export function buildInteractiveAnswerPrompt(task: string): string {
-  return `/ui ${task.trim()}${START}${INTERACTIVE_ANSWER_INSTRUCTIONS}${END}`;
-}
-
 export function stripInteractiveAnswerPrompt(text: string): string {
   if (!text.startsWith("/ui ") || !text.endsWith(END)) return text;
   const start = text.lastIndexOf(START);
-  return start >= 0 && text.slice(start + START.length, -END.length) === INTERACTIVE_ANSWER_INSTRUCTIONS ? text.slice(0, start) : text;
+  return start >= 0 && text.slice(start + START.length, -END.length) === LEGACY_REQUEST_INSTRUCTIONS ? text.slice(0, start) : text;
 }

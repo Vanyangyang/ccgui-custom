@@ -12,7 +12,7 @@ import { useSlashCommandStore } from "./slash-commands";
  * defined that command for the CLI, and the CLI expands it — the app
  * shortcut is only the fallback when no such command exists.
  */
-export type AppCommand = "new" | "compact" | "handoff" | "mcp" | "cua" | "ui" | "btw" | "sidechat";
+export type AppCommand = "new" | "compact" | "handoff" | "mcp" | "cua" | "btw" | "sidechat";
 
 /** Bare input → catalog key. `/clear` is an alias of `/new`: in-place
  *  clearing is a TUI feature no headless/protocol launch honors, and a new
@@ -30,7 +30,6 @@ const APP_COMMAND_NAMES: Record<string, AppCommand> = {
   "/handoff": "handoff",
   "/mcp": "mcp",
   "/ccgui-cua": "cua",
-  "/ui": "ui",
   "/btw": "btw",
   "/sidechat": "sidechat",
 };
@@ -39,7 +38,7 @@ const APP_COMMAND_NAMES: Record<string, AppCommand> = {
  *  command name. Every other app command matches the whole input —
  *  `/compact 聚焦改动` is the CLI's own command with an argument and must
  *  keep travelling to the engine verbatim. */
-const ARG_COMMANDS: ReadonlySet<AppCommand> = new Set<AppCommand>(["compact", "handoff", "cua", "ui", "btw", "sidechat"]);
+const ARG_COMMANDS: ReadonlySet<AppCommand> = new Set<AppCommand>(["compact", "handoff", "cua", "btw", "sidechat"]);
 
 const DEFAULT_COMPACT_ENGINES: ReadonlySet<string> = new Set(["claude", "codex", "pi", "omp", "agy"]);
 
@@ -131,12 +130,6 @@ export function appCommandEntries(): SlashCommandEntry[] {
       name: "sidechat",
       description: i18n.t("sidechat.slashSidechat"),
       argumentHint: i18n.t("sidechat.slashSidechatArgHint"),
-      source: "app",
-      kind: "app",
-    },
-    {
-      name: "ui",
-      description: i18n.t("interactiveAnswer.command"),
       source: "app",
       kind: "app",
     },

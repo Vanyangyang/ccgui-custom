@@ -22,7 +22,6 @@ import {
 import { useMcpPanel } from "@/features/mcp/panel";
 import { recordPrompt } from "../prompt-history";
 import { IMAGE_EXTENSIONS } from "./use-composer-images";
-import { buildInteractiveAnswerPrompt } from "@/features/interactive-answer/prompt";
 import { isHandoffDraft, useHandoffStore } from "../session-cleanup";
 
 /** Composer submit/draft/attach/stop handlers plus the pending-@mention
@@ -138,20 +137,7 @@ export function useComposerActions({
       // send this session cannot honor leaves the user's text and
       // attachments in place to fix.
       const parsedCommand = parseAppCommand(value, liveActive.workspacePath);
-      const appCommand = images.length === 0 || ["ui", "btw", "sidechat"].includes(parsedCommand?.command ?? "") ? parsedCommand : null;
-      if (appCommand?.command === "ui") {
-        if (liveActive.engine !== "codex") {
-          setSessionError(liveKey, t("interactiveAnswer.codexOnly"));
-          return;
-        }
-        if (!appCommand.arg) {
-          setSessionError(liveKey, t("interactiveAnswer.needsTask"));
-          return;
-        }
-        recordPrompt(value);
-        dispatch(buildInteractiveAnswerPrompt(appCommand.arg));
-        return;
-      }
+      const appCommand = images.length === 0 || ["btw", "sidechat"].includes(parsedCommand?.command ?? "") ? parsedCommand : null;
       if (appCommand?.command === "btw" || appCommand?.command === "sidechat") {
         if (!isSidechatSupportedEngine(liveActive.engine)) {
           setSessionError(liveKey, t("sidechat.unsupportedEngine"));

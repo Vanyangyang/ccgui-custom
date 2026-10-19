@@ -44,8 +44,6 @@ export const zh = {
     title: "交互式回答", reset: "重置参数", showSource: "查看原文", hideSource: "收起原文",
     generating: "正在生成交互内容…", invalid: "这段交互内容暂时无法显示。你仍可阅读回答中的文字说明，或查看原文。",
     calculationError: "部分结果暂时无法计算，请核对输入或阅读文字说明。",
-    command: "生成可操作的回答（GPT 试用）", needsTask: "在 /ui 后写下问题，例如：/ui 做一个活动预算计算器。",
-    codexOnly: "交互式回答目前先在 OpenAI / Codex 会话中试用。请切换到该引擎后发送。",
   },
   assistantNotices: {
     title: "助手与旁白",

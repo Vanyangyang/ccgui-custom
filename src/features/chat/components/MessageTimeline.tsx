@@ -34,6 +34,7 @@ import { PluginBoundary } from "@/features/plugins/boundary/PluginBoundary";
 import { useAnchorRailScroll } from "./use-anchor-rail-scroll";
 import { useLoadEarlier } from "./use-load-earlier";
 import { stripAgentBlock } from "./agent-block";
+import { supportsInteractiveAnswer } from "@/features/interactive-answer/prompt";
 import { registerShortcutHandler } from "@/features/shortcuts/runtime";
 import { TimelineSearchBar } from "./TimelineSearchBar";
 import {
@@ -320,7 +321,7 @@ export const MessageRow = memo(function MessageRow({
   return (
     <div className="group flex flex-col text-left">
       {message.images && message.images.length > 0 && <MessageImages images={message.images} workspacePath={workspacePath} />}
-      <Markdown text={text} workspacePath={workspacePath} streaming={message.live} interactive={engine === "codex"}
+      <Markdown text={text} workspacePath={workspacePath} streaming={message.live} interactive={supportsInteractiveAnswer(engine)}
         interactiveIdentity={sessionIdentity ? JSON.stringify([sessionIdentity, message.seq]) : undefined} />
       {turnFinal && (
         <div className="mt-1 flex items-center gap-2">

@@ -52,15 +52,15 @@ describe("SlashCommandMenu", () => {
     // Built-in app rows lead, then commands (backend catalog order), then
     // skills; each row ends with its kind badge.
     const rows = optionTexts(node);
-    expect(rows).toHaveLength(11);
-    ["/btw", "/sidechat", "/ui", "/new", "/clear", "/compact", "/handoff", "/mcp"].forEach((name, index) => {
+    expect(rows).toHaveLength(10);
+    ["/btw", "/sidechat", "/new", "/clear", "/compact", "/handoff", "/mcp"].forEach((name, index) => {
       expect(rows[index]).toContain(name);
       expect(rows[index]).toContain("chat.slashKindApp");
     });
-    expect(rows[8]).toContain("/commit");
-    expect(rows[8]).toContain("chat.slashKindCommand");
-    expect(rows[10]).toContain("/code-review");
-    expect(rows[10]).toContain("chat.slashKindSkill");
+    expect(rows[7]).toContain("/commit");
+    expect(rows[7]).toContain("chat.slashKindCommand");
+    expect(rows[9]).toContain("/code-review");
+    expect(rows[9]).toContain("chat.slashKindSkill");
   });
 
   it("a catalog command named like an app command shadows the app row", async () => {
@@ -79,8 +79,8 @@ describe("SlashCommandMenu", () => {
       ),
     );
     const rows = optionTexts(node);
-    // The other seven app commands remain; the catalog owns /new.
-    expect(rows.filter((text) => text?.includes("chat.slashKindApp"))).toHaveLength(7);
+    // The other six app commands remain; the catalog owns /new.
+    expect(rows.filter((text) => text?.includes("chat.slashKindApp"))).toHaveLength(6);
     expect(rows.filter((text) => text?.includes("/new"))).toHaveLength(1);
     expect(rows.find((text) => text?.includes("/new"))).toContain("chat.slashKindCommand");
   });
@@ -100,9 +100,9 @@ describe("SlashCommandMenu", () => {
         />,
       ),
     );
-    // Read the freshly registered handle as activeIndex changes. Eight app
-    // rows and two commands precede the skill, so ten downs cross both groups.
-    for (let i = 0; i < 10; i++) {
+    // Read the freshly registered handle as activeIndex changes. Seven app
+    // rows and two commands precede the skill, so nine downs cross both groups.
+    for (let i = 0; i < 9; i++) {
       act(() => {
         expect(menuRef.current!.handleKey("ArrowDown")).toBe(true);
       });

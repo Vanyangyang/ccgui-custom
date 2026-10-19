@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { checkInteractiveProgram, isClosedInteractiveFence } from "./protocol";
-import { buildInteractiveAnswerPrompt, stripInteractiveAnswerPrompt } from "./prompt";
+import { LEGACY_REQUEST_INSTRUCTIONS, stripInteractiveAnswerPrompt, supportsInteractiveAnswer } from "./prompt";
 import { cleanAnswerState, clearAnswerState, readAnswerState, writeAnswerState } from "./state";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -75,8 +75,16 @@ describe("interactive answer boundary", () => {
 });
 
 describe("interactive answer state and request scope", () => {
-  it("keeps the exact request visible while hiding only its own complete instructions", () => {
-    const prompt = buildInteractiveAnswerPrompt("给我一个预算计算器");
+  it("renders only for engines that receive the capability instructions", () => {
+    expect(["codex", "claude"].every(supportsInteractiveAnswer)).toBe(true);
+    expect(["agy", "cursor", "gemini", undefined].some(supportsInteractiveAnswer)).toBe(false);
+  });
+  it("keeps legacy /ui requests visible while hiding only their own complete instructions", () => {
+    const prompt = `/ui 给我一个预算计算器
+
+<ccgui-interactive-answer-v1>
+${LEGACY_REQUEST_INSTRUCTIONS}
+</ccgui-interactive-answer-v1>`;
     expect(stripInteractiveAnswerPrompt(prompt)).toBe("/ui 给我一个预算计算器");
     expect(stripInteractiveAnswerPrompt('/ui 用户原文\n\n<ccgui-interactive-answer-v1>\n不是宿主说明\n</ccgui-interactive-answer-v1>')).toContain("不是宿主说明");
   });

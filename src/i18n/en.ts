@@ -45,8 +45,6 @@ export const en: Messages = {
     title: "Interactive answer", reset: "Reset inputs", showSource: "View source", hideSource: "Hide source",
     generating: "Creating interactive content…", invalid: "This interactive content cannot be displayed yet. You can still read the explanation in the answer or view its source.",
     calculationError: "Some results could not be calculated. Check the inputs or read the explanation.",
-    command: "Create an interactive answer (GPT preview)", needsTask: "Add a question after /ui, for example: /ui Make an event budget calculator.",
-    codexOnly: "Interactive answers are currently available to try in OpenAI / Codex chats. Switch to that engine before sending.",
   },
   assistantNotices: {
     title: "Assistant & asides",

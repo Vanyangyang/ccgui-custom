@@ -7,11 +7,14 @@ pub(super) const STAGING_DIRECTORY: &str = "leader-role-staging";
 
 const CHAT_PRESENTATION: &str = include_str!("../../../src/features/interactive-answer/capability-instructions.txt");
 
-/// Only the ordinary Codex chat renderer supports this protocol. Compose with
-/// the existing role context; the adapter still preserves configured developer
-/// instructions when starting or resuming the thread.
+/// Engines whose ordinary chat renderer supports this protocol; keep aligned
+/// with `supportsInteractiveAnswer` in the interactive-answer frontend. Compose
+/// with the existing role context: Codex keeps configured developer
+/// instructions, Claude appends it to the system prompt.
+const PRESENTATION_ENGINES: [&str; 2] = ["codex", "claude"];
+
 pub(super) fn with_chat_presentation(engine: &str, ordinary_chat: bool, role: Option<String>) -> Option<String> {
-    if engine != "codex" || !ordinary_chat { return role; }
+    if !ordinary_chat || !PRESENTATION_ENGINES.contains(&engine) { return role; }
     Some(match role.filter(|text| !text.is_empty()) {
         Some(text) => format!("{text}\n\n{CHAT_PRESENTATION}"),
         None => CHAT_PRESENTATION.to_string(),
@@ -80,8 +83,15 @@ mod tests {
 
     #[test]
     fn presentation_context_is_scoped_and_preserves_role_guidance() {
-        assert_eq!(with_chat_presentation("claude", true, None), None);
+        for engine in ["agy", "cursor", "gemini"] {
+            assert_eq!(with_chat_presentation(engine, true, Some("role".into())), Some("role".into()));
+        }
         assert_eq!(with_chat_presentation("codex", false, Some("role".into())), Some("role".into()));
+        assert_eq!(with_chat_presentation("claude", false, None), None);
+        assert_eq!(with_chat_presentation("claude", true, Some("Leader".into())).unwrap(),
+            format!("Leader
+
+{CHAT_PRESENTATION}"));
         let plain = with_chat_presentation("codex", true, None).unwrap();
         assert!(plain.contains("ccgui-ui"));
         assert_eq!(with_chat_presentation("codex", true, Some(String::new())).unwrap(), plain);

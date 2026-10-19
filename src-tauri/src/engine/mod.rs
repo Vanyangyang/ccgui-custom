@@ -1317,6 +1317,7 @@ async fn send_reserved(
             leader_registered.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         let instructions = instructions.and_then(|instructions| {
+            let instructions = host_instructions::with_chat_presentation(&engine, true, instructions);
             if engine == "claude" {
                 if let Some(text) = instructions.as_deref() {
                     host_instructions::append_claude(&mut launch.built, text)?;
@@ -1341,9 +1342,6 @@ async fn send_reserved(
             }
         }
     }
-    launch.req.host_instructions = host_instructions::with_chat_presentation(
-        &engine, ordinary_local_chat, launch.req.host_instructions.take(),
-    );
     if local_title_source {
         crate::auto_title::origin::register_run(
             &run_id, &engine, &workspace_path, launch.req.session_id.as_deref(), &killed,
