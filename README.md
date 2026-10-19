@@ -1,347 +1,103 @@
 <div align="center">
 
-# Desktop CC GUI
+# CC GUI (Custom Distribution)
 
 <img width="120" alt="ccgui icon" src="./public/app-icon.png" />
 
 **English** · [简体中文](./README.zh-CN.md)
 
-<a href="https://trendshift.io/repositories/25546" target="_blank"><img src="https://trendshift.io/api/badge/repositories/25546" alt="zhukunpenglinyutong%2Fdesktop-cc-gui | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a>
-<a href="https://atomgit.com/zhukunpenglinyutong/desktop-cc-gui" target="_blank"><img src="https://atomgit.com/zhukunpenglinyutong/desktop-cc-gui/star/new_badge.svg" alt="AtomGit G-Star" width="250" height="54"/></a>
-
-![][github-contributors-shield] ![][github-forks-shield] ![][github-stars-shield] ![][github-issues-shield] ![platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-c4f042?labelColor=black&style=flat-square)
+![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-c4f042?labelColor=black&style=flat-square)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
 
 </div>
 
-**ccgui** is an open-source **multi-engine AI coding desktop client**. In plain words: it brings command-line AI coding runtimes — **Claude Code**, **Codex CLI**, **Kimi CLI**, **Grok CLI**, **Pi CLI**, **OMP CLI**, **DeepSeek Harness (DSH)**, **Antigravity**, **OpenCode**, and **Qoder** — into one graphical interface.
+---
 
-> [!NOTE]
-> **Attribution & Acknowledgments**
-> This repository is a customized distribution based on the open-source project [**zhukunpenglinyutong/desktop-cc-gui (CC GUI)**](https://github.com/zhukunpenglinyutong/desktop-cc-gui), distributed under the [MIT License](./LICENSE).
-> Special thanks to the original author [**@zhukunpenglinyutong (Kunpeng Zhu)**](https://github.com/zhukunpenglinyutong) and all upstream contributors for their work! For official upstream releases, please visit the [upstream repository](https://github.com/zhukunpenglinyutong/desktop-cc-gui/releases).
+## Upstream Repository & Acknowledgments
 
-No more staring at a black terminal. Open ccgui, pick a project, and chat with AI to write code, fix bugs, and commit to Git. Streaming output, thinking traces, and tool calls are visible as they happen; token usage appears when the engine reports it.
+- **Upstream Open-Source Repository**: [**zhukunpenglinyutong/desktop-cc-gui**](https://github.com/zhukunpenglinyutong/desktop-cc-gui)
+- **Official Upstream Releases**: <https://github.com/zhukunpenglinyutong/desktop-cc-gui/releases>
 
-The app is built with **Tauri 2 + React 18 + TypeScript + Rust** and runs on macOS, Windows, and Linux. Settings and state are persisted locally. Content sent to an AI provider follows the boundary of the channel you configured for that CLI.
+### About the Original CC GUI
+
+**CC GUI (`desktop-cc-gui`)** is an open-source **multi-engine AI coding desktop client** created and maintained by [**@zhukunpenglinyutong (Kunpeng Zhu)**](https://github.com/zhukunpenglinyutong), built with **Tauri 2 + React 18 + TypeScript + Rust**.
+
+Through dedicated native protocol adapters in Rust, it unifies command-line AI coding runtimes — including **Claude Code**, **Codex CLI**, **Kimi CLI**, **Grok CLI**, **Pi CLI**, **OMP CLI**, **DeepSeek Harness (DSH)**, **Antigravity**, **OpenCode**, and **Qoder** — into a single graphical interface with real-time streaming, collapsible thinking traces, Git Diff/Bash tool viewers, session history recovery, provider channel management, a virtualized file tree, CodeMirror editor, integrated PTY terminal, Git panel, LAN Web access, and an extensible plugin system (`@ccgui/plugin-sdk`).
+
+> Special thanks to the original author [**@zhukunpenglinyutong (Kunpeng Zhu)**](https://github.com/zhukunpenglinyutong) and all upstream contributors! For official installers and the full upstream feature guide, please visit the **[upstream repository](https://github.com/zhukunpenglinyutong/desktop-cc-gui)**.
 
 ---
 
-## Supported engines
+## What Changed in This Custom Distribution
 
-Every engine below is wired in through a **dedicated protocol adapter** in the Rust backend — streaming events, session history, and provider channels are handled natively, not scraped off a terminal screen.
+This repository is a customized distribution (`custom/protected`) based on upstream `v1.1.0` / `v1.1.1`. It focuses on multi-agent orchestration, task continuity across live updates, quota observability, and stricter privacy boundaries.
 
-<p>
-  <a href="https://code.claude.com/docs/en/cli-reference"><kbd><img src="https://www.google.com/s2/favicons?domain=anthropic.com&sz=64" alt="Claude Code logo" width="16" valign="middle" /> Claude Code</kbd></a> &nbsp;
-  <a href="https://github.com/openai/codex"><kbd><img src="https://www.google.com/s2/favicons?domain=openai.com&sz=64" alt="Codex CLI logo" width="16" valign="middle" /> Codex CLI</kbd></a> &nbsp;
-  <a href="https://www.kimi.com/code/docs/en/"><kbd><img src="https://www.google.com/s2/favicons?domain=moonshot.cn&sz=64" alt="Kimi CLI logo" width="16" valign="middle" /> Kimi CLI</kbd></a> &nbsp;
-  <a href="https://x.ai/cli"><kbd><img src="https://www.google.com/s2/favicons?domain=x.ai&sz=64" alt="Grok CLI logo" width="16" valign="middle" /> Grok CLI</kbd></a> &nbsp;
-  <a href="https://pi.dev"><kbd><img src="https://pi.dev/favicon.svg" alt="Pi CLI logo" width="16" valign="middle" /> Pi CLI</kbd></a> &nbsp;
-  <a href="https://omp.sh"><kbd><img src="https://omp.sh/favicon.svg" alt="oh-my-pi logo" width="16" valign="middle" /> OMP CLI</kbd></a> &nbsp;
-  <a href="https://github.com/deepseek-ai/dsh"><kbd><img src="https://www.google.com/s2/favicons?domain=deepseek.com&sz=64" alt="DeepSeek Harness logo" width="16" valign="middle" /> DeepSeek Harness</kbd></a> &nbsp;
-  <a href="https://www.antigravity.google/docs/cli/headless/"><kbd><img src="https://www.google.com/s2/favicons?domain=antigravity.google&sz=64" alt="Antigravity logo" width="16" valign="middle" /> Antigravity</kbd></a> &nbsp;
-  <a href="https://opencode.ai/docs/"><kbd><img src="https://www.google.com/s2/favicons?domain=opencode.ai&sz=64" alt="OpenCode logo" width="16" valign="middle" /> OpenCode</kbd></a> &nbsp;
-  <a href="https://docs.qoder.com/en/cli/using-cli"><kbd><img src="https://www.google.com/s2/favicons?domain=qoder.com&sz=64" alt="Qoder logo" width="16" valign="middle" /> Qoder</kbd></a>
-</p>
+### 1. Added & Enhanced
 
-### Feature compatibility matrix
+1. **Engine Expansions & Deep Runtime Integrations**
+   - **Cursor CLI Engine**: Added native Cursor CLI adapter with session history discovery, model selection, and effort controls.
+   - **Antigravity (AGY) & Vertex Channel**: Added live CLI model/effort synchronization, host workspace staging, and isolated Vertex billing routing (preventing cross-billing session mix-ups or silent subscription fallback).
+   - **Codex Desktop Thread Handoff**: Automatically delegates turns to Codex Desktop over its local named pipe when a thread already has an active Desktop writer, streaming progress back to CC GUI.
+   - **Claude Code Native Interrupts & Background Coexistence**: Chat while background subagents run; `Stop` interrupts only the active reply without killing background tasks. Silenced Windows console flashes during Haiku assist probes.
 
-Legend: ✅ Supported · ⚠️ Partial · ❌ Not yet supported · 🔁 Not supported by the CLI, but ccgui has a GUI equivalent · ➖ N/A
+2. **Cross-Engine Subtask Orchestration & Session Messaging (`ccgui` Host MCP)**
+   - Built-in `ccgui` MCP server providing `task_spawn`, `task_list`, `task_wait`, `task_send`, `task_renew`, and `task_stop` to orchestrate parent/child tasks across Claude, Codex, AGY, and Cursor, with per-engine allowed-model policies and TTL management.
+   - Cross-session messaging via `list_chats`, `send_message`, and `get_message_status`.
 
-| Feature | <kbd><img src="https://www.google.com/s2/favicons?domain=anthropic.com&sz=64" width="16" valign="middle" /> Claude Code</kbd> | <kbd><img src="https://www.google.com/s2/favicons?domain=openai.com&sz=64" width="16" valign="middle" /> Codex CLI</kbd> | <kbd><img src="https://www.google.com/s2/favicons?domain=moonshot.cn&sz=64" width="16" valign="middle" /> Kimi CLI</kbd> | <kbd><img src="https://www.google.com/s2/favicons?domain=x.ai&sz=64" width="16" valign="middle" /> Grok CLI</kbd> | <kbd><img src="https://pi.dev/favicon.svg" width="16" valign="middle" /> Pi CLI</kbd> | <kbd><img src="https://omp.sh/favicon.svg" width="16" valign="middle" /> OMP CLI</kbd> | <kbd><img src="https://www.google.com/s2/favicons?domain=deepseek.com&sz=64" width="16" valign="middle" /> DSH</kbd> | <kbd><img src="https://www.google.com/s2/favicons?domain=antigravity.google&sz=64" width="16" valign="middle" /> Antigravity</kbd> | <kbd><img src="https://www.google.com/s2/favicons?domain=opencode.ai&sz=64" width="16" valign="middle" /> OpenCode</kbd> | <kbd><img src="https://www.google.com/s2/favicons?domain=qoder.com&sz=64" width="16" valign="middle" /> Qoder (Global/CN)</kbd> |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Streaming output (per-token) | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Session history & resume | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Interrupt (Stop) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Message queue | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Image attachments | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ |
-| Permission modes | auto·manual·plan·bypass | auto·manual·bypass | auto·plan·bypass | bypass only | auto only | auto·plan·bypass | auto only | auto·plan·bypass | auto·plan | bypass only |
-| Model picker | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Reasoning effort | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ | ⚠️ | ❌ | ✅ |
-| Token usage & context window | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ | ✅ |
-| Todo list rendering | ✅ | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Sub-agent display (dispatch panel) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ⚠️ | ⚠️ | ⚠️ |
-| Team mode (multi-agent orchestration) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| `/` slash commands & skills (picker) | ✅ | ✅ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ❌ | ⚠️ | ⚠️ |
-| `@` file mentions | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Provider/channel switching | ✅ | ✅ | ✅ | ✅ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
-| CC Switch import | ✅ | ✅ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| Fast mode (service tier) | ❌ | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Session rename | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Native command `/new` (new session) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Native command `/clear` (clear context) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Native command `/compact` (compact context) | ✅ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ✅ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
-| Native command `ask` (question cards) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ |
-| Native command `/mcp` | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Native command `/plugins` | ➖ | ➖ | ➖ | ➖ | ❌ | ✅ | ➖ | ➖ | ➖ | ➖ |
-| Native command `/goal` (persistent goal) | ➖ | ➖ | ➖ | ➖ | ➖ | ❌ | ➖ | ➖ | ➖ | ➖ |
+3. **Lightweight Sidechat (`/btw` & `/sidechat`) & Interactive Answers (Intelligence UI)**
+   - Ask temporary `/btw` questions or hold continuous `/sidechat` conversations (with image paste/attachments, copy, insert-to-draft, and promote-to-chat) while the main task continues running.
+   - Structured interactive answer cards (Intelligence UI) with per-session/code-block parameter persistence and one-click draft insertion.
 
-Kimi question cards use the local CLI's ACP form channel (verified with Kimi 2.0.2), including multiple questions, multiple selections, dismissal, and interruption. Kimi currently accepts declared options only, so these cards do not offer a free-text “Other” answer. WSL workspaces retain the non-interactive CLI fallback and do not support Kimi question cards or plan mode; prompt-mode launches never add incompatible interactive permission flags.
+4. **Native Assistant Notices & Independent Progress Observer**
+   - Native desktop completion notification overlay, top-bar bell history, exact session focus jump, and Windows offline voice notifications.
+   - Optional independent progress observer generating concise side-notes via isolated tool-free calls (Vertex, Claude, Codex, or Pi).
 
----
-## What can ccgui do?
+5. **Multi-Engine Quota Status, TPS Telemetry & Context Controls**
+   - Persistent status bar indicators showing **remaining 5-hour and 7-day quota percentages** and local reset times for Claude, Codex, Antigravity, and Cursor.
+   - Dedicated token throughput (TPS) tracking, prompt cache heat indicators, and per-turn completion summaries (elapsed time, tokens, cache, reasoning, tool count, average speed).
+   - Configurable auto-compaction context window thresholds for Claude (750K default) and Codex, plus isolated automatic session titling.
 
-### One client, ten AI engines
+6. **Independent Task Workers & Zero-Downtime Live Self-Update**
+   - Ordinary local Claude and Codex runs execute in detached `task-worker` processes backed by durable `events.jsonl` logs and idempotent command receipts, surviving GUI restarts.
+   - Built-in `ccgui-self-update` coordinator and `self-update-build.mjs`: supports isolated source-snapshot incremental builds, externalized frontend asset bundles, UI/cursor checkpointing, supervisor-managed live host switching, and automatic rollback on health timeout.
 
-- Registers runtime adapters for **Claude Code**, **Codex CLI**, **Kimi CLI**, **Grok CLI**, **Pi CLI**, **OMP CLI**, **DeepSeek Harness**, **Antigravity**, **OpenCode**, and **Qoder** (global and CN distributions) — pick the engine per session from the composer.
-- **Provider channels** are written to each CLI's own native config files (no parallel credential store), with curated presets for GLM, Kimi, DeepSeek, MiniMax, MiMo, Bailian, LongCat, OpenCode Go, OpenRouter, Requesty, and more. Claude / Codex / Grok channels can be imported from [CC Switch](https://github.com/farion1231/cc-switch).
-- Pi-family engines (Pi / OMP) support API-key and OAuth sign-in flows from inside Settings.
-- Per-tab **model and effort overrides**: different tabs in the same window can run different models or thinking levels.
-- Session history survives restarts; the history scanner reads each CLI's native session files and keeps titles in sync.
-
-### A chat box designed for coding
-
-- Streaming replies are revealed per animation frame with cached syntax highlighting — long outputs stay smooth instead of re-parsing markdown on every token.
-- **Thinking streams** merge with the reply text, auto-fold when they settle, and expand to full text on demand.
-- Tool calls show as live rows with expandable parameters and results, including beautified **Git Diff** and **Bash** viewers and per-run completion metadata.
-- A **Run Status Strip** mirrors the engine's live progress (including todo snapshots), and a message **anchor rail** lets you jump between user messages.
-- Pasted images become attachments; file mentions are backed by a `.gitignore`-aware project file index; file links in replies handle URL-encoded paths and have a right-click menu.
-- Permission denials can be resolved inline by granting the engine extra directories; prompt history and an optional **Codex Fast** toggle live in the composer.
-
-### Not just chat — a full set of dev panels
-
-- **File tree**: virtualized, with Git status colors, nested-repository badges, context menus, and drag-and-drop — plus a built-in CodeMirror editor pane with Markdown preview.
-- **Built-in terminal**: a real PTY-backed terminal dock (xterm + WebGL), no need to switch windows.
-- **Git panel**: stage, commit, search branches, inspect diffs and history.
-- **Command palette**: one keyboard-driven box for the app's commands.
-
-### Plugin system
-
-- First-party **plugin SDK** (`@ccgui/plugin-sdk`) plus an in-app runtime, manager UI, and trust boundary.
-- **Declarative plugins** can add settings sections and config-driven UI without shipping frontend code; builtin app surfaces (including the settings page itself) are registered through the same extension points.
-- See [docs/plugin-development-guide.zh-CN.md](./docs/plugin-development-guide.zh-CN.md) for the full authoring guide.
-
-### Settings, network, and updates
-
-- **Proxy settings** for the app and engine traffic.
-- **LAN web access**: serve the UI to other devices on your network over a token-authenticated WebSocket bridge, with a QR-code entry in Settings.
-- **Workspace management**: group projects and switch between them.
-- In-app **auto-update** (Tauri updater against GitHub Releases), a changelog dialog, and signed macOS builds.
-- Bilingual UI: **Chinese and English**.
+7. **Proxy Tunneling & Launch Protection**
+   - Outbound WebSocket relay tunnels strictly through the configured HTTP CONNECT proxy and refuses direct fallback when the proxy is unavailable.
+   - Windows single-instance mutex fencing, pre-launch proxy verification, and per-release firewall rule enforcement for both the installed binary and staged `runtime-updates/releases/<hash>` binaries.
 
 ---
 
-## Download
+### 2. Removed & Disabled
 
-Grab the installer for your platform from the [Releases page](https://github.com/zhukunpenglinyutong/desktop-cc-gui/releases):
+1. **Removed Third-Party Analytics & Telemetry**
+   - Removed Baidu Tongji analytics modules (`src/lib/analytics.ts`, `src-tauri/src/baidu_tongji.rs`) and related IPC commands.
+   - Locked down the packaged CSP to local and bundled sources only (guarded by `tests/privacy-boundary.test.ts`), and disabled automatic HTTP redirect following for plugin network requests.
 
-| Platform | Installer |
+2. **Disabled Upstream Online Auto-Updater**
+   - Enabled `IS_CUSTOM_DISTRIBUTION = true` and disabled `createUpdaterArtifacts` as well as upstream GitHub Release update checks, preventing generic upstream installers from overwriting the custom build. Updates are handled exclusively via the local `runtime-updates` pipeline.
+
+3. **Retired External Spellcast Workbench & Legacy Bridge Plugin**
+   - Removed the external Spellcast workbench UI, connection toggles, and legacy IPC/Web routes; permanently disabled the legacy `spellcast-canvas-bridge` plugin in favor of CC GUI's native assistant notices and observer.
+
+4. **Removed Redundant Controls & Legacy Tool Aliases**
+   - Removed the quick proxy toggle button from the chat composer footer (proxy settings are managed centrally in Settings).
+   - Removed legacy `leader_*` public MCP tool aliases in favor of the unified `task_*` toolset.
+
+---
+
+## Development & Maintenance Commands
+
+| Command | Description |
 | --- | --- |
-| macOS (Apple Silicon, signed) | `aarch64.dmg` |
-| Windows | `.exe` (NSIS) |
-| Linux | `.AppImage`, `.rpm` |
-
-The `.rpm` is zstd-compressed and requires rpm ≥ 4.14 (Fedora 28+, RHEL 8+); on older rpm-based systems use the AppImage instead.
-
-After installing, open Settings, configure a provider channel for the CLI you want (or sign in), add a project folder, and start chatting.
-
-### Using DeepSeek Harness (DSH)
-
-1. Install the DSH CLI on your machine and configure its models and API keys in DSH itself — not as a separate vendor preset inside ccgui.
-2. In Settings → DeepSeek Harness, ccgui can adopt a running local `dsh web` host or auto-start one.
-3. Select **DeepSeek Harness** in the composer engine picker. Chat runs through DSH's headless profile; models and credentials stay in DSH.
-4. Image attachments (paste, pick, or drop) are supported. For custom providers added in DSH (`llm-pi-ai` routes), ccgui declares image input on the route before sending — no manual DSH settings edit needed; official adapters report their own capabilities.
-
----
-
-## Getting it running (setup guide)
-
-Want to build it yourself or contribute? Three steps.
-
-### Step 1: Prepare your environment
-
-| Tool | Version | What for |
-| --- | --- | --- |
-| [Node.js](https://nodejs.org/) | 20 or newer | Runs the frontend toolchain |
-| [pnpm](https://pnpm.io/) | 10 (pinned via `packageManager`) | Installs dependencies |
-| [Rust](https://rustup.rs/) | stable (install via rustup) | Compiles the backend |
-
-Each OS also needs the standard Tauri prerequisites — see the [official Tauri guide](https://v2.tauri.app/start/prerequisites/):
-
-- **macOS**: `xcode-select --install`.
-- **Windows**: Microsoft C++ Build Tools and WebView2 (Windows 11 ships with WebView2).
-- **Linux**: `webkit2gtk` and friends — copy the commands from the Tauri docs.
-
-### Step 2: Install dependencies
-
-```bash
-git clone https://github.com/zhukunpenglinyutong/desktop-cc-gui.git
-cd desktop-cc-gui
-pnpm install
-```
-
-Note: this is a **pnpm workspace** (the plugin SDK lives in `packages/plugin-sdk`); the lockfile is `pnpm-lock.yaml`.
-
-### Step 3: Start it
-
-```bash
-pnpm dev
-```
-
-A few tips:
-
-- **The first launch compiles the entire Rust backend and can take a few minutes** — go grab a coffee. Later launches use incremental builds and are fast.
-- The frontend dev server runs on port `1420`.
-
-### Building installers
-
-```bash
-pnpm build:mac                 # macOS signed build (scripts/build-signed-macos.sh)
-pnpm build:mac:skip-notarize   # same, skipping notarization
-```
-
-Windows and Linux installers are produced by the CI workflows under `.github/workflows/` (`release.yml`, `build-windows-artifact.yml`).
-
----
-
-## How to work on the code (development guide)
-
-### Tech stack at a glance
-
-| Part | Technology |
-| --- | --- |
-| UI | React 18 + TypeScript + Tailwind CSS 4 + zustand |
-| Build | Vite 6 |
-| Desktop shell | Tauri 2 (Rust backend: git2, rusqlite, portable-pty, axum) |
-| Tests | Vitest (frontend) + cargo test (Rust) |
-
-### Directory layout
-
-```text
-desktop-cc-gui/
-├── src/                    # Frontend code
-│   ├── features/           # ★ Feature modules: chat / files / git / terminal /
-│   │                       #   settings / plugins / commands / update / open-app
-│   ├── components/         # Shared UI components (incl. engine brand icons)
-│   ├── i18n/               # zh + en locale bundles
-│   ├── styles/             # Global styles
-│   └── lib/ utils/         # Utility functions
-├── src-tauri/              # Rust backend
-│   └── src/                # engine/ (one module per CLI), history/, plugins/,
-│                           # git.rs, terminal.rs, web.rs (LAN bridge), ...
-├── packages/plugin-sdk/    # @ccgui/plugin-sdk — plugin authoring kit
-├── tests/                  # Frontend integration-style tests (Vitest)
-├── scripts/                # Build and packaging scripts
-└── docs/                   # Plugin development guide, engine mode notes
-```
-
-### The typical workflow for changing a feature
-
-1. **UI-only change**: find the matching module under `src/features/` and edit there. New components live inside that feature's own folder.
-2. **Needs backend support**: add a `#[tauri::command]` in the matching `src-tauri/src/` module and call it from the frontend via the Tauri API.
-3. **Changed any UI text**: route it through i18n and keep both bundles (`src/i18n/zh.ts`, `src/i18n/en.ts`) synchronized — hardcoded UI text is not allowed.
-
-### Everyday commands
-
-| Command | What it does |
-| --- | --- |
-| `pnpm dev` | Start the full app (Tauri dev mode) |
-| `pnpm build` | TypeScript check + frontend production build |
-| `pnpm test` | Run the Vitest suite |
-| `pnpm preview` | Preview the production frontend build |
-| `cargo test --manifest-path src-tauri/Cargo.toml` | Run Rust tests |
-
-### Writing tests
-
-- Frontend tests use [Vitest](https://vitest.dev/) — colocated `xxx.test.ts(x)` files next to the source, plus heavier suites under `tests/`.
-- Rust tests live in their modules as usual and run with `cargo test --manifest-path src-tauri/Cargo.toml`.
-
----
-
-## Coding rules
-
-Not many rules, but each exists for a reason:
-
-1. **Run the big three before opening a PR**: `pnpm build` (typecheck) and `pnpm test` green locally, plus `cargo test` if you touched Rust.
-2. **UI text must go through i18n**: every user-visible string comes from `src/i18n/`, and both shipped locale bundles must stay synchronized.
-3. **Keep components close to home**: new components start inside their own feature folder; promote to `src/components/` only once they're genuinely reused across features.
-4. **TypeScript strict**: don't paper over things with `any`; write real types.
-5. **Extend through the plugin SDK where possible**: new settings sections and surfaces should register through the same extension points the builtin ones use.
-6. **Never commit secrets**: API keys and tokens must never appear in code or commit history.
-
-### Writing commit messages
-
-Use [Conventional Commits](https://www.conventionalcommits.org/) with a Chinese action phrase by default: `type(scope): 中文动宾短句`.
-
-| type | When to use |
-| --- | --- |
-| `feat` | New feature |
-| `fix` | Bug fix |
-| `refactor` | Refactoring (no behavior change) |
-| `docs` | Documentation |
-| `test` | Adding/updating tests |
-| `chore` | Housekeeping (version bumps, deps, scripts) |
-| `perf` / `style` / `ci` | Performance / formatting / CI |
-
-Real examples from this repo:
-
-```text
-feat(chat): 支持工具调用参数与结果展开、Git Diff/Bash美化及完成元数据展示
-fix(codex): Windows .cmd shim 下多行提示词只送达第一行
-perf(chat): reveal streamed text per frame without reparsing markdown
-```
-
-No emoji in commit messages, and no AI-generated signatures.
-
----
-
-## Submitting your code (contribution flow)
-
-1. **Fork** the repo and clone it locally.
-2. Branch off `main`, named like `feat/xxx` or `fix/xxx`.
-3. Make your changes and get `pnpm build` + `pnpm test` green locally.
-4. Open a PR against this repo's **`main` branch**. Title in commit format; in the description, explain what changed, why, and how you verified it.
-
-Not sure where to start? Browse the [Issues](https://github.com/zhukunpenglinyutong/desktop-cc-gui/issues) and pick one that interests you. Found a bug or have an idea? Open an issue and let's talk.
-
-### Want to dig deeper?
-
-- [Plugin development guide (中文)](docs/plugin-development-guide.zh-CN.md) — SDK, manifest, permissions, and the trust boundary.
-- [UI/UX spec (中文)](docs/ui-ux-spec.zh-CN.md) — design tokens, states, action feedback, and the refresh-button inventory.
-- [docs/omp-fast-mode.md](docs/omp-fast-mode.md) — notes on the Codex Fast / OMP fast mode.
+| `pnpm dev` | Start Tauri in development mode |
+| `pnpm build` | Run TypeScript typecheck and Vite frontend build |
+| `pnpm test` | Run Vitest test suite |
+| `pnpm maint:check` | Run full custom verification suite (privacy boundary, types, Vitest, native Rust tests) |
+| `pnpm maint:build` | Build the `+protected.N` Windows NSIS installer and verification report |
+| `pnpm maint:self-update` | Build a local live-update candidate package |
 
 ---
 
 ## License
 
-[MIT](https://github.com/zhukunpenglinyutong/desktop-cc-gui?tab=MIT-1-ov-file)
-
----
-
-## Friendship Link
-
-Thanks for the support and feedback from the friends at [LINUX DO](https://linux.do/).
-
-[AtomGit](https://atomgit.com/zhukunpenglinyutong/desktop-cc-gui): hosts this project in China, helping users in mainland China access the project and download Releases faster.
-
-Thank you for [AtomGit](https://atomgit.com/zhukunpenglinyutong/desktop-cc-gui) platform G-Star certification
-
----
-
-## Contributors
-
-Thanks to all the contributors who help make ccgui better.
-
-<a href="https://github.com/zhukunpenglinyutong/desktop-cc-gui/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=zhukunpenglinyutong/desktop-cc-gui" alt="Contributors" />
-</a>
-
----
-
-## Acknowledgements
-
-This project originally started from [CodexMonitor](https://github.com/Dimillian/CodexMonitor). Since v1.0.0 the codebase has been rewritten from scratch — no CodexMonitor code remains, but the original inspiration is gratefully acknowledged.
-
----
-
-## Star History
-
-[![Star History Chart](https://star-history.dera.page/svg?repos=zhukunpenglinyutong/desktop-cc-gui&type=date&legend=top-left)](https://star-history.dera.page/#zhukunpenglinyutong/desktop-cc-gui&type=date&legend=top-left)
-
-<!-- LINK GROUP -->
-
-[github-contributors-shield]: https://img.shields.io/github/contributors/zhukunpenglinyutong/desktop-cc-gui?color=c4f042&labelColor=black&style=flat-square
-[github-forks-shield]: https://img.shields.io/github/forks/zhukunpenglinyutong/desktop-cc-gui?color=8ae8ff&labelColor=black&style=flat-square
-[github-issues-link]: https://github.com/zhukunpenglinyutong/desktop-cc-gui/issues
-[github-issues-shield]: https://img.shields.io/github/issues/zhukunpenglinyutong/desktop-cc-gui?color=ff80eb&labelColor=black&style=flat-square
-[github-license-link]: https://github.com/zhukunpenglinyutong/desktop-cc-gui/blob/main/LICENSE
-[github-stars-shield]: https://img.shields.io/github/stars/zhukunpenglinyutong/desktop-cc-gui?color=ffcb47&labelColor=black&style=flat-square
+Distributed under the [MIT License](./LICENSE), retaining the original copyright notices of `Thomas Ricouard` and `zhukunpenglinyutong (Kunpeng Zhu)`.
