@@ -15,6 +15,7 @@ import {
   type OnboardingStepSpec,
   type OnboardingTopicId,
 } from "./store";
+import { OnboardingInteractiveDemo } from "./OnboardingInteractiveDemo";
 
 interface SpotlightRect {
   top: number;
@@ -195,6 +196,19 @@ export function OnboardingTourHost() {
 
   useLayoutEffect(() => {
     if (!open) return;
+    const chatTopics: OnboardingTopicId[] = [
+      "handoff",
+      "sidechat",
+      "btw",
+      "intelligenceUi",
+    ];
+    if (
+      chatTopics.includes(topic) &&
+      typeof window !== "undefined" &&
+      window.location.hash.startsWith("#/settings")
+    ) {
+      window.location.hash = "#/";
+    }
     measureTarget();
     const timer = window.setTimeout(measureTarget, 180);
     window.addEventListener("resize", measureTarget);
@@ -376,6 +390,14 @@ export function OnboardingTourHost() {
           <p className="text-body-2-regular whitespace-pre-line text-text-secondary">
             {t(currentStep.bodyKey)}
           </p>
+
+          <OnboardingInteractiveDemo
+            topic={topic}
+            stepIndex={stepIndex}
+            onTryFillComposer={(text) =>
+              handleStepAction({ kind: "fillComposer", text, labelKey: "" })
+            }
+          />
 
           {currentStep.tipKey && (
             <div className="rounded-xl border border-border-button-default bg-background-secondary-default px-3 py-2 text-caption-1-regular whitespace-pre-line text-text-secondary">

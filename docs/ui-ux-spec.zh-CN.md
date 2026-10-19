@@ -459,7 +459,7 @@ AGY 上下文浮层提供前端自定义的「参考窗口上限（K）」「保
 
 - **可选启动代理保护与气泡加蒙版功能引导（`OnboardingTourHost`）**：
   - **默认无强制代理保护（已部署环境自动沿用，普通用户可选开启）**：`AppSettings.launchProxyProtectionEnabled` 未显式设置时（`None`），由 `resolve_launch_proxy_protection_enabled` 自动判定本机是否已具备受审代理配置与本地保护脚本（`agent-assets/scripts/ccgui-firewall.ps1` 等）：已部署保护套件的机器自动沿用开启（`true`，自更新与启动门闩无缝衔接），新安装或普通用户机器默认不开启（`false`，不挂起启动流程、不联动 Windows 防火墙出站拦截）。用户可在「设置 → 系统 → 代理设置」按需切换「启动代理与防火墙保护（可选）」（搜索锚点 `proxyLaunchProtection`）。代理设置页顶部常驻提示横幅：若不清楚本机代理软件的 HTTP / SOCKS5 端口如何填写，可直接截图当前设置页面加上代理软件界面发给本机 AI 会话询问。
-  - **气泡加蒙版交互引导（Spotlight + Popover）**：`OnboardingTourHost` 采用全屏半透明遮罩镂空高亮目标区域（`box-shadow` 镂空 + `ring-2 ring-accent-300`）并就近定位气泡卡片（`role="dialog"`）；目标元素未在当前视图展开时自动居中展示。引导随时可通过 `×`、「关闭」或 `Esc` 退出。
+  - **气泡加蒙版交互引导与内嵌动态实操沙盒（Spotlight + Popover + `OnboardingInteractiveDemo`）**：`OnboardingTourHost` 采用全屏半透明遮罩镂空高亮目标区域（`box-shadow` 镂空 + `ring-2 ring-accent-300`）并就近定位气泡卡片（`role="dialog"`）；目标元素未在当前视图展开时自动居中展示，从设置页切回聊天类主题时自动还原至会话视图 `#/`。每个主题在气泡内部均内嵌 `OnboardingInteractiveDemo` 实操演练沙盒：顶部提供 `1 → 2 → 3` 三阶段分步标签与「自动演练 / 手动操作」切换（默认每 2.6 秒自动循环分解演示流程，遵循 `prefers-reduced-motion`；用户点击阶段或操作沙盒内控件如切换代理端口、切换 Handoff 压缩模式、拖动迷你 Intelligence UI 滑杆并点击「使用这些参数继续讨论」时立即转为手动交互）。引导随时可通过 `×`、「关闭」或 `Esc` 退出。
   - **7 个可选功能导览主题**：气泡顶部提供 `role="tablist"` 主题切换栏，用户可自由点选查看任意功能的分步引导，并在步骤内直接触发打开对应设置页或预填输入框命令：
     1. `proxy`（代理与保护）：说明默认无强制代理保护、可选开启开关，以及不熟悉端口时截图询问本机 AI 的方法。
     2. `selfUpdate`（自开发与自更新）：引导侧边栏 `ccgui-custom` 专属工程目录标识、AI 修改验证后自动登记 `coordinate_self_update(ready)`，以及在「设置 → 检查更新 → 运行中更新」一键构建热替换并由看门狗兜底回退。

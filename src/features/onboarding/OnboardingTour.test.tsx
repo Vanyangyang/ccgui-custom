@@ -121,6 +121,11 @@ describe("OnboardingTour & OnboardingEntryButton", () => {
 
     click(byTestId("onboarding-topic-intelligenceUi"));
     expect(dialog()?.textContent).toContain("Intelligence UI");
+    expect(byTestId("onboarding-interactive-demo")).toBeTruthy();
+    expect(byTestId("onboarding-iui-sandbox")).toBeTruthy();
+    click(byTestId("onboarding-demo-stage-2"));
+    click(byTestId("onboarding-iui-apply"));
+    expect(byTestId("onboarding-iui-apply")?.textContent).toContain("已追加");
   });
 
   it("can be closed at any time via close button or Escape key and records completion", () => {
