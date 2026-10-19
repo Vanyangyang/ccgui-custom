@@ -1,8 +1,8 @@
 # CC GUI 定制维护
 
-维护目录：`G:/VibeProj/ccgui-custom`，分支：`custom/protected`。
-`upstream` 指向官方 GitHub 仓库；`origin` 指向本机裸仓库
-`G:/VibeProj/ccgui-custom-backup.git`。这是本地 Git 备份，尚未发布到个人 GitHub。
+维护目录：`ccgui-custom`，分支：`custom/protected`。
+`upstream` 指向官方 GitHub 仓库；`origin` 指向同级本地裸仓库
+`../ccgui-custom-backup.git` 作为本地维护备份。
 原始兼容性工作目录保留不动。
 
 ## 当前补丁
@@ -53,7 +53,7 @@ TPS 是独立元数据链，不能复用旧 `genMs` 或上下文占用直接相�
 
 1. 在维护仓库提交并推送当前改动，执行 `pnpm maint:status`。
 2. 执行 `pnpm maint:integrate vX.Y.Z`。工具会经本机代理拉取上游，
-   核对固定官方 upstream 与本地备份 origin，在 `G:/VibeProj/ccgui-integrations/`
+   核对固定官方 upstream 与本地备份 origin，在 `../ccgui-integrations/`
    创建唯一候选工作树和整合分支，不修改当前工作目录。只接受明确的安全 tag/commit；
    已记录或已包含于当前 HEAD 的提交返回 `already_integrated`，不创建候选、不增加修订号。
    成功合并后记录新基线和修订号，提交并推送到本地裸仓库备份。

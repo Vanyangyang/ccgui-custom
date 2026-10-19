@@ -304,7 +304,7 @@ pub(super) fn discover_qoder(
 
 /// Cursor project dir name for a workspace: every run of non-alphanumeric
 /// characters collapses to one `-`, ends trimmed, and a Windows drive letter
-/// is lowercased (`G:\VibeProj\ccgui-custom` → `g-VibeProj-ccgui-custom`,
+/// is lowercased (`G:\Projects\ccgui-custom` → `g-Projects-ccgui-custom`,
 /// `/Users/foo/bar` → `Users-foo-bar`).
 pub(crate) fn cursor_encode_project_slug(path: &str, lowercase_drive: bool) -> String {
     let path = path.trim();
@@ -1297,11 +1297,11 @@ mod tests {
     #[test]
     fn cursor_project_slug_collapses_separators_and_lowercases_the_drive() {
         assert_eq!(
-            cursor_encode_project_slug(r"G:\VibeProj\ccgui-custom", true),
-            "g-VibeProj-ccgui-custom"
+            cursor_encode_project_slug(r"G:\Projects\ccgui-custom", true),
+            "g-Projects-ccgui-custom"
         );
         assert_eq!(cursor_encode_project_slug("/Users/foo/bar/", true), "Users-foo-bar");
-        assert_eq!(cursor_encode_project_slug(r"G:\VibeProj", false), "G-VibeProj");
+        assert_eq!(cursor_encode_project_slug(r"G:\Projects", false), "G-Projects");
     }
 
     #[test]

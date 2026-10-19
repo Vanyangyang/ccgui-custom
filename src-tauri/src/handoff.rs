@@ -1331,7 +1331,7 @@ pub(crate) mod tests {
         let item = RestartResumeSession {
             engine: "agy".into(),
             session_id: "session-123".into(),
-            workspace_path: "G:\\VibeProj\\ccgui-custom".into(),
+            workspace_path: "G:\\Projects\\ccgui-custom".into(),
             prompt: "继续".into(),
         };
         save_restart_resumes_in(&root, vec![item.clone()], 1_000).unwrap();

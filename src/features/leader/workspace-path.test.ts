@@ -5,11 +5,11 @@ import { groupLeaderThreads } from "./tree";
 
 describe("Leader workspace path identity", () => {
   it.each([
-    ["G:\\VibeProj\\ccgui-custom", "G:/VibeProj/ccgui-custom"],
+    ["G:\\Projects\\ccgui-custom", "G:/Projects/ccgui-custom"],
     ["G:\\", "G:/"],
-    [String.raw`G:\\VibeProj\\ccgui-custom`, "G:/VibeProj/ccgui-custom"],
-    ["G://VibeProj///ccgui-custom", "G:/VibeProj/ccgui-custom"],
-    [String.raw`G:\/VibeProj/\ccgui-custom`, "G:/VibeProj/ccgui-custom"],
+    [String.raw`G:\\Projects\\ccgui-custom`, "G:/Projects/ccgui-custom"],
+    ["G://Projects///ccgui-custom", "G:/Projects/ccgui-custom"],
+    [String.raw`G:\/Projects/\ccgui-custom`, "G:/Projects/ccgui-custom"],
     ["G:////", "G:/"],
   ])("recognizes Windows separators in %s", (a, b) => {
     expect(sameLeaderWorkspace(a, b)).toBe(true);

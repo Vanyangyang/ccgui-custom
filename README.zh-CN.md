@@ -15,6 +15,11 @@
 
 **ccgui** 是一个开源的 **multi-engine AI 编程桌面客户端**。简单说：它把 **Claude Code**、**Codex CLI**、**Kimi CLI**、**Grok CLI**、**Pi CLI**、**OMP CLI**、**DeepSeek Harness（DSH）**、**Antigravity**、**OpenCode**、**Qoder** 等命令行 AI 编程 runtime，放进一个统一的图形界面里。
 
+> [!NOTE]
+> **衍生项目声明与致谢（Attribution & Acknowledgments）**
+> 本仓库是基于原版开源项目 [**zhukunpenglinyutong/desktop-cc-gui（CC GUI）**](https://github.com/zhukunpenglinyutong/desktop-cc-gui) 构建与维护的定制发行版（Custom Distribution），遵循 [MIT License](./LICENSE) 开源协议。
+> 衷心感谢原作者 [**@zhukunpenglinyutong（朱昆鹏）**](https://github.com/zhukunpenglinyutong) 及所有上游社区贡献者的出色工作！如需原版官方发行包，请前往[上游仓库 Releases](https://github.com/zhukunpenglinyutong/desktop-cc-gui/releases)。
+
 你不用再盯着黑乎乎的终端敲命令——打开 ccgui，选好项目，像聊天一样让 AI 帮你写代码、改 Bug、提交 Git。流式输出、思考过程和工具调用都会实时展示；token 用量在引擎上报时同步呈现。
 
 应用基于 **Tauri 2 + React 18 + TypeScript + Rust** 开发，支持 macOS / Windows / Linux。设置与状态默认在本机持久化；发送给 AI provider 的内容，遵循你为对应 CLI 配置的渠道边界。

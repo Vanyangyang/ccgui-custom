@@ -283,7 +283,7 @@ describe("live update bootstrap ownership boundaries", () => {
         useChatStore: {
           getState: () => ({
             init: chatInit,
-            active: { engine: "agy", sessionId: "sess-1", workspacePath: "G:\\VibeProj\\ccgui-custom" },
+            active: { engine: "agy", sessionId: "sess-1", workspacePath: "G:\\Projects\\ccgui-custom" },
             selectSession,
             send,
           }),
@@ -296,7 +296,7 @@ describe("live update bootstrap ownership boundaries", () => {
       if (command === "live_update_frontend_ready") {
         return {
           resumeSessions: [
-            { engine: "agy", sessionId: "sess-1", workspacePath: "G:\\VibeProj\\ccgui-custom", prompt: "继续" },
+            { engine: "agy", sessionId: "sess-1", workspacePath: "G:\\Projects\\ccgui-custom", prompt: "继续" },
           ],
         };
       }
@@ -305,11 +305,11 @@ describe("live update bootstrap ownership boundaries", () => {
     const { prepareLiveUpdateBootstrap } = await import("./live-update-bootstrap");
     const finish = await prepareLiveUpdateBootstrap();
     await finish();
-    expect(selectSession).toHaveBeenCalledWith("agy", "sess-1", "G:\\VibeProj\\ccgui-custom", { background: false });
+    expect(selectSession).toHaveBeenCalledWith("agy", "sess-1", "G:\\Projects\\ccgui-custom", { background: false });
     expect(send).toHaveBeenCalledWith("继续", [], undefined, {
       engine: "agy",
       sessionId: "sess-1",
-      workspacePath: "G:\\VibeProj\\ccgui-custom",
+      workspacePath: "G:\\Projects\\ccgui-custom",
     });
     expect(order.indexOf("native:live_update_frontend_ready")).toBeLessThan(order.indexOf("chat:selectSession"));
     expect(order.indexOf("chat:selectSession")).toBeLessThan(order.indexOf("chat:send"));

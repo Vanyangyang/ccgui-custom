@@ -15,6 +15,11 @@
 
 **ccgui** is an open-source **multi-engine AI coding desktop client**. In plain words: it brings command-line AI coding runtimes — **Claude Code**, **Codex CLI**, **Kimi CLI**, **Grok CLI**, **Pi CLI**, **OMP CLI**, **DeepSeek Harness (DSH)**, **Antigravity**, **OpenCode**, and **Qoder** — into one graphical interface.
 
+> [!NOTE]
+> **Attribution & Acknowledgments**
+> This repository is a customized distribution based on the open-source project [**zhukunpenglinyutong/desktop-cc-gui (CC GUI)**](https://github.com/zhukunpenglinyutong/desktop-cc-gui), distributed under the [MIT License](./LICENSE).
+> Special thanks to the original author [**@zhukunpenglinyutong (Kunpeng Zhu)**](https://github.com/zhukunpenglinyutong) and all upstream contributors for their work! For official upstream releases, please visit the [upstream repository](https://github.com/zhukunpenglinyutong/desktop-cc-gui/releases).
+
 No more staring at a black terminal. Open ccgui, pick a project, and chat with AI to write code, fix bugs, and commit to Git. Streaming output, thinking traces, and tool calls are visible as they happen; token usage appears when the engine reports it.
 
 The app is built with **Tauri 2 + React 18 + TypeScript + Rust** and runs on macOS, Windows, and Linux. Settings and state are persisted locally. Content sent to an AI provider follows the boundary of the channel you configured for that CLI.

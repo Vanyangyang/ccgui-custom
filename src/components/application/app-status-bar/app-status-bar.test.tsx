@@ -191,11 +191,11 @@ describe("AppStatusBar version chip", () => {
         batch: {
           id: "batch-1",
           requestId: "req-1",
-          sourceRoot: "g:\\vibeproj\\ccgui-custom",
+          sourceRoot: "g:\\projects\\ccgui-custom",
           phase: "Building",
           changes: [
-            { id: "c1", changeId: "fix-1", summary: "Fix handoff", sourceRoot: "g:\\vibeproj\\ccgui-custom" },
-            { id: "c2", changeId: "fix-2", summary: "Add comms panel", sourceRoot: "g:\\vibeproj\\ccgui-custom" },
+            { id: "c1", changeId: "fix-1", summary: "Fix handoff", sourceRoot: "g:\\projects\\ccgui-custom" },
+            { id: "c2", changeId: "fix-2", summary: "Add comms panel", sourceRoot: "g:\\projects\\ccgui-custom" },
           ],
           autoBuild: true,
         },

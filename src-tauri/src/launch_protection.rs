@@ -593,7 +593,7 @@ mod tests {
             launch_gate(
                 &Mode::Gui,
                 false,
-                Path::new(r"G:\VibeProj\ccgui-custom\src-tauri\target\debug\ccgui-next.exe"),
+                Path::new(r"G:\Projects\ccgui-custom\src-tauri\target\debug\ccgui-next.exe"),
                 &installed,
                 &releases()
             ),

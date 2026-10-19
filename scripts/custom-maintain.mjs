@@ -7,7 +7,7 @@ import os from 'node:os';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const UPSTREAM = 'https://github.com/zhukunpenglinyutong/desktop-cc-gui.git';
-const production = { root: ROOT, upstream: UPSTREAM, backup: 'G:/VibeProj/ccgui-custom-backup.git', userProfile: process.env.USERPROFILE };
+const production = { root: ROOT, upstream: UPSTREAM, backup: path.resolve(ROOT, '../ccgui-custom-backup.git'), userProfile: process.env.USERPROFILE };
 export function safeRef(ref) {
   if (!ref || !/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(ref) || ref.includes('..') || ref.includes('//') || /[./]$|(^|\/)\.|\.lock(\/|$)/.test(ref)) throw new Error('Use an explicit safe upstream tag or commit');
   return ref;

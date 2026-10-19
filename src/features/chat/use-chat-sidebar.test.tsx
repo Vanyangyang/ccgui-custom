@@ -125,9 +125,9 @@ describe("useChatSidebar repo mapping", () => {
   });
 
   it("includes saved sessions and drafts when a Windows workspace has repeated separators", async () => {
-    const workspacePath = String.raw`C:\\Users\\Administrator\\Documents\\Codex\\2026-10-11\\bot-bridge-gui`;
-    const sessionPath = String.raw`C:\Users\Administrator\Documents\Codex\2026-10-11\bot-bridge-gui`;
-    const draftPath = "C:/Users/Administrator/Documents/Codex/2026-10-11/bot-bridge-gui";
+    const workspacePath = String.raw`C:\\Users\\demo\\Documents\\Projects\\example-app`;
+    const sessionPath = String.raw`C:\Users\demo\Documents\Projects\example-app`;
+    const draftPath = "C:/Users/demo/Documents/Projects/example-app";
     await act(async () => {
       useChatStore.setState({
         workspaces: [{ ...WS, path: workspacePath }],
