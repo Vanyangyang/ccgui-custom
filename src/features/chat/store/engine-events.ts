@@ -1431,9 +1431,17 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
   // real CLI reports zero for an interrupted response. It must neither replace
   // the meter's occupancy nor be stamped on a row as the reply's cost.
   const tokensReported = turnTotals !== undefined || parseUsage(data.usage) !== null;
+  const rawDoneUsage =
+    data.usage && typeof data.usage === "object"
+      ? (data.usage as Record<string, unknown>)
+      : null;
+  const contextReported =
+    rawDoneUsage?.context_usage != null || reportedContextWindow(data.usage) !== undefined;
   let settledUsage = tokensReported
     ? mergeUsage(turnTotals ? prev.usage : data.usage, prev.usage)
-    : (prev.usage ?? null);
+    : contextReported
+      ? mergeUsage(data.usage, prev.usage)
+      : (prev.usage ?? null);
   const finalWindow = reportedContextWindow(data.usage);
   if (finalWindow && settledUsage && typeof settledUsage === "object") {
     settledUsage = { ...settledUsage, model_context_window: finalWindow };
@@ -1556,10 +1564,11 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
     // Claude's result line reports the turn's summed usage (every request of
     // the turn added up), not the occupancy the meter shows — so re-read the
     // latest per-message snapshot from the session file once the engine has
-    // settled it. /compact turns need the same re-read on every engine.
+    // settled it. AGY's SQLite gen_metadata and /compact turns need the same
+    // post-turn re-read.
     const lastUser = [...prev.messages].reverse().find((m) => m.role === "user");
     const compactTurn = Boolean(lastUser?.text.trim().startsWith("/compact"));
-    if (event.engine === "claude" || compactTurn) {
+    if (event.engine === "claude" || event.engine === "agy" || compactTurn) {
       setTimeout(() => {
         deps.refreshSessionUsage?.(key)?.catch(() => {});
       }, USAGE_REREAD_DELAY_MS);

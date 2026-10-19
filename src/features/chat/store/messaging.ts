@@ -1710,7 +1710,11 @@ export function createMessagingActions(
       if (targetKey.startsWith("new:") || slashIdx < 1 || !engine || !sessionId) return;
       const before = get().bySession[targetKey];
       if (!before) return;
-      const beforeTotal = parseUsage(before.usage)?.total ?? null;
+      const snapshotTotal = (u: unknown) =>
+        parseUsage((u as Record<string, unknown> | null)?.context_usage)?.total ??
+        parseUsage(u)?.total ??
+        null;
+      const beforeTotal = snapshotTotal(before.usage);
 
       try {
         // The engine flushes a turn's final usage into the transcript file a
@@ -1742,7 +1746,7 @@ export function createMessagingActions(
           // usage object; anything else left it untouched (patches spread the
           // session and pass `usage` through by reference).
           if (current !== before.usage) return;
-          const latestTotal = parseUsage(latestUsage)?.total ?? null;
+          const latestTotal = snapshotTotal(latestUsage);
           if (beforeTotal !== null && latestTotal === beforeTotal && attempt < 2) {
             const wait = Promise.withResolvers<void>();
             setTimeout(wait.resolve, 300);

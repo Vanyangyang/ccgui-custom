@@ -162,15 +162,19 @@ fn attach_context_window(mut usage: Value) -> Value {
 /// that is readable it replaces the per-request prompt counts, which are not an
 /// occupancy. Unreadable (not yet flushed, locked, other layout) leaves `usage`
 /// untouched — the post-turn re-read picks the metadata up later.
-fn attach_native_context(mut usage: Value, conversation_id: Option<&str>) -> Value {
-    let Some(id) = conversation_id.filter(|id| !id.is_empty() && !id.contains(['/', '\\', '.'])) else {
-        return usage;
-    };
-    let Ok(Some(db)) = session_db(id) else { return usage };
-    let native = crate::history::agy::read_native_context(&db)
+fn read_native_context_usage(conversation_id: Option<&str>) -> Option<Value> {
+    let id = conversation_id.filter(|id| !id.is_empty() && !id.contains(['/', '\\', '.']))?;
+    let db = session_db(id).ok().flatten()?;
+    crate::history::agy::read_native_context(&db)
         .as_ref()
-        .and_then(crate::history::agy::native_context_usage);
-    if let (Some(native), Some(target)) = (native, usage.as_object_mut()) {
+        .and_then(crate::history::agy::native_context_usage)
+}
+
+fn attach_native_context(mut usage: Value, conversation_id: Option<&str>) -> Value {
+    if let (Some(native), Some(target)) = (
+        read_native_context_usage(conversation_id),
+        usage.as_object_mut(),
+    ) {
         if let Some(object) = native.as_object() {
             for (key, value) in object {
                 target.insert(key.clone(), value.clone());
@@ -408,27 +412,41 @@ impl Engine for AgyEngine {
                             active: true,
                             reason: None,
                         }),
-                        Some("DONE") => out.push(EngineEvent::Compaction {
-                            active: false,
-                            reason: None,
-                        }),
+                        Some("DONE") => {
+                            out.push(EngineEvent::Compaction {
+                                active: false,
+                                reason: None,
+                            });
+                            if let Some(native) =
+                                read_native_context_usage(id.or_else(|| telemetry.root()))
+                            {
+                                out.push(EngineEvent::Usage(native));
+                            }
+                        }
                         _ => {}
                     }
                 }
                 // A multi-step turn used to show nothing until its very end.
-                // Each finished root model response refreshes the live rate.
+                // Each finished root model response refreshes the live rate
+                // and context window occupancy.
                 if string_field(step, "step_type") == Some("agent_response")
                     && string_field(step, "state") == Some("DONE")
                 {
                     if let Some(sample) = telemetry.running_sample(Instant::now()) {
                         out.push(EngineEvent::Throughput(sample));
                     }
+                    if let Some(native) =
+                        read_native_context_usage(id.or_else(|| telemetry.root()))
+                    {
+                        out.push(EngineEvent::Usage(native));
+                    }
                 }
             }
             "result" => {
                 let result = nested(&value, "result");
                 let conversation_id = string_field(result, "conversation_id")
-                    .or_else(|| string_field(&value, "conversation_id"));
+                    .or_else(|| string_field(&value, "conversation_id"))
+                    .or_else(|| telemetry.root());
                 let usage = Some(attach_native_context(
                     attach_context_window(telemetry.usage(result.get("usage"))),
                     conversation_id,
@@ -441,6 +459,13 @@ impl Engine for AgyEngine {
                 parse_result(result, usage, out);
             }
             "error" => {
+                if let Some(native) = read_native_context_usage(
+                    string_field(&value, "conversation_id")
+                        .or_else(|| string_field(payload, "conversation_id"))
+                        .or_else(|| telemetry.root()),
+                ) {
+                    out.push(EngineEvent::Usage(native));
+                }
                 if let Some(sample) = telemetry.finish(true, Instant::now()) {
                     out.push(EngineEvent::Throughput(sample));
                 }
@@ -456,12 +481,15 @@ impl Engine for AgyEngine {
     }
 
     fn finish_telemetry(&self, _interrupted: bool, out: &mut Vec<EngineEvent>) {
-        if let Some(sample) = self
+        let mut telemetry = self
             .throughput
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .finish(true, Instant::now())
-        {
+            .unwrap_or_else(|p| p.into_inner());
+        let root = telemetry.root().map(str::to_string);
+        if let Some(sample) = telemetry.finish(true, Instant::now()) {
+            if let Some(native) = read_native_context_usage(root.as_deref()) {
+                out.push(EngineEvent::Usage(native));
+            }
             out.push(EngineEvent::Throughput(sample));
         }
     }

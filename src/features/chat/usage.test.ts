@@ -144,6 +144,45 @@ describe("mergeUsage", () => {
     });
     expect(selectCursorContext(merged, 256_000).pct).toBe(56);
   });
+
+  it("keeps AGY current_context occupancy when a later result carries null or fallback last_prompt context_usage", () => {
+    const prev = {
+      context_usage_kind: "current_context",
+      context_usage: { input_tokens: 99_350, output_tokens: 0 },
+      model_context_window: 256_000,
+    };
+    const mergedNull = mergeUsage(
+      {
+        usage_scope: "unknown",
+        context_usage_kind: "last_prompt",
+        context_usage: null,
+      },
+      prev,
+    );
+    expect(mergedNull).toMatchObject({
+      context_usage_kind: "current_context",
+      context_usage: { input_tokens: 99_350, output_tokens: 0 },
+      model_context_window: 256_000,
+    });
+
+    const mergedFallback = mergeUsage(
+      {
+        usage_scope: "turn",
+        input_tokens: 1_000,
+        output_tokens: 200,
+        context_usage_kind: "last_prompt",
+        context_usage: { input_tokens: 500, output_tokens: 100 },
+      },
+      prev,
+    );
+    expect(mergedFallback).toMatchObject({
+      input_tokens: 1_000,
+      output_tokens: 200,
+      context_usage_kind: "current_context",
+      context_usage: { input_tokens: 99_350, output_tokens: 0 },
+      model_context_window: 256_000,
+    });
+  });
 });
 
 describe("usageBreakdown", () => {

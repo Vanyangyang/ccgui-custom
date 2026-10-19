@@ -184,7 +184,7 @@ export function selectCursorContext(usage: unknown, modelWindow?: number): Curso
 }
 
 /** Keep a previously reported context window when a later snapshot omits it.
- *  【cursor上下文】后到的计费合计如果没带当前占用，沿用上一份，避免仪表退回未知。 */
+ *  【cursor/agy上下文】后到的计费合计或空快照如果没带当前占用，沿用上一份，避免仪表退回未知。 */
 export function mergeUsage(next: unknown, prev: unknown): unknown {
   if (!next) return prev ?? null;
   const nextObj = asRecord(next);
@@ -192,7 +192,15 @@ export function mergeUsage(next: unknown, prev: unknown): unknown {
   if (!nextObj || !prevObj) return next;
   const window = reportedContextWindow(nextObj) ? undefined : reportedContextWindow(prevObj);
   const withWindow = window ? { ...nextObj, model_context_window: window } : nextObj;
-  if (withWindow.context_usage_kind || prevObj.context_usage_kind !== "current_context" || prevObj.context_usage == null) {
+  const nextHasCurrentContext =
+    withWindow.context_usage_kind === "current_context" && withWindow.context_usage != null;
+  const nextHasAnyContext =
+    Boolean(withWindow.context_usage_kind) && withWindow.context_usage != null;
+  if (
+    nextHasCurrentContext ||
+    prevObj.context_usage == null ||
+    (nextHasAnyContext && prevObj.context_usage_kind !== "current_context")
+  ) {
     return withWindow;
   }
   return {

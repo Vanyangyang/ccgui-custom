@@ -64,6 +64,9 @@ impl AgyThroughput {
     pub(super) fn ended(&self) -> bool {
         self.ended
     }
+    pub(super) fn root(&self) -> Option<&str> {
+        self.root.as_deref()
+    }
     pub(super) fn is_child(&self, id: Option<&str>) -> bool {
         self.root
             .as_deref()
