@@ -33,7 +33,9 @@ export function ProxySection() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [enabledDraft, setEnabledDraft] = useState(true);
   const [urlDraft, setUrlDraft] = useState(DEFAULT_PROXY_URL);
-  const [protectionDraft, setProtectionDraft] = useState(false);
+  const [protectionDraft, setProtectionDraft] = useState<boolean | undefined>(
+    undefined,
+  );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -47,7 +49,7 @@ export function ProxySection() {
         setSettings(s);
         setEnabledDraft(s.systemProxyEnabled ?? true);
         setUrlDraft(s.systemProxyUrl ?? DEFAULT_PROXY_URL);
-        setProtectionDraft(s.launchProxyProtectionEnabled ?? false);
+        setProtectionDraft(s.launchProxyProtectionEnabled);
       })
       .catch((e) => {
         if (!cancelled) setError(String(e));
@@ -71,7 +73,11 @@ export function ProxySection() {
     async (
       patch: Partial<ProxyPatch>,
       successMessage: string,
-      rollback: { enabled: boolean; url: string; protection: boolean },
+      rollback: {
+        enabled: boolean;
+        url: string;
+        protection: boolean | undefined;
+      },
     ) => {
       setSaving(true);
       setError(null);
@@ -98,7 +104,7 @@ export function ProxySection() {
 
   const persistedEnabled = settings?.systemProxyEnabled ?? true;
   const persistedUrl = settings?.systemProxyUrl ?? DEFAULT_PROXY_URL;
-  const persistedProtection = settings?.launchProxyProtectionEnabled ?? false;
+  const persistedProtection = settings?.launchProxyProtectionEnabled;
 
   // The switch applies immediately; the URL only rides along when it is valid.
   const onToggle = (checked: boolean) => {
@@ -207,7 +213,7 @@ export function ProxySection() {
             <Switch
               size="sm"
               aria-label={t("settings.proxyLaunchProtection")}
-              isSelected={protectionDraft}
+              isSelected={Boolean(protectionDraft)}
               isDisabled={!settings || saving}
               onChange={onProtectionToggle}
             />

@@ -613,9 +613,18 @@ pub fn read_settings() -> Result<AppSettings, String> {
     normalize_pet_settings(&mut settings);
     normalize_sidebar_chat_list_mode(&mut settings);
     crate::auto_title::config::normalize(&mut settings);
-    if settings.launch_proxy_protection_enabled.is_none() {
-        settings.launch_proxy_protection_enabled =
-            Some(crate::launch_protection::resolve_launch_proxy_protection_enabled(&settings));
+    if settings.launch_proxy_protection_enabled.is_none()
+        && crate::launch_protection::resolve_launch_proxy_protection_enabled(&settings)
+    {
+        settings.launch_proxy_protection_enabled = Some(true);
+        if let Ok(mut root) = serde_json::from_str::<Value>(&content) {
+            if let Some(obj) = root.as_object_mut() {
+                obj.insert("launchProxyProtectionEnabled".into(), Value::Bool(true));
+                if let Ok(updated) = serde_json::to_string_pretty(&root) {
+                    let _ = atomic_write(&path, &updated);
+                }
+            }
+        }
     }
     Ok(settings)
 }
@@ -894,6 +903,11 @@ fn persist_settings_to(
     normalize_pet_settings(settings);
     normalize_sidebar_chat_list_mode(settings);
     crate::auto_title::config::normalize(settings);
+    if settings.launch_proxy_protection_enabled.is_none()
+        && crate::launch_protection::resolve_launch_proxy_protection_enabled(settings)
+    {
+        settings.launch_proxy_protection_enabled = Some(true);
+    }
     if settings
         .omp_openai_service_tier
         .as_deref()
