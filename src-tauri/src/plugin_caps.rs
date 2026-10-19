@@ -360,6 +360,12 @@ fn tracked_children() -> &'static Mutex<HashMap<String, Vec<TrackedChild>>> {
     &TRACKED_CHILDREN
 }
 
+pub(crate) fn has_tracked_children() -> bool {
+    // A completed wrapper can still own grandchildren through its job guard.
+    // Only the existing lifecycle cleanup may release that ownership.
+    tracked_children().lock().values().any(|children| !children.is_empty())
+}
+
 pub(crate) fn register_tracked_child(plugin_id: &str, child: tokio::process::Child) {
     #[cfg(windows)]
     let tree_guard = crate::engine::job::assign_kill_on_close(&child);
@@ -619,6 +625,7 @@ pub(crate) async fn plugin_exec_run(
     timeout_ms: Option<u64>,
 ) -> Result<PluginExecRunResult, String> {
     let grants = load_grants(&plugin_id)?;
+    let _handoff = crate::handoff::activity("plugin-processes")?;
     let bin_path = resolve_granted_bin(&plugin_id, &grants, &bin)?;
     let timeout_ms = timeout_ms
         .unwrap_or(DEFAULT_EXEC_TIMEOUT_MS)
@@ -720,6 +727,7 @@ pub(crate) async fn plugin_exec_spawn(
     lifecycle: Option<String>,
 ) -> Result<(), String> {
     let grants = load_grants(&plugin_id)?;
+    let _handoff = crate::handoff::activity("plugin-processes")?;
     let bin_path = resolve_granted_bin(&plugin_id, &grants, &bin)?;
 
     match parse_lifecycle(&plugin_id, lifecycle.as_deref())? {

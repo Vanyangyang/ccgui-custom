@@ -269,6 +269,14 @@ describe("SettingsPage misc rail", () => {
 });
 
 describe("SettingsPage system rail", () => {
+  it("offers built-in reminders without an external Spellcast workbench", async () => {
+    await render([]);
+
+    expect(navLabels()).toContain(i18n.t("assistantNotices.title"));
+    expect(navLabels().some(label => /spellcast/i.test(label))).toBe(false);
+    expect(container.querySelector('[href*="page=spellcast"]')).toBeNull();
+  });
+
   it("keeps 智能体与提示词 and 网络代理 under 系统, after 快捷键", async () => {
     await render([]);
 
@@ -279,6 +287,7 @@ describe("SettingsPage system rail", () => {
       i18n.t("settings.agentsPrompts"),
       i18n.t("settings.proxy"),
       i18n.t("settings.leader"),
+      i18n.t("assistantNotices.title"),
     ]);
 
     // 其他 holds the release/feedback pages, the 性能诊断 entry, the

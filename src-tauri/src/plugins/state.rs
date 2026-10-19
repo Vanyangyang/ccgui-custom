@@ -132,6 +132,9 @@ pub(crate) fn mutate_record(
         .entry(id.to_string())
         .or_insert_with(|| PluginRecord::fresh(fresh_source, now_secs()));
     mutate(record);
+    if id == super::RETIRED_SPELLCAST_BRIDGE {
+        record.enabled = false;
+    }
     record.clone()
 }
 
@@ -161,6 +164,7 @@ pub(crate) fn record_enabled_permissions(
     path: &Path,
     id: &str,
 ) -> Result<(bool, Vec<String>), String> {
+    super::require_supported_plugin(id)?;
     let state = read_state(path)?;
     let record = state
         .plugins
@@ -180,12 +184,22 @@ pub(crate) fn list_plugins(
         let _guard = STATE_LOCK.lock();
         let mut state = read_state(state_path)?;
 
+        // Retire the external bridge without uninstalling its files or data.
+        let mut changed = false;
+        if let Some(record) = state.plugins.get_mut(super::RETIRED_SPELLCAST_BRIDGE) {
+            changed = record.enabled;
+            record.enabled = false;
+        }
+
         // Retention sweep: tombstoned KV older than the window is gone for good.
         let now = now_secs();
         let expired: Vec<String> = state
             .kv_tombstones
             .iter()
-            .filter(|(_, ts)| now.saturating_sub(**ts) > KV_TOMBSTONE_TTL_SECS)
+            .filter(|(id, ts)| {
+                id.as_str() != super::RETIRED_SPELLCAST_BRIDGE
+                    && now.saturating_sub(**ts) > KV_TOMBSTONE_TTL_SECS
+            })
             .map(|(id, _)| id.clone())
             .collect();
         if !expired.is_empty() {
@@ -193,6 +207,9 @@ pub(crate) fn list_plugins(
                 db.plugin_kv_delete_all(id)?;
                 state.kv_tombstones.remove(id);
             }
+            changed = true;
+        }
+        if changed {
             write_state(state_path, &state)?;
         }
         state

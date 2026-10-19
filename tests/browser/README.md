@@ -1,10 +1,144 @@
 # Chat streaming regression
 
+Open `/tests/browser/self-update.html` for the production self-update status chip
+and complete change list with synthetic state. Variants: `?mode=rollback`,
+`?mode=unverified`, `?mode=building`, `?mode=queued`, `?width=320`, and
+`?lang=en&theme=dark`. Check terminal results remain clickable, all eight change
+summaries fit, and expanded hashes wrap without horizontal overflow. Queued
+changes have a separate details button; only inspect that button in this fixture.
+Storage is document-local; no host polling, native IPC, or real update runs.
+This does not verify installed-client recovery or a real update transaction.
+
+Open `/tests/browser/cross-session.html` for the production sidebar with synthetic
+cross-session requests. Use `?mode=workspace`, `?width=260`, or
+`?lang=en&theme=dark` for variants. Start with no indicators; `received` /
+`executing` / `awaiting_permission` show both participants without opening any
+panel. Click a row indicator for details, close it with Escape, outside press or
+the same trigger, and verify hover actions do not move the communication target.
+`completed` / `failed` leave unread indicators until that participant's details
+are read. The header counts one request once and opens the full overview on
+request. Plain row selection, unrelated rows and worktree rows retain their
+normal behavior. Storage, IPC and session selection are document-local mocks;
+this does not send real messages or verify native engine delivery.
+
+Active participants also show a tinted background and a truncated direction/peer
+caption in place of the time/workspace metadata (the original values remain in
+the row tooltip). Hover or keyboard-focus either indicator to emphasize its peer;
+leaving, blurring or clearing records removes that emphasis. After completion the
+row returns to its ordinary background/metadata and retains only the unread
+indicator until reviewed. Check both list modes at 260/320 px and in both themes.
+
+Open `/tests/browser/chat-images.html` for generated assistant attachments,
+local Markdown images (including linked images), missing files, blocked remote
+sources and user uploads. All pixels and paths are synthetic; IPC and storage
+are document-local mocks. At a 320 px viewport, open a thumbnail, zoom/pan, close
+with Escape and remount history. Images must stay within the content width,
+reappear after remount, and never expose base64 as fallback text. This verifies
+frontend rendering only; native Codex event/history parsing has separate Rust
+tests, and this fixture does not prove installed-client history restoration.
+
+Open `/tests/browser/cursor-auxiliary.html` for the production sidebar with
+synthetic ordinary Cursor chats, CCE tasks, delegated tasks and a worktree.
+Use `?mode=workspace`, `?width=260`, or `?lang=en&theme=dark` for variants.
+The auxiliary group starts collapsed; expand it, select a task, move it to
+ordinary sessions through the context menu, then move it back. Remount preserves
+document-local display preferences. Search must find collapsed auxiliary tasks,
+and neither list mode should duplicate them or hide ordinary Cursor chats.
+The fixture mocks storage and native IPC before imports; it does not access
+saved conversations, alter real settings, run a model, or verify native migration.
+
+Open `/tests/browser/assistant-notices.html` for the production reminder bell,
+same-source inline asides and settings. Use `?scene=overlay` for the desktop
+surface, `?scene=settings` for settings alone, `?count=one` for one completion,
+and `&lang=en&theme=dark` for language/theme variants. Check 360×680 and 320×680
+overlay viewports and 736/1024/320 px main layouts: long Chinese/emoji titles
+stay at two lines with their complete title available, completion bodies at
+three lines, and expanded content/actions remain reachable by internal scrolling.
+Exercise pagination, expand/pin/dismiss/draft, failed opening and feed retry.
+All IPC and storage are document-local; exact notice IDs/actions are recorded in
+`window.__assistantNoticesFixture.state.calls`. This does not test native focus,
+click-through, cross-monitor dragging, persistent SQLite or model requests.
+
+For real native reminder-window checks, use the separate debug-only
+`assistant-notices-fixture` binary with `test-harness`; do not start a second
+ordinary CCGUI instance. Its page is `assistant-notices-native.html`, and its
+desktop overlay uses the production `index.html#/assistant-notices` bootstrap.
+The fixture exercises real Service/Store/IPC, window focus acknowledgement and
+`insertSideAnswer`, but session selection/history are synthetic. No real model,
+Vertex credential probe, engine process or production user history is involved.
+
+From the repository root, first check that port 5175 is free without stopping
+another process. In a dedicated terminal, build the two fixture pages and start
+their static preview server (no HMR or dependency-optimization reloads):
+
+```powershell
+node tests/browser/assistant-notices-native.mjs
+```
+
+Use `--serve` to reuse the same built fixture when no frontend source changed.
+Do not use a cold development server for this acceptance run: its reloads can
+duplicate checkpoint registration and trip the production startup watchdog.
+
+In another terminal at the repository root, build and explicitly launch the
+fixture (use the configured target directory if `CARGO_TARGET_DIR` is set):
+
+```powershell
+New-Item -ItemType Directory -Force .artifacts/native-notices-fixture
+cargo build --manifest-path src-tauri/Cargo.toml --features test-harness --bin assistant-notices-fixture
+$fixtureArtifacts = (Resolve-Path .artifacts/native-notices-fixture).Path
+& .\src-tauri\target\debug\assistant-notices-fixture.exe --artifacts $fixtureArtifacts
+```
+
+The binary requires that existing, absolute artifact directory and verifies the
+native fixture HTML at the fixed `http://127.0.0.1:5175` origin before opening
+windows. Navigation and both frontend URL settings use that origin; there is no
+external or production-dist fallback. `TestHarness::new` creates an owned temporary
+root and asserts `app_home == root/.ccgui-next`. The Store, empty Outbox, settings
+and overlay position are isolated there; main and overlay have separate WebView
+data directories. The observer probe is always false. The enabled observer config
+only keeps explicitly seeded synthetic asides alive; it cannot start a model.
+
+Keep source A active and seed source B notifications. Use the large click-through
+counter area, then expand/pin/dismiss an aside, open its source, and insert into its
+visible draft. Test the next-selection failure and retry, mark only fixture records
+read, and destroy/recreate the overlay. The details panel reports native window
+position/size/visibility/focus and available monitor bounds/scales. A single-monitor
+run cannot establish cross-monitor or mixed-DPI correctness; browser screenshots
+cannot establish native click-through or focus. These are acceptance scenarios,
+not a claim that native GUI acceptance has passed.
+
+The fixture's End button, main-window close and 15-minute watchdog exit only this
+test process. Stop only the frontend server started for this run. Normal exit
+writes `native-<pid>.jsonl` and `result-<pid>.json` in the artifact directory, then
+reports `exitCode`, `scratchRoot` and `scratchRemoved`; verify the result rather
+than assuming OS file locks allowed cleanup. Missing output or
+`scratchRemoved:false` is an unresolved cleanup result, not a pass. Any subsequent
+cleanup must be limited to the exact owned scratch root recorded for that run;
+never stop the production client or remove its data to make fixture cleanup pass.
+
+Open `/tests/browser/usage-status.html?engine=agy&credits=0` for separate
+Antigravity zero credits and the always-present Vertex promotional-credit
+status/link. Use `&quota=unavailable` to verify the Vertex entry survives native
+quota failure. Vertex remains explicitly unconnected; no balance is synthesized.
+
 Open `/tests/browser/sidechat.html` for the real BTW card and Sidechat panel.
 Use `?lang=en&theme=dark&state=complete` (also `streaming` or `error`).
+Run feedback also has `state=waiting`, `quiet`, `tool`, and `retrying` presets.
+`quiet` starts with 45 seconds since the last event; both surfaces show the
+shared static indicator, elapsed time and an explicit lack-of-activity note.
+Click New activity to clear the note, Remount to retain the original elapsed
+time, and Complete to remove run feedback while keeping the answer. The timer
+is not a heartbeat and does not prove the model is running. These simulated
+states do not diagnose a live process or exercise native approval handling.
 At 768 and 320 px, verify wrapped controls, Markdown/emoji, copy and insertion.
 Insertion appends to the existing main draft without sending. Storage and IPC
 are document-local mocks; this is frontend evidence, not a live CLI fork test.
+On desktop, drag the Sidechat left edge in both directions, then use the focused
+separator's ArrowLeft/ArrowRight/Home/End controls. Close and Reopen, then Remount:
+the width should survive. Switch Conversation width to 560/400 px and back to Full
+to verify clamping and restoration without horizontal overflow; the geometry
+readout reports measured sizes. Below 768 px, the panel stays stacked/full-width
+and the horizontal resize handle is hidden. These checks do not call a model.
 
 Open `/tests/browser/turn-summary.html` for complete, partial, time-only and
 context-only turn metadata at 768/480/320 px. Use `?lang=en` for English.
@@ -51,17 +185,48 @@ settings rows start off/Sonnet; enable and pick Haiku, then inspect the mock
 settings readout and IPC log. This fixture does not verify native persistence
 or real model behavior.
 
+Open `/tests/browser/handoff.html` for the production ChatConversation, Composer,
+HandoffOverlayCard and handoff/chat stores with a synthetic source session.
+Use `?lang=en&theme=dark` for variants; `?width=320` or **320 px 独立预览** opens
+an isolated iframe with a real 320 px viewport. Both storage objects and all
+Tauri IPC/events are replaced before production imports; no saved conversation,
+user settings, native application, Cursor process or model request is used.
+Enter `/handoff` in the source composer (or fill it with the fixture button and
+then send). Check the source card and Grok/local/detailed controls. Append text
+after the continuation marker, switch modes, and finish/fail the pending mocked
+summary with the toolbar. Retry through the real card; summary replacement must
+preserve the added text. Source retention is the default. Choose archive-on-send,
+submit the draft, and inspect the pending send before confirming success/failure:
+only successful launch confirmation may complete the handoff and archive the
+source; failure should retain the draft/card for retry. View the source, return
+to the draft, and restore an archived source with the fixture controls.
+The read-only `handoff-state` and `handoff-draft` DOM outputs expose archive state,
+pending/call counts, last send arguments and the actual draft. Reload for a fresh
+scenario. These are manual browser acceptance steps, not recorded pass results;
+they do not verify native persistence, actual compression quality or a model run.
+
 Open `/tests/browser/leader-draft.html` (`?engine=codex` or `?lang=en`) for
-the real draft sidebar/menu/composer/store. Right-click the unsent chat to
-enable Leader, then submit the first task; the fixture records which native
-entry was selected and adopts a simulated real SID. Controls exercise delayed
+the real draft sidebar/menu/composer/store. The retained fixture filename does
+not imply a mode: right-click the unsent chat and verify there is no Leader
+enable/disable entry or mode badge. Submit the first task normally; the fixture
+must record `send_message` and adopt a simulated native SID. Controls exercise delayed
 Agent preparation, Stop, failed launch and completion. All IPC is mocked:
-no model, history file, real workspace or actual Leader permission is touched.
+no model, history file, real workspace or actual native task authority is touched.
 
 Open `/tests/browser/leader-tree.html` for the real sidebar tree, thread menus
-(`?scenario=ttl` includes expired Claude/Codex context samples, a cumulative-only
-unknown sample, and a mock occupancy reduction; no real compaction runs.)
-and parent-bound Leader management dialog with mixed Claude/Codex branches,
+and parent-bound child-task management dialog. `?mode=recent` exercises the
+all-session view with the same collapsible tree.
+Both storage objects and settings IPC are document-local mocks. Expand a root,
+switch list modes to retain its disclosure state, and select the grandchild to
+reveal ancestors. Right-click a completed leaf to cancel or confirm its own
+deletion; after completing all tasks, right-click the analysis branch to delete
+it and its grandchild while preserving the root and siblings. Active branches
+must disable deletion. The failure checkbox also covers branch deletion and
+must preserve survivors for retry. Successful mock calls are recorded in
+`window.__LEADER_FIXTURE_DELETES__`; reload resets all synthetic data.
+`?scenario=ttl` includes expired Claude/Codex context samples, a cumulative-only
+unknown sample, and a mock occupancy reduction; no real compaction runs.
+The fixture includes mixed Claude/Codex branches,
 recursive grandchildren, expiry, approval waits, completed results and a
 starting branch without a native ID. Select the grandchild to reveal ancestors;
 renew and stop through the direct parent. Complete all tasks, then use root
@@ -69,10 +234,35 @@ management to archive the whole group; the archive manager shows the preserved
 tree and restores or explicitly deletes the group. The checkbox simulates a
 group action failure and verifies that records stay available for retry.
 This uses mocked native IPC and no real models or transcript deletion.
-Add `?long-title=1&width=260` to check that the Leader badge stays visible
-beside a truncated title, including while row hover actions are shown.
-Add `&scenario=reclaimed` for an enabled parent whose children were all reclaimed:
-the badge remains and there is no child disclosure. Add `&lang=en` for English.
+Add `?long-title=1&width=260` to check truncated titles, branch status and hover
+actions without any Leader mode badge. Add `&scenario=reclaimed` for a legacy
+parent marker whose children were all reclaimed: no mode badge, child disclosure
+or group-only protection should remain. Add `&lang=en` for English.
+
+### Collaboration retirement acceptance matrix
+
+These are required scenarios, not recorded pass results. Native delivery,
+permissions, worker recovery and update behavior have **not been manually
+accepted** in this change. Browser fixtures use synthetic IPC and cannot prove
+those native properties. Keep existing fixture filenames for compatibility; an
+old fixture toolbar mentioning a mode is not a production control or evidence.
+
+| Scenario | Required result | Evidence boundary |
+|---|---|---|
+| Blank or saved chat; desktop and Web | No mode toggle or badge; first main-window submission uses ordinary `send_message`; cancel, failure and late preparation retain unsubmitted text, images and later queued input | Draft/browser and frontend tests; real native first-SID provenance remains a separate check |
+| Consult an existing chat | Explicit target authorization remains required; communication indicators and per-participant unread state work; target stays independent, outside the caller's task tree and group deletion scope | `cross-session.html` checks rendering only; real authorized delivery not exercised |
+| Create a child from an ordinary trusted parent | Public task tools are exactly `task_spawn`, `task_list`, `task_wait`, `task_send`, `task_renew`, `task_stop`; a created branch appears once under its real parent even with no legacy leader marker | Tree fixture covers presentation; real creation and identity binding require native testing |
+| Legacy marker, completed child and archive restore | Empty legacy roles do not protect ordinary sessions; retained branches and archived members do; completed results survive; restoring a group restores the same relationships | Frontend relationship tests and synthetic tree fixture; persistence/restart requires native testing |
+| Stop and delete | Stopping one branch does not stop descendants or delete history; model tools cannot permanently delete; user deletion preserves idle checks, confirmation, siblings and partial-failure survivors | Synthetic UI validates controls only; native process and filesystem effects not exercised |
+| Settings → Collaboration | All four engines expose model policy; missing/null means unrestricted, `[]` prevents new children, nonempty IDs match exactly; defaults and effort fall back correctly; existing chats and children are unchanged | Settings/unit coverage; installed CLI/model availability is separate |
+| Worker lifecycle | Registration freezes parent identity/permission; full Interrupt revokes task authority immediately; only registered tokens restore from checkpoints | Native tests/manual run required; no browser assertion establishes this |
+| Restart and application update | Active desktop-owned children block update activation; uncertain restarted branches become `unknown` without replay | Native tests/manual run required; not established by a browser reload |
+| Retired protocol rejection | Public IPC uses `task_snapshot`, `task_branch_action`, `task_group_action`, `task_delete_branch`, with `task://changed` events; capability is `taskTools`; old `leader_*` names and `leaderMode` fallback are absent, old calls reject without forwarding, unavailable capability stays fail-closed | `scripts/test-host-chat-tool-modes.mjs` checks MCP discovery and rejection against a mock endpoint only; real IPC/relay enforcement is separate |
+
+Only run the tool-discovery script with an absolute path to a trusted executable
+freshly built from the changed source. Do not use an installed older binary as
+acceptance evidence. `node --check scripts/test-host-chat-tool-modes.mjs` checks
+syntax without launching a binary; it does not exercise any native capability.
 
 Open `/tests/browser/quota-status.html` (add `?lang=en` for English) for the real
 composer status bar and Claude quota trigger at 768, 480 and 320 px. Synthetic

@@ -1,5 +1,20 @@
 import { safeRandomUUID } from "@/lib/id";
 import { readStoredJson, writeStored } from "@/lib/storage";
+import { registerRuntimeCheckpointParticipant } from "@/lib/runtime-checkpoint";
+
+export interface ConversationModeCheckpoint {
+  version: 1;
+  identities: Record<string, string>;
+  selections: Record<string, string>;
+  blocked: Record<string, string>;
+}
+
+function checkpointStrings(value: unknown): Record<string, string> {
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.values(value).some((entry) => typeof entry !== "string")) {
+    throw new Error("Invalid conversation mode checkpoint map");
+  }
+  return Object.fromEntries(Object.entries(value)) as Record<string, string>;
+}
 
 export class ConversationModeState {
   private identities = new Map<string, string>();
@@ -15,6 +30,23 @@ export class ConversationModeState {
     this.identities = new Map(Object.entries(saved).filter(([, identity]) => typeof identity === "string"));
     this.blocked = new Map(Object.entries(savedLocks).filter(([, mode]) => typeof mode === "string"));
     this.selections = new Map(this.blocked);
+  }
+
+  captureCheckpoint(): ConversationModeCheckpoint {
+    return { version: 1, identities: Object.fromEntries(this.identities), selections: Object.fromEntries(this.selections), blocked: Object.fromEntries(this.blocked) };
+  }
+
+  /** Validate every map before changing any state. Restoring must never write
+   * preferences or mint a new draft identity. Existing callers retain this instance. */
+  restoreCheckpoint(value: unknown): void {
+    const snapshot = value as Partial<ConversationModeCheckpoint> | null;
+    if (snapshot?.version !== 1) throw new Error("Unsupported conversation mode checkpoint");
+    const identities = checkpointStrings(snapshot.identities);
+    const selections = checkpointStrings(snapshot.selections);
+    const blocked = checkpointStrings(snapshot.blocked);
+    this.identities = new Map(Object.entries(identities));
+    this.selections = new Map(Object.entries(selections));
+    this.blocked = new Map(Object.entries(blocked));
   }
 
   identity(sessionKey: string, workspacePath: string, draft: boolean): string {
@@ -91,14 +123,26 @@ function readStringMap(key: string): Record<string, string> {
 }
 
 let sharedState: ConversationModeState | undefined;
+const identityKey = "ccgui.plugin-conversation-identities:v1";
+const lockKey = "ccgui.plugin-conversation-locks:v1";
+function createSharedState(identities: Record<string, string>, locks: Record<string, string>) {
+  return new ConversationModeState(identities,
+    (value) => writeStored(identityKey, JSON.stringify(value)), locks,
+    (value) => writeStored(lockKey, JSON.stringify(value)));
+}
 
 export function getConversationModeState(): ConversationModeState {
-  const identityKey = "ccgui.plugin-conversation-identities:v1";
-  const lockKey = "ccgui.plugin-conversation-locks:v1";
-  return sharedState ??= new ConversationModeState(
-    readStringMap(identityKey),
-    (identities) => writeStored(identityKey, JSON.stringify(identities)),
-    readStringMap(lockKey),
-    (locks) => writeStored(lockKey, JSON.stringify(locks)),
-  );
+  return sharedState ??= createSharedState(readStringMap(identityKey), readStringMap(lockKey));
 }
+
+const unregisterCheckpoint = registerRuntimeCheckpointParticipant({
+  id: "plugin-conversation-modes",
+  capture: () => getConversationModeState().captureCheckpoint(),
+  restore(value) {
+    // The boot checkpoint is authoritative. No storage reads/writes on restore.
+    const state = sharedState ?? createSharedState({}, {});
+    state.restoreCheckpoint(value);
+    sharedState = state;
+  },
+});
+if (import.meta.hot) import.meta.hot.dispose(unregisterCheckpoint);

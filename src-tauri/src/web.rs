@@ -48,13 +48,12 @@ pub(super) struct RequestContext {
     device: String,
     approval: Option<String>,
     origin_allowed: bool,
-    connection_generation: Option<String>,
     live: Arc<std::sync::atomic::AtomicBool>,
 }
 impl RequestContext {
     fn from_handshake(db: &crate::db::Db, device: String, origin_allowed: bool) -> Self {
         let approval = db.web_device_get(&device).ok().flatten().filter(|d| d.approved_at.is_some() && !d.approval_generation.is_empty()).map(|d| d.approval_generation);
-        Self { device, approval, origin_allowed, connection_generation: None, live: Arc::new(std::sync::atomic::AtomicBool::new(true)) }
+        Self { device, approval, origin_allowed, live: Arc::new(std::sync::atomic::AtomicBool::new(true)) }
     }
     pub(super) fn authorized(&self, db: &crate::db::Db, write: bool) -> bool {
         self.live.load(std::sync::atomic::Ordering::SeqCst) && (!write || self.origin_allowed) && !self.device.is_empty() && self.approval.is_some()
@@ -63,8 +62,8 @@ impl RequestContext {
 }
 struct SocketContextLease(RequestContext);
 #[cfg(test)]
-#[path = "web/spellcast_context_tests.rs"]
-mod spellcast_context_tests;
+#[path = "web/request_context_tests.rs"]
+mod request_context_tests;
 impl Drop for SocketContextLease { fn drop(&mut self) { self.0.live.store(false, std::sync::atomic::Ordering::SeqCst); } }
 pub(crate) fn handshake_origin(headers: &axum::http::HeaderMap, peer: SocketAddr, allowed: &[String]) -> bool {
     if headers.get_all(header::ORIGIN).iter().count() != 1 { return false; }
@@ -141,7 +140,7 @@ struct Running {
     stop_watch: watch::Sender<bool>,
 }
 
-#[derive(serde::Serialize, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct WebAccessInfo {
     pub url: String,
@@ -285,33 +284,57 @@ pub async fn web_access_start(app: tauri::AppHandle) -> Result<WebAccessInfo, St
         .map(|(info, _created)| info)
 }
 
+/// Pure bind policy: development never invokes LAN discovery.
+pub(crate) fn bridge_binding(development: bool, discover_lan: impl FnOnce() -> Option<String>) -> (SocketAddr, String) {
+    if development {
+        (SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)), "127.0.0.1".into())
+    } else {
+        (SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)), discover_lan().unwrap_or_else(|| "127.0.0.1".into()))
+    }
+}
+
 /// Ensure the bridge exists and report whether this invocation published it.
 /// The ownership bit lets callers roll back only their own newly-created
 /// bridge when a later operation fails.
 async fn ensure_web_access_locked(app: tauri::AppHandle) -> Result<(WebAccessInfo, bool), String> {
+    ensure_web_access_with(app, None).await
+}
+
+/// Private native checkpoint restoration; tokens never enter the UI checkpoint.
+pub(crate) async fn restore_for_update(app:tauri::AppHandle, info:WebAccessInfo) -> Result<(), String> {
+    if info.port == 0 || info.token.len() != 64 || !info.token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Invalid web bridge checkpoint".into());
+    }
+    let state = app.state::<crate::AppState>();
+    let _transition = state.web.lock_transition().await;
+    if state.web.inner.lock().is_some() { return Err("Web bridge was initialized before checkpoint restore".into()); }
+    ensure_web_access_with(app.clone(), Some(info)).await.map(|_| ())
+}
+
+async fn ensure_web_access_with(app: tauri::AppHandle, restored: Option<WebAccessInfo>) -> Result<(WebAccessInfo, bool), String> {
     let state = app.state::<crate::AppState>();
     if let Some(running) = state.web.inner.lock().as_ref() {
         return Ok((running.info.clone(), false));
     }
 
-    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let token = restored.as_ref().map(|info| info.token.clone())
+        .unwrap_or_else(|| format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
     // Lagging receivers drop events rather than back-pressuring the app.
     let (events_tx, _) = broadcast::channel::<String>(512);
-    let emit_id = state.emitters.add(Arc::new(WsEmit {
-        tx: events_tx.clone(),
-    }));
     let (stop_watch, _) = watch::channel(false);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+    let (mut bind_address, mut lan_ip) = bridge_binding(crate::paths::is_dev_profile(), lan_ip);
+    if let Some(info) = &restored { bind_address.set_port(info.port); lan_ip = info.lan_ip.clone(); }
+    let listener = tokio::net::TcpListener::bind(bind_address)
         .await
         .map_err(|e| format!("bind: {e}"))?;
     let port = listener
         .local_addr()
         .map_err(|e| format!("local_addr: {e}"))?
         .port();
+    let emit_id = state.emitters.add(Arc::new(WsEmit { tx: events_tx.clone() }));
 
-    let lan_ip = lan_ip().unwrap_or_else(|| "127.0.0.1".to_string());
     let ctx = WebCtx {
         app: app.clone(),
         token: token.clone().into(),
@@ -769,41 +792,14 @@ async fn handle_socket(ctx: WebCtx, socket: WebSocket, context: RequestContext, 
     }
 
     // Outbound: invoke responses (mpsc) + broadcast events, merged.
-    let (out_tx, mut out_rx) = mpsc::channel::<(String, Option<(RequestContext, bool, Option<String>)>)>(256);
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
     let mut events_rx = ctx.events.subscribe();
     let mut stop_writer = ctx.stop.clone();
-    let writer_app = ctx.app.clone();
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 msg = out_rx.recv() => match msg {
-                    Some((mut m, gate)) => {
-                        if let Some((context, write, generation)) = gate {
-                            let mut denied = if !context.authorized(&writer_app.state::<crate::AppState>().db, write) { Some("device_unauthorized") }
-                                else if !writer_app.state::<crate::spellcast::workbench::WorkbenchAccess>().connection_open()
-                                    || !writer_app.state::<crate::spellcast::workbench::WorkbenchAccess>().connection_generation_matches(&generation) { Some("disabled") } else { None };
-                            if denied.is_none() && write {
-                                if let Ok(frame) = serde_json::from_str::<Value>(&m) {
-                                    let data = &frame["payload"]["data"];
-                                    let scope = if data.get("record").is_some() { Some("records") } else if data.get("sigil").is_some() { Some("sigil_drafts") } else { None };
-                                    if let Some(scope) = scope {
-                                        denied = writer_app.state::<crate::spellcast::workbench::WorkbenchAccess>().write_release_authorized(scope,
-                                            || context.authorized(&writer_app.state::<crate::AppState>().db, true)
-                                                && writer_app.state::<crate::spellcast::workbench::WorkbenchAccess>().connection_generation_matches(&generation)).await.err();
-                                    }
-                                }
-                            }
-                            if let Some(code) = denied {
-                                // The queue is another await boundary. Withhold content,
-                                // but return a usable unknown receipt state, not a timeout.
-                                if let Ok(mut frame) = serde_json::from_str::<Value>(&m) {
-                                    frame["ok"] = json!(true);
-                                    frame.as_object_mut().map(|fields| fields.remove("error"));
-                                    frame["payload"] = json!({"ok":false,"error":{"code":code,"retryable":false,"outcomeUnknown":true}});
-                                    m = frame.to_string();
-                                } else { continue; }
-                            }
-                        }
+                    Some(m) => {
                         if ws_tx.send(Message::Text(m.into())).await.is_err() { break }
                     },
                     None => break,
@@ -834,17 +830,13 @@ async fn handle_socket(ctx: WebCtx, socket: WebSocket, context: RequestContext, 
                         let app = ctx.app.clone();
                         let out = out_tx.clone();
                         // Carry the server-resolved cookie identity; never accept an identity in args.
-                        let mut context = context.clone();
-                        let generation = app.state::<crate::spellcast::workbench::WorkbenchAccess>().connection_generation();
-                        context.connection_generation = generation.clone();
+                        let context = context.clone();
                         tokio::spawn(async move {
-                            let guarded = matches!(req.cmd.as_str(), "spellcast_workbench_read" | "spellcast_workbench_mutate" | "spellcast_query");
-                            let write = req.cmd == "spellcast_workbench_mutate" || req.args["request"]["op"] == "mutation_status";
                             let frame = match dispatch(&app, &req.cmd, req.args, &context).await {
                                 Ok(payload) => json!({"type": "response", "id": req.id, "ok": true, "payload": payload}),
                                 Err(error) => json!({"type": "response", "id": req.id, "ok": false, "error": error}),
                             };
-                            let _ = out.send((frame.to_string(), guarded.then_some((context, write, generation)))).await;
+                            let _ = out.send(frame.to_string()).await;
                         });
                     }
                     // Ping/pong handled by tungstenite; ignore the rest.

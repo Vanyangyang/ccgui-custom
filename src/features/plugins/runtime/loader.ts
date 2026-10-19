@@ -46,6 +46,7 @@ export interface PluginRuntimeEntry {
 
 /** Backend seam: IPC in the app, fakes in tests. */
 export interface LoaderBackend extends PluginContextBackend {
+  developmentProfileActive?(): Promise<boolean>;
   list(): Promise<PluginInfo[]>;
   readFile(id: string, name: string): Promise<string>;
   quarantine(id: string, error: string): Promise<unknown>;
@@ -54,6 +55,7 @@ export interface LoaderBackend extends PluginContextBackend {
 }
 
 export const ipcBackend: LoaderBackend = {
+  developmentProfileActive: () => ipc.developmentProfileActive(),
   agentCatalog: (workspacePath) => buildAgentCatalog(ipc, workspacePath, (key) => i18n.t(key)),
   list: () => ipc.pluginList(),
   readFile: (id, name) => ipc.pluginReadFile(id, name),
@@ -120,6 +122,15 @@ export function getPluginStatesSnapshot(): readonly PluginRuntimeEntry[] {
 
 export function getPluginState(id: string): PluginRuntimeState | undefined {
   return states.get(id)?.state;
+}
+
+/** Recreate the same authorized lazy bridge before a saved owner can resume. */
+export async function prewarmHostChatBridges(ids: readonly string[]): Promise<void> {
+  for (const id of ids) {
+    const entry = active.get(id);
+    if (!entry) throw new Error(`Plugin chat checkpoint is waiting for its owner: ${id}`);
+    await entry.handle.ctx.chat.identity();
+  }
 }
 
 /** Set while the document is going away; cleared if the page is restored from
@@ -491,6 +502,7 @@ async function doBootstrap(
   backend: LoaderBackend,
   builtins: LoadablePlugin[],
 ): Promise<PluginInfo[]> {
+  if (await backend.developmentProfileActive?.()) return [];
   installHardening();
   bridgeUsageEvents();
   bridgePluginAgentEvents();

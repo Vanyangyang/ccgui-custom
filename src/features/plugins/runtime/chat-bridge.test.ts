@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HostChatTarget, HostChatSession, HostChatReceipt } from "@ccgui/plugin-sdk";
 import type { EngineEventPayload } from "@/lib/events";
 import { HostChatBusyError } from "@/features/chat/store/types";
-import { createHostChatBridge, hostChatLedgerKey, type HostChatFacade } from "./chat-bridge";
+import { createHostChatBridge, hostChatCheckpointId, hostChatLedgerKey, pendingHostChatPluginIds, type HostChatFacade } from "./chat-bridge";
+import { createRuntimeCheckpointCoordinator, type RuntimeCheckpoint } from "@/lib/runtime-checkpoint";
 
 const bridges: Array<ReturnType<typeof createHostChatBridge>> = [];
 afterEach(() => { bridges.splice(0).forEach((bridge) => bridge.dispose()); });
@@ -10,7 +11,13 @@ const a: HostChatTarget = { client: "ccgui", engine: "claude", nativeSessionId: 
   guiSessionId: "11111111-1111-1111-1111-111111111111", workspacePath: "G:/one", clientInstanceId: "desktop-1", windowId: "window-1" };
 const b: HostChatTarget = { ...a, nativeSessionId: "22222222-2222-2222-2222-222222222222", guiSessionId: "22222222-2222-2222-2222-222222222222", workspacePath: "G:/two" };
 
-function fixture(pluginId = "one", data = new Map<string, unknown>(), identity: HostChatFacade["identity"] = a) {
+function coordinator(snapshot?: RuntimeCheckpoint) {
+  const checkpoint = createRuntimeCheckpointCoordinator();
+  checkpoint.initialize(snapshot, { requiredParticipants: [] });
+  return checkpoint;
+}
+function fixture(pluginId = "one", data = new Map<string, unknown>(), identity: HostChatFacade["identity"] = a,
+  checkpoint = coordinator()) {
   const documentIdentity = { clientInstanceId: identity.clientInstanceId, windowId: identity.windowId };
   const localA = { ...a, ...documentIdentity }; const localB = { ...b, ...documentIdentity };
   const sessions = new Map<string, HostChatSession>([[a.nativeSessionId, { ...localA, status: "idle" }], [b.nativeSessionId, { ...localB, status: "idle" }]]);
@@ -36,10 +43,10 @@ function fixture(pluginId = "one", data = new Map<string, unknown>(), identity: 
     subscribe: (cb) => { observers.add(cb); return () => { observers.delete(cb); }; },
     wasInterrupted: vi.fn(() => false),
   };
-  const bridge = createHostChatBridge(pluginId, backend, { host: async () => host,
-    listen: async (cb) => { receive = cb; return () => { receive = () => {}; }; } });
+  const listen = vi.fn(async (cb: (events: EngineEventPayload[]) => void) => { receive = cb; return () => { receive = () => {}; }; });
+  const bridge = createHostChatBridge(pluginId, backend, { host: async () => host, listen, checkpoint });
   bridges.push(bridge);
-  return { bridge, host, backend, data, sessions,
+  return { bridge, host, backend, data, sessions, checkpoint, listen,
     activate: (target: HostChatTarget) => { active = target; observers.forEach((cb) => cb()); },
     idle: (target: HostChatTarget) => { sessions.set(target.nativeSessionId, { ...target, status: "idle" }); observers.forEach((cb) => cb()); },
     event: (receipt: HostChatReceipt, seq: number, kind: EngineEventPayload["kind"], value: unknown, patch: Partial<EngineEventPayload> = {}) =>
@@ -49,6 +56,140 @@ function fixture(pluginId = "one", data = new Map<string, unknown>(), identity: 
 async function sent(f: ReturnType<typeof fixture>, count = 1) {
   await vi.waitFor(() => expect(f.host.send).toHaveBeenCalledTimes(count));
 }
+
+describe("planned host chat bridge handoff", () => {
+  it("waits for acceptance persistence before capturing a transferable queued receipt", async () => {
+    const f = fixture(); f.sessions.set(a.nativeSessionId, { ...a, status: "busy" });
+    await f.bridge.ready();
+    const write = Promise.withResolvers<void>();
+    f.backend.set.mockImplementationOnce(async (id, key, value) => { await write.promise; f.data.set(`${id}:${key}`, structuredClone(value)); });
+    const accepted = f.bridge.submit({ requestId: "durable-cut", target: a, prompt: "durable before cut" });
+    await vi.waitFor(() => expect(f.backend.set).toHaveBeenCalledTimes(1));
+    let captured = false;
+    const preparing = f.checkpoint.prepare().then((snapshot) => { captured = true; return snapshot; });
+    await Promise.resolve(); await Promise.resolve();
+    expect(captured).toBe(false);
+    write.resolve(); await accepted;
+    const snapshot = await preparing;
+    const state = snapshot.participants[hostChatCheckpointId("one")] as { ledger: { entries: Array<{ receipt: HostChatReceipt }> } };
+    expect(state.ledger.entries[0].receipt.status).toBe("queued");
+    expect(f.data.has(`one:${hostChatLedgerKey(a)}`)).toBe(true);
+    expect(f.host.send).not.toHaveBeenCalled();
+  });
+
+  it("restores a queued acceptance while paused and sends its original run exactly once after resume", async () => {
+    const old = fixture(); old.sessions.set(a.nativeSessionId, { ...a, status: "busy" });
+    const receipt = await old.bridge.submit({ requestId: "queued-cut", target: a, prompt: "preserved queue" });
+    const snapshot = await old.checkpoint.prepare(); old.bridge.dispose();
+    expect(pendingHostChatPluginIds(snapshot)).toEqual(["one"]);
+    const checkpoint = coordinator(snapshot);
+    const next = fixture("one", old.data, a, checkpoint);
+    await next.bridge.ready();
+    expect(next.backend.get).not.toHaveBeenCalled();
+    expect(await next.bridge.receipt("queued-cut")).toMatchObject({ status: "queued", runId: receipt.runId });
+    expect(next.host.send).not.toHaveBeenCalled();
+    await expect(next.bridge.submit({ requestId: "new-while-paused", target: a, prompt: "blocked" })).rejects.toThrow(/paused/);
+    await checkpoint.resume(); await sent(next);
+    expect(next.host.send).toHaveBeenCalledWith(a, "preserved queue", receipt.runId);
+    expect((await next.bridge.submit({ requestId: "queued-cut", target: a, prompt: "preserved queue" })).runId).toBe(receipt.runId);
+    expect(next.host.send).toHaveBeenCalledTimes(1);
+  });
+
+  it("reattaches an executing run, rejects duplicate sequence output, and persists its terminal receipt before publishing", async () => {
+    const old = fixture();
+    const receipt = await old.bridge.submit({ requestId: "running-cut", target: a, prompt: "one run" }); await sent(old);
+    old.event(receipt, 1, "delta", "before");
+    await vi.waitFor(async () => expect(await old.bridge.receipt("running-cut")).toMatchObject({ status: "executing", text: "before" }));
+    await vi.waitFor(() => expect(old.checkpoint.readiness()).toEqual([]));
+    const snapshot = await old.checkpoint.prepare(); old.bridge.dispose();
+    const checkpoint = coordinator(snapshot); const next = fixture("one", old.data, a, checkpoint);
+    next.sessions.set(a.nativeSessionId, { ...a, status: "busy" });
+    const terminalReceipts: HostChatReceipt[] = [];
+    next.bridge.onEvent((update) => {
+      if (update.status !== "completed") return;
+      const stored = next.data.get(`one:${hostChatLedgerKey(a)}`) as { entries: Array<{ receipt: HostChatReceipt }> };
+      expect(stored.entries[0].receipt.status).toBe("completed");
+      terminalReceipts.push(update);
+    });
+    await next.bridge.ready();
+    next.event(receipt, 1, "delta", "duplicate");
+    next.event(receipt, 2, "delta", " after");
+    next.event(receipt, 3, "done", {});
+    next.event(receipt, 4, "done", {});
+    await vi.waitFor(async () => expect(await next.bridge.receipt("running-cut")).toMatchObject({ status: "completed", text: "before after", runId: receipt.runId }));
+    await checkpoint.resume();
+    expect(next.host.send).not.toHaveBeenCalled();
+    expect(terminalReceipts).toHaveLength(1);
+  });
+
+  it("blocks only an unpublished native start and allows the acknowledged running receipt", async () => {
+    const old = fixture();
+    const ack = Promise.withResolvers<{ runId: string; sessionId: string | null }>();
+    vi.mocked(old.host.send).mockImplementation(() => ack.promise);
+    const receipt = await old.bridge.submit({ requestId: "pending-ack", target: a, prompt: "wait for acknowledgement" }); await sent(old);
+    await expect(old.checkpoint.prepare()).rejects.toThrow(/native-start-unpublished/);
+    old.event(receipt, 1, "delta", "already arrived");
+    ack.resolve({ runId: receipt.runId, sessionId: a.nativeSessionId });
+    await vi.waitFor(() => expect(old.checkpoint.readiness()).toEqual([]));
+    const snapshot = await old.checkpoint.prepare();
+    const bridge = snapshot.participants[hostChatCheckpointId("one")] as { acknowledgedRuns: string[]; ledger: { entries: Array<{ receipt: HostChatReceipt }> } };
+    expect(bridge.acknowledgedRuns).toContain(receipt.runId);
+    expect(bridge.ledger.entries[0].receipt).toMatchObject({ status: "executing", text: "already arrived" });
+  });
+
+  it("retains restored private start proofs through a StrictMode dispose/recreate before commit", async () => {
+    const old = fixture();
+    vi.mocked(old.host.send).mockImplementation(async (_target, _prompt, runId) => ({ runId, sessionId: null }));
+    const receipt = await old.bridge.submit({ requestId: "strict-cut", target: a, prompt: "no duplicate" }); await sent(old);
+    await vi.waitFor(() => expect(old.checkpoint.readiness()).toEqual([]));
+    const snapshot = await old.checkpoint.prepare(); old.bridge.dispose();
+    const checkpoint = coordinator(snapshot);
+    const first = fixture("one", old.data, a, checkpoint);
+    const listener = Promise.withResolvers<() => void>();
+    first.listen.mockImplementationOnce(() => listener.promise);
+    const firstReady = first.bridge.ready(); void firstReady.catch(() => {});
+    await vi.waitFor(() => expect(first.listen).toHaveBeenCalledTimes(1));
+    first.bridge.dispose();
+    const second = fixture("one", old.data, a, checkpoint);
+    let secondReady = false;
+    const waiting = second.bridge.ready().then(() => { secondReady = true; });
+    await Promise.resolve(); await Promise.resolve();
+    expect(secondReady).toBe(false);
+    const off = vi.fn(); listener.resolve(off);
+    await expect(firstReady).rejects.toThrow(/disposed/); await waiting;
+    expect(off).toHaveBeenCalledTimes(1);
+    // A stale cleanup cannot unregister or clear the replacement owner.
+    first.bridge.dispose(); expect(checkpoint.readiness()).toEqual([]);
+    expect(await second.bridge.receipt("strict-cut")).toMatchObject({ status: "received", runId: receipt.runId });
+    second.event(receipt, 1, "session", a.nativeSessionId);
+    second.event(receipt, 2, "delta", "continued");
+    second.event(receipt, 3, "done", {});
+    await vi.waitFor(async () => expect(await second.bridge.receipt("strict-cut")).toMatchObject({ status: "completed", text: "continued" }));
+    await checkpoint.resume();
+    expect(first.host.send).not.toHaveBeenCalled(); expect(second.host.send).not.toHaveBeenCalled();
+  });
+
+  it("does not let a disposed owner's late ledger read overwrite a synchronously restored checkpoint", async () => {
+    const source = fixture("source"); source.sessions.set(a.nativeSessionId, { ...a, status: "busy" });
+    const accepted = await source.bridge.submit({ requestId: "accepted", target: a, prompt: "authoritative cut" });
+    const snapshot = await source.checkpoint.prepare(); source.bridge.dispose();
+    const checkpoint = coordinator(); const data = new Map<string, unknown>();
+    const stale = fixture("source", data, a, checkpoint);
+    const loaded = Promise.withResolvers<{} | null>(); stale.backend.get.mockImplementationOnce(() => loaded.promise);
+    const staleReady = stale.bridge.ready(); void staleReady.catch(() => {});
+    await vi.waitFor(() => expect(stale.backend.get).toHaveBeenCalledTimes(1));
+    stale.bridge.dispose(); checkpoint.initialize(snapshot, { requiredParticipants: [] });
+    const restored = fixture("source", data, a, checkpoint);
+    await restored.bridge.ready();
+    loaded.resolve({ version: 1, entries: [] });
+    await expect(staleReady).rejects.toThrow(/disposed/);
+    expect(stale.backend.set).not.toHaveBeenCalled(); expect(restored.backend.get).not.toHaveBeenCalled();
+    expect(await restored.bridge.receipt("accepted")).toMatchObject({ status: "queued", runId: accepted.runId });
+    const stored = data.get(`source:${hostChatLedgerKey(a)}`) as { entries: Array<{ receipt: HostChatReceipt }> };
+    expect(stored.entries[0].receipt.requestId).toBe("accepted");
+    expect(restored.host.send).not.toHaveBeenCalled();
+  });
+});
 
 describe("desktop existing host chat request ledger", () => {
   it("returns exact desktop identity without requiring or reading a current conversation", async () => {

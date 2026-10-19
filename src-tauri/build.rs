@@ -1,4 +1,10 @@
 fn main() {
+    println!("cargo:rerun-if-env-changed=CCGUI_FRONTEND_FINGERPRINT");
+    if let Some(fingerprint) = std::env::var_os("CCGUI_FRONTEND_FINGERPRINT") {
+        let fingerprint = fingerprint.to_str().expect("frontend fingerprint must be Unicode");
+        assert!(fingerprint.len() == 64 && fingerprint.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+            "CCGUI_FRONTEND_FINGERPRINT must be a lowercase SHA256");
+    }
     let mut attributes = tauri_build::Attributes::new();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")

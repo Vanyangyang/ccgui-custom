@@ -54,6 +54,9 @@ pub struct AppSettings {
     /// picker alongside the CLI's catalog (设置 → CLI → 自定义模型).
     #[serde(default)]
     pub custom_models: HashMap<String, Vec<String>>,
+    /// Per-engine optional display aliases for custom/mounted models (`modelId -> displayName`).
+    #[serde(default)]
+    pub custom_model_labels: HashMap<String, HashMap<String, String>>,
     /// Models available to NEW Leader children. A missing engine is unrestricted;
     /// an empty list disables spawning children for that engine.
     #[serde(default)]
@@ -77,10 +80,6 @@ pub struct AppSettings {
     /// Missing in legacy settings is off; this does not grant permissions.
     #[serde(default)]
     pub codex_desktop_handoff_enabled: bool,
-    /// Missing means default-on (or a legacy launch-env choice); explicit false
-    /// is durable and cannot be overridden by the old env=1 opt-in.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spellcast_connection_enabled: Option<bool>,
     /// Require a pairing key before the bridge serves a browser (设置 → 远程
     /// 访问 → 启用授权). Off by default: on the LAN the token URL is enough.
     #[serde(default)]
@@ -99,10 +98,18 @@ pub struct AppSettings {
     /// keeps the machine reachable unattended, so an app relaunch restores it.
     #[serde(default)]
     pub web_relay_on: Option<bool>,
+    /// Explicit opt-in to the namespaced Worker protocol, only for a dev profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_relay_profile_protocol: Option<String>,
     /// Max sessions shown per workspace in the sidebar before collapsing
     /// behind a "show more" row.
     #[serde(default = "default_sidebar_thread_limit")]
     pub sidebar_thread_limit: u32,
+    /// Sidebar session list mode ("workspace" | "recent"); None keeps the
+    /// default ("workspace") while allowing the frontend to migrate an existing
+    /// localStorage choice on first read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_chat_list_mode: Option<String>,
     /// UI font (设置 → 外观): "" = 系统默认 (bundled stack + system fallback;
     /// the legacy "system" value is normalized to it frontend-side),
     /// "custom" = the uploaded file in `font_file`.
@@ -177,11 +184,11 @@ pub struct AppSettings {
     #[serde(default)]
     pub dsh_auto_start: Option<bool>,
     /// Global network proxy switch; applied to this process's env so spawned
-    /// children (engine CLIs, terminals, dsh host) inherit it.
-    #[serde(default)]
+    /// children (engine CLIs, terminals, dsh host) inherit it. On by default.
+    #[serde(default = "default_system_proxy_enabled")]
     pub system_proxy_enabled: bool,
-    /// Proxy URL (http/https/socks5); None/empty = unset.
-    #[serde(default)]
+    /// Proxy URL (http/https/socks5); missing = local default, None/empty = unset.
+    #[serde(default = "default_system_proxy_url")]
     pub system_proxy_url: Option<String>,
     /// Whether the always-on-top desktop pet is visible at startup.
     #[serde(default)]
@@ -318,6 +325,14 @@ fn normalize_pet_settings(settings: &mut AppSettings) {
     }
 }
 
+fn normalize_sidebar_chat_list_mode(settings: &mut AppSettings) {
+    settings.sidebar_chat_list_mode = match settings.sidebar_chat_list_mode.as_deref().map(str::trim) {
+        Some("recent") => Some("recent".to_string()),
+        Some("workspace") => Some("workspace".to_string()),
+        _ => None,
+    };
+}
+
 /// Random 8-character pairing key: no vowels and no look-alikes, so it can
 /// be read out loud and typed on a phone without ambiguity.
 pub fn generate_pair_key() -> String {
@@ -331,6 +346,14 @@ pub fn generate_pair_key() -> String {
 
 fn default_models() -> HashMap<String, String> {
     HashMap::from([("claude".into(), "sonnet".into())])
+}
+
+fn default_system_proxy_enabled() -> bool {
+    true
+}
+
+fn default_system_proxy_url() -> Option<String> {
+    Some("http://127.0.0.1:7897".to_string())
 }
 
 fn default_claude_efforts() -> HashMap<String, String> {
@@ -357,7 +380,7 @@ impl Default for AppSettings {
         // Claude defaults to xhigh; other engines retain medium.
         for engine in &[
             "claude", "pi", "omp", "agy", "codex", "grok", "opencode", "kimi", "dsh", "qoder",
-            "qoder-cn",
+            "qoder-cn", "cursor",
         ] {
             default_efforts.insert(engine.to_string(), "medium".to_string());
         }
@@ -375,9 +398,11 @@ impl Default for AppSettings {
             web_relay_url: None,
             web_relay_key: None,
             web_relay_on: None,
+            web_relay_profile_protocol: None,
             language: default_language(),
             default_models: default_models(),
             custom_models: HashMap::new(),
+            custom_model_labels: HashMap::new(),
             leader_allowed_models: HashMap::new(),
             default_efforts,
             default_claude_ultracode: false,
@@ -385,8 +410,8 @@ impl Default for AppSettings {
             codex_service_tier: None,
             codex_home: None,
             codex_desktop_handoff_enabled: false,
-            spellcast_connection_enabled: None,
             sidebar_thread_limit: default_sidebar_thread_limit(),
+            sidebar_chat_list_mode: None,
             font_family: String::new(),
             font_file: String::new(),
             code_font_family: String::new(),
@@ -411,8 +436,8 @@ impl Default for AppSettings {
             dsh_host: None,
             dsh_port: None,
             dsh_auto_start: None,
-            system_proxy_enabled: false,
-            system_proxy_url: None,
+            system_proxy_enabled: default_system_proxy_enabled(),
+            system_proxy_url: default_system_proxy_url(),
             pet_enabled: false,
             pet_id: default_pet_id(),
             pet_scale: default_pet_scale(),
@@ -442,8 +467,8 @@ pub(crate) fn normalize_leader_allowed_models(
 ) -> Result<HashMap<String, Vec<String>>, String> {
     let mut normalized = HashMap::new();
     for (engine, models) in policy {
-        if !matches!(engine.as_str(), "claude" | "codex") {
-            return Err("leaderAllowedModels supports only claude and codex engine keys".into());
+        if !matches!(engine.as_str(), "claude" | "codex" | "agy" | "cursor") {
+            return Err("leaderAllowedModels supports only claude, codex, agy and cursor engine keys".into());
         }
         if models.len() > 128 {
             return Err(format!("leaderAllowedModels.{engine} must contain at most 128 model IDs"));
@@ -546,6 +571,7 @@ fn validate_home_override(value: &str) -> Result<std::path::PathBuf, String> {
 /// same directory. Clearing the setting only unsets an env we previously
 /// applied, so a launch-time `CODEX_HOME` survives.
 pub(crate) fn apply_codex_home(settings: &AppSettings) {
+    if crate::paths::is_dev_profile() { return; }
     static APPLIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if let Some(home) = settings
         .codex_home
@@ -576,7 +602,9 @@ pub fn read_settings() -> Result<AppSettings, String> {
     }
     let mut settings: AppSettings =
         serde_json::from_str(&content).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    remove_retired_connection_settings(&mut settings);
     normalize_pet_settings(&mut settings);
+    normalize_sidebar_chat_list_mode(&mut settings);
     crate::auto_title::config::normalize(&mut settings);
     Ok(settings)
 }
@@ -793,18 +821,12 @@ pub fn get_app_settings() -> Result<AppSettings, String> {
 #[tauri::command]
 pub fn update_app_settings<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
-    settings: AppSettings,
-) -> Result<(), String> {
-    update_settings_authorized(app, settings, || true)
-}
-
-pub(crate) fn update_settings_authorized<R: tauri::Runtime, F: Fn() -> bool>(
-    app: tauri::AppHandle<R>, mut settings: AppSettings, authorization: F,
+    mut settings: AppSettings,
 ) -> Result<(), String> {
     let prev_home = read_settings().ok().and_then(|s| s.codex_home);
     let warning = {
         let _guard = settings_write_lock();
-        persist_settings_authorized_to(&mut settings, &crate::paths::settings_path(), authorization)?
+        persist_settings_to(&mut settings, &crate::paths::settings_path())?
     };
     let result = warning.map_or(Ok(()), Err);
     // Other surfaces (the composer's proxy toggle) follow along without
@@ -824,13 +846,10 @@ pub(crate) fn update_settings_authorized<R: tauri::Runtime, F: Fn() -> bool>(
     result
 }
 
-fn persist_settings_authorized_to<F: Fn() -> bool>(settings: &mut AppSettings, path: &std::path::Path, authorization: F) -> Result<Option<String>, String> {
-    let saved = crate::spellcast::connection::saved(path).map_err(|_| "[spellcast:invalid_config]".to_string())?;
-    if settings.spellcast_connection_enabled.is_some()
-        && settings.spellcast_connection_enabled != saved && !authorization() {
-        return Err("[spellcast:device_unauthorized]".into());
-    }
-    persist_settings_to(settings, path)
+fn remove_retired_connection_settings(settings: &mut AppSettings) {
+    // Flattened extension fields must not keep the retired service switch alive.
+    settings.bin_overrides.remove("spellcastConnectionEnabled");
+    settings.bin_overrides.remove("spellcastConnectionGeneration");
 }
 
 /// Validate + persist + apply. The public command keeps reporting rejected
@@ -860,12 +879,9 @@ fn persist_settings_to(
     path: &std::path::Path,
 ) -> Result<Option<String>, String> {
     settings.leader_allowed_models = normalize_leader_allowed_models(&settings.leader_allowed_models)?;
-    // Old clients omitting the new field must not erase an explicit close.
-    if settings.spellcast_connection_enabled.is_none() {
-        settings.spellcast_connection_enabled = crate::spellcast::connection::saved(path)
-            .map_err(|_| "[spellcast:invalid_config]".to_string())?;
-    }
+    remove_retired_connection_settings(settings);
     normalize_pet_settings(settings);
+    normalize_sidebar_chat_list_mode(settings);
     crate::auto_title::config::normalize(settings);
     if settings
         .omp_openai_service_tier
@@ -924,10 +940,7 @@ fn persist_settings_to(
             }
         }
     }
-    let mut document = serde_json::to_value(&settings).map_err(|e| e.to_string())?;
-    crate::spellcast::connection::preserve_generation(path, &mut document)
-        .map_err(|_| "[spellcast:invalid_config]".to_string())?;
-    let content = serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?;
+    let content = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     // Reject before persisting: an invalid proxy URL must not be saved (the
     // frontend rolls its drafts back on this error).
     crate::proxy::validate_proxy_settings(&settings)?;
@@ -1134,67 +1147,32 @@ mod tests {
     }
 
     #[test]
-    fn spellcast_connection_defaults_preserve_absence_and_round_trip_explicit_false() {
-        let mut settings: AppSettings = serde_json::from_value(serde_json::json!({"theme":"dark"})).unwrap();
-        assert_eq!(settings.spellcast_connection_enabled, None);
-        let scratch = Scratch::new(); let path = scratch.path("settings.json");
-        settings.spellcast_connection_enabled = Some(false);
-        persist_settings_to(&mut settings, &path).unwrap();
-        let saved: AppSettings = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(saved.spellcast_connection_enabled, Some(false));
-        let mut old_client: AppSettings = serde_json::from_value(serde_json::json!({"theme":"light"})).unwrap();
-        persist_settings_to(&mut old_client, &path).unwrap();
-        assert_eq!(old_client.spellcast_connection_enabled, Some(false));
-        assert_eq!(crate::spellcast::connection::saved(&path).unwrap(), Some(false));
-    }
-
-    #[test]
-    fn spellcast_connection_generation_survives_old_clients_and_changes_on_reopen() {
-        let scratch=Scratch::new(); let path=scratch.path("settings.json");
-        let generation = || {
+    fn retired_connection_fields_are_removed_without_losing_unrelated_settings() {
+        for retired_value in [serde_json::json!(false), serde_json::json!(true), serde_json::json!("off")] {
+            let raw = serde_json::json!({
+                "theme": "light",
+                "spellcastConnectionEnabled": retired_value,
+                "spellcastConnectionGeneration": "old-generation",
+                "futurePreference": {"keep": true}
+            });
+            let mut settings: AppSettings = serde_json::from_value(raw).unwrap();
+            remove_retired_connection_settings(&mut settings);
+            let normalized = serde_json::to_value(&settings).unwrap();
+            assert!(normalized.get("spellcastConnectionEnabled").is_none());
+            assert!(normalized.get("spellcastConnectionGeneration").is_none());
+            assert_eq!(normalized["futurePreference"], serde_json::json!({"keep": true}));
+            // The write path also sanitizes snapshots submitted by an older client.
+            settings.bin_overrides.insert("spellcastConnectionEnabled".into(), retired_value);
+            settings.bin_overrides.insert("spellcastConnectionGeneration".into(), serde_json::json!("resubmitted"));
+            let scratch = Scratch::new();
+            let path = scratch.path("settings.json");
+            persist_settings_to(&mut settings, &path).unwrap();
             let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            saved["spellcastConnectionGeneration"].as_str().unwrap().to_owned()
-        };
-        let mut settings=AppSettings { spellcast_connection_enabled:Some(true), ..Default::default() };
-        persist_settings_authorized_to(&mut settings,&path,||true).unwrap();
-        let original=generation(); assert!(!original.is_empty());
-        let mut old_client=AppSettings::default();
-        persist_settings_authorized_to(&mut old_client,&path,||false).unwrap();
-        assert_eq!(generation(),original);
-        settings.spellcast_connection_enabled=Some(false);
-        persist_settings_authorized_to(&mut settings,&path,||true).unwrap();
-        settings.spellcast_connection_enabled=Some(true);
-        persist_settings_authorized_to(&mut settings,&path,||true).unwrap();
-        assert_ne!(generation(),original);
-    }
-
-    #[test]
-    fn spellcast_connection_change_requires_approval_without_restricting_unrelated_web_settings() {
-        let scratch = Scratch::new(); let path = scratch.path("settings.json");
-        std::fs::write(&path, "{\"spellcastConnectionEnabled\":false,\"theme\":\"dark\"}").unwrap();
-        let db = crate::db::Db::open_at(std::path::Path::new(":memory:")).unwrap();
-        db.web_device_touch("synthetic-device", "fixture", 1).unwrap();
-        let approved = || db.web_device_get("synthetic-device").unwrap().is_some_and(|device| device.approved_at.is_some());
-        let mut desired = AppSettings { spellcast_connection_enabled: Some(true), ..Default::default() };
-        assert_eq!(persist_settings_authorized_to(&mut desired, &path, &approved).unwrap_err(), "[spellcast:device_unauthorized]");
-        assert_eq!(crate::spellcast::connection::saved(&path).unwrap(), Some(false));
-        let mut unrelated = AppSettings { theme: "light".into(), ..Default::default() };
-        assert!(persist_settings_authorized_to(&mut unrelated, &path, || false).is_ok());
-        assert_eq!(crate::spellcast::connection::saved(&path).unwrap(), Some(false));
-        db.web_device_approve("synthetic-device", 2).unwrap();
-        assert!(persist_settings_authorized_to(&mut desired, &path, &approved).is_ok());
-        db.web_device_revoke("synthetic-device").unwrap();
-        desired.spellcast_connection_enabled = Some(false);
-        assert_eq!(persist_settings_authorized_to(&mut desired, &path, approved).unwrap_err(), "[spellcast:device_unauthorized]");
-        assert_eq!(crate::spellcast::connection::saved(&path).unwrap(), Some(true));
-    }
-
-    #[test]
-    fn spellcast_connection_bad_config_cannot_be_silently_reset_by_old_client() {
-        let scratch = Scratch::new(); let path = scratch.path("settings.json");
-        std::fs::write(&path, "{\"spellcastConnectionEnabled\":\"off\"}").unwrap();
-        assert!(persist_settings_to(&mut AppSettings::default(), &path).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"spellcastConnectionEnabled\":\"off\"}");
+            assert!(saved.get("spellcastConnectionEnabled").is_none());
+            assert!(saved.get("spellcastConnectionGeneration").is_none());
+            assert_eq!(saved["theme"], "light");
+            assert_eq!(saved["futurePreference"], serde_json::json!({"keep": true}));
+        }
     }
 
     #[test]
@@ -1505,6 +1483,31 @@ mod tests {
     }
 
     #[test]
+    fn network_proxy_defaults_on_and_preserves_saved_choices() {
+        for settings in [
+            AppSettings::default(),
+            serde_json::from_str::<AppSettings>("{}").unwrap(),
+        ] {
+            assert!(settings.system_proxy_enabled);
+            assert_eq!(settings.system_proxy_url.as_deref(), Some("http://127.0.0.1:7897"));
+            crate::proxy::validate_proxy_settings(&settings).unwrap();
+        }
+
+        let saved: AppSettings = serde_json::from_str(
+            r#"{"systemProxyEnabled":false,"systemProxyUrl":"socks5://127.0.0.1:1080"}"#,
+        ).unwrap();
+        let reopened: AppSettings = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert!(!reopened.system_proxy_enabled);
+        assert_eq!(reopened.system_proxy_url.as_deref(), Some("socks5://127.0.0.1:1080"));
+
+        // An explicitly cleared address must still fail validation when enabled.
+        let cleared: AppSettings = serde_json::from_str(
+            r#"{"systemProxyEnabled":true,"systemProxyUrl":null}"#,
+        ).unwrap();
+        assert!(crate::proxy::validate_proxy_settings(&cleared).is_err());
+    }
+
+    #[test]
     fn invalid_proxy_is_reported_before_settings_are_committed() {
         let scratch = Scratch::new();
         let path = scratch.path("settings.json");
@@ -1590,6 +1593,29 @@ mod tests {
             "with the switch off there is nothing to pair with"
         );
     }
+
+    #[test]
+    fn sidebar_chat_list_mode_round_trips_and_normalizes_unknown_values() {
+        let scratch = Scratch::new();
+        let path = scratch.path("settings.json");
+        let mut settings = AppSettings {
+            sidebar_chat_list_mode: Some("recent".to_string()),
+            ..AppSettings::default()
+        };
+        persist_settings_to(&mut settings, &path).unwrap();
+        let saved: AppSettings =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.sidebar_chat_list_mode.as_deref(), Some("recent"));
+
+        let mut unknown = AppSettings {
+            sidebar_chat_list_mode: Some("invalid-mode".to_string()),
+            ..AppSettings::default()
+        };
+        persist_settings_to(&mut unknown, &path).unwrap();
+        assert_eq!(unknown.sidebar_chat_list_mode, None);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("sidebarChatListMode"));
+    }
 }
 #[tauri::command]
 pub fn set_window_theme(app: tauri::AppHandle, dark: bool) -> Result<(), String> {
@@ -1609,6 +1635,7 @@ pub fn set_window_theme(app: tauri::AppHandle, dark: bool) -> Result<(), String>
 /// 立即重启应用。用于「标题栏样式」这类在启动时按设置建窗、只能重启生效的选项。
 #[tauri::command]
 pub fn restart_app(app: tauri::AppHandle) -> Result<(), String> {
+    crate::handoff::record_restart_resumes_for_active_runs();
     #[cfg(windows)]
     {
         // The old process keeps ownership until it actually exits, but must

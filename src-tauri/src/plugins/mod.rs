@@ -27,6 +27,18 @@ pub use state::{PluginInfo, PluginRecord, PluginsState, KV_TOMBSTONE_TTL_SECS};
 use std::path::Path;
 use std::sync::Arc;
 
+pub(crate) const RETIRED_SPELLCAST_BRIDGE: &str = "spellcast-canvas-bridge";
+
+pub(crate) fn require_supported_plugin(id: &str) -> Result<(), String> {
+    if id == RETIRED_SPELLCAST_BRIDGE {
+        Err(format!(
+            "{id}: retired; replaced by built-in assistant notices and interactive answers"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Invalidation only: frontends read the committed host snapshot. `reload`
 /// additionally replaces an active bundle after install or an explicit retry.
 pub(crate) fn emit_changed(emitter: &dyn crate::event_sink::Emit, id: Option<&str>, reload: bool) {
@@ -177,6 +189,9 @@ fn set_enabled_at(
     enabled: bool,
 ) -> Result<PluginInfo, String> {
     manifest::require_valid_id(id)?;
+    if enabled {
+        require_supported_plugin(id)?;
+    }
     let record = state::update_record(state_path, id, |record| {
         record.enabled = enabled;
         if enabled {
@@ -217,6 +232,7 @@ pub fn plugin_reload(
 
 fn reload_at(plugins_dir: &Path, state_path: &Path, id: &str) -> Result<PluginInfo, String> {
     manifest::require_valid_id(id)?;
+    require_supported_plugin(id)?;
     // A reload must not create a state-only ghost record for an unknown id.
     if !plugins_dir.join(id).exists() && !state::read_state(state_path)?.plugins.contains_key(id) {
         return Err(format!("{id}: plugin not installed"));
@@ -257,6 +273,7 @@ pub fn plugin_read_artwork(id: String, path: String) -> Result<String, String> {
 #[tauri::command]
 pub fn plugin_read_file(id: String, name: String) -> Result<String, String> {
     manifest::require_valid_id(&id)?;
+    require_supported_plugin(&id)?;
     if !READABLE_FILES.contains(&name.as_str()) {
         return Err(format!(
             "{name}: not readable (want one of {})",
@@ -303,6 +320,9 @@ pub fn plugin_storage_delete(
     manifest::require_valid_id(&id)?;
     db.plugin_kv_delete(&id, &key)
 }
+
+#[cfg(test)]
+mod retirement_tests;
 
 #[cfg(test)]
 pub(crate) mod test_support {

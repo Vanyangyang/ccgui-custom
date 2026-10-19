@@ -1,8 +1,9 @@
-# This local host-patch checkout is nested under Spellcast's workspace.
+# Keep this desktop application an independent Cargo workspace.
 [workspace]
 
 [package]
 name = "ccgui-next"
+default-run = "ccgui-next"
 version = "1.1.1"
 description = "CC GUI - multi-CLI AI chat desktop"
 edition = "2021"
@@ -10,15 +11,25 @@ rust-version = "1.77.2"
 
 [lib]
 name = "ccgui_next_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [features]
 # Explicit opt-in for hermetic integration fixtures; forbidden in release builds.
 test-harness = []
 
+[[bin]]
+name = "assistant-notices-fixture"
+path = "src/bin/assistant_notices_fixture.rs"
+required-features = ["test-harness"]
+
 [[test]]
 name = "send_path"
 path = "tests/send_path.rs"
+required-features = ["test-harness"]
+
+[[test]]
+name = "dev_profile_runtime"
+path = "tests/dev_profile_runtime.rs"
 required-features = ["test-harness"]
 
 [build-dependencies]
@@ -92,9 +103,12 @@ winreg = "0.55"
 # which is exactly what an orphan no longer has.
 windows = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_Security",
+    "Win32_System_Com",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -111,3 +125,12 @@ codegen-units = 1
 lto = "thin"
 opt-level = "z"
 strip = true
+
+# Local self-update builds retain release unwind semantics while accelerating
+# incremental LLVM codegen. The distributable release profile is unchanged.
+[profile.self-update]
+inherits = "release"
+opt-level = 1
+codegen-units = 64
+lto = "off"
+incremental = true

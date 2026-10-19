@@ -63,6 +63,7 @@ import { WorkspacesSection } from "./WorkspacesSection";
 import { useChatStore } from "@/features/chat/store";
 import { ShortcutsSection } from "@/features/shortcuts/ShortcutsSection";
 import { SkillsSection } from "@/features/skills/SkillsSection";
+import { AssistantNoticesControl } from "@/features/assistant-notices/AssistantNoticesControl";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true;
@@ -137,6 +138,7 @@ function makeCli(engine: EngineId): CliConfigState {
 const PAGES: PageSpec[] = [
   { page: "general", render: () => <GeneralSection /> },
   { page: "leader", render: () => <LeaderSection /> },
+  { page: "assistantNotices", render: () => <AssistantNoticesControl /> },
   { page: "pet", render: () => <PetSection /> },
   { page: "proxy", render: () => <ProxySection /> },
   { page: "shortcuts", render: () => <ShortcutsSection /> },

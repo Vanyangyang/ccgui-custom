@@ -144,15 +144,6 @@ struct PluginInstallMarketArgs { id: String, request_id: Option<String> }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct LeaderModeArgs {
-    engine: String,
-    session_id: String,
-    workspace_path: String,
-    enabled: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct LeaderBranchArgs {
     parent_engine: String,
     parent_session_id: String,
@@ -184,19 +175,6 @@ struct RespondPlanReviewArgs {
 struct DiagnosticsEnabledArgs {
     enabled: bool,
 }
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SpellcastQueryArgs {
-    request: crate::spellcast::ReadRequest,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SpellcastWorkbenchReadArgs { request: crate::spellcast::workbench::WorkbenchRead }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SpellcastWorkbenchMutationArgs { request: crate::spellcast::workbench::WorkbenchMutation }
 
 fn parse_args<T: serde::de::DeserializeOwned>(raw: &Value) -> Result<T, String> {
     serde_json::from_value(raw.clone()).map_err(|e| format!("invalid args: {e}"))
@@ -765,62 +743,8 @@ pub(super) async fn dispatch(
     raw: Value,
     context: &super::RequestContext,
 ) -> Result<Value, String> {
-    // Spellcast extends accessible local data. Require the existing approved device even on
-    // the legacy LAN token route, and recheck each call (not only the 5-second socket tick).
-    if let Err(error) = authorize_spellcast_request(app, cmd, context) {
-        if cmd.starts_with("spellcast_workbench_") {
-            return Ok(serde_json::json!({"ok":false,"error":{
-                "code":"device_unauthorized","retryable":false,"outcomeUnknown":false
-            }}));
-        }
-        return Err(error);
-    }
     authorize_collaboration_context(&app.state::<crate::AppState>().db, cmd, context)?;
     match cmd {
-        "spellcast_workbench_status" => {
-            serde_json::to_value(app.state::<crate::spellcast::workbench::WorkbenchAccess>()
-                .status_authorized(|| authorize_spellcast_request(app, cmd, context).is_ok()).await)
-                .map_err(|_| "[spellcast:invalid_response]".into())
-        }
-        "spellcast_workbench_set_enabled" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct ConnectionArgs { enabled: bool }
-            let args: ConnectionArgs = parse_args(&raw)?;
-            let reply = app.state::<crate::spellcast::workbench::WorkbenchAccess>()
-                .set_enabled_authorized(args.enabled, || authorize_spellcast_request(app, cmd, context).is_ok()).await;
-            crate::settings::announce_settings(app);
-            serde_json::to_value(reply).map_err(|_| "[spellcast:invalid_response]".into())
-        }
-        "spellcast_workbench_read" => {
-            let args: SpellcastWorkbenchReadArgs = match serde_json::from_value(raw) {
-                Ok(args) => args,
-                Err(_) => return Ok(serde_json::json!({"ok":false,"error":{"code":"invalid_request","retryable":false,"outcomeUnknown":false}})),
-            };
-            let guard_command = if matches!(&args.request, crate::spellcast::workbench::WorkbenchRead::MutationStatus { .. }) { "spellcast_workbench_receipt" } else { cmd };
-            serde_json::to_value(app.state::<crate::spellcast::workbench::WorkbenchAccess>()
-                .read_device_authorized(args.request, &context.device, || authorize_spellcast_request(app, guard_command, context).is_ok()).await)
-                .map_err(|_| "[spellcast:invalid_response]".into())
-        }
-        "spellcast_workbench_mutate" => {
-            let args: SpellcastWorkbenchMutationArgs = match serde_json::from_value(raw) {
-                Ok(args) => args,
-                Err(_) => return Ok(serde_json::json!({"ok":false,"error":{"code":"invalid_request","retryable":false,"outcomeUnknown":false}})),
-            };
-            serde_json::to_value(app.state::<crate::spellcast::workbench::WorkbenchAccess>()
-                .mutate_device_authorized(args.request, &context.device, || authorize_spellcast_request(app, "spellcast_workbench_mutate", context).is_ok())
-                .await).map_err(|_| "[spellcast:invalid_response]".into())
-        }
-        // Legacy wire shape, same approved all-project scope and close/revoke gates.
-        "spellcast_status" => {
-            ser(app.state::<crate::spellcast::workbench::WorkbenchAccess>()
-                .legacy_status_authorized(|| authorize_spellcast_request(app, cmd, context).is_ok()).await)
-        }
-        "spellcast_query" => {
-            let args: SpellcastQueryArgs = parse_args(&raw)?;
-            ser(app.state::<crate::spellcast::workbench::WorkbenchAccess>()
-                .legacy_query_authorized(args.request, || authorize_spellcast_request(app, cmd, context).is_ok()).await)
-        }
         // config
         "development_profile_active" => ser(Ok::<_, String>(crate::development_profile::development_profile_active())),
         "get_cli_config" => ser(crate::config::get_cli_config()),
@@ -909,9 +833,7 @@ pub(super) async fn dispatch(
         "get_app_settings" => ser(crate::settings::get_app_settings()),
         "update_app_settings" => {
             let a: UpdateSettingsArgs = parse_args(&raw)?;
-            let db = app.state::<crate::AppState>().db.clone();
-            ser(crate::settings::update_settings_authorized(app.clone(), a.settings,
-                || authorize_spellcast_context(&db, "spellcast_workbench_set_enabled", context).is_ok()))
+            ser(crate::settings::update_app_settings(app.clone(), a.settings))
         }
         // Engine management always executes on the host, including probes and installers.
         "cli_version_status" => {
@@ -973,6 +895,10 @@ pub(super) async fn dispatch(
             let a: QuotaArgs = parse_args(&raw)?;
             ser(crate::agy_quota::agy_quota_read(app.state(), a.provider_id, a.force, a.cache_only, a.workspace_path).await)
         }
+        "agy_vertex_credits_read" => {
+            let a: QuotaArgs = parse_args(&raw)?;
+            ser(crate::agy_vertex_credits::agy_vertex_credits_read(app.clone(), a.force).await)
+        }
         "throughput_stats_read" => {
             let a: ThroughputStatsArgs = parse_args(&raw)?;
             ser(crate::throughput_stats::throughput_stats_read(app.state(), a.engine, a.session_id, a.workspace_path))
@@ -982,28 +908,16 @@ pub(super) async fn dispatch(
             let a: ActiveRunIdsArgs = parse_args(&raw)?;
             ser(crate::engine::active_run_ids(app.state(), a.run_ids))
         }
-        "leader_snapshot" => ser(crate::leader::snapshot()),
-        "leader_set_mode" => {
-            let a: LeaderModeArgs = parse_args(&raw)?;
-            ser(crate::leader::set_mode(&app.state::<crate::AppState>().db,
-                a.engine, a.session_id, a.workspace_path, a.enabled))
-        }
-        "leader_branch_action" => {
+        "task_snapshot" => ser(crate::leader::snapshot()),
+        "task_branch_action" => {
             let a: LeaderBranchArgs = parse_args(&raw)?;
             ser(crate::leader::branch_action(&app.state::<crate::AppState>().db,
                 a.parent_engine, a.parent_session_id, a.workspace_path, a.branch_id, a.action, a.ttl_seconds).await)
         }
-        "leader_group_action" => {
+        "task_group_action" => {
             let a: LeaderGroupArgs = parse_args(&raw)?;
             ser(crate::leader::group_action(&app.state::<crate::AppState>().db,
                 a.engine, a.session_id, a.workspace_path, a.action).await)
-        }
-        "send_leader_message" => {
-            let a: SendMessageArgs = parse_args(&raw)?;
-            ser(crate::engine::send_leader_message_authorized(&app.state::<crate::AppState>(),
-                a.engine, a.workspace_path, a.session_id, a.prompt, a.image_paths,
-                a.model, a.effort, a.permission, a.provider_id, a.run_id, a.computer_use,
-                a.claude_ultracode, a.claude_haiku_assist).await)
         }
         "send_message" => {
             let a: SendMessageArgs = parse_args(&raw)?;
@@ -1034,6 +948,7 @@ pub(super) async fn dispatch(
                 parent_session_id: Option<String>,
                 side_session_id: Option<String>,
                 prompt: String,
+                image_paths: Option<Vec<String>>,
                 ephemeral: bool,
                 fallback_transcript: Option<String>,
                 model: Option<String>,
@@ -1049,6 +964,7 @@ pub(super) async fn dispatch(
                 a.parent_session_id,
                 a.side_session_id,
                 a.prompt,
+                a.image_paths,
                 a.ephemeral,
                 a.fallback_transcript,
                 a.model,
@@ -1061,6 +977,20 @@ pub(super) async fn dispatch(
         "cleanup_side_session" => {
             let a: SideSessionArgs = parse_args(&raw)?;
             ser(crate::engine::cleanup_side_session(app.state(), a.engine, a.session_id, a.workspace_path, a.parent_session_id).await)
+        }
+        "interactive_answer_read" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Args { identity: String, source: String }
+            let a: Args = parse_args(&raw)?;
+            ser(crate::interactive_answer_state::interactive_answer_read(a.identity, a.source))
+        }
+        "interactive_answer_write" | "interactive_answer_reset" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Args { identity: String, source: String, expected_revision: u64, values: serde_json::Map<String, Value> }
+            let a: Args = parse_args(&raw)?;
+            ser(crate::interactive_answer_state::interactive_answer_write(a.identity, a.source, a.expected_revision, a.values))
         }
         "promote_side_session" => {
             let a: SideSessionArgs = parse_args(&raw)?;
@@ -1753,15 +1683,15 @@ pub(super) async fn dispatch(
 // browser writes. An authenticated LAN-token connection has no device row.
 fn collaboration_write_required(command: &str) -> Option<bool> {
     match command {
-        "active_run_ids" | "leader_snapshot" | "list_plan_reviews" | "mcp_inventory" | "skills_hub_query"
+        "active_run_ids" | "task_snapshot" | "list_plan_reviews" | "mcp_inventory" | "skills_hub_query"
         | "grant_scope" | "list_granted_roots" | "plugin_list" | "plugin_read_artwork"
         | "plugin_read_file" | "plugin_storage_get"
         | "cli_version_status" | "cli_update_plan" | "cli_update_snapshot"
         | "dsh_host_status" | "pi_family_auth_list" | "pi_family_models_config_read"
-        | "claude_quota_read" | "codex_quota_read" | "codex_context_window_read" | "agy_quota_read" | "throughput_stats_read" | "git_worktree_list" | "git_worktree_creation_snapshot"
+        | "claude_quota_read" | "codex_quota_read" | "codex_context_window_read" | "agy_quota_read" | "agy_vertex_credits_read" | "throughput_stats_read" | "git_worktree_list" | "git_worktree_creation_snapshot"
         | "git_branch_merged" | "git_resolve_pr" | "remote_control_active" => Some(false),
         "runtime_worker_start" | "runtime_worker_control" | "runtime_worker_plan_review"
-        | "leader_set_mode" | "leader_branch_action" | "leader_group_action" | "send_leader_message"
+        | "task_branch_action" | "task_group_action"
         | "respond_plan_review" | "add_workspace" | "plugin_add_workspace" | "mcp_set_enabled"
         | "mcp_probe" | "skills_hub_mutate" | "grant_root" | "revoke_granted_root"
         | "plugin_agent_start" | "plugin_agent_interrupt" | "plugin_http_request"
@@ -1790,26 +1720,6 @@ fn authorize_collaboration_context(db: &crate::db::Db, command: &str, context: &
     if authorized { Ok(()) } else { Err("Remote access is no longer authorized; reconnect this device".into()) }
 }
 
-fn authorize_spellcast_request(app: &tauri::AppHandle, command: &str, context: &super::RequestContext) -> Result<(), String> {
-    authorize_spellcast_context(&app.state::<crate::AppState>().db, command, context)?;
-    if matches!(command, "spellcast_query" | "spellcast_workbench_read" | "spellcast_workbench_mutate" | "spellcast_workbench_receipt")
-        && !app.state::<crate::spellcast::workbench::WorkbenchAccess>().connection_generation_matches(&context.connection_generation) {
-        return Err("[spellcast:disabled]".into());
-    }
-    Ok(())
-}
-
-fn authorize_spellcast_context(db: &crate::db::Db, command: &str, context: &super::RequestContext) -> Result<(), String> {
-    if matches!(command, "spellcast_native_pin" | "spellcast_native_unpin") {
-        return Err("[spellcast:native_confirmation_required]".into());
-    }
-    if command.starts_with("spellcast_") {
-        let write = matches!(command, "spellcast_workbench_mutate" | "spellcast_workbench_set_enabled" | "spellcast_workbench_receipt" | "spellcast_native_pin");
-        if !context.authorized(db, write) { return Err("[spellcast:device_unauthorized]".into()); }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod follow_up_args_tests {
     use super::*;
@@ -1835,8 +1745,8 @@ mod follow_up_args_tests {
         let db = crate::db::Db::open_at(std::path::Path::new(":memory:")).unwrap();
         let commands = [
             ("active_run_ids", false),
-            ("leader_snapshot", false), ("leader_set_mode", true), ("leader_branch_action", true),
-            ("leader_group_action", true), ("send_leader_message", true), ("list_plan_reviews", false),
+            ("task_snapshot", false), ("task_branch_action", true),
+            ("task_group_action", true), ("list_plan_reviews", false),
             ("respond_plan_review", true), ("runtime_worker_plan_review", true), ("mcp_inventory", false), ("mcp_set_enabled", true),
             ("mcp_probe", true), ("skills_hub_query", false), ("skills_hub_mutate", true),
             ("grant_scope", false), ("grant_root", true), ("list_granted_roots", false),
@@ -1849,7 +1759,7 @@ mod follow_up_args_tests {
             ("dsh_host_status", false), ("dsh_host_start", true), ("dsh_host_stop", true),
             ("pi_family_auth_list", false), ("pi_family_models_config_read", false),
             ("pi_family_auth_set_api_key", true), ("pi_family_auth_delete_credential", true), ("pi_family_models_config_write", true),
-            ("claude_quota_read", false), ("codex_quota_read", false), ("codex_context_window_read", false), ("codex_context_window_write", true), ("agy_quota_read", false), ("throughput_stats_read", false), ("git_worktree_list", false), ("git_worktree_creation_snapshot", false),
+            ("claude_quota_read", false), ("codex_quota_read", false), ("codex_context_window_read", false), ("codex_context_window_write", true), ("agy_quota_read", false), ("agy_vertex_credits_read", false), ("throughput_stats_read", false), ("git_worktree_list", false), ("git_worktree_creation_snapshot", false),
             ("git_branch_merged", false), ("git_resolve_pr", false), ("git_worktree_create", true),
             ("git_worktree_create_cancel", true), ("git_worktree_remove", true),
             ("plugin_install_from_path", true), ("plugin_install_from_marketplace", true),
@@ -1887,7 +1797,7 @@ mod follow_up_args_tests {
             let no_origin = super::super::RequestContext::from_handshake(&db, String::new(), false);
             assert_eq!(authorize_collaboration_context(&db, command, &no_origin).is_ok(), read_only);
         }
-        for excluded in ["unknown_command", "plugin_quarantine", "host_chat_ready", "spellcast_native_pin", "restart_app"] {
+        for excluded in ["unknown_command", "plugin_quarantine", "host_chat_ready", "spellcast_native_pin", "restart_app", "task_delete_branch"] {
             assert_eq!(collaboration_write_required(excluded), None);
         }
     }
@@ -1942,12 +1852,6 @@ mod follow_up_args_tests {
     #[test]
     fn leader_web_args_preserve_identity_actions_and_ttl() {
         let identity = json!({"engine":"claude","sessionId":"parent","workspacePath":"/ws"});
-        let mut mode = identity.clone();
-        mode["enabled"] = json!(true);
-        let parsed: LeaderModeArgs = parse_args(&mode).unwrap();
-        assert_eq!((parsed.engine.as_str(), parsed.session_id.as_str(), parsed.workspace_path.as_str(), parsed.enabled), ("claude", "parent", "/ws", true));
-        mode["device"] = json!("spoofed");
-        assert!(parse_args::<LeaderModeArgs>(&mode).is_err());
         for action in ["archive", "restore", "delete"] {
             let mut group = identity.clone();
             group["action"] = json!(action);
@@ -2083,38 +1987,6 @@ mod follow_up_args_tests {
         assert_eq!((delete.id.as_str(),delete.key.as_str()), ("tools","state"));
         assert!(parse_args::<PluginStorageSetArgs>(&json!({"pluginId":"tools","key":"state","value":true})).is_err());
         assert!(parse_args::<PluginStorageGetArgs>(&json!({"id":"tools"})).is_err());
-    }
-
-    #[test]
-    fn spellcast_native_identity_confirmation_cannot_be_dispatched_by_web() {
-        let db = crate::db::Db::open_at(std::path::Path::new(":memory:")).unwrap();
-        db.web_device_touch("approved", "synthetic", 1).unwrap();
-        db.web_device_approve("approved", 2).unwrap();
-        let context = super::super::RequestContext::from_handshake(&db, "approved".into(), true);
-        for command in ["spellcast_native_pin", "spellcast_native_unpin"] {
-            assert_eq!(authorize_spellcast_context(&db, command, &context).unwrap_err(), "[spellcast:native_confirmation_required]");
-        }
-    }
-
-    #[test]
-    fn spellcast_commands_reuse_the_exact_device_grant_and_recheck_revocation() {
-        let db = crate::db::Db::open_at(std::path::Path::new(":memory:")).unwrap();
-        db.web_device_touch("paired-device", "synthetic fixture", 1).unwrap();
-        for command in ["spellcast_status", "spellcast_query", "spellcast_workbench_status", "spellcast_workbench_set_enabled", "spellcast_workbench_read", "spellcast_workbench_mutate"] {
-            for device in ["", "missing-device", "paired-device"] {
-                let context = super::super::RequestContext::from_handshake(&db, device.into(), true);
-                assert_eq!(authorize_spellcast_context(&db, command, &context).unwrap_err(), "[spellcast:device_unauthorized]");
-            }
-            db.web_device_approve("paired-device", 2).unwrap();
-            let context = super::super::RequestContext::from_handshake(&db, "paired-device".into(), true);
-            assert!(authorize_spellcast_context(&db, command, &context).is_ok());
-            db.web_device_revoke("paired-device").unwrap();
-            assert!(authorize_spellcast_context(&db, command, &context).is_err());
-            db.web_device_touch("paired-device", "synthetic fixture", 3).unwrap();
-        }
-        // Existing non-Spellcast commands retain their upstream LAN/relay behavior.
-        let context = super::super::RequestContext::from_handshake(&db, String::new(), false);
-        assert!(authorize_spellcast_context(&db, "list_workspaces", &context).is_ok());
     }
 
     #[test]

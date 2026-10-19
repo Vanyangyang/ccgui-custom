@@ -1,4 +1,5 @@
 pub mod agent_catalog;
+pub mod app_cache;
 pub mod auto_title;
 pub mod agents;
 pub mod browser;
@@ -8,6 +9,7 @@ pub mod claude_quota;
 pub mod codex_quota;
 pub mod codex_context_window;
 pub mod agy_quota;
+pub mod agy_vertex_credits;
 pub mod cursor_quota;
 pub mod throughput_stats;
 pub mod computer_use;
@@ -25,6 +27,10 @@ pub mod fonts;
 pub mod git;
 pub mod git_worktree;
 pub mod history;
+pub mod interactive_answer_state;
+mod assistant_notices;
+#[cfg(feature = "test-harness")]
+pub use assistant_notices::native_fixture::run as run_assistant_notices_fixture;
 pub mod host_chat;
 pub mod leader;
 pub mod mcp;
@@ -50,14 +56,18 @@ mod worker_host;
 mod worker_archive;
 mod handoff;
 mod live_update;
+mod frontend_assets;
 pub mod settings;
 pub mod skills_hub;
-pub mod spellcast;
+#[cfg(windows)]
+mod process_liveness;
 pub mod slash_commands;
 mod launch_protection;
 mod startup;
 #[cfg(windows)]
 mod single_instance;
+#[cfg(windows)]
+mod windows_shortcuts;
 pub mod terminal;
 pub mod updater;
 pub mod usage;
@@ -178,6 +188,11 @@ pub fn run() {
     paths::ensure_dirs().expect("failed to create app home");
     if let Err(error) = handoff::load_resume(options.resume.as_deref()) {
         eprintln!("[live-update] {error}");
+        std::process::exit(1);
+    }
+    let mut context = tauri::generate_context!();
+    if let Err(error) = frontend_assets::configure(&mut context) {
+        eprintln!("[frontend-assets] {error}");
         std::process::exit(1);
     }
     let running_workers = worker_host::startup_workers().unwrap_or_else(|error| {
@@ -301,16 +316,7 @@ pub fn run() {
             // otherwise every provider mutation panics with "state() called
             // before manage()".
             app.manage(config::ConfigStore::default());
-            // Persistent default-on local connection; this never starts Spellcast
-            // or a model. Only the fixed, safe projects GET probes a running service.
-            app.manage(spellcast::workbench::WorkbenchAccess::from_env());
-            development_profile::run_automatic(|| {
-            let connection_app = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let access = connection_app.state::<spellcast::workbench::WorkbenchAccess>();
-                let _ = access.status_authorized(|| true).await;
-            });
-            });
+            assistant_notices::init(app.handle());
             app.manage(Arc::clone(&claude_quota::STATE));
             claude_quota::install_events(app.handle());
             app.manage(Arc::clone(&codex_quota::STATE));
@@ -325,7 +331,7 @@ pub fn run() {
                 eprintln!("[cu-overlay] init failed (overlay disabled): {error}");
             }
             if let Err(error) = leader::init(app.handle()) {
-                eprintln!("[leader] init failed (Leader tools unavailable): {error}");
+                eprintln!("[leader] init failed (task tools unavailable): {error}");
             }
             });
             let restored = tauri::async_runtime::block_on(handoff::restore_services(app.handle(), &running_workers))
@@ -477,6 +483,9 @@ pub fn run() {
             // The pet is a separate transparent native window. It is created
             // only when the persisted setting is enabled; the default is off.
             development_profile::run_automatic(|| pet_overlay::init(app.handle()));
+            #[cfg(windows)]
+            development_profile::run_automatic(windows_shortcuts::spawn_startup_repair);
+            development_profile::run_automatic(|| app_cache::spawn_startup_cache_maintenance());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -486,6 +495,11 @@ pub fn run() {
                 // must destroy it before the app can exit.
                 if window.label() != "main" {
                     return;
+                }
+                // A secondary reminder window must not keep the process alive
+                // after the main window is gone. stop() never waits on presentation.
+                if let Some(notices) = window.try_state::<Arc<assistant_notices::Service>>() {
+                    notices.stop();
                 }
                 tauri::async_runtime::block_on(worker_host::shutdown(handoff::preserving_workers()));
                 #[cfg(windows)]
@@ -510,6 +524,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             handoff::live_update_status,
+            handoff::live_update_request,
             handoff::live_update_stage,
             handoff::live_update_begin,
             handoff::live_update_activate,
@@ -523,14 +538,24 @@ pub fn run() {
             worker_host::runtime_worker_control,
             worker_host::runtime_worker_start,
             development_profile::development_profile_active,
-            spellcast::spellcast_status,
-            spellcast::spellcast_query,
-            spellcast::workbench::spellcast_workbench_status,
-            spellcast::workbench::spellcast_workbench_set_enabled,
-            spellcast::workbench::spellcast_workbench_read,
-            spellcast::workbench::spellcast_workbench_mutate,
-            spellcast::workbench::spellcast_native_pin,
-            spellcast::workbench::spellcast_native_unpin,
+            interactive_answer_state::interactive_answer_read,
+            interactive_answer_state::interactive_answer_write,
+            interactive_answer_state::interactive_answer_reset,
+            assistant_notices::assistant_notices_status,
+            assistant_notices::assistant_notices_configure,
+            assistant_notices::assistant_notices_displays,
+            assistant_notices::assistant_notices_attach,
+            assistant_notices::assistant_notices_sync,
+            assistant_notices::assistant_notices_list,
+            assistant_notices::assistant_notices_history,
+            assistant_notices::assistant_notices_read,
+            assistant_notices::assistant_notices_pin,
+            assistant_notices::assistant_notices_open,
+            assistant_notices::assistant_notices_focus_ack,
+            assistant_notices::assistant_notices_hold,
+            assistant_notices::assistant_notices_drag,
+            assistant_notices::assistant_notices_pointer,
+            assistant_notices::assistant_notices_size,
             // 窗口
             settings::restart_app,
             // Private desktop chat relay; only the main webview may answer.
@@ -540,10 +565,10 @@ pub fn run() {
             host_chat::host_chat_ledger_get,
             host_chat::host_chat_ledger_set,
             host_chat::host_chat_ledger_delete,
-            leader::leader_snapshot,
-            leader::leader_set_mode,
-            leader::leader_branch_action,
-            leader::leader_group_action,
+            leader::task_snapshot,
+            leader::task_branch_action,
+            leader::task_delete_branch,
+            leader::task_group_action,
             // config
             config::get_cli_config,
             claude_quota::claude_quota_read,
@@ -551,6 +576,7 @@ pub fn run() {
             codex_context_window::codex_context_window_read,
             codex_context_window::codex_context_window_write,
             agy_quota::agy_quota_read,
+            agy_vertex_credits::agy_vertex_credits_read,
             cursor_quota::cursor_quota_read,
             throughput_stats::throughput_stats_read,
             config::upsert_provider,
@@ -617,7 +643,6 @@ pub fn run() {
             engine::cleanup_side_session,
             engine::promote_side_session,
             engine::active_run_ids,
-            engine::send_leader_message,
             engine::interrupt_session,
             engine::interrupt_turn,
             engine::stop_native_task,
@@ -664,6 +689,9 @@ pub fn run() {
             history::reader::rename_session,
             auto_title::suggest_session_title,
             auto_title::auto_title_models,
+            app_cache::summarize_session_handoff,
+            app_cache::inspect_app_cache,
+            app_cache::prune_app_cache,
             history::reader::remember_session_model,
             history::reader::remember_session_effort,
             history::reader::remember_claude_ultracode,
@@ -788,10 +816,13 @@ pub fn run() {
             cli_lifecycle::cli_update_snapshot,
             cli_lifecycle::cli_update,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(host) = app.try_state::<Arc<assistant_notices::Service>>() {
+                    host.stop();
+                }
                 #[cfg(windows)]
                 if let Err(error) = startup::withdraw_instance_marker(app) {
                     eprintln!("[single-instance] exit retirement failed: {error}");

@@ -2,7 +2,7 @@ use super::*;
 use axum::http::{HeaderMap, HeaderValue};
 
 #[test]
-fn spellcast_reapproval_same_millisecond_and_disconnect_invalidate_original_context() {
+fn request_reapproval_same_millisecond_and_disconnect_invalidate_original_context() {
     let db = crate::db::Db::open_at(Path::new(":memory:")).unwrap();
     db.web_device_touch("a", "synthetic", 1).unwrap();
     let unapproved = RequestContext::from_handshake(&db, "a".into(), true);
@@ -29,7 +29,7 @@ fn spellcast_reapproval_same_millisecond_and_disconnect_invalidate_original_cont
 }
 
 #[test]
-fn spellcast_origin_requires_real_header_host_and_relay_tcp_provenance() {
+fn request_origin_requires_real_header_host_and_relay_tcp_provenance() {
     let peer: SocketAddr = "127.0.0.1:43123".parse().unwrap();
     let allowed = vec!["http://127.0.0.1:5329".into()];
     let mut headers = HeaderMap::new();
@@ -72,7 +72,7 @@ fn spellcast_origin_requires_real_header_host_and_relay_tcp_provenance() {
 }
 
 #[test]
-fn spellcast_legacy_missing_origin_is_read_only() {
+fn request_legacy_missing_origin_is_read_only() {
     let db = crate::db::Db::open_at(Path::new(":memory:")).unwrap();
     db.web_device_touch("a", "synthetic", 1).unwrap();
     db.web_device_approve("a", 2).unwrap();

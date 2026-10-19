@@ -127,6 +127,7 @@ pub(crate) fn validate_manifest(
         serde_json::from_str(&content).map_err(|e| format!("parse {}: {e}", path.display()))?;
 
     require_valid_id(&manifest.id)?;
+    super::require_supported_plugin(&manifest.id)?;
     if manifest.name.trim().is_empty() {
         return Err(format!("{}: manifest name must not be empty", manifest.id));
     }

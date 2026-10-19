@@ -358,10 +358,15 @@ export const builtinSearchEntries: SettingsSearchEntry[] = [
     anchor: `leaderModels:${engine}`,
     labelKey: "settings.leaderRestrictModels",
     sectionKey: `settings.engines.${engine}`,
-    keywords: [engine, "model", "child", "模型", "子任务"],
+    keywords: [engine, "model", "child", "task", "collaboration", "模型", "子任务", "协作"],
   })),
 
   ...ENGINE_IDS.flatMap(cliPageEntries),
+
+  ...(!isWeb ? ["enabled", "sources", "observerEnabled", "paused", "focusMode", "observerModel", "observerEffort", "voiceEnabled", "displayTarget", "bodyTextPercent", "titleTextPercent", "interfaceTextPercent"].map(anchor => ({
+    page: "assistantNotices", anchor, labelKey: `assistantNotices.${anchor}`, sectionKey: "assistantNotices.title",
+    keywords: ["assistant", "aside", "reminder", "voice", "助手", "旁白", "播报"],
+  })) : []),
 
   ...agentsPromptsEntries,
 

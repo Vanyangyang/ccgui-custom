@@ -32,12 +32,6 @@ export function proxyEnvironment(base = process.env) {
 function nativeEnvironment() {
   const env = proxyEnvironment();
   delete env.CARGO_TARGET_DIR;
-  if (process.platform === 'win32') {
-    const perlRoot = 'G:/VibeProj/spellcast/artifacts/ccgui-compat/tools/strawberry-5.32.1.1';
-    env.PERL = path.join(perlRoot, 'perl/bin/perl.exe');
-    const key = Object.keys(env).find(k => k.toLowerCase() === 'path') ?? 'Path';
-    env[key] = `${path.join(perlRoot, 'perl/bin')};${path.join(perlRoot, 'c/bin')};${env[key] ?? ''}`;
-  }
   return env;
 }
 async function run(label, exe, args, cwd, env, log) {
@@ -91,13 +85,13 @@ async function check() {
     await run('native task control', 'cargo', ['test', '--quiet', 'native_task_control', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
     await run('native host chat', 'cargo', ['test', '--quiet', 'host_chat', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
     await run('native Codex', 'cargo', ['test', '--quiet', 'engine::codex', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
-    await run('native Spellcast', 'cargo', ['test', '--quiet', 'spellcast', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
+    await run('native assistant notices', 'cargo', ['test', '--quiet', 'assistant_notices', '--lib', '--', '--test-threads=1'], path.join(ROOT, 'src-tauri'), env, log);
     await run('native plugin boundaries', 'cargo', ['test', '--quiet', 'plugin_caps', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
     await run('native Leader', 'cargo', ['test', '--quiet', 'leader', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
     await run('native history archive and deletion', 'cargo', ['test', '--quiet', 'history::reader::', '--lib'], path.join(ROOT, 'src-tauri'), env, log);
     await run('native isolated send path', 'cargo', ['test', '--quiet', '--features', 'test-harness', '--test', 'send_path'], path.join(ROOT, 'src-tauri'), env, log);
     git(['diff', '--check']);
-    recordVerification(production, checkedHead, ['maintenance safety', 'privacy boundary', 'types', 'vitest', 'native quota', 'native auto title', 'native isolated title calls', 'native single instance', 'native startup modes', 'native relay transport', 'native passive throughput', 'native task control', 'native host chat', 'native Codex', 'native Spellcast', 'native plugin boundaries', 'native Leader', 'native history archive and deletion', 'native isolated send path', 'diff']);
+    recordVerification(production, checkedHead, ['maintenance safety', 'privacy boundary', 'types', 'vitest', 'native quota', 'native auto title', 'native isolated title calls', 'native single instance', 'native startup modes', 'native relay transport', 'native passive throughput', 'native task control', 'native host chat', 'native Codex', 'native assistant notices', 'native plugin boundaries', 'native Leader', 'native history archive and deletion', 'native isolated send path', 'diff']);
     console.log(JSON.stringify({ passed: true, log: filename }));
   } finally { log.end(); }
 }

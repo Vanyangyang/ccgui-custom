@@ -29,6 +29,36 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.1.1+protected.34",
+    date: "2026-10-16",
+    content: {
+      zh: `定制维护版
+- **Spellcast 桌面直连**：增加独立宿主开关、持久化完成通知与精确会话回跳，隔离旧轮次、取消与崩溃恢复。需要配套 Spellcast 新版及明确的宿主授权；旧服务和未更新通知助手不会被误认为已经接管。
+- **固定 Vertex 旁白**：获得 Spellcast 观察票据后，使用 Gemini 4 Argon / medium / Vertex 生成独立气泡；保留 App 的暂停和观察器控制，不启动 Agent 工具或回退订阅。
+- **Intelligence UI 参数**：按来源和源码保存参数，支持重启恢复、保存冲突处理与重新加载；当前参数可追加到来源会话草稿，由用户决定发送。
+- **旁聊截图**：Sidechat 支持截图粘贴、预览、移除及纯图片发送；带图的 /btw、/sidechat 正确路由，发送失败保留附件。`,
+      en: `Maintained custom build
+- **Spellcast desktop connection**: add a separate host switch, durable completion delivery and exact conversation focus, with turn isolation, cancellation and crash recovery. Requires a matching Spellcast build and explicit host authorization; older services and notification helpers remain on their existing paths.
+- **Fixed Vertex observer**: after Spellcast grants an observation ticket, use Gemini 4 Argon / medium / Vertex for independent bubbles. Preserve App pause and observer controls, without Agent tools or subscription fallback.
+- **Intelligence UI parameters**: persist values by source and program, restore them after restart, and handle save conflicts and explicit reloads. Append current parameters to the source conversation draft for the user to send.
+- **Sidechat screenshots**: support image paste, preview, removal and image-only messages. Route /btw and /sidechat with images correctly and retain attachments when sending fails.`,
+    },
+  },
+  {
+    version: "1.1.1+protected.33",
+    date: "2026-10-16",
+    content: {
+      zh: `定制维护版
+- **自更新构建**：按实际输入与工具配置校验并复用本机构建产物；增加独立的增量构建配置，正式发行配置保持不变。
+- **前端独立打包**：支持从完整校验的版本目录加载前端资源。原生代码与兼容契约未变时，后续界面更新可复用原生程序；资源与程序一同切换和回退。
+- **AGY 额度**：跳过 CLI 已禁用的额度窗口，避免其缺少重置时间导致有效额度全部丢失。`,
+      en: `Maintained custom build
+- **Self-update builds**: verify and reuse local artifacts against actual inputs and tool configuration. Add a separate incremental build profile while preserving the distribution profile.
+- **Separate frontend packaging**: load frontend assets from a fully verified release directory. Later UI updates can reuse the native executable when native inputs and compatibility remain unchanged. Assets and executable switch and roll back together.
+- **AGY quotas**: skip quota windows disabled by the CLI so missing reset times in those windows do not discard valid quotas.`,
+    },
+  },
+  {
     version: "1.1.1+protected.32",
     date: "2026-10-16",
     content: {

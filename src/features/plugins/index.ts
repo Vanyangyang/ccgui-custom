@@ -32,7 +32,9 @@ export function startPluginSystem(): () => void {
   if (consumers === 1) {
     const controller = new AbortController();
     startup = controller;
-    void ensurePluginSync()
+    void Promise.resolve()
+      .then(async () => { if (await ipcBackend.developmentProfileActive?.()) controller.abort(); })
+      .then(() => controller.signal.aborted ? undefined : ensurePluginSync())
       .then(() => bootstrapWithRetry(controller.signal))
       .then(() => controller.signal.aborted ? undefined : usePluginsStore.getState().refresh())
       // Update hints (plan ADR-4): check at startup and once every 24h.
