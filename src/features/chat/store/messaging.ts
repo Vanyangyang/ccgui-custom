@@ -34,7 +34,7 @@ import {
   type QueuedMessage,
   type SessionState,
 } from "./stream";
-import { mergeUsage, parseUsage } from "../usage";
+import { latestMessageUsage, mergeUsage, parseUsage } from "../usage";
 import { settleThroughput } from "../throughput";
 import { persistClaudeUltracode } from "./claude-ultracode";
 import { beginRuntimeOperation, guardRuntimeActions, isRuntimeSubmissionPaused } from "@/lib/runtime-checkpoint";
@@ -1738,8 +1738,7 @@ export function createMessagingActions(
             targetTab?.workspacePath ?? "",
             100,
           );
-          const latestUsage =
-            [...page.messages].reverse().find((m) => m.usage)?.usage ?? null;
+          const latestUsage = latestMessageUsage(page.messages);
           if (!latestUsage) return;
           const current = get().bySession[targetKey]?.usage;
           // A report that landed while this read was in flight replaced the

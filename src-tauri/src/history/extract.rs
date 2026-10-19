@@ -1477,7 +1477,7 @@ const CLAUDE_INTERRUPT_MARKERS: [&str; 2] = [
 
 /// Model name Claude Code stamps on replies it generates without an API
 /// call (rate-limit and other API error notices).
-const CLAUDE_SYNTHETIC_MODEL: &str = "<synthetic>";
+pub(crate) const CLAUDE_SYNTHETIC_MODEL: &str = "<synthetic>";
 
 fn is_claude_interrupt_text(text: &str) -> bool {
     CLAUDE_INTERRUPT_MARKERS.contains(&text.trim())
