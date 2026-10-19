@@ -26,6 +26,8 @@ export function SubscriptionQuotaStatus({ engine = "claude", snapshot, loading, 
   const quota = snapshot
     ? validSubscriptionQuotaSnapshot(snapshot, now, conversationQuota ? { retainUntilNext: true } : undefined)
     : undefined;
+  const fiveHourUsed = quota?.windows.fiveHour?.usedPercentage;
+  const fiveHourRemaining = fiveHourUsed === undefined ? undefined : 100 - fiveHourUsed;
   const sevenDayUsed = quota?.windows.sevenDay?.usedPercentage;
   const sevenDayRemaining = sevenDayUsed === undefined ? undefined : 100 - sevenDayUsed;
   // Credits and reset chances are informational and only trusted while the
@@ -36,7 +38,7 @@ export function SubscriptionQuotaStatus({ engine = "claude", snapshot, loading, 
   const plan = t(engine === "codex" ? "chat.codexQuotaPlan" : "chat.quotaPlan");
   const percentage = (value: number | undefined) => value === undefined ? "—" : `${new Intl.NumberFormat(i18n.language, { maximumFractionDigits: 2 }).format(value)}%`;
   const summary = t("chat.quotaSummary", {
-    fiveHour: percentage(quota?.windows.fiveHour?.usedPercentage),
+    fiveHour: percentage(fiveHourRemaining),
     sevenDay: percentage(sevenDayRemaining),
   });
   const resets = (["fiveHour", "sevenDay"] as const).flatMap(name => {
@@ -103,10 +105,10 @@ export function SubscriptionQuotaStatus({ engine = "claude", snapshot, loading, 
             const window = quota?.windows[name];
             return <div key={name} className="flex flex-col gap-1">
               <div className="flex items-center justify-between gap-3 text-caption-1-regular text-text-secondary">
-                <dt>{t(name === "fiveHour" ? "chat.quotaFiveHour" : "chat.quotaSevenDayRemaining")}</dt>
-                <dd>{percentage(name === "fiveHour" ? window?.usedPercentage : sevenDayRemaining)}</dd>
+                <dt>{t(name === "fiveHour" ? "chat.quotaFiveHourRemaining" : "chat.quotaSevenDayRemaining")}</dt>
+                <dd>{percentage(name === "fiveHour" ? fiveHourRemaining : sevenDayRemaining)}</dd>
               </div>
-              <QuotaMeter usedPercentage={window?.usedPercentage} remaining={name === "sevenDay"} />
+              <QuotaMeter usedPercentage={window?.usedPercentage} remaining />
               <p className="text-caption-1-regular text-text-tertiary">
                 {/* 【对话额度】重置时间已过时保留上次比例，只去掉倒计时；从未提供重置时间时仍说明未提供。 */}
                 {window?.resetsAt !== undefined && window.resetsAt > now ? <>
