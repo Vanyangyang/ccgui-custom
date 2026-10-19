@@ -544,12 +544,12 @@ export const en: Messages = {
       "Remove this workspace? Only the record is removed, files stay on disk.",
     selfDevBadge: "Self-Dev",
     selfDevBadgeHint:
-      "CC GUI dedicated self-development workspace (client source & live update)",
+      "CC GUI dedicated self-development workspace (use this project directly to DIY customize CC GUI and live self-update)",
     removeSelfDevWorkspace: "Remove self-dev workspace (requires consent)",
     confirmRemoveSelfDevWorkspaceTitle:
       'Remove CC GUI self-dev workspace "{{name}}" from the workspace list?',
     confirmRemoveSelfDevWorkspaceNotice:
-      "Notice: This directory is CC GUI's dedicated self-development workspace for maintaining source code and live updates. Removing it from the workspace list will not delete files on disk. You can reopen it anytime in Settings → Workspaces → CC GUI Self-Dev Workspace (or Settings → Check for Updates → Live Update).",
+      "Notice: This directory is CC GUI's dedicated self-development workspace—use this project directly whenever you want to DIY customize CC GUI and live self-update. Removing it from the workspace list will not delete files on disk. You can reopen it anytime in Settings → Workspaces → CC GUI Self-Dev Workspace (or Settings → Check for Updates → Live Update).",
     confirmRemoveSelfDevWorkspaceConsent:
       "I understand this is CC GUI's dedicated self-development workspace and can be reopened in Settings → Workspaces → CC GUI Self-Dev Workspace",
     confirmRemoveSelfDevWorkspaceConfirm: "Confirm removal",
@@ -2900,8 +2900,9 @@ export const en: Messages = {
       proxyAiScreenshotTip: "💡 Not sure what to fill in? Ask your local AI with a screenshot!\nTake a screenshot of this proxy settings page alongside your proxy app (Clash / v2rayN / Surge) and paste it into a local AI chat to ask: \"What proxy address should I enter here?\"",
       proxyProtectionTitle: "No Forced Proxy Gate by Default (Opt-in Protection)",
       proxyProtectionBody: "Launch proxy & firewall protection is OFF by default so fresh installs never block startup or lock your proxy port.\nOnly enable \"Launch proxy & firewall protection\" in Settings → Network Proxy if you want strict preflight checks before opening the window.",
-      selfUpdateWorkspaceTitle: "ccgui-custom [Self-Dev] Engineering Workspace",
-      selfUpdateWorkspaceBody: "The ccgui-custom workspace badged with [Self-Dev] in the sidebar is CC GUI's dedicated source directory. Removing it requires explicit confirmation, and you can reopen it anytime from Settings → Workspaces.\nSessions in this workspace automatically receive the ccgui-self-update skill and host self-update MCP tools.",
+      selfUpdateWorkspaceTitle: "Want to DIY & Customize CC GUI? Use ccgui-custom [Self-Dev]",
+      selfUpdateWorkspaceBody: "First-install onboarding spotlights this row directly: the ccgui-custom workspace badged with [Self-Dev] in the sidebar is CC GUI's own source directory.\nWhenever you want to DIY new features or tweak the UI and live self-update, just start a chat in this project! Sessions here automatically receive the ccgui-self-update skill and host self-update MCP tools.",
+      selfUpdateWorkspaceTip: "🛡️ Prominent removal guard: Removing this workspace opens a dedicated purple Notice card requiring an explicit consent checkbox (disk files are never deleted), and you can reopen it anytime in Settings → Workspaces → CC GUI Self-Dev Workspace.",
       selfUpdateFlowTitle: "How Live Self-Update Works",
       selfUpdateFlowBody: "1. Ask the AI in a ccgui-custom session to modify CC GUI and verify the changes. The AI automatically calls coordinate_self_update(ready), lighting up the \"Ready to update\" chip in the bottom status bar.\n2. Simply tell the AI \"Update\" (or import a package in Settings → Check for Updates → Update while running) to build, stage, and hot-swap to the new release with zero task interruption and automatic rollback on failure!",
       selfUpdateFlowTip: "💡 Tip: Verified edits are only registered as ready by default—the app never restarts without your explicit \"Update\" instruction.",

@@ -32,6 +32,7 @@ export function OnboardingInteractiveDemo({
 
   // Interactive states for hands-on sandbox controls
   const [proxyPreset, setProxyPreset] = useState<"7897" | "7890" | "10809">("7897");
+  const [selfDevRemoveConsented, setSelfDevRemoveConsented] = useState(false);
   const [handoffMode, setHandoffMode] = useState<"smart" | "local" | "excerpt">("smart");
   const [iuiWorkers, setIuiWorkers] = useState(6);
   const [iuiStrategy, setIuiStrategy] = useState<"conservative" | "balanced" | "aggressive">("balanced");
@@ -42,6 +43,7 @@ export function OnboardingInteractiveDemo({
     setStage(stepIndex % STAGE_COUNT);
     setAutoPlay(true);
     setIuiApplied(false);
+    setSelfDevRemoveConsented(false);
   }, [topic, stepIndex]);
 
   // Auto-cycle stages (Option 2 advantage: effortless animated step-by-step demo)
@@ -80,7 +82,7 @@ export function OnboardingInteractiveDemo({
   const stageLabels: Record<OnboardingTopicId, [string, string, string]> = isEn
     ? {
         proxy: ["1. Default Direct", "2. Optional Port", "3. Ask AI Screenshot"],
-        selfUpdate: ["1. Self-Dev Badge", "2. Auto Ready", "3. Hot Swap & Guard"],
+        selfUpdate: ["1. DIY Self-Dev Project", "2. AI Ready & Hot-Swap", "3. Removal Consent Guard"],
         handoff: ["1. Type /handoff", "2. Pick Summary", "3. Archive & Continue"],
         sidechat: ["1. Main Task Busy", "2. Split /sidechat", "3. Follow-up / Promote"],
         btw: ["1. Type /btw", "2. Instant Answer", "3. Zero Context Pollution"],
@@ -89,7 +91,7 @@ export function OnboardingInteractiveDemo({
       }
     : {
         proxy: ["1. 默认直连无拦截", "2. 按需填端口/保护", "3. 截图发 AI 问配置"],
-        selfUpdate: ["1. 自开发专属标识", "2. AI 验证自动就绪", "3. 一键热更新与回退"],
+        selfUpdate: ["1. DIY 自开发项目", "2. AI 改码一键热更新", "3. 移除防误删确认"],
         handoff: ["1. 输入 /handoff", "2. 切换摘要与模型", "3. 归档并无缝接力"],
         sidechat: ["1. 主会话运行中", "2. 右侧开 /sidechat", "3. 多轮追问或转独立"],
         btw: ["1. 输入 /btw 提问", "2. 原地秒回小卡片", "3. 零上下文污染"],
@@ -216,54 +218,92 @@ export function OnboardingInteractiveDemo({
 
         {topic === "selfUpdate" && (
           <div className="space-y-2">
-            <div className="flex items-center justify-between rounded-md border border-border-secondary bg-bg-primary px-2.5 py-1.5">
+            <div className="flex items-center justify-between rounded-md border border-status-purple-border/60 bg-status-purple-bg/20 px-2.5 py-1.5">
               <div className="flex items-center gap-2">
                 <FolderCode className="size-4 text-status-purple-text" />
                 <span className="font-medium text-text-primary">ccgui-custom</span>
-                <span className="rounded-full bg-status-purple-bg px-1.5 py-0.5 text-[10px] font-medium text-status-purple-text">
+                <span className="rounded-sm bg-status-purple-bg px-1.5 py-0.5 text-[10px] font-medium text-status-purple-text">
                   {isEn ? "Self-Dev" : "自开发"}
                 </span>
               </div>
               <span className="text-[11px] text-text-tertiary">
                 {stage === 0
                   ? isEn
-                    ? "Protected Workspace"
-                    : "防误删保护已开启"
+                    ? "DIY & Self-Update Here"
+                    : "DIY 改造客户端就用这个项目"
                   : stage === 1
                     ? isEn
                       ? "coordinate_self_update(ready)"
-                      : "AI 已自动登记就绪 (ready)"
+                      : "AI 验证后自动登记 待更新"
                     : isEn
-                      ? "Committed · Watchdog OK"
-                      : "热替换已生效 · 看门狗守护"}
+                      ? "Removal Consent Guard"
+                      : "防误删知情确认弹窗"}
               </span>
             </div>
-            <div className="flex items-center justify-between gap-2 rounded-md bg-bg-primary/70 px-2.5 py-1.5">
-              <span className="text-[11px] text-text-secondary">
-                {stage === 0
-                  ? isEn
-                    ? "Step 1: Open ccgui-custom in sidebar to edit CC GUI itself."
-                    : "① 在侧栏 ccgui-custom 中直接让 AI 修改客户端源码"
-                  : stage === 1
+
+            {stage !== 2 ? (
+              <div className="flex items-center justify-between gap-2 rounded-md bg-bg-primary/70 px-2.5 py-1.5">
+                <span className="text-[11px] text-text-secondary">
+                  {stage === 0
                     ? isEn
-                      ? "Step 2: AI runs tests and registers ready status automatically."
-                      : "② AI 完成验证后自动调用 coordinate_self_update(ready)"
+                      ? "① Want to DIY new features or tweak CC GUI? Start a chat directly inside ccgui-custom [Self-Dev]!"
+                      : "① 想自己 DIY 改造 CC GUI 并自更新？直接在侧栏 ccgui-custom [自开发] 新建会话让 AI 改代码！"
                     : isEn
-                      ? "Step 3: Click Update to snapshot, build, and hot-swap safely."
-                      : "③ 点击更新即可后台快照编译、无缝热切换（失败自动回退）"}
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  setAutoPlay(false);
-                  setStage((s) => (s + 1) % STAGE_COUNT);
-                }}
-                className="inline-flex shrink-0 items-center gap-1 rounded bg-bg-brand-secondary px-2 py-0.5 text-[11px] font-medium text-text-brand-secondary cursor-pointer"
+                      ? "② AI verifies & registers ready → tell AI \"Update\" to hot-swap with automatic rollback protection."
+                      : "② AI 验证后自动亮起「待更新」，对 AI 说「更新」即可无感热替换（异常自动回退）"}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAutoPlay(false);
+                    setStage((s) => (s + 1) % STAGE_COUNT);
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 rounded bg-bg-brand-secondary px-2 py-0.5 text-[11px] font-medium text-text-brand-secondary cursor-pointer"
+                >
+                  <RefreshCw className="size-3" />
+                  {isEn ? "Simulate Next" : "演练下一步"}
+                </button>
+              </div>
+            ) : (
+              <div
+                data-testid="onboarding-demo-self-dev-remove-guard"
+                className="space-y-1.5 rounded-md border border-status-purple-border bg-status-purple-bg/30 p-2"
               >
-                <RefreshCw className="size-3" />
-                {isEn ? "Simulate Next" : "演练下一步"}
-              </button>
-            </div>
+                <div className="text-[11px] font-medium text-status-purple-text">
+                  {isEn
+                    ? "🛡️ Notice when removing: Dedicated DIY self-dev directory (disk files stay intact; reopen anytime in Settings → Workspaces)."
+                    : "🛡️ 移除时弹出紫色「须知」：这是 CC GUI 专属 DIY 自开发工程目录（不删磁盘文件，下次可在「设置 → 工作区」重新打开）。"}
+                </div>
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <label className="flex cursor-pointer select-none items-center gap-1.5 text-[11px] text-text-primary">
+                    <input
+                      type="checkbox"
+                      checked={selfDevRemoveConsented}
+                      onChange={(e) => {
+                        setAutoPlay(false);
+                        setSelfDevRemoveConsented(e.target.checked);
+                      }}
+                      className="size-3.5 rounded accent-brand-primary"
+                    />
+                    <span>
+                      {isEn
+                        ? "I understand & confirm removal (try checking)"
+                        : "必须勾选「我已知悉…」才解锁移除（可点击体验）"}
+                    </span>
+                  </label>
+                  <span
+                    className={cx(
+                      "shrink-0 rounded px-2 py-0.5 text-[10px] font-semibold transition-opacity duration-150",
+                      selfDevRemoveConsented
+                        ? "bg-bg-error-solid text-text-white opacity-100"
+                        : "bg-bg-error-solid/40 text-text-white/60 opacity-60",
+                    )}
+                  >
+                    {isEn ? "Confirm removal" : "确认移除"}
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
         )}
 

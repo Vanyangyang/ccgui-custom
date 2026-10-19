@@ -106,6 +106,9 @@ describe("OnboardingTour & OnboardingEntryButton", () => {
     // Verify specific topics
     click(byTestId("onboarding-topic-selfUpdate"));
     expect(dialog()?.textContent).toContain("ccgui-custom");
+    expect(dialog()?.textContent).toContain("DIY");
+    click(byTestId("onboarding-demo-stage-2"));
+    expect(byTestId("onboarding-demo-self-dev-remove-guard")).toBeTruthy();
 
     click(byTestId("onboarding-topic-handoff"));
     expect(dialog()?.textContent).toContain("/handoff");

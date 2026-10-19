@@ -58,9 +58,10 @@ export const ONBOARDING_STEPS_BY_TOPIC: Record<OnboardingTopicId, OnboardingStep
   selfUpdate: [
     {
       id: "self-update-workspace",
-      targetSelector: '[data-onboarding-target="workspace-section"]',
+      targetSelector: '[data-self-dev-workspace="true"], [data-onboarding-target="workspace-section"]',
       titleKey: "onboarding.steps.selfUpdateWorkspaceTitle",
       bodyKey: "onboarding.steps.selfUpdateWorkspaceBody",
+      tipKey: "onboarding.steps.selfUpdateWorkspaceTip",
       action: {
         kind: "openSettings",
         page: "workspaces",
