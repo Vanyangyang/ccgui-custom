@@ -19,6 +19,26 @@ describe("interactive answer boundary", () => {
     if (result.ok) expect(result.defaults).toEqual({ $n: 0 });
   });
   it.each([
+    'root = Stack([Text("静态验收清单")])',
+    'root = Stack([NumberInput($n, "数量", 0, 10), Text("固定说明")])\n$n = 1',
+    'root = Text("结果")\nunused = Stack([NumberInput($n, "数量", 0, 10), Metric("总额", $n * 20)])\n$n = 1',
+    'root = Stack([NumberInput($n, "数量", 0, 10), Text("固定说明")])\n$n = 1\nunused = $n * 20',
+    'root = Stack([NumberInput($n, "数量", 0, 10), Text("固定说明")])\n$n = 1\nunused = Text($n * 20)',
+    'root = Stack([NumberInput($n, "数量", 0, 10), Metric("总额", $n * 20)])\n$n = 1\n$unused = "查看章节"',
+    'root = Stack([NumberInput($n, "数量", 0, 10), NumberInput($m, "另一参数", 0, 10), Metric("总额", $n * 20)])\n$n = 1\n$m = 2',
+    'root = Stack([NumberInput($n, $n > 1 ? "多人" : "单人", 0, 10), Text("固定说明")])\n$n = 1',
+  ])("rejects static cards and controls without a reachable result: %s", source => {
+    expect(checkInteractiveProgram(source)).toEqual({ ok: false, reason: "unsupported" });
+  });
+  it("follows indirect result and control references from root", () => {
+    const source = 'root = Stack([inputs, results])\ninputs = NumberInput($n, "数量", 0, 10)\nresults = Metric("总额", total)\ntotal = $n * 20\n$n = 1';
+    expect(checkInteractiveProgram(source).ok).toBe(true);
+  });
+  it("keeps a useful single qualitative control valid", () => {
+    const source = 'root = Stack([Toggle($offline, "离线使用"), Text(advice)])\n$offline = true\nadvice = $offline ? "使用本地存储，并在联网后同步" : "可以使用服务端同步"';
+    expect(checkInteractiveProgram(source).ok).toBe(true);
+  });
+  it.each([
     'root = Text("ok") trailing',
     'root = Text("ok"); fetch("https://example.test")',
     'root = Text("ok")\nignored bad line',
@@ -66,7 +86,7 @@ describe("interactive answer boundary", () => {
   });
   it.each([{ label: "LF", newline: "\n" }, { label: "CRLF", newline: "\r\n" }])("accepts every example advertised to supported chats with $label newlines", ({ newline }) => {
     const sources = readInteractiveExamples("src/features/interactive-answer/capability-instructions.txt", newline);
-    const defaults = [{ $n: 12 }, { $priority: "Fast feedback" }];
+    const defaults = [{ $n: 12 }, { $offline: true, $devices: false }];
     expect(sources).toHaveLength(defaults.length);
     sources.forEach((source, index) => {
       const result = checkInteractiveProgram(source);
