@@ -451,12 +451,13 @@ impl Engine for AgyEngine {
                     attach_context_window(telemetry.usage(result.get("usage"))),
                     conversation_id,
                 ));
-                let partial = !result_succeeded(result)
+                let succeeded = result_succeeded(result) || answered_turn(result, &telemetry);
+                let partial = !succeeded
                     || result.get("interrupted").and_then(Value::as_bool) == Some(true);
                 if let Some(sample) = telemetry.finish(partial, Instant::now()) {
                     out.push(EngineEvent::Throughput(sample));
                 }
-                parse_result(result, usage, out);
+                parse_result(result, usage, succeeded, out);
             }
             "error" => {
                 if let Some(native) = read_native_context_usage(
@@ -591,7 +592,16 @@ fn result_succeeded(result: &Value) -> bool {
     status.is_empty() && result.get("error").is_none_or(Value::is_null)
 }
 
-fn parse_result(result: &Value, usage: Option<Value>, out: &mut Vec<EngineEvent>) {
+/// That same trajectory-wide `result.error` also arrives without a `SUCCESS`
+/// verdict on later turns that finished normally (seen on resumed sessions
+/// whose earlier turn retried past a stream interruption or API error). A turn
+/// whose last root step is a finished model response with a final `response`
+/// delivered its answer; the error belongs to an earlier, recovered step.
+fn answered_turn(result: &Value, telemetry: &AgyThroughput) -> bool {
+    telemetry.answered() && string_field(result, "response").is_some()
+}
+
+fn parse_result(result: &Value, usage: Option<Value>, succeeded: bool, out: &mut Vec<EngineEvent>) {
     push_conversation_id(result, out);
     // Headless denied_actions contains action/display_name, not tool arguments
     // or paths. Surface the refusal without inventing execution or a grant path.
@@ -616,7 +626,7 @@ fn parse_result(result: &Value, usage: Option<Value>, out: &mut Vec<EngineEvent>
     if let Some(usage) = usage.clone() {
         out.push(EngineEvent::Usage(usage));
     }
-    if !result_succeeded(result) {
+    if !succeeded {
         let status = string_field(result, "status").unwrap_or("agy error");
         let message = string_field(result, "error")
             .or_else(|| string_field(result, "message"))
@@ -948,6 +958,61 @@ mod tests {
             EngineEvent::Done { session_id: Some(id), .. } if id == "abc-1"
         )));
         assert!(!ev.iter().any(|e| matches!(e, EngineEvent::Error(_))));
+    }
+
+    fn turn(steps: &[(u64, &str, &str)], result: &str) -> Vec<EngineEvent> {
+        let engine = AgyEngine::new();
+        let mut out = Vec::new();
+        engine.parse_line(r#"{"event":"init","conversation_id":"root","init":{}}"#, &mut out);
+        for (index, kind, state) in steps {
+            let line = serde_json::json!({"event":"step_update","step_update":{
+                "conversation_id":"root","step_index":index,"step_type":kind,"state":state}});
+            engine.parse_line(&line.to_string(), &mut out);
+        }
+        out.clear();
+        engine.parse_line(result, &mut out);
+        out
+    }
+
+    #[test]
+    fn answered_turn_ignores_stale_trajectory_error_without_success_verdict() {
+        let stale = "The stream was interrupted. Please continue the task you were working on.";
+        let answered = [(333, "user_input", "DONE"), (334, "system_message", "DONE"),
+            (335, "agent_response", "ACTIVE"), (335, "agent_response", "DONE")];
+        for result in [
+            serde_json::json!({"event":"result","result":{"conversation_id":"root","response":"答复 ✅","error":stale}}),
+            serde_json::json!({"event":"result","result":{"conversation_id":"root","status":"ERROR","response":"答复 ✅","error":stale}}),
+        ] {
+            let ev = turn(&answered, &result.to_string());
+            assert!(!ev.iter().any(|e| matches!(e, EngineEvent::Error(_))), "{ev:?}");
+            assert!(ev.iter().any(|e| matches!(e, EngineEvent::Done { session_id: Some(id), .. } if id == "root")));
+            assert!(ev.iter().any(|e| matches!(e, EngineEvent::Throughput(sample) if sample["status"] == "complete")));
+        }
+    }
+
+    #[test]
+    fn unanswered_turn_keeps_result_error_terminal() {
+        let failed = r#"{"event":"result","result":{"conversation_id":"root","status":"ERROR","response":"partial","error":"API error (attempt 4): Error 429"}}"#;
+        for steps in [
+            // The failed request came after a tool step: no final model response.
+            &[(10, "user_input", "DONE"), (11, "agent_response", "DONE"), (12, "tool", "DONE")][..],
+            // The final model response never finished.
+            &[(10, "user_input", "DONE"), (11, "agent_response", "ACTIVE")][..],
+            // Nothing of this turn ran at all.
+            &[][..],
+        ] {
+            let ev = turn(steps, failed);
+            assert!(ev.iter().any(|e| matches!(e, EngineEvent::Error(m) if m == "API error (attempt 4): Error 429")), "{ev:?}");
+            assert!(!ev.iter().any(|e| matches!(e, EngineEvent::Done { .. })));
+        }
+        // A finished response with no final text is not an answered turn.
+        let ev = turn(&[(10, "user_input", "DONE"), (11, "agent_response", "DONE")],
+            r#"{"event":"result","result":{"conversation_id":"root","status":"ERROR","error":"RESOURCE_EXHAUSTED"}}"#);
+        assert!(ev.iter().any(|e| matches!(e, EngineEvent::Error(m) if m == "RESOURCE_EXHAUSTED")));
+        // Steps from before this turn's user input never count as its answer.
+        let ev = turn(&[(20, "user_input", "DONE"), (19, "agent_response", "DONE")],
+            r#"{"event":"result","result":{"conversation_id":"root","response":"old","error":"RESOURCE_EXHAUSTED"}}"#);
+        assert!(ev.iter().any(|e| matches!(e, EngineEvent::Error(_))));
     }
 
     #[test]

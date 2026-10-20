@@ -58,6 +58,11 @@ import { beginNativeRun, mergeNativeTaskSnapshot, readNativeTasks } from "./nati
 import { followUpGuardActive, runsEffort, runsModel } from "./live-follow-up";
 import { persistClaudeUltracode } from "./claude-ultracode";
 import { beginThroughput, mergeThroughput, parseThroughput, settleThroughput, updateThroughput, type ThroughputState } from "../throughput";
+import {
+  clearComposerPrediction,
+  migrateComposerPredictionSessionKey,
+  requestComposerPrediction,
+} from "../composer-prediction";
 
 // Sequence floors distinguish a new reply delivered to the same native run
 // from samples already observed for its preceding reply. No store writes per delta.
@@ -327,6 +332,7 @@ function onDelta(
 ) {
   resumeThroughput(event, key, deps);
   responseCompletedRuns.delete(event.runId);
+  clearComposerPrediction(key, { resetTurn: true });
   // Content resumed: a re-issued request succeeded, so the retry chip goes.
   if (retryingKeys.has(key)) clearRetry(key, deps);
   bufferStreamPart(
@@ -346,6 +352,7 @@ function onThinking(
 ) {
   resumeThroughput(event, key, deps);
   responseCompletedRuns.delete(event.runId);
+  clearComposerPrediction(key, { resetTurn: true });
   // Content resumed: a re-issued request succeeded, so the retry chip goes.
   if (retryingKeys.has(key)) clearRetry(key, deps);
   bufferStreamPart(
@@ -373,6 +380,7 @@ function onMessage(
   if (data.role !== "assistant") return;
   resumeThroughput(event, key, deps);
   responseCompletedRuns.delete(event.runId);
+  clearComposerPrediction(key, { resetTurn: true });
   // Full-snapshot assistant lines (kimi/codex non-delta) append as settled
   // messages; any live row above is finished growing.
   const pending = drainPending(key);
@@ -620,6 +628,7 @@ function onSession(
   // the next send in this tab injects it again.
   migrateSelectedAgent(workspacePath, nativeId);
   migrateSidechatSessionKey(fromKey, newKey, nativeId);
+  migrateComposerPredictionSessionKey(fromKey, newKey);
   // Sidebar row + tab title pick the new session up immediately instead of
   // waiting for the post-turn rescan.
   const firstUser = (deps.get().bySession[newKey]?.messages ?? []).find(
@@ -1460,6 +1469,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
   // text the user watched arrive *is* the final message.
   const pending = drainPending(key);
   let stampedAssistantSeq: number | undefined;
+  let settledMessages = prev.messages;
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
     let messages = pending
@@ -1504,6 +1514,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
         break;
       }
     }
+    settledMessages = messages;
     return {
       bySession: {
         ...s.bySession,
@@ -1535,6 +1546,37 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
       retryingByKey: responseOnly ? s.retryingByKey : setRetryingFlag(s.retryingByKey, key, false),
     };
   });
+  const interruptedTurn = Boolean(data.interrupted || prev.interrupted || prev.queueParked);
+  const hasPendingInteractiveCard = settledMessages.some(
+    (m) =>
+      m.question?.status === "pending" ||
+      m.grant?.status === "pending" ||
+      ["awaiting_review", "deferred", "submitting"].includes(m.planReview?.status ?? ""),
+  );
+  if (
+    !interruptedTurn &&
+    prev.queue.length === 0 &&
+    !hasPendingInteractiveCard
+  ) {
+    requestComposerPrediction(key, settledMessages, () => {
+      const latest = deps.get().bySession[key];
+      return Boolean(
+        latest &&
+          (!latest.streaming ||
+            latest.nativeActivity === "waiting" ||
+            !latest.messages.some((m) => m.live)) &&
+          !latest.draftLaunching &&
+          !latest.interrupted &&
+          latest.queue.length === 0 &&
+          !latest.messages.some(
+            (m) =>
+              m.question?.status === "pending" ||
+              m.grant?.status === "pending" ||
+              ["awaiting_review", "deferred", "submitting"].includes(m.planReview?.status ?? ""),
+          ),
+      );
+    });
+  }
   if (responseOnly) {
     if (data.usage != null) recordTurnUsage(deps, event, key, ledgerUsage);
     responseCompletedRuns.add(event.runId);
@@ -1643,6 +1685,7 @@ function adoptObservedRun(
     routeAndReconcileRun(deps.set, event.runId, key);
   }
   if (!cur?.streaming) {
+    clearComposerPrediction(key);
     patchSession(deps.set, key, {
       streaming: true,
       turnStartedAt: cur?.turnStartedAt ?? Date.now(),
