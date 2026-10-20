@@ -117,6 +117,29 @@ describe("timeline search within bounded process history", () => {
     expect(container.textContent).toContain("工具 499 目标🙂");
   });
 
+  it.each(["codex", "claude", "agy"])("renders an interactive comparison for %s on completion and history reload", async (engine) => {
+    await import("./Markdown");
+    await import("@/features/interactive-answer/InteractiveAnswer");
+    const source = '```ccgui-ui\nroot = Stack([Select($view, "比较维度", ["速度", "覆盖"]), Text(result)])\n$view = "速度"\nresult = $view == "速度" ? "先跑针对性检查" : "增加集成检查"\n```';
+    const render = async (text: string, live: boolean) => {
+      await act(async () => root.render(<MessageRow engine={engine} message={{ seq: 2, role: "assistant", text, ts: null, live }} workspacePath="/ws" turnFinal={!live} />));
+    };
+    await render(source.slice(0, -3), true);
+    expect(container.querySelector("select")).toBeNull();
+    await render(source, false);
+    const select = container.querySelector("select")!;
+    expect(select).not.toBeNull();
+    expect(container.textContent).toContain("先跑针对性检查");
+    await act(async () => {
+      select.value = "覆盖";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(container.textContent).toContain("增加集成检查");
+    await act(async () => root.render(null));
+    await render(source, false);
+    expect(container.querySelector("select")).not.toBeNull();
+  });
+
   it("shows a Codex Desktop turn's stage and Desktop's own model in the tail", async () => {
     const messages: Message[] = [{ seq: 1, role: "user", text: "好的", ts: null }];
     const render = async (stage: "running" | "approval") => {

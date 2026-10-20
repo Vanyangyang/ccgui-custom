@@ -53,7 +53,7 @@ import { mergeUsage, parseUsage, reportedContextWindow, type ParsedUsage } from 
 import { usageTrackingEnabled } from "@/features/settings/usage-tracking";
 import { migrateSelectedAgent } from "@/features/agents/selected-agent";
 import { handleSideRunEvent, isSideRunEvent, migrateSidechatSessionKey } from "@/features/sidechat/store";
-import { claimLeaderAssignment, isReclaimedLeaderSession, leaderEventAllowed, markLeaderSession, rememberLeaderSession } from "@/features/leader/event-state";
+import { claimLeaderAssignment, emitLeaderStreamDelta, isReclaimedLeaderSession, leaderEventAllowed, markLeaderSession, rememberLeaderSession } from "@/features/leader/event-state";
 import { beginNativeRun, mergeNativeTaskSnapshot, readNativeTasks } from "./native-tasks";
 import { followUpGuardActive, runsEffort, runsModel } from "./live-follow-up";
 import { persistClaudeUltracode } from "./claude-ultracode";
@@ -1766,6 +1766,9 @@ function adoptLeaderSession(event: ChatEngineEvent, nativeId: string | null, dep
   }
   if (!deps.get().sessions.some((s) => s.engine === event.engine && s.sessionId === nativeId)) {
     deps.upsertSessionMeta(optimisticMeta(event.engine, nativeId, event.leader.workspacePath, event.leader.title));
+  }
+  if (event.kind === "delta" && typeof event.data === "string" && event.data) {
+    emitLeaderStreamDelta(event.leader.branchId, event.data);
   }
   routeAndReconcileRun(deps.set, event.runId, key);
 }

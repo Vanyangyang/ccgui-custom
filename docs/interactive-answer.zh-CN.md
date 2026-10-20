@@ -1,8 +1,10 @@
 # 交互式回答（Intelligence UI）
 
-普通本地 Codex 与 Claude 对话会收到简短的 Intelligence UI 能力说明，模型在参数比较、方案选择和计算探索时自行决定是否生成交互面板；并非每条回复都显示。没有专用指令：想要交互面板时直接用自然语言提出即可（例如「做成可以调参数的」）。当前会话使用已有模型、渠道、权限和发送链路生成回答；无需另配 API key，也没有旁路模型调用。
+普通本地 Codex、Claude 与 AGY 对话会收到 Intelligence UI 能力说明：在方案比较、取舍分析、预算与排期、可调假设、情景推演及选择如何影响结果的解释中，默认主动生成一张紧凑交互卡，不等用户额外要求或只提议稍后制作。定性分析也可用选择或开关切换建议、取舍与解释，不局限于计算器；通常使用 1–3 个有意义的控件，不编造评分或精度。简短事实、状态汇报、纯文本/代码交付及没有有效本地交互的回答仍用普通文字，尊重用户明确指定的格式。文字保留结论与假设，卡片在本地变化。没有专用指令，也可直接用自然语言提出（例如「做成可以调参数的」）。当前会话使用已有模型、渠道、权限和发送链路生成回答；无需另配 API key，也没有旁路模型调用。
 
-说明与现有宿主角色指令组合，保留用户原有指令，不写入供应商配置或用户气泡：Codex 通过原生新建/恢复线程的开发者上下文传入，Claude 随每次启动的 `--append-system-prompt-file` 追加。受限工具任务、旁聊和其它引擎不注入这份说明。
+卡片必须至少包含一个可操作状态，实质改变结果、切换视图/比较维度或筛选备选项。静态列表、表格和标题本身不构成触发理由；不把普通排版套入卡片，不添加装饰控件，也不只回显选择值。纯单点事实问答不生成。
+
+说明与现有宿主角色指令组合，保留用户原有指令，不写入供应商配置或用户气泡：Codex 通过原生新建/恢复线程的开发者上下文传入，Claude 随每次启动的 `--append-system-prompt-file` 追加，AGY 写入每次运行的临时宿主插件 `rules/AGENTS.md`。受限工具任务、旁聊和其它引擎不注入这份说明。
 
 2026-10-19 起移除 `/ui` 应用指令：上线后三天内本机 Codex 会话没有一次实际使用，且它只覆盖 Codex。输入 `/ui …` 现在按普通文字或用户自定义同名命令发送；此前 `/ui` 请求在历史中附带的格式说明仍按原样隐藏。生成图片走独立的聊天图片预览，不属于 `ccgui-ui` 组件协议。
 
@@ -13,13 +15,13 @@ Intelligence UI 保持聊天内主入口，吸收 Canvas 的状态持久化、�
 ## 实现与依赖
 
 - `src/features/interactive-answer/prompt.ts`：支持引擎判断 `supportsInteractiveAnswer`（与后端 `PRESENTATION_ENGINES` 对齐），以及旧 `/ui` 请求说明的历史显示清理。
-- `capability-instructions.txt` / `src-tauri/src/engine/host_instructions.rs`：普通 Codex / Claude 对话的常驻能力说明与角色组合；说明中的示例由生产协议解析器回归验证。
+- `capability-instructions.txt` / `src-tauri/src/engine/host_instructions.rs`：普通 Codex / Claude / AGY 对话的常驻能力说明与角色组合；说明中的全部计算与定性示例由生产协议解析器回归验证。
 - `protocol.ts`：严格词法/语法检查及规范化；32 KiB 源码、声明/深度/引用展开预算、闭集组件/函数、原始状态类型与控件范围。拒绝未知语法、环与指数引用展开、属性访问、动态赋值、工具/动作及内部对象标记。数学函数验证参数形状；除法和余数须证明分母非零或显式在条件分支内保护，避免上游将错误计算静默变成 0。
 - `components.tsx` / `interactive-answer.css`：Gemini 4 协助实现的原生 React 组件，遵循现有主题，主代理完成边界修正和集成验收。
 - `InteractiveAnswer.tsx` / `persistent-state.ts` / `persistence.ts`：错误边界、完整程序解析、250ms 合并写入、串行保存、冲突状态与有界缓存。
 - `src-tauri/src/interactive_answer_state.rs`：只保存参数与来源哈希，不保存程序源码；原生与已授权 Web 共用修订号检查，最多 10,000 条记录，达到上限时报告失败而不静默淘汰。
 - `feedback.ts`：严格解析原会话/消息/代码块身份，只允许有界基本类型参数追加到来源草稿。
-- `Markdown.tsx` / `MessageTimeline.tsx`：仅 Codex 与 Claude assistant 消息启用该围栏；普通围栏和插件覆盖保持原有入口。
+- `Markdown.tsx` / `MessageTimeline.tsx`：仅 Codex、Claude 与 AGY assistant 消息启用该围栏；普通围栏和插件覆盖保持原有入口。
 
 固定使用 `@openuidev/react-lang` / `@openuidev/lang-core` 0.3.2 和 Zod 4.4.3。1.0.0 因未满既有七天发布等待期未采用，没有放宽 `minimumReleaseAge`。lang-core 的可选遥测 postinstall 明确禁用。Vite/Vitest 对 React 绑定使用精确的 `index.native.mjs` 别名：它重导相同运行时，省去开发模式自动加载远程 Devtools 的副作用；Renderer 关闭 `publishObservability`，不配置工具或宿主动作。升级时应重新核对这个入口及边界。
 

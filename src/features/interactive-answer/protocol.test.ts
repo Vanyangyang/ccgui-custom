@@ -5,11 +5,11 @@ import { cleanAnswerState, clearAnswerState, readAnswerState, writeAnswerState }
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
-function readInteractiveExample(file: string, newline: string): string {
+function readInteractiveExamples(file: string, newline: string): string[] {
   const markdown = readFileSync(path.resolve(file), "utf8").replace(/\r?\n/g, newline);
-  const match = /^```ccgui-ui\r?\n([\s\S]*?)\r?\n```(?=\r?$)/m.exec(markdown);
-  if (!match) throw new Error(`Expected a complete ccgui-ui fenced example in ${file}`);
-  return match[1];
+  const matches = [...markdown.matchAll(/^```ccgui-ui\r?\n([\s\S]*?)\r?\n```(?=\r?$)/gm)];
+  if (!matches.length) throw new Error(`Expected a complete ccgui-ui fenced example in ${file}`);
+  return matches.map(match => match[1]);
 }
 
 describe("interactive answer boundary", () => {
@@ -59,16 +59,20 @@ describe("interactive answer boundary", () => {
     expect(isClosedInteractiveFence('````ccgui-ui\nroot = Text("x")\n```')).toBe(false);
   });
   it.each([{ label: "LF", newline: "\n" }, { label: "CRLF", newline: "\r\n" }])("accepts the actual GPT budget answer with $label newlines", ({ newline }) => {
-    const source = readInteractiveExample("tests/fixtures/interactive-answer/gpt-budget.md", newline);
+    const [source] = readInteractiveExamples("tests/fixtures/interactive-answer/gpt-budget.md", newline);
     const result = checkInteractiveProgram(source);
     expect(result.ok, JSON.stringify(result)).toBe(true);
     if (result.ok) expect(result.defaults).toEqual({ $people: 12, $meal: 120, $venue: 800 });
   });
-  it.each([{ label: "LF", newline: "\n" }, { label: "CRLF", newline: "\r\n" }])("accepts the example advertised to ordinary Codex chats with $label newlines", ({ newline }) => {
-    const source = readInteractiveExample("src/features/interactive-answer/capability-instructions.txt", newline);
-    const result = checkInteractiveProgram(source);
-    expect(result.ok, JSON.stringify(result)).toBe(true);
-    if (result.ok) expect(result.defaults).toEqual({ $n: 12 });
+  it.each([{ label: "LF", newline: "\n" }, { label: "CRLF", newline: "\r\n" }])("accepts every example advertised to supported chats with $label newlines", ({ newline }) => {
+    const sources = readInteractiveExamples("src/features/interactive-answer/capability-instructions.txt", newline);
+    const defaults = [{ $n: 12 }, { $priority: "Fast feedback" }];
+    expect(sources).toHaveLength(defaults.length);
+    sources.forEach((source, index) => {
+      const result = checkInteractiveProgram(source);
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      if (result.ok) expect(result.defaults).toEqual(defaults[index]);
+    });
   });
   it.each(["100 / $n", "100 % $n", "@Min(5, 10)", "@Sum(5)", "@Avg([])", '@Round("oops", 2)'])("rejects expressions the upstream runtime would silently coerce: %s", expression => {
     expect(checkInteractiveProgram(`root = Stack([NumberInput($n, "数量", 0, 10), Metric("结果", ${expression})])\n$n = 1`).ok).toBe(false);
@@ -84,8 +88,8 @@ describe("interactive answer boundary", () => {
 
 describe("interactive answer state and request scope", () => {
   it("renders only for engines that receive the capability instructions", () => {
-    expect(["codex", "claude"].every(supportsInteractiveAnswer)).toBe(true);
-    expect(["agy", "cursor", "gemini", undefined].some(supportsInteractiveAnswer)).toBe(false);
+    expect(["codex", "claude", "agy"].every(supportsInteractiveAnswer)).toBe(true);
+    expect(["cursor", "gemini", undefined].some(supportsInteractiveAnswer)).toBe(false);
   });
   it("keeps legacy /ui requests visible while hiding only their own complete instructions", () => {
     const prompt = `/ui 给我一个预算计算器
