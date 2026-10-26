@@ -2,6 +2,7 @@ import type { ClaudeQuotaSnapshot, CodexQuotaSnapshot } from "@/lib/ipc";
 
 export const QUOTA_STALE_AGE = 120;
 export const QUOTA_MAX_AGE = 3600;
+export const QUOTA_CREDITS_MAX_AGE = 3600;
 
 export function isNativeSubscriptionProvider(providerId?: string): boolean {
   return !providerId || providerId === "__local_settings_json__" || providerId === "__local_config_toml__";
@@ -32,6 +33,14 @@ export function validSubscriptionQuotaSnapshot<T extends ClaudeQuotaSnapshot | C
   }
   if (!Object.keys(windows).length) return { ...snapshot, status: "unavailable", windows, errorCode: snapshot.errorCode ?? "quota_not_available" };
   return { ...snapshot, windows, status: snapshot.status === "stale" || now - collectedAt >= QUOTA_STALE_AGE ? "stale" : "ready" };
+}
+
+/** An IPC outage is not evidence of logout. Keep the last sample on this route;
+ * a successful native read still owns account/provider invalidation. */
+export function quotaReadFailed<T extends { status: string; errorCode?: string }>(previous: T, empty: T): T {
+  return previous.status === "ready" || previous.status === "stale"
+    ? { ...previous, status: "stale", errorCode: "read_failed" }
+    : { ...empty, errorCode: "read_failed" };
 }
 
 export function quotaResetCountdown(resetsAt: number, now = Date.now() / 1000): { hours: number; minutes: number } {
