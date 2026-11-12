@@ -18,6 +18,11 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 mod codex;
+mod agy;
+pub(crate) use agy::structured as agy_structured;
+pub(crate) use agy::configuration_fingerprint as agy_configuration_fingerprint;
+pub(crate) use agy::cleanup_orphans as cleanup_agy_observer_orphans;
+pub(crate) mod diagnostics;
 mod pi;
 
 /// Stdout cap: a structured answer is a few hundred bytes; anything far past
@@ -222,6 +227,7 @@ fn isolated_command(
     model: Option<&str>,
 ) -> tokio::process::Command {
     let mut command = command_for_binary(bin);
+    command.env("CLAUDE_CODE_ENTRYPOINT", "ccgui");
     command.args([
         "-p",
         "--output-format",
@@ -325,11 +331,23 @@ async fn run(
 
 pub(super) async fn run_with_parser(
     engine: &str,
+    command: tokio::process::Command,
+    cwd: &Path,
+    input: &str,
+    timeout: Duration,
+    parse: fn(&[u8]) -> Result<SideCallOutput, SideCallError>,
+) -> Result<SideCallOutput, SideCallError> {
+    run_with_parser_in_home(engine, command, cwd, input, timeout, parse, None).await
+}
+
+pub(super) async fn run_with_parser_in_home(
+    engine: &str,
     mut command: tokio::process::Command,
     cwd: &Path,
     input: &str,
     timeout: Duration,
     parse: fn(&[u8]) -> Result<SideCallOutput, SideCallError>,
+    isolated_home: Option<&Path>,
 ) -> Result<SideCallOutput, SideCallError> {
     command
         .current_dir(cwd)
@@ -343,11 +361,25 @@ pub(super) async fn run_with_parser(
     #[cfg(windows)]
     super::hide_console(&mut command);
     crate::development_profile::enforce_homes(&mut command);
+    if let Some(home) = isolated_home {
+        // Apply last: a debug profile must not redirect an observer into a
+        // scanned history root or import its user customizations.
+        agy::isolate_homes(&mut command, home);
+        agy::before_spawn(home)?;
+    }
     let child = command.spawn().map_err(|e| {
         eprintln!("[side-call] {engine} spawn failed: {e}");
         SideCallError::Unavailable
     })?;
     let mut process = ProcessGuard::new(child);
+    if let Some(home) = isolated_home {
+        #[cfg(windows)]
+        if process.job.is_some() {
+            agy::spawned(home, process.child.id())?;
+        }
+        #[cfg(not(windows))]
+        agy::spawned(home, process.child.id())?;
+    }
     let mut stdin = process.child.stdin.take().ok_or(SideCallError::Failed)?;
     let stdout = process.child.stdout.take().ok_or(SideCallError::Failed)?;
     let stderr = process.child.stderr.take().ok_or(SideCallError::Failed)?;

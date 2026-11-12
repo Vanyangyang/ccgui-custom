@@ -1,4 +1,5 @@
 pub mod agy;
+pub mod agy_acp;
 mod agy_throughput;
 pub(crate) mod agy_vertex;
 pub mod claude;
@@ -11,16 +12,19 @@ mod claude_live_input_tests;
 mod claude_channel;
 pub mod codex;
 pub mod cursor;
+mod cursor_throughput;
 pub mod cursor_picker;
 pub(crate) mod cursor_context;
 pub(crate) mod codex_app;
 mod codex_auto_review;
 mod codex_control;
 mod codex_throughput;
+mod throughput_common;
 mod codex_desktop;
 pub(crate) mod codex_provider_env;
 mod codex_read_only;
 mod host_instructions;
+mod plugin_instructions;
 mod codex_usage;
 pub mod dsh;
 mod dsh_images;
@@ -596,6 +600,17 @@ struct Launch {
     built: BuiltCommand,
     engine_impl: Box<dyn Engine>,
 }
+fn validate_codex_service_tier_override(engine: &str, tier: Option<&str>) -> Result<(), String> {
+    match tier {
+        None => Ok(()),
+        Some("default" | "priority") if engine == "codex" => Ok(()),
+        Some(_) => Err("codexServiceTierOverride requires Codex and must be default or priority".into()),
+    }
+}
+
+#[tauri::command]
+pub fn codex_service_tier_override_supported() -> bool { true }
+
 fn prepare_launch(
     engine: &str,
     workspace_path: &str,
@@ -612,7 +627,9 @@ fn prepare_launch(
     wsl: bool,
     host_chat_server: Option<&Value>,
     claude_ultracode: Option<bool>,
+    codex_service_tier_override: Option<String>,
 ) -> Result<Launch, String> {
+    validate_codex_service_tier_override(engine, codex_service_tier_override.as_deref())?;
     let engine_impl = engine_by_id(engine).ok_or_else(|| format!("unknown engine: {engine}"))?;
     // 停用 still gates sending. Channel settings apply to this child below;
     // native CLI files remain the official configuration.
@@ -701,7 +718,7 @@ fn prepare_launch(
         effort,
         service_tier: match engine {
             "omp" => settings.omp_openai_service_tier.clone(),
-            "codex" => settings.codex_service_tier.clone(),
+            "codex" => codex_service_tier_override.or_else(|| settings.codex_service_tier.clone()),
             _ => None,
         },
         permission: permission.filter(|p| !p.trim().is_empty()),
@@ -804,6 +821,7 @@ pub async fn send_message(
     computer_use: Option<bool>,
     claude_ultracode: Option<bool>,
     claude_haiku_assist: Option<bool>,
+    codex_service_tier_override: Option<String>,
 ) -> Result<SendResult, String> {
     send_message_inner_with_sink(
         &state,
@@ -821,7 +839,7 @@ pub async fn send_message(
         computer_use,
         None,
         claude_ultracode,
-        claude_haiku_assist,
+        claude_haiku_assist, codex_service_tier_override,
     )
     .await
 }
@@ -867,7 +885,7 @@ pub(crate) async fn plugin_agent_send(
         None,
         allowed_tools,
         None,
-        None,
+        None, None,
     )
     .await
 }
@@ -928,7 +946,7 @@ pub(crate) async fn mission_agent_send(
         None,
         allowed_tools,
         None,
-        None,
+        None, None,
     )
     .await
 }
@@ -957,7 +975,7 @@ pub mod isolated_send_test_support {
                 state, Arc::clone(&state.sink), engine, workspace, session, "fixture".into(),
                 None, None, None, None, None, Some(run), None, Some(vec!["Read".into()]),
                 None,
-                None,
+                None, None,
             ).await,
         }
     }
@@ -980,7 +998,7 @@ pub async fn ordinary_task_test_send(
     crate::leader::validate_first_root_workspace(&state.db, &engine, &workspace)?;
     send_message_inner_with_sink(state, Arc::clone(&state.sink), engine, workspace, None,
         "first root task".into(), None, None, None, None, None, Some(run), None,
-        None, None, None).await
+        None, None, None, None,).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1015,7 +1033,7 @@ pub async fn send_message_inner(
         computer_use,
         None,
         claude_ultracode,
-        None,
+        None, None,
     )
     .await
 }
@@ -1042,11 +1060,12 @@ pub(crate) async fn worker_send_message(
     computer_use: Option<bool>,
     claude_ultracode: Option<bool>,
     claude_haiku_assist: Option<bool>,
+    codex_service_tier_override: Option<String>,
 ) -> Result<SendResult, String> {
     DETACHED_WORKER_REQUEST.scope(true, send_message_inner_with_sink(
         state, Arc::clone(&state.sink), engine, workspace_path, session_id,
         prompt, image_paths, model, effort, permission, provider_id, run_id,
-        computer_use, None, claude_ultracode, claude_haiku_assist,
+        computer_use, None, claude_ultracode, claude_haiku_assist, codex_service_tier_override,
     )).await
 }
 
@@ -1068,7 +1087,10 @@ async fn send_message_inner_with_sink(
     allowed_tools: Option<Vec<String>>,
     claude_ultracode: Option<bool>,
     claude_haiku_assist: Option<bool>,
+    codex_service_tier_override: Option<String>,
 ) -> Result<SendResult, String> {
+    validate_codex_service_tier_override(&engine, codex_service_tier_override.as_deref())?;
+    let _memory_foreground = crate::plugin_memory::foreground();
     let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if run_id.is_empty()
         || run_id.len() > 128
@@ -1078,19 +1100,20 @@ async fn send_message_inner_with_sink(
     {
         return Err("invalid run id".into());
     }
+    // Ignore legacy opt-ins before handing off to either the worker or local launch path.
+    let claude_haiku_assist = claude_haiku_assist.map(|enabled| enabled && claude_haiku_assist::ENABLED);
     if !DETACHED_WORKER_REQUEST.try_with(|value| *value).unwrap_or(false)
         && crate::worker_host::enabled()
         && Arc::ptr_eq(&sink, &state.sink)
         && allowed_tools.is_none() && !sidechat::is_side_run_id(&run_id)
-        && !crate::leader::is_managed_child(&run_id)
         && computer_use != Some(true)
         && matches!(engine.as_str(), "claude" | "codex" | "agy" | "cursor")
         && wsl_transport::transport_for_workspace(&state.db, &workspace_path).is_none()
-        && crate::leader::validate_worker_session(&state.db, &engine, session_id.as_deref()).is_ok()
+        && crate::leader::validate_host_worker_session(&state.db, &engine, session_id.as_deref()).is_ok()
     {
         return crate::worker_host::start(run_id, crate::task_worker::StartArgs {
             engine, workspace_path, session_id, prompt, image_paths, model, effort, permission,
-            provider_id, computer_use, claude_ultracode, claude_haiku_assist,
+            provider_id, computer_use, claude_ultracode, claude_haiku_assist, codex_service_tier_override,
             require_host_chat:true, require_leader:false,
         }).await;
     }
@@ -1159,7 +1182,7 @@ async fn send_message_inner_with_sink(
         &reservation.leader_registered,
         &reservation.completion_registered,
         claude_ultracode,
-        claude_haiku_assist,
+        claude_haiku_assist, codex_service_tier_override,
     )
     .await;
     reservation.committed = result.is_ok();
@@ -1223,27 +1246,31 @@ async fn send_reserved(
     completion_registered: &std::sync::atomic::AtomicBool,
     claude_ultracode: Option<bool>,
     claude_haiku_assist: Option<bool>,
+    codex_service_tier_override: Option<String>,
 ) -> Result<SendResult, String> {
     // WSL 远程工作区:引擎进程经 ssh 在发行版内执行(见 wsl_transport)。
     let wsl_tp = wsl_transport::transport_for_workspace(&state.db, &workspace_path);
     if claude_haiku_assist == Some(true) {
         claude_haiku_assist::validate_scope(&engine, wsl_tp.is_some())?;
     }
-    // This capability belongs to an ordinary local GUI chat, never a plugin
-    // agent, mission node, remote CLI, or explicitly tool-constrained run.
+    // Host tools belong to local GUI chats, never plugin agents, mission nodes,
+    // remote CLIs or explicitly tool-constrained runs. The relay separately
+    // admits executable Sidechat with only the self-development tool scope.
     let is_side_run = sidechat::is_side_run_id(&run_id);
-    let ordinary_local_chat = !is_side_run
-        && matches!(engine.as_str(), "claude" | "codex" | "agy" | "cursor")
+    let local_gui_chat = matches!(engine.as_str(), "claude" | "codex" | "agy" | "cursor")
         && wsl_tp.is_none()
         && allowed_tools.is_none()
         && Arc::ptr_eq(&sink, &state.sink);
+    let ordinary_local_chat = local_gui_chat && !is_side_run;
     let local_title_source = !is_side_run && wsl_tp.is_none() && allowed_tools.is_none()
         && Arc::ptr_eq(&sink, &state.sink)
         && crate::auto_title::origin::local_workspace(&state.db, &workspace_path);
     let session_id = session_id.filter(|session| !session.trim().is_empty());
     let detached_worker = DETACHED_WORKER_REQUEST.try_with(|value| *value).unwrap_or(false);
     if detached_worker {
-        crate::leader::validate_worker_session(&state.db, &engine, session_id.as_deref())?;
+        crate::host_chat::validate_worker_session(
+            &state.db, &run_id, &engine, session_id.as_deref(), &workspace_path,
+        )?;
     }
     if !ordinary_local_chat && !detached_worker && !is_side_run {
         crate::leader::prepare_isolated_run(
@@ -1252,7 +1279,7 @@ async fn send_reserved(
         )?;
         leader_registered.store(true, std::sync::atomic::Ordering::SeqCst);
     }
-    let host_chat_server = if ordinary_local_chat {
+    let host_chat_server = if local_gui_chat {
         crate::host_chat::server_for_run(
             &run_id,
             &engine,
@@ -1280,7 +1307,9 @@ async fn send_reserved(
         allowed_tools,
         wsl_tp.is_some(),
         host_chat_server.as_ref(),
-        claude_ultracode,
+        // The read-only side branch installs one host-owned restrictions
+        // overlay below. Do not create an earlier inline ultracode overlay.
+        if is_side_run && engine == "claude" && sidechat::is_read_only_run(&run_id) { None } else { claude_ultracode }, codex_service_tier_override,
     )?;
     if is_side_run && engine == "claude" {
         let ephemeral = sidechat::is_ephemeral_run_id(&run_id);
@@ -1289,6 +1318,13 @@ async fn send_reserved(
             .session_id
             .as_deref()
             .is_some_and(|sid| ephemeral || !sidechat::is_hidden_session("claude", sid));
+        if sidechat::is_read_only_run(&run_id) || ephemeral {
+            if let Err(error) = claude_channel::restrict_read_only(&mut launch.built) {
+                cleanup_staged_files(&launch.built.cleanup_files);
+                if let Some(restore) = &launch.built.mcp_restore { restore.restore(); }
+                return Err(error);
+            }
+        }
         sidechat::apply_claude_flags(&mut launch.built.command, fork_session, ephemeral, sidechat::is_read_only_run(&run_id));
         if fork_session {
             launch.built.preassigned_session_id = None;
@@ -1303,8 +1339,10 @@ async fn send_reserved(
         }
         claude_haiku_assist::apply(&mut launch.built.command);
     }
-    if ordinary_local_chat {
-        let instructions = if detached_worker {
+    {
+        let instructions = if !ordinary_local_chat {
+            Ok(None)
+        } else if detached_worker {
             Ok(crate::host_chat::worker_task_instructions())
         } else {
             crate::leader::prepare_run(
@@ -1316,11 +1354,19 @@ async fn send_reserved(
                 launch.req.permission.as_deref(),
             )
         };
-        if !detached_worker && instructions.is_ok() {
+        if ordinary_local_chat && !detached_worker && instructions.is_ok() {
             leader_registered.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         let instructions = instructions.and_then(|instructions| {
-            let instructions = host_instructions::with_chat_presentation(&engine, true, instructions);
+            let plugin = plugin_instructions::lookup(
+                &state.db, &run_id, &engine, &workspace_path, launch.req.session_id.as_deref(),
+            )?;
+            if plugin.is_some() && (wsl_tp.is_some() || !(ordinary_local_chat || is_side_run)) {
+                return Err("Plugin fixed instructions require a local chat or native discussion".into());
+            }
+            let instructions = host_instructions::with_plugin_instructions(
+                host_instructions::with_chat_presentation(&engine, ordinary_local_chat, instructions), plugin,
+            );
             if engine == "claude" {
                 if let Some(text) = instructions.as_deref() {
                     host_instructions::append_claude(&mut launch.built, text)?;
@@ -1351,6 +1397,9 @@ async fn send_reserved(
         );
     }
     mark_leader_child(&mut launch.built.command, &run_id);
+    if engine == "codex" {
+        codex::apply_child_service_tier(&mut launch.built.command, &mut launch.req, &run_id);
+    }
     if mark_native_completion(&mut launch.built.command, &run_id, &engine, &launch.req, local_title_source, &killed) {
         completion_registered.store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1362,6 +1411,7 @@ async fn send_reserved(
     // 全文,见 omp_acp.rs);其余 omp/pi 请求保持既有子进程路径,不迁移。
     if launch.engine_impl.transport_for(wsl_tp.is_some()) == Transport::Own
         || (engine == "omp" && pi_family::acp_plan_requested(&launch.req))
+        || (engine == "agy" && agy::acp_turn_requested(&launch.req, wsl_tp.is_some()))
     {
         // 本机驱动没有远端路径:远程工作区显式拒绝(与旧行为一致),而不是
         // 静默起一个连不上远端工作区的本地会话。codex/grok 在上面退回 child。
@@ -1466,85 +1516,66 @@ async fn send_reserved(
     command.env("PATH", resolve::cli_search_path());
     crate::development_profile::enforce_homes(&mut command);
 
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            // Never strand the staging files build_command wrote (grok).
-            cleanup_staged_files(&cleanup_files);
-            if let Some(restore) = &launch.built.mcp_restore {
-                restore.restore();
-            }
-            return Err(format!("failed to spawn {}: {error}", launch.bin));
-        }
-    };
-
-    let kept_stdin = spawn_stdin_writer(
-        &mut child,
-        launch.built.stdin_payload,
-        launch.built.keep_stdin_open,
-    );
-    let questions: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
-    let plans: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
-    let native_tasks = Arc::new(native_task_control::NativeTaskControl::default());
-
-    // The reserved caller id keys the real entry too: inserting under the
-    // same run_id replaces the placeholder, and the shared killed/reader_abort
-    // Arcs keep interrupts from the launch window routed to this child.
-    // Join a kill-on-close job before the run can settle: an orphaned
-    // grandchild (claude's pwsh.exe/conhost.exe) must die with the run's
-    // context, not accumulate outside every tree taskkill can still walk.
-    #[cfg(windows)]
-    let tree_guard = job::assign_kill_on_close(&child);
-    let pid = child.id().unwrap_or(0);
-    // Detach both pipes while we still own the child outright. A missing pipe
-    // after spawn is fatal: kill the child so it cannot run unobserved and
-    // unregistered.
-    let (stdout, stderr) = {
-        let pipes = child.stdout.take().zip(child.stderr.take());
-        match pipes {
+    let request_started_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+    if let Err(error) = crate::task_workspace_access::recheck_launch(&state.db, &run_id, &engine, &workspace_path) {
+        cleanup_staged_files(&cleanup_files);
+        if let Some(restore) = &launch.built.mcp_restore { restore.restore(); }
+        return Err(error);
+    }
+    let spawned = state.processes.spawn_reserved_child(&run_id, &killed, || {
+        let mut child = command.spawn()
+            .map_err(|error| format!("failed to spawn {}: {error}", launch.bin))?;
+        // Join the job and take the pipes before publishing a real entry. No
+        // await is permitted here: registry Stop is serialized with this
+        // synchronous spawn-to-registration interval.
+        #[cfg(windows)]
+        let tree_guard = job::assign_kill_on_close(&child);
+        #[cfg(not(windows))]
+        let tree_guard = ();
+        let pid = child.id().unwrap_or(0);
+        let (stdout, stderr) = match child.stdout.take().zip(child.stderr.take()) {
             Some(pair) => pair,
             None => {
                 let _ = child.start_kill();
-                cleanup_staged_files(&cleanup_files);
-                if let Some(restore) = &launch.built.mcp_restore {
-                    restore.restore();
-                }
                 return Err("missing stdout/stderr pipe after spawn".to_string());
             }
-        }
-    };
-    let child = Arc::new(TokioMutex::new(child));
-    state.processes.insert(
-        run_id.clone(),
-        ChildEntry {
-            child: Some(Arc::clone(&child)),
+        };
+        // A pre-launch Stop cannot reach this point or submit the initial
+        // payload. A later Stop sees the real child and shares these handles.
+        let kept_stdin = spawn_stdin_writer(
+            &mut child, launch.built.stdin_payload.take(), launch.built.keep_stdin_open,
+        );
+        let entry = ChildEntry {
+            child: Some(Arc::new(TokioMutex::new(child))),
             pid,
             run_id: run_id.clone(),
             killed: Arc::clone(&killed),
             reader_abort: Arc::clone(&reader_abort),
-            stdin: kept_stdin.clone(),
-            questions: Arc::clone(&questions),
-            plans: Arc::clone(&plans),
-            native_tasks: Arc::clone(&native_tasks),
+            stdin: kept_stdin,
+            questions: Arc::new(Mutex::new(HashMap::new())),
+            plans: Arc::new(Mutex::new(HashMap::new())),
+            native_tasks: Arc::new(native_task_control::NativeTaskControl::default()),
             codex_control: None,
-        },
-    );
+        };
+        Ok((entry, (stdout, stderr, tree_guard)))
+    });
+    let (entry, (stdout, stderr, _tree_guard)) = match spawned {
+        Ok(spawned) => spawned,
+        Err(error) => {
+            // Includes Stop winning the launch race, reservation loss and OS
+            // spawn failure. The SendReservation guard retires the pid-0 fence.
+            cleanup_staged_files(&cleanup_files);
+            if let Some(restore) = &launch.built.mcp_restore {
+                restore.restore();
+            }
+            return Err(error);
+        }
+    };
+    let pid = entry.pid;
+    let child = Arc::clone(entry.child.as_ref().expect("fallback launch registered a real child"));
     if let Some(session_id) = launch.built.preassigned_session_id.as_deref() {
-        state.processes.insert_alias(
-            session_id.to_string(),
-            ChildEntry {
-                child: Some(Arc::clone(&child)),
-                pid,
-                run_id: run_id.clone(),
-                killed: Arc::clone(&killed),
-                reader_abort: Arc::clone(&reader_abort),
-                stdin: kept_stdin.clone(),
-                questions: Arc::clone(&questions),
-                plans: Arc::clone(&plans),
-                native_tasks: Arc::clone(&native_tasks),
-                codex_control: None,
-            },
-        );
+        state.processes.insert_alias(session_id.to_string(), entry);
     }
 
     let stderr_buf = spawn_stderr_capture(stderr);
@@ -1571,6 +1602,7 @@ async fn send_reserved(
     // has the run id, so remember the mapping for the run's lifetime.
     crate::mcp::register_run(&run_id, &launch.req.workspace.to_string_lossy());
     let ctx = RunContext {
+        request_started_at: Some(request_started_at),
         core: TurnCore {
             sink: Arc::clone(&sink),
             registry: Arc::clone(&state.processes),
@@ -1590,7 +1622,7 @@ async fn send_reserved(
         stderr_buf,
         stdout_plain_buf: Arc::new(Mutex::new(String::new())),
         #[cfg(windows)]
-        _tree_guard: tree_guard,
+        _tree_guard,
     };
     let reader = tokio::spawn(run_reader(stdout, ctx));
     // Registration order is unchanged (entries land before the task can
@@ -1638,6 +1670,7 @@ async fn send_host_stream(
 
     // Plugin agents and mission nodes stream on their own sinks.
     let chat = Arc::ptr_eq(&sink, &state.sink) && !sidechat::is_side_run_id(&run_id);
+    crate::mcp::register_run(&run_id, &launch.req.workspace.to_string_lossy());
     let core = TurnCore {
         sink,
         registry: Arc::clone(&state.processes),
@@ -1647,6 +1680,15 @@ async fn send_host_stream(
     };
     let resume_session_id = launch.req.session_id.clone();
     let task = match engine.as_str() {
+        "agy" => tokio::spawn(agy_acp::run_acp_turn(
+            core,
+            launch.req,
+            launch.bin,
+            launch.built,
+            state.agy_acp.clone(),
+            killed,
+            pid,
+        )),
         "dsh" => tokio::spawn(dsh_session::run_host_turn(
             core,
             launch.req,
@@ -1696,6 +1738,59 @@ async fn send_host_stream(
     })
 }
 
+/// Resolve explicit discussion launch values without migrating or writing CLI
+/// configuration. The later send receives the resolved model, not a mutable alias.
+pub(crate) fn resolve_discussion_model(engine: &str, selected: &str, provider_id: &str) -> Result<String, String> {
+    crate::config::ensure_engine_enabled(engine)?;
+    let provider = crate::config::resolve_provider_read_only(engine, Some(provider_id))?;
+    let env = provider.as_ref().map(|value| crate::provider_files::channel_env(engine, value)).transpose()?.unwrap_or_default();
+    resolve_discussion_model_with(engine, selected, provider.as_ref(), &env)
+}
+
+fn resolve_discussion_model_with(engine: &str, selected: &str, provider: Option<&Value>, env: &std::collections::HashMap<String, String>) -> Result<String, String> {
+    if !matches!(engine, "claude" | "codex" | "agy") || selected.trim().is_empty() { return Err("Unsupported discussion model selection".into()); }
+    let model = if engine == "claude" && provider.is_none() { Some(models::resolve_claude_discussion_model(selected)) }
+        else if engine == "claude" { claude_channel::resolve_model(Some(selected), provider, env) } else { Some(selected.to_owned()) }
+        .ok_or("Discussion model could not be resolved")?;
+    let base = model.trim().strip_suffix("[1m]").unwrap_or(model.trim());
+    if matches!(base.trim().to_lowercase().as_str(), "default" | "auto" | "automatic" | "latest" | "best") ||
+        (engine == "claude" && matches!(base.to_lowercase().as_str(), "opus" | "sonnet" | "haiku" | "fable" | "opusplan")) {
+        return Err("Select an explicit model; this channel alias has no fixed launch identity".into());
+    }
+    Ok(model)
+}
+
+#[cfg(test)]
+mod discussion_model_tests {
+    use super::*;
+    #[test]
+    fn agy_preserves_explicit_model_and_rejects_mutable_aliases() {
+        let provider = serde_json::json!({"settingsConfig":{"model":"default"}});
+        let before = provider.clone();
+        let env = std::collections::HashMap::from([("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), "unrelated-model".into())]);
+        for provider in [None, Some(&provider)] {
+            assert_eq!(resolve_discussion_model_with("agy", "gemini-explicit-high", provider, &env).unwrap(), "gemini-explicit-high");
+            for alias in ["", " ", "auto", "DEFAULT", "automatic", "latest", "best", " auto ", "auto[1m]", " auto[1m] "] {
+                assert!(resolve_discussion_model_with("agy", alias, provider, &env).is_err(), "{alias}");
+            }
+        }
+        assert_eq!(provider, before);
+        assert!(resolve_discussion_model_with("cursor", "explicit-model", None, &env).is_err());
+    }
+    #[test]
+    fn resolves_channel_alias_without_changing_provider_data() {
+        let provider = serde_json::json!({"settingsConfig":{"model":"opus"}});
+        let before = provider.clone();
+        let env = std::collections::HashMap::from([("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), "explicit-channel-model".into())]);
+        assert_eq!(resolve_discussion_model_with("claude", "opus[1m]", Some(&provider), &env).unwrap(), "explicit-channel-model[1m]");
+        assert_eq!(provider, before);
+        assert!(resolve_discussion_model_with("claude", "sonnet", Some(&provider), &env).is_err());
+        assert!(resolve_discussion_model_with("claude", "opus", Some(&provider), &Default::default()).is_err());
+        assert!(resolve_discussion_model_with("codex", "auto", None, &env).is_err());
+        assert_eq!(resolve_discussion_model_with("codex", "explicit-model", None, &env).unwrap(), "explicit-model");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_side_message_inner(
     state: &crate::AppState,
@@ -1713,6 +1808,7 @@ pub(crate) async fn send_side_message_inner(
     run_id: Option<String>,
     permission: Option<String>,
 ) -> Result<SendResult, String> {
+    let _memory_foreground = crate::plugin_memory::foreground();
     if !sidechat::is_supported_engine(&engine) {
         return Err(format!(
             "引擎 {engine} 暂不支持 /btw 与 /sidechat（目前仅支持 claude、codex、agy、cursor）"
@@ -1883,7 +1979,7 @@ pub(crate) async fn send_side_message_inner(
         Some(false),
         None,
         Some(false),
-        Some(false),
+        Some(false), None,
     )
     .await };
 
@@ -2100,6 +2196,7 @@ pub(crate) async fn send_follow_up_inner(
     prompt: &str,
     images: &[String],
 ) -> Result<bool, String> {
+    let _memory_foreground = crate::plugin_memory::foreground();
     if let Some(outcome) = crate::worker_host::control(key, &uuid::Uuid::new_v4().to_string(), crate::task_worker::Command::Followup {
         prompt:prompt.into(), image_paths:Some(images.to_vec()),
     }).await {
@@ -3560,6 +3657,7 @@ mod retry_lifecycle_tests {
         let stdout = child.stdout.take().unwrap();
         let emitter = Arc::new(CollectingEmitter::default());
         let ctx = RunContext {
+            request_started_at: None,
             core: TurnCore {
                 sink: event_sink::EventSink::new(emitter.clone()),
                 registry: Arc::new(ProcessRegistry::default()),
@@ -3609,6 +3707,7 @@ mod retry_lifecycle_tests {
         let stdout = child.stdout.take().unwrap();
         let emitter = Arc::new(CollectingEmitter::default());
         let ctx = RunContext {
+            request_started_at: None,
             core: TurnCore {
                 sink: event_sink::EventSink::new(emitter.clone()),
                 registry: Arc::new(ProcessRegistry::default()),
@@ -3732,6 +3831,7 @@ mod retry_lifecycle_tests {
             );
         }
         let ctx = RunContext {
+            request_started_at: None,
             core: TurnCore {
                 sink: event_sink::EventSink::new(emitter.clone()),
                 registry: Arc::clone(&registry),
@@ -3958,6 +4058,7 @@ mod retry_lifecycle_tests {
         let registry = Arc::new(ProcessRegistry::default());
         registry.insert("run-linger".to_string(), live_entry(&child, pid, "run-linger"));
         let ctx = RunContext {
+            request_started_at: None,
             core: TurnCore {
                 sink: event_sink::EventSink::new(emitter.clone()),
                 registry: Arc::clone(&registry),
@@ -4087,6 +4188,7 @@ mod retry_lifecycle_tests {
         let registry = Arc::new(ProcessRegistry::default());
         registry.insert("run-native".to_string(), live_entry(&child, pid, "run-native"));
         let ctx = RunContext {
+            request_started_at: None,
             core: TurnCore {
                 sink: event_sink::EventSink::new(emitter.clone()),
                 registry: Arc::clone(&registry),
@@ -4345,6 +4447,7 @@ mod plan_respond_tests {
             relay: crate::relay::RelayState::default(),
             dsh_host: Arc::new(crate::dsh_host::DshHostState::default()),
             opencode_server: Arc::new(opencode_server::OpencodeServerState::default()),
+            agy_acp: Arc::new(agy_acp::AgyAcpState::default()),
             worktree_creations: crate::git_worktree::CreationRegistry::default(),
         });
         (app, db)
@@ -4822,7 +4925,7 @@ mod cursor_model_admission_tests {
     }
     fn launch(model: Option<&str>) -> Result<Launch, String> {
         prepare_launch("cursor", "C:/fixture", None, "test".into(), None,
-            model.map(str::to_owned), None, None, vec![], None, None, None, false, None, None)
+            model.map(str::to_owned), None, None, vec![], None, None, None, false, None, None, None,)
     }
 
     #[test]

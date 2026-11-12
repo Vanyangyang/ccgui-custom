@@ -1,5 +1,5 @@
 //! Account quotas come from Codex's official app-server, independently of token usage.
-//! Cache keys contain only auth/config file metadata; credentials never leave the CLI.
+//! Cache keys use local account identity and normalized configuration hashes; credentials are never persisted or logged.
 use crate::claude_quota::{QuotaAccount, QuotaWindow, QuotaWindows};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+mod persistence;
 
 const COOLDOWN: Duration = Duration::from_secs(120);
 const MAX_CACHE_AGE: u64 = 3600;
@@ -80,30 +81,21 @@ impl CodexQuotaSnapshot {
     }
 
     fn expire(&mut self, now: u64) {
-        for window in [&mut self.windows.five_hour, &mut self.windows.seven_day] {
-            if window
-                .as_ref()
-                .and_then(|w| w.resets_at)
-                .is_some_and(|at| at <= now)
-            {
-                *window = None;
-            }
+        if self.collected_at.is_none_or(|at| at > now) {
+            self.windows = QuotaWindows::default();
         }
-        if self
-            .collected_at
-            .is_some_and(|at| at > now || now - at >= MAX_CACHE_AGE)
-        {
-            self.windows = Default::default();
+        if self.collected_at.is_none_or(|at| at > now || now - at >= MAX_CACHE_AGE) {
             self.credits = None;
             self.reset_credits = None;
-            self.error_code.get_or_insert("quota_expired");
         }
         if self.windows == QuotaWindows::default() {
             self.status = "unavailable";
             self.error_code.get_or_insert("quota_not_available");
-        } else if self
+        } else if [&self.windows.five_hour, &self.windows.seven_day]
+            .into_iter().flatten().any(|w| w.resets_at.is_some_and(|at| at <= now))
+            || self
             .collected_at
-            .is_some_and(|at| now.saturating_sub(at) >= COOLDOWN.as_secs())
+            .is_some_and(|at| at > now || now.saturating_sub(at) >= COOLDOWN.as_secs())
         {
             self.status = "stale";
         }
@@ -121,15 +113,42 @@ pub(crate) struct QueryResult {
 #[derive(Clone)]
 pub(crate) struct Binding {
     stamp: String,
+    legacy_stamp: Option<String>,
+    auth_identity: Option<String>,
     provider: Option<String>,
     pub home: PathBuf,
     pub workspace: PathBuf,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BindingStatus { Current, Changed, Unavailable }
+
+impl From<bool> for BindingStatus {
+    fn from(current: bool) -> Self {
+        if current { Self::Current } else { Self::Changed }
+    }
+}
+
 impl Binding {
+    pub(crate) fn status(&self) -> BindingStatus {
+        match binding(self.provider.as_deref(), Some(&self.workspace)) {
+            Ok(other) => self.compare(&other),
+            Err(_) => BindingStatus::Unavailable,
+        }
+    }
+
+    fn compare(&self, other: &Binding) -> BindingStatus {
+        if other.stamp == self.stamp { return BindingStatus::Current; }
+        // A partial auth/config rewrite or a route change cannot by itself
+        // prove that the previously saved account was revoked.
+        match (&self.auth_identity, &other.auth_identity) {
+            (Some(old), Some(new)) if old != new => BindingStatus::Changed,
+            _ => BindingStatus::Unavailable,
+        }
+    }
+
     pub(crate) fn current(&self) -> bool {
-        binding(self.provider.as_deref(), Some(&self.workspace))
-            .is_ok_and(|other| other.stamp == self.stamp)
+        self.status() == BindingStatus::Current
     }
 }
 
@@ -209,7 +228,7 @@ pub(crate) fn official_config(config: &Value) -> bool {
     true
 }
 
-fn stamp_file(stamp: &mut String, path: &Path) -> Result<(), &'static str> {
+fn stamp_file_metadata(stamp: &mut String, path: &Path) -> Result<(), &'static str> {
     stamp.push_str(&path.to_string_lossy());
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_file() => {
@@ -221,21 +240,94 @@ fn stamp_file(stamp: &mut String, path: &Path) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Extract only a stable local account identity. Tokens and claims stay in
+/// memory; unsupported authentication formats retain the older metadata key.
+fn stable_auth_identity(bytes: &[u8]) -> Option<String> {
+    use base64::Engine;
+
+    let auth: Value = serde_json::from_slice(bytes).ok()?;
+    if auth.get("auth_mode").is_some_and(|v| !v.is_null() && v.as_str() != Some("chatgpt"))
+        || ["OPENAI_API_KEY", "agent_identity", "personal_access_token", "bedrock_api_key", "bedrock_access_keys"]
+            .iter().any(|key| auth.get(*key).is_some_and(|v| !v.is_null()))
+        || !auth.pointer("/tokens/access_token").and_then(Value::as_str).is_some_and(|v| !v.is_empty())
+    {
+        return None;
+    }
+    let valid_identity = |s: &str| !s.is_empty() && s.len() <= 1024 && s.trim() == s && !s.chars().any(char::is_control);
+    let account = auth.pointer("/tokens/account_id").and_then(Value::as_str).filter(|s| valid_identity(s))?;
+    let token = auth.pointer("/tokens/id_token").and_then(Value::as_str)?;
+    let mut parts = token.split('.');
+    let header = parts.next()?;
+    let payload = parts.next()?;
+    let signature = parts.next()?;
+    if header.is_empty() || payload.is_empty() || signature.is_empty() || parts.next().is_some() { return None; }
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+    let claims: Value = serde_json::from_slice(&decoded).ok()?;
+    let subject = claims.get("sub").and_then(Value::as_str).filter(|s| valid_identity(s))?;
+    let mut hash = Sha256::new();
+    hash.update(b"ccgui-codex-account-v1\0");
+    for value in [account, subject] {
+        hash.update((value.len() as u64).to_be_bytes());
+        hash.update(value.as_bytes());
+    }
+    Some(format!("{:x}", hash.finalize()))
+}
+
+/// Return the old metadata fragment as well, so an exactly matching cache can
+/// be migrated. Check the file on both sides of the read to avoid associating
+/// one account's old metadata with a different account during a switch.
+fn stamp_file(stamp: &mut String, path: &Path) -> Result<(String, Option<String>), &'static str> {
+    use std::io::Read;
+
+    const MAX_AUTH_BYTES: u64 = 128 * 1024;
+    let mut legacy = String::new();
+    stamp_file_metadata(&mut legacy, path)?;
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_AUTH_BYTES + 1).read_to_end(&mut bytes));
+    let mut after = String::new();
+    stamp_file_metadata(&mut after, path)?;
+    if legacy != after { return Err("auth_metadata_unavailable"); }
+    let identity = read.ok().filter(|_| bytes.len() <= MAX_AUTH_BYTES as usize)
+        .and_then(|_| stable_auth_identity(&bytes));
+    if let Some(identity) = identity.as_ref() {
+        stamp.push_str(&format!("{}|identity-v1:{identity};", path.to_string_lossy()));
+    } else {
+        stamp.push_str(&legacy);
+    }
+    Ok((legacy, identity))
+}
+
 fn stamp_config(stamp: &mut String, path: &Path) -> Result<(), &'static str> {
-    stamp_file(stamp, path)?;
+    stamp.push_str(&path.to_string_lossy());
     match std::fs::read_to_string(path) {
         Ok(text) => {
             let config: toml::Value =
                 toml::from_str(&text).map_err(|_| "unsupported_auth_context")?;
-            let value = serde_json::to_value(config).map_err(|_| "unsupported_auth_context")?;
+            let mut value = serde_json::to_value(config).map_err(|_| "unsupported_auth_context")?;
             if !official_config(&value) {
                 return Err("provider_auth_unavailable");
             }
+            strip_display_model_options(&mut value);
+            let normalized = serde_json::to_vec(&value).map_err(|_| "unsupported_auth_context")?;
+            stamp.push_str(&format!("|{:x};", Sha256::digest(normalized)));
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => stamp.push_str("|missing;"),
         Err(_) => return Err("auth_metadata_unavailable"),
     }
     Ok(())
+}
+
+fn strip_display_model_options(config: &mut Value) {
+    let Some(object) = config.as_object_mut() else { return; };
+    for key in ["model", "model_reasoning_effort", "model_reasoning_summary", "model_verbosity", "service_tier"] {
+        object.remove(key);
+    }
+    if let Some(profiles) = object.get_mut("profiles").and_then(Value::as_object_mut) {
+        for profile in profiles.values_mut() {
+            strip_display_model_options(profile);
+        }
+    }
 }
 
 pub(crate) fn binding(
@@ -273,18 +365,27 @@ pub(crate) fn binding(
     }
     let workspace = std::fs::canonicalize(workspace).map_err(|_| "unsupported_auth_context")?;
     let mut stamp = format!("{}|{}|", home.display(), workspace.display());
-    stamp_file(&mut stamp, &home.join("auth.json"))?;
-    stamp_config(&mut stamp, &home.join("config.toml"))?;
+    let mut legacy_stamp = stamp.clone();
+    let (legacy_auth, auth_identity) = stamp_file(&mut stamp, &home.join("auth.json"))?;
+    legacy_stamp.push_str(&legacy_auth);
+    let mut config_stamp = String::new();
+    stamp_config(&mut config_stamp, &home.join("config.toml"))?;
     // Project config can override the native account route. Include all ancestors
-    // so editing/removing a local override invalidates old snapshots immediately.
+    // so changing/removing an identity-relevant override invalidates old snapshots immediately.
     for ancestor in workspace.ancestors() {
         let config = ancestor.join(".codex/config.toml");
         if config != home.join("config.toml") {
-            stamp_config(&mut stamp, &config)?;
+            stamp_config(&mut config_stamp, &config)?;
         }
     }
+    stamp.push_str(&config_stamp);
+    legacy_stamp.push_str(&config_stamp);
+    let stamp = format!("{:x}", Sha256::digest(stamp.as_bytes()));
+    let legacy_stamp = format!("{:x}", Sha256::digest(legacy_stamp.as_bytes()));
     Ok(Binding {
-        stamp: format!("{:x}", Sha256::digest(stamp.as_bytes())),
+        legacy_stamp: (legacy_stamp != stamp).then_some(legacy_stamp),
+        auth_identity,
+        stamp,
         provider: provider.map(str::to_owned),
         home,
         workspace,
@@ -451,6 +552,7 @@ struct Entry {
     revision: u64,
     auth_revision: u64,
     verified: bool,
+    identity_hash: Option<String>,
 }
 
 #[derive(Default)]
@@ -458,13 +560,58 @@ pub struct CodexQuotaState {
     cache: Mutex<HashMap<String, Entry>>,
     query: tokio::sync::Mutex<()>,
     changed: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    persistence_path: Option<PathBuf>,
+    persistence_enabled: std::sync::atomic::AtomicBool,
+    persistence_loaded: std::sync::atomic::AtomicBool,
+    persistence_dirty: std::sync::atomic::AtomicBool,
+    persistence_warned: std::sync::atomic::AtomicBool,
 }
 pub static STATE: LazyLock<Arc<CodexQuotaState>> =
-    LazyLock::new(|| Arc::new(CodexQuotaState::default()));
+    LazyLock::new(|| Arc::new(CodexQuotaState {
+        persistence_path: if cfg!(any(test, feature = "test-harness")) {
+            None
+        } else if crate::paths::is_dev_profile() || dirs::home_dir().is_some() {
+            Some(crate::paths::app_home().join("codex-quota-cache.json"))
+        } else { None },
+        ..Default::default()
+    }));
+
+fn identity_hash(account: Option<&QuotaAccount>) -> Option<String> {
+    account.and_then(|a| a.email.as_ref())
+        .map(|email| format!("{:x}", Sha256::digest(email.as_bytes())))
+}
+
+fn merge_account(old: Option<&QuotaAccount>, new: Option<QuotaAccount>) -> Option<QuotaAccount> {
+    new.map(|mut account| {
+        if account.email.is_none() { account.email = old.and_then(|a| a.email.clone()); }
+        account
+    }).or_else(|| old.cloned())
+}
+
+/// Missing windows retain their original age, never the newer window's age.
+fn merge_windows(old: Option<&CodexQuotaSnapshot>, mut windows: QuotaWindows, at: u64)
+    -> (QuotaWindows, u64, bool)
+{
+    let mut retained = false;
+    if let Some(old) = old {
+        for (new, previous) in [(&mut windows.five_hour, &old.windows.five_hour),
+            (&mut windows.seven_day, &old.windows.seven_day)] {
+            if new.is_none() && previous.is_some() {
+                *new = previous.clone();
+                retained = true;
+            }
+        }
+        if retained { return (windows, old.collected_at.unwrap_or(at).min(at), true); }
+    }
+    (windows, at, false)
+}
 
 pub(crate) fn install_events(app: &tauri::AppHandle) {
     use crate::event_sink::Emit;
     use tauri::Manager;
+    // Only the native host owns the disk cache. Workers publish sanitized
+    // observations; they must never restore or overwrite host persistence.
+    STATE.persistence_enabled.store(true, std::sync::atomic::Ordering::Relaxed);
     let emitters = Arc::clone(&app.state::<crate::AppState>().emitters);
     *STATE.changed.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(move || {
         emitters.emit_json("codex-quota://changed", "null");
@@ -472,12 +619,33 @@ pub(crate) fn install_events(app: &tauri::AppHandle) {
 }
 
 impl CodexQuotaState {
+    fn discard_binding(&self, stamp: &str) {
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        self.restore(&mut cache);
+        cache.remove(stamp);
+        self.persist_revocation(&cache);
+    }
+
     fn register_binding(&self, binding: &Binding) {
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        self.restore(&mut cache);
+        // Only the exact old key for the current auth file and config is safe
+        // to migrate. An email match alone cannot identify a workspace/account.
+        let migrated = if !cache.contains_key(&binding.stamp) {
+            binding.legacy_stamp.as_ref().and_then(|old| cache.remove(old)).is_some_and(|entry| {
+                cache.insert(binding.stamp.clone(), entry);
+                true
+            })
+        } else {
+            false
+        };
         if cache.len() >= MAX_BINDINGS && !cache.contains_key(&binding.stamp) {
-            cache.clear();
+            if let Some(oldest) = cache.iter().min_by_key(|(_, entry)| entry.last_attempt).map(|(key, _)| key.clone()) {
+                cache.remove(&oldest);
+            }
         }
         cache.entry(binding.stamp.clone()).or_default().binding = Some(binding.clone());
+        if migrated { self.persist(&cache); }
     }
 
     fn notify(&self) {
@@ -491,22 +659,50 @@ impl CodexQuotaState {
         }
     }
 
-    fn cached(&self, stamp: &str, current: impl Fn() -> bool) -> CodexQuotaSnapshot {
-        if !current() {
-            return CodexQuotaSnapshot::unavailable("auth_changed");
+    fn cached<S: Into<BindingStatus>>(&self, stamp: &str, current: impl Fn() -> S) -> CodexQuotaSnapshot {
+        match current().into() {
+            BindingStatus::Current => {}
+            BindingStatus::Changed => {
+                self.invalidate_account_at(stamp, now_millis());
+                return CodexQuotaSnapshot::unavailable("auth_changed");
+            }
+            BindingStatus::Unavailable => return CodexQuotaSnapshot::unavailable("auth_metadata_unavailable"),
         }
-        let mut result = self
-            .cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(stamp)
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        self.restore(&mut cache);
+        if self.persistence_dirty.load(std::sync::atomic::Ordering::Relaxed) {
+            self.persist(&cache);
+        }
+        let mut result = cache.get(stamp)
             .and_then(|entry| entry.snapshot.clone())
             .unwrap_or_else(|| CodexQuotaSnapshot::unavailable("not_loaded"));
+        drop(cache);
         result.expire(now_seconds());
-        if !current() {
-            return CodexQuotaSnapshot::unavailable("auth_changed");
+        match current().into() {
+            BindingStatus::Current => {}
+            BindingStatus::Changed => {
+                self.invalidate_account_at(stamp, now_millis());
+                return CodexQuotaSnapshot::unavailable("auth_changed");
+            }
+            BindingStatus::Unavailable => return CodexQuotaSnapshot::unavailable("auth_metadata_unavailable"),
         }
         result
+    }
+
+    fn query_binding_failure(&self, stamp: &str, status: BindingStatus) -> Option<CodexQuotaSnapshot> {
+        match status {
+            BindingStatus::Current => None,
+            BindingStatus::Changed => {
+                self.discard_binding(stamp);
+                Some(CodexQuotaSnapshot::unavailable("auth_changed"))
+            }
+            BindingStatus::Unavailable => {
+                if let Some(entry) = self.cache.lock().unwrap_or_else(|p| p.into_inner()).get_mut(stamp) {
+                    entry.last_attempt = None;
+                }
+                Some(CodexQuotaSnapshot::unavailable("auth_metadata_unavailable"))
+            }
+        }
     }
 
     #[cfg(test)]
@@ -535,36 +731,39 @@ impl CodexQuotaState {
             if observed_at_ms < entry.observed_at_ms || !current() {
                 return;
             }
+            let (windows, collected_at, retained) = merge_windows(entry.snapshot.as_ref(), windows, observed_at_ms / 1000);
             entry.snapshot = Some(CodexQuotaSnapshot {
-                status: "ready",
+                status: if retained { "stale" } else { "ready" },
                 windows,
                 account: entry.snapshot.as_ref().and_then(|s| s.account.clone()),
                 credits: entry.snapshot.as_ref().and_then(|s| s.credits.clone()),
                 reset_credits: entry.snapshot.as_ref().and_then(|s| s.reset_credits.clone()),
-                collected_at: Some(observed_at_ms / 1000),
+                collected_at: Some(collected_at),
                 source: Some("codex_app_server"),
                 error_code: None,
             });
             entry.revision = entry.revision.wrapping_add(1);
             entry.observed_at_ms = observed_at_ms;
+            self.persist(&cache);
         }
         self.notify();
     }
 
-    async fn read_bound(
+    async fn read_bound<S: Into<BindingStatus>>(
         &self,
         stamp: &str,
         query: impl std::future::Future<Output = Result<QueryResult, &'static str>>,
-        current: impl Fn() -> bool,
+        current: impl Fn() -> S,
     ) -> CodexQuotaSnapshot {
         let _query = self.query.lock().await;
-        if !current() {
-            return CodexQuotaSnapshot::unavailable("auth_changed");
-        }
+        if let Some(failure) = self.query_binding_failure(stamp, current().into()) { return failure; }
         let (revision, auth_revision, query_started_at_ms) = {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            self.restore(&mut cache);
             if cache.len() >= MAX_BINDINGS && !cache.contains_key(stamp) {
-                cache.clear();
+                if let Some(oldest) = cache.iter().min_by_key(|(_, entry)| entry.last_attempt).map(|(key, _)| key.clone()) {
+                    cache.remove(&oldest);
+                }
             }
             let entry = cache.entry(stamp.to_owned()).or_default();
             if entry.last_attempt.is_some_and(|at| at.elapsed() < COOLDOWN) {
@@ -577,43 +776,87 @@ impl CodexQuotaState {
         let result = tokio::time::timeout(Duration::from_secs(25), query)
             .await
             .unwrap_or(Err("query_timeout"));
-        if !current() {
-            return CodexQuotaSnapshot::unavailable("auth_changed");
-        }
+        if let Some(failure) = self.query_binding_failure(stamp, current().into()) { return failure; }
         let snapshot = {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            if !current() {
-                return CodexQuotaSnapshot::unavailable("auth_changed");
+            match current().into() {
+                BindingStatus::Current => {}
+                BindingStatus::Changed => {
+                    cache.remove(stamp);
+                    self.persist_revocation(&cache);
+                    return CodexQuotaSnapshot::unavailable("auth_changed");
+                }
+                BindingStatus::Unavailable => {
+                    if let Some(entry) = cache.get_mut(stamp) { entry.last_attempt = None; }
+                    return CodexQuotaSnapshot::unavailable("auth_metadata_unavailable");
+                }
             }
             let entry = cache.entry(stamp.to_owned()).or_default();
             if entry.auth_revision != auth_revision {
                 return CodexQuotaSnapshot::unavailable("auth_changed");
             }
+            let mut revoke_persisted = false;
             let snapshot = match result {
                 Ok(result) => {
+                    let new_identity = identity_hash(result.account.as_ref());
+                    let identity_changed = entry.identity_hash.as_ref().zip(new_identity.as_ref())
+                        .is_some_and(|(old, new)| old != new);
+                    if identity_changed {
+                        entry.snapshot = None;
+                        revoke_persisted = true;
+                    }
+                    if new_identity.is_some() { entry.identity_hash = new_identity; }
+                    let account = merge_account(entry.snapshot.as_ref().and_then(|s| s.account.as_ref()), result.account);
                     entry.verified = true;
                     // Worker delivery can lag behind the query. Observations
                     // created during it remain newer than its baseline, even
                     // when they arrive after this future has completed.
                     entry.observed_at_ms = entry.observed_at_ms.max(query_started_at_ms);
                     entry.auth_checked_at_ms = query_started_at_ms;
-                    if entry.revision != revision {
+                    if entry.revision != revision && !identity_changed {
                         let mut latest = entry
                             .snapshot
                             .clone()
                             .unwrap_or_else(|| CodexQuotaSnapshot::unavailable("not_loaded"));
-                        latest.account = result.account;
+                        // Passive data wins wherever present, but a partial
+                        // notification must not discard another query window.
+                        let baseline = CodexQuotaSnapshot {
+                            windows: result.windows,
+                            collected_at: Some(query_started_at_ms / 1000),
+                            ..Default::default()
+                        };
+                        let (windows, at, filled) = merge_windows(
+                            Some(&baseline), std::mem::take(&mut latest.windows),
+                            latest.collected_at.unwrap_or(query_started_at_ms / 1000),
+                        );
+                        latest.windows = windows;
+                        if filled {
+                            latest.collected_at = Some(at);
+                            latest.status = "stale";
+                        }
+                        latest.account = account;
                         latest.credits = result.credits;
                         latest.reset_credits = result.reset_credits;
                         latest
+                    } else if result.windows == QuotaWindows::default() {
+                        // A successful account read with sparse limits does not
+                        // replace the last usage sample or renew its timestamp.
+                        let mut latest = entry.snapshot.clone()
+                            .unwrap_or_else(|| CodexQuotaSnapshot::unavailable("quota_not_available"));
+                        latest.account = account;
+                        latest.credits = result.credits;
+                        latest.reset_credits = result.reset_credits;
+                        latest.status = "stale";
+                        latest
                     } else {
+                        let (windows, collected_at, retained) = merge_windows(entry.snapshot.as_ref(), result.windows, now_seconds());
                         CodexQuotaSnapshot {
-                            status: "ready",
-                            windows: result.windows,
-                            account: result.account,
+                            status: if retained { "stale" } else { "ready" },
+                            windows,
+                            account,
                             credits: result.credits,
                             reset_credits: result.reset_credits,
-                            collected_at: Some(now_seconds()),
+                            collected_at: Some(collected_at),
                             source: Some("codex_app_server"),
                             error_code: None,
                         }
@@ -626,6 +869,8 @@ impl CodexQuotaState {
                     ) =>
                 {
                     entry.verified = false;
+                    entry.identity_hash = None;
+                    revoke_persisted = true;
                     entry.observed_at_ms = entry.observed_at_ms.max(query_started_at_ms);
                     entry.auth_checked_at_ms = query_started_at_ms;
                     CodexQuotaSnapshot::unavailable(code)
@@ -644,14 +889,14 @@ impl CodexQuotaState {
             };
             entry.snapshot = Some(snapshot.clone());
             entry.revision = entry.revision.wrapping_add(1);
+            if revoke_persisted { self.persist_revocation(&cache); }
+            else { self.persist(&cache); }
             snapshot
         };
         self.notify();
         let mut snapshot = snapshot;
         snapshot.expire(now_seconds());
-        if !current() {
-            return CodexQuotaSnapshot::unavailable("auth_changed");
-        }
+        if let Some(failure) = self.query_binding_failure(stamp, current().into()) { return failure; }
         snapshot
     }
 
@@ -663,6 +908,7 @@ impl CodexQuotaState {
     fn invalidate_account_at(&self, stamp: &str, observed_at_ms: u64) {
         {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            self.restore(&mut cache);
             if let Some(entry) = cache.get_mut(stamp) {
                 if observed_at_ms < entry.auth_checked_at_ms {
                     return;
@@ -671,10 +917,12 @@ impl CodexQuotaState {
                 entry.observed_at_ms = entry.observed_at_ms.max(observed_at_ms);
                 entry.auth_checked_at_ms = observed_at_ms;
                 entry.verified = false;
+                entry.identity_hash = None;
                 entry.auth_revision = entry.auth_revision.wrapping_add(1);
                 entry.revision = entry.revision.wrapping_add(1);
                 entry.last_attempt = None;
             }
+            self.persist_revocation(&cache);
         }
         self.notify();
     }
@@ -736,16 +984,26 @@ impl CodexQuotaState {
     }
 
     fn ingest_worker_payload(&self, payload: &Value, current: impl Fn(&Binding) -> bool) {
-        let Ok(observation) = serde_json::from_value::<Observation>(payload.clone()) else {
+        let Ok(mut observation) = serde_json::from_value::<Observation>(payload.clone()) else {
             return;
         };
-        let binding = self
-            .cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&observation.stamp)
-            .and_then(|entry| entry.binding.clone());
+        let binding = {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.get(&observation.stamp).and_then(|entry| entry.binding.clone()).or_else(|| {
+                // A worker started before an update can still emit the former
+                // metadata key. Accept only its post-verification observations
+                // for the exact old binding, never an old journal replay.
+                cache.values().find_map(|entry| {
+                    let binding = entry.binding.as_ref()?;
+                    (entry.verified
+                        && observation.observed_at_ms >= entry.auth_checked_at_ms
+                        && binding.legacy_stamp.as_deref() == Some(observation.stamp.as_str()))
+                        .then(|| binding.clone())
+                })
+            })
+        };
         if let Some(binding) = binding {
+            observation.stamp = binding.stamp.clone();
             self.accept_observation(observation, || current(&binding));
         }
     }
@@ -804,16 +1062,16 @@ pub async fn codex_quota_read(
         Ok(binding) => binding,
         Err(code) => return Ok(CodexQuotaSnapshot::unavailable(code)),
     };
-    if cache_only.unwrap_or(false) {
-        return Ok(state.cached(&binding.stamp, || binding.current()));
-    }
     state.register_binding(&binding);
+    if cache_only.unwrap_or(false) {
+        return Ok(state.cached(&binding.stamp, || binding.status()));
+    }
     Ok(tokio::time::timeout(
         Duration::from_secs(29),
         state.read_bound(
             &binding.stamp,
             crate::engine::codex_app::read_account_quota(&binding),
-            || binding.current(),
+            || binding.status(),
         ),
     )
     .await
@@ -832,7 +1090,7 @@ mod tests {
     fn window(minutes: u64, percent: f64) -> Value {
         json!({"windowDurationMins":minutes,"usedPercent":percent,"resetsAt":2000})
     }
-    fn query(percent: f64) -> QueryResult {
+    pub(super) fn query(percent: f64) -> QueryResult {
         QueryResult {
             windows: QuotaWindows {
                 five_hour: None,
@@ -954,6 +1212,76 @@ mod tests {
             assert!(!official_config(
                 &json!({"cli_auth_credentials_store":mode})
             ));
+        }
+    }
+
+    #[test]
+    fn config_stamp_ignores_only_known_model_options_and_still_validates_auth() {
+        let path = std::env::temp_dir().join(format!("ccgui-quota-{}.toml", uuid::Uuid::new_v4()));
+        let stamp = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            let mut result = String::new();
+            stamp_config(&mut result, &path).map(|_| result)
+        };
+        let baseline = stamp("model='first'\nmodel_reasoning_effort='high'\n[profiles.coding]\nmodel='first'\nservice_tier='fast'\n").unwrap();
+        assert_eq!(baseline, stamp("model='second'\nmodel_reasoning_effort='low'\n[profiles.coding]\nmodel='second'\nservice_tier='default'\n").unwrap());
+        assert_ne!(baseline, stamp("forced_chatgpt_workspace_id='different'\n[profiles.coding]\n").unwrap());
+        assert_ne!(baseline, stamp("unknown_auth_setting='different'\n[profiles.coding]\n").unwrap());
+        assert_eq!(stamp("model_provider='relay'"), Err("provider_auth_unavailable"));
+        assert_eq!(stamp("cli_auth_credentials_store='keyring'"), Err("provider_auth_unavailable"));
+        let empty = stamp("").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut missing = String::new();
+        stamp_config(&mut missing, &path).unwrap();
+        assert_ne!(empty, missing);
+    }
+
+    #[test]
+    fn codex_quota_auth_stamp_survives_token_refresh_but_isolates_identity() {
+        use base64::Engine;
+
+        let path = std::env::temp_dir().join(format!("ccgui-quota-auth-{}.json", uuid::Uuid::new_v4()));
+        let stamp = |account: &str, subject: &str, token: &str| {
+            let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&json!({"sub": subject})).unwrap());
+            std::fs::write(&path, serde_json::to_vec(&json!({
+                "auth_mode": "chatgpt",
+                "tokens": {"account_id": account, "access_token": token,
+                    "id_token": format!("header.{claims}.signature")}
+            })).unwrap()).unwrap();
+            let mut result = String::new();
+            stamp_file(&mut result, &path).unwrap();
+            result
+        };
+        let first = stamp("workspace-a", "user-a", "old-token");
+        let refreshed = stamp("workspace-a", "user-a", "a-much-longer-refreshed-token");
+        let other_workspace = stamp("workspace-b", "user-a", "a-much-longer-refreshed-token");
+        let other_user = stamp("workspace-a", "user-b", "a-much-longer-refreshed-token");
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(first, refreshed, "refreshing tokens must not discard the same account's cache");
+        assert_ne!(first, other_workspace);
+        assert_ne!(first, other_user);
+        for secret in ["workspace-a", "user-a", "old-token"] {
+            assert!(!first.contains(secret));
+        }
+    }
+
+    #[test]
+    fn codex_quota_stable_auth_identity_rejects_unsupported_or_incomplete_auth() {
+        use base64::Engine;
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"sub":"user-a"}"#);
+        let valid = json!({"auth_mode":"chatgpt", "tokens": {
+            "account_id":"workspace-a", "access_token":"secret", "id_token":format!("header.{claims}.signature")
+        }});
+        assert!(stable_auth_identity(&serde_json::to_vec(&valid).unwrap()).is_some());
+        let mut variants = Vec::new();
+        let mut api_key = valid.clone(); api_key["OPENAI_API_KEY"] = json!("key"); variants.push(api_key);
+        let mut other_mode = valid.clone(); other_mode["auth_mode"] = json!("apikey"); variants.push(other_mode);
+        let mut missing_account = valid.clone(); missing_account["tokens"]["account_id"] = Value::Null; variants.push(missing_account);
+        let mut missing_access = valid.clone(); missing_access["tokens"]["access_token"] = Value::Null; variants.push(missing_access);
+        let mut invalid_claims = valid.clone(); invalid_claims["tokens"]["id_token"] = json!("not-a-jwt"); variants.push(invalid_claims);
+        for variant in variants {
+            assert!(stable_auth_identity(&serde_json::to_vec(&variant).unwrap()).is_none());
         }
     }
 
@@ -1112,17 +1440,80 @@ mod tests {
         snapshot.expire(1120);
         assert_eq!(snapshot.status, "stale");
         snapshot.expire(1200);
-        assert_eq!(snapshot.status, "unavailable");
-        assert!(snapshot.windows.seven_day.is_none());
+        snapshot.expire(100_000);
+        assert_eq!(snapshot.status, "stale");
+        assert_eq!(snapshot.windows.seven_day.unwrap().used_percentage, 40.0);
+        assert_eq!(snapshot.collected_at, Some(1000));
     }
 
-    fn fixture_binding() -> Binding {
+    #[test]
+    fn quota_rejects_missing_and_future_sample_times() {
+        for collected_at in [None, Some(2000)] {
+            let mut snapshot = CodexQuotaSnapshot {
+                status: "ready", windows: query(40.0).windows, collected_at,
+                ..Default::default()
+            };
+            snapshot.expire(1000);
+            assert_eq!(snapshot.status, "unavailable");
+            assert_eq!(snapshot.windows, QuotaWindows::default());
+        }
+    }
+
+    #[tokio::test]
+    async fn sparse_refresh_preserves_old_sample_but_never_another_account() {
+        let state = CodexQuotaState::default();
+        let first = state.read_bound("a", async { Ok(query(45.0)) }, || true).await;
+        {
+            let mut cache = state.cache.lock().unwrap();
+            let entry = cache.get_mut("a").unwrap();
+            entry.last_attempt = None;
+            entry.snapshot.as_mut().unwrap().collected_at = Some(1);
+        }
+        let sparse = state.read_bound("a", async { Ok(QueryResult::default()) }, || true).await;
+        assert_eq!(sparse.windows, first.windows);
+        assert_eq!(sparse.account, first.account);
+        assert_eq!(sparse.collected_at, Some(1));
+        assert_eq!(sparse.status, "stale");
+        state.cache.lock().unwrap().get_mut("a").unwrap().last_attempt = None;
+        let changed = state.read_bound("a", async { Ok(QueryResult {
+            account: Some(QuotaAccount { email: Some("different@example.test".into()), plan: "plus".into() }),
+            ..Default::default()
+        }) }, || true).await;
+        assert_eq!(changed.windows, QuotaWindows::default());
+    }
+
+    #[tokio::test]
+    async fn cache_capacity_evicts_only_one_binding() {
+        let state = CodexQuotaState::default();
+        for n in 0..=MAX_BINDINGS {
+            state.read_bound(&n.to_string(), async { Ok(query(20.0)) }, || true).await;
+        }
+        assert_eq!(state.cache.lock().unwrap().len(), MAX_BINDINGS);
+        assert!(state.cached(&MAX_BINDINGS.to_string(), || true).windows.seven_day.is_some());
+    }
+
+    pub(super) fn fixture_binding() -> Binding {
         Binding {
             stamp: format!("{:x}", Sha256::digest(b"fixture-metadata")),
+            legacy_stamp: None,
+            auth_identity: Some(format!("{:x}", Sha256::digest(b"fixture-account"))),
             provider: None,
             home: PathBuf::from("fixture-home"),
             workspace: PathBuf::from("fixture-workspace"),
         }
+    }
+
+    #[test]
+    fn binding_distinguishes_changed_identity_from_unavailable_metadata() {
+        let original = fixture_binding();
+        let mut other = original.clone();
+        assert!(matches!(original.compare(&other), BindingStatus::Current));
+        other.stamp = "different-route".into();
+        assert!(matches!(original.compare(&other), BindingStatus::Unavailable));
+        other.auth_identity = None;
+        assert!(matches!(original.compare(&other), BindingStatus::Unavailable));
+        other.auth_identity = Some("different-account".into());
+        assert!(matches!(original.compare(&other), BindingStatus::Changed));
     }
 
     #[tokio::test]
@@ -1158,6 +1549,29 @@ mod tests {
             assert!(matches!(observation(&binding, "account/updated", &params).unwrap().update, ObservationUpdate::AccountChanged));
         }
         assert!(!account_notification_invalidates(&json!({"authMode":"chatgpt"})));
+    }
+
+    #[tokio::test]
+    async fn prior_worker_binding_accepts_only_post_verification_observations() {
+        let host = CodexQuotaState::default();
+        let mut binding = fixture_binding();
+        let old_stamp = format!("{:x}", Sha256::digest(b"legacy-worker-binding"));
+        binding.legacy_stamp = Some(old_stamp.clone());
+        host.register_binding(&binding);
+        let payload = |observed_at_ms, percentage| serde_json::to_value(Observation {
+            stamp: old_stamp.clone(), observed_at_ms,
+            update: ObservationUpdate::Limits { windows: query(percentage).windows },
+        }).unwrap();
+        host.ingest_worker_payload(&payload(now_millis(), 90.0), |_| true);
+        assert_eq!(host.cached(&binding.stamp, || true).error_code, Some("not_loaded"));
+        host.read_bound(&binding.stamp, async { Ok(query(10.0)) }, || true).await;
+        let checked = host.cache.lock().unwrap()[&binding.stamp].auth_checked_at_ms;
+        host.ingest_worker_payload(&payload(checked - 1, 70.0), |_| true);
+        assert_eq!(host.cached(&binding.stamp, || true).windows.seven_day.unwrap().used_percentage, 10.0);
+        host.ingest_worker_payload(&payload(now_millis(), 40.0), |_| false);
+        assert_eq!(host.cached(&binding.stamp, || true).windows.seven_day.unwrap().used_percentage, 10.0);
+        host.ingest_worker_payload(&payload(now_millis(), 50.0), |_| true);
+        assert_eq!(host.cached(&binding.stamp, || true).windows.seven_day.unwrap().used_percentage, 50.0);
     }
 
     #[tokio::test]

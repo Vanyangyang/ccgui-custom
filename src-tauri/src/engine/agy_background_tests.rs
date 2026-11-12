@@ -33,3 +33,12 @@ impl Drop for Fixture {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+#[tokio::test]
+async fn agy_background_version_probe_custom_binary_receives_true() {
+    let fixture = Fixture::new("echo %AGY_CLI_DISABLE_AUTO_UPDATE%");
+    let result = crate::cli_lifecycle::probe_local_version(&fixture.bin()).await;
+    assert!(result.installed);
+    assert_eq!(result.version.as_deref(), Some("true"));
+    assert_eq!(fixture.calls(), ["--version"]);
+}
