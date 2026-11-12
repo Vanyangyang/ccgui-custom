@@ -1,5 +1,146 @@
 # Chat streaming regression
 
+## Plugin conversation virtualization
+
+Run `pnpm build`, then `node tests/browser/conversation-surface.mjs` from the
+repository root. It bundles the production `ConversationSurface` with synthetic
+messages, serves assets through intercepted loopback requests, and rejects native
+IPC and external network requests. Chrome is headless; only its owned browser is
+closed. `CONVERSATION_SURFACE_BROWSER` can select the executable.
+
+The fixture checks 1,201 messages with bounded mounted rows, earliest/latest
+access, pending form state, tool expansion after unmount, long Markdown and exact
+copy text, streaming follow behavior, source changes, narrow layouts and the
+short-to-virtual threshold. Inspect `.artifacts/conversation-surface/<time>/report.json`
+for `passed: true`, `errors: []` and `cleanup: true`. This measures browser DOM
+retention and interaction, not native WebView2 RAM or production update acceptance.
+
+## Detached plugin window scrolling
+
+Run `pnpm build`, then `node scripts/test-plugin-window-layout.mjs`. The runner
+bundles the production `PluginWindow` and loads a synthetic plugin through its
+real renderer loader. Chrome requests are fulfilled locally; native IPC and
+model calls are refused. It checks an out-of-flow child that previously expanded
+the document to 4,000px, independent wheel/end scrolling, the `min-height: 0`
+chain, visible header/composer, draft retention across 1440×900, 380×620 and
+1824×1280 resizes, recovery UI, and remounting in both themes. Require
+`passed: true`, four scenarios, no page/console errors or external requests, and
+`cleanup: true` in `.artifacts/plugin-window-layout/<time>/report.json`.
+This is browser layout regression, not native WebView2 acceptance.
+
+## Host Handoff confirmation
+
+Run `pnpm build`, then `node scripts/test-host-confirmation.mjs`. The runner
+bundles the production confirmation component with synthetic content and serves
+the actual built theme CSS on a verified-free loopback port (1433 by default).
+It checks light/dark themes at 380×620 and 760×720, bounded scrolling and fixed
+actions, Unicode/Markdown rendering, inert links/images, Escape/default Enter
+cancellation and one affirmative keyboard submission. Reports and screenshots
+are written below `.artifacts/host-confirmation/`; require `passed: true`, no
+console/page errors or external requests, and `cleanup: true`.
+
+For native window isolation and teardown, build the debug host with
+`cargo build --manifest-path src-tauri/Cargo.toml --features test-harness --bin ccgui-next`
+and run `scripts/test-host-confirmation-native.mjs --help`. It uses a fresh
+development profile, refuses model calls, and confirms only synthetic content.
+This does not authorize or test a user's real waiting cost approval.
+
+## Project views and read-only image preview
+
+Run `node scripts/test-project-views.mjs` from the repository root. The runner
+uses installed `playwright-core` and Chrome, verifies port 1431 is free, starts
+its own hidden Vite process, and closes only its browser and process tree.
+`PROJECT_VIEWS_PORT` and `PROJECT_VIEWS_BROWSER` override those defaults.
+Reports and screenshots are saved to a new `.artifacts/project-views/<time>/`.
+
+The fixture renders production project settings/sidebar, file tree and image
+components with an isolated simulated IPC surface. At 1280px and 380px it checks
+distinct roots and reference labels, explicit default/member launches without
+changing the existing session, save-failure draft retention, relationship-only
+removal, file-only inline preview authorization without `grant_root`, and
+revocation of both thumbnails and an open lightbox. Draft and normal layouts
+must not overflow horizontally; console/page errors fail the run. Require
+`passed: true` and `cleanup: true`, and inspect the narrow screenshots for
+readability. This is browser component acceptance, not a real native save
+dialog, CLI permission test, or production project import.
+
+## Hidden plugin update closure (no engine tasks)
+
+Use `scripts/test-plugin-update-close.mjs` for workbench update acceptance. It
+disables all engines, refuses model execution, never creates chats or floating
+windows, and asserts that the native main window stays hidden. It verifies a
+real native commit, automatic view closure and unsent draft restoration after
+reopening. The dev-profile fixture explicitly loads its installed plugin after
+checkpoint initialization; it never overrides checkpoint or health admission.
+
+Build debug `test-harness` and the plugin first. Restart the owned Vite server
+after source edits, warm its dependencies, then keep sources unchanged. A warm
+HMR graph can give raw fixture imports a second module instance with no watcher.
+Use the application's exact `http://localhost:1420` origin and a new artifact leaf:
+
+```powershell
+node scripts/test-plugin-update-close.mjs --exe G:/VibeProj/ccgui-custom/src-tauri/target/debug/ccgui-next.exe --url http://localhost:1420 --plugin G:/VibeProj/vesperix-workbench/dist/plugin --artifacts G:/VibeProj/ccgui-custom/.artifacts/detached-workbench/hidden-new
+```
+
+Inspect `report.json` and `cleanup.complete`. This path does not verify active
+analysis, cancellation/rollback or automatic floating-window return. Workbench
+update tests must not use Claude or simulated Claude. The PS5 watchdog inventory
+regression executes synthetic JSON conversion only, without starting engines.
+
+## Hidden plugin management relay (no engine tasks)
+
+`scripts/test-plugin-management.mjs` exercises the authenticated host relay,
+main-window handler, official installer and actual loaded-version reporting.
+It uses the same disabled-engine profile and hidden-window checks above, a
+300-second watchdog, and exact PID/executable/start-time cleanup. Its native
+fixture command exists only in debug `test-harness` builds, requires the isolated
+runtime fixture flags, and admits only the four plugin-management methods. The
+temporary caller is metadata only: it never launches a chat or model.
+
+```powershell
+node scripts/test-plugin-management.mjs --exe G:/VibeProj/ccgui-custom/src-tauri/target/debug/ccgui-next.exe --url http://localhost:1420 --plugin G:/VibeProj/vesperix-workbench/dist/plugin --artifacts G:/VibeProj/ccgui-custom/.artifacts/detached-workbench/management-new
+```
+
+Freeze sources and freshly restart Vite first. The script creates an owned copy
+of the current bundle labelled 0.2.0, installs it, upgrades the same ID to 0.2.1,
+and verifies both upgrade and reload preserve an unsent draft. It also checks
+candidate permissions, actual active-handle version, wrong-version refusal,
+disabled reload and list/status results. This does not test legacy 0.1 code,
+production installation, detached windows or active analysis. Acceptance requires
+every scenario plus `cleanup.complete: true`, empty remaining processes and
+`noUnexpectedEngineInvocation: true` in `report.json`. The separate installer
+unit tests inject state-write failure and concurrency; this native fixture does
+not inject filesystem faults.
+
+2026-10-21 acceptance: `management-003` passed all eight scenarios with zero
+engine invocations and no remaining fixture processes. The prior run exposed
+disabled plugins' stale view selections being mistaken for live unsaved views;
+a failing regression reproduced it before the scoped live-registry check fixed
+it. This acceptance is for the isolated native host, not the production profile.
+
+## Native detachable plugin window
+
+`scripts/test-plugin-window-smoke.mjs` installs the built VESPERIX workbench into
+a fresh isolated profile and exercises real WebView2 windows. Build the debug
+host with `cargo build --manifest-path src-tauri/Cargo.toml --features test-harness`
+and build `G:/VibeProj/vesperix-workbench/dist/plugin` first. Start Vite separately
+on a verified free port; let dependency optimization finish before the test and
+keep source files unchanged during the run to avoid HMR replacing the document.
+
+```powershell
+node scripts/test-plugin-window-smoke.mjs --exe G:/VibeProj/ccgui-custom/src-tauri/target/debug/ccgui-next.exe --url http://localhost:1420 --plugin G:/VibeProj/vesperix-workbench/dist/plugin --artifacts G:/VibeProj/ccgui-custom/.artifacts/detached-workbench/native-new --gui-only
+```
+
+The artifact parent must exist and the final directory must be new. The default
+run checks drafts, repeated popout/return/native close, window geometry, child
+authority, exact chat identity and request continuity, unavailable-target refusal,
+plugin reload/disable and main-window exit. Cross-monitor coverage requires two
+connected monitors and is recorded explicitly. `--gui-only` skips chat acceptance.
+All engine paths are fixture binaries; chat uses a deterministic fake Claude CLI
+and a generated game workspace. The real Unity project is read only, never used
+as a CLI workspace or launched. Inspect `report.json` for scenario results and
+`cleanup.complete`; stop only the Vite server started for this run.
+
 Open `/tests/browser/onboarding.html` for the production feature guide and
 Sidechat toolbar button, with synthetic input/settings/image/notice controls.
 Use `?topic=handoff`, `btw`, `imageAnnotation`, `proxy`, `selfUpdate`,

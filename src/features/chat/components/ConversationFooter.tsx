@@ -51,7 +51,7 @@ import { InlineAside } from "@/features/assistant-notices/InlineAside";
 import { chatHostVisible, subscribeChatHostPresence } from "@/features/assistant-notices/host-presence";
 import { useHandoffStore } from "../session-cleanup";
 import { usePromptCacheHeat } from "../use-prompt-cache";
-import { cacheWindowText, getPromptCacheHeatRatio, promptCacheForEngine } from "../prompt-cache";
+import { cacheWindowText, getPromptCacheHeatRatio, promptCacheForEngine, supportsPromptCacheExpiry } from "../prompt-cache";
 
 /** Path → trailing name (folder or file) for status-bar and chip labels.
  *  Both separators: workspace/attachment paths are native — backslashes on
@@ -181,7 +181,6 @@ function ConversationAside({ active }: { active: ActiveSession | null }) {
 /** Composer with its slot menus, disabled state, and image-paste wiring. */
 function FooterComposer({
   active,
-  draft,
   onDraftChange,
   onSubmit,
   onQueue,
@@ -198,7 +197,6 @@ function FooterComposer({
   onPasteImages,
 }: {
   active: ActiveSession | null;
-  draft: string;
   onDraftChange: (value: string) => void;
   onSubmit: (value: string) => void;
   onQueue?: (value: string) => void;
@@ -214,6 +212,10 @@ function FooterComposer({
   supportsImages: boolean;
   onPasteImages: (files: File[]) => void;
 }) {
+  // Draft notifications stay inside the editable boundary. The surrounding
+  // conversation, overlays and status controls do not depend on keystrokes.
+  const key = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "";
+  const draft = useChatStore((s) => s.drafts[key] ?? "");
   return (
     <Composer
       className="mx-auto max-w-3xl"
@@ -234,6 +236,15 @@ function FooterComposer({
       sessionKey={active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : undefined}
     />
   );
+}
+
+/** Keep plugin draft notifications alive even when a native question/plan
+ * temporarily replaces the editor. Store writes remain synchronous. */
+function ComposerDraftEvents({ active }: { active: ActiveSession | null }) {
+  const key = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "";
+  const draft = useChatStore((s) => s.drafts[key] ?? "");
+  useEffect(() => { pluginBus.emit(COMPOSER_DRAFT_TOPIC, { text: draft }); }, [draft]);
+  return null;
 }
 
 /** Branch/folder/usage status bar under the composer. The quick-switch
@@ -387,8 +398,9 @@ function FooterStatusBar({
   );
   const enabledCache = promptCacheForEngine(active?.engine, activeMeta?.promptCache);
   const observedCacheHeat = usePromptCacheHeat(enabledCache);
-  const cacheHeat = active?.sessionId && active.engine !== "cursor" ? observedCacheHeat : undefined;
-  const cacheHeatRatio = active?.sessionId && active.engine !== "cursor"
+  const cacheHeat = active?.sessionId && supportsPromptCacheExpiry(active.engine) ? observedCacheHeat : undefined;
+  const cacheHeatRatio = active?.sessionId && active.engine === "codex" ? 1
+    : active?.sessionId && supportsPromptCacheExpiry(active.engine)
     ? getPromptCacheHeatRatio(enabledCache, activeMeta?.updatedAt, streaming)
     : undefined;
 
@@ -447,7 +459,8 @@ function FooterStatusBar({
         canCompact={canCompactSession}
         cacheHeat={cacheHeat}
         cacheHeatRatio={cacheHeatRatio}
-        cacheNote={cacheHeat ? cacheWindowText(t, enabledCache, cacheHeat) : undefined}
+        cacheNote={active?.sessionId && active.engine === "codex" ? t("chat.cachePermanent")
+          : cacheHeat ? cacheWindowText(t, enabledCache, cacheHeat) : undefined}
         onArchiveAndHandoff={active?.sessionId && activeMeta && !streaming && !enabledCache?.reference ? () => void handleArchiveAndHandoff() : undefined}
       />
     </div>
@@ -487,7 +500,6 @@ export function ConversationFooter({
   images,
   previews,
   onRemoveImage,
-  draft,
   onDraftChange,
   onSubmit,
   onQueue,
@@ -530,7 +542,6 @@ export function ConversationFooter({
   images: string[];
   previews: Record<string, AttachmentPreview>;
   onRemoveImage: (path: string) => void;
-  draft: string;
   onDraftChange: (value: string) => void;
   onSubmit: (value: string) => void;
   onQueue?: (value: string) => void;
@@ -570,13 +581,6 @@ export function ConversationFooter({
   // A plan revision awaiting the user's decision takes the same slot; the
   // backend serializes native waiting points, so at most one is pending.
   const pendingPlan = usePendingPlanReview();
-
-  // The draft prop is the store's per-session value, so watching it covers
-  // every change source at once: typing, submit-clear, and session switches
-  // all re-emit with the latest text (empty string included).
-  useEffect(() => {
-    pluginBus.emit(COMPOSER_DRAFT_TOPIC, { text: draft });
-  }, [draft]);
 
   const { t } = useTranslation();
   // 文件拖放落在整列对话（消息区 + 输入区）。图片变附件，其他文件在光标处变成 @引用。
@@ -637,7 +641,6 @@ export function ConversationFooter({
         ) : (
           <FooterComposer
             active={active}
-            draft={draft}
             onDraftChange={onDraftChange}
             onSubmit={onSubmit}
             onQueue={onQueue}
@@ -674,6 +677,8 @@ export function ConversationFooter({
 
       </div>
       <AttachmentLightbox zoom={zoomImage} onClose={() => setZoomImage(null)} />
+      {/* Emit after composer slots mount, matching the previous footer effect. */}
+      <ComposerDraftEvents active={active} />
     </>
   );
 }

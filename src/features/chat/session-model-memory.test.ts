@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ipc, type SessionMeta } from "@/lib/ipc";
+import { ipc, type Message, type SessionMeta } from "@/lib/ipc";
 import { useChatStore } from "./store";
 import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
 import { sessionKey } from "./store/persistence";
-import { EMPTY_SESSION, resolveSessionModel, resolveSessionEffort, runRouting } from "./store/stream";
+import { EMPTY_SESSION, latestHistoryModel, latestHistoryEffort, resolveSessionModel, resolveSessionEffort, runRouting } from "./store/stream";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
@@ -190,6 +190,24 @@ describe("a session's provider and model memory", () => {
       deps(),
     );
     expect(useChatStore.getState().bySession[KEY]!.activeEffort).toBe("high");
+  });
+
+  it("native model reports replace live history before invalidating cached model/effort facts", () => {
+    const messages: Message[] = [Object.freeze({ seq: 1, role: "assistant", text: "live", ts: null, live: true, model: "gemini-4-argon", effort: "medium" })];
+    Object.freeze(messages);
+    const agyKey = sessionKey("agy", SID, WS);
+    const tab = { engine: "agy", sessionId: SID, workspacePath: WS };
+    useChatStore.setState({ active: tab, openTabs: [tab], bySession: { [agyKey]: { ...EMPTY_SESSION, messages } } });
+    expect(latestHistoryModel(messages)).toBe("gemini-4-argon");
+    expect(latestHistoryEffort(messages)).toBe("medium");
+    handleEngineEvents([{ runId: "cached-model", sessionId: SID, engine: "agy", seq: 1, kind: "model", data: "gemini-4-argon-high" }], deps());
+    const next = useChatStore.getState().bySession[agyKey];
+    expect(next.messages).not.toBe(messages);
+    expect(latestHistoryModel(next.messages)).toBe("gemini-4-argon-high");
+    expect(latestHistoryEffort(next.messages)).toBeNull();
+    expect(resolveSessionEffort(tab, next, "medium")).toBeUndefined();
+    expect(latestHistoryModel(messages)).toBe("gemini-4-argon");
+    expect(latestHistoryEffort(messages)).toBe("medium");
   });
 
   it("adopts the reasoning level this session ran when it is opened", async () => {

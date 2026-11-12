@@ -13,7 +13,7 @@ function Probe({ provider, path = "C:/project", engine = "codex" }: { provider?:
   return <span>{controls.snapshot?.windows.fiveHour?.usedPercentage ?? "unknown"} {controls.snapshot?.status}</span>;
 }
 const NOW = 1_900_000_000;
-const quota = (usedPercentage = 20): CodexQuotaSnapshot => ({ status: "ready", collectedAt: NOW, account: { email: "reader@example.com", plan: "Codex Team" }, windows: { fiveHour: { usedPercentage } } });
+const quota = (usedPercentage = 20): CodexQuotaSnapshot => ({ status: "ready", collectedAt: NOW, account: { email: "reader@example.com", plan: "Codex Team" }, windows: { fiveHour: { usedPercentage }, sevenDay: { usedPercentage: 29 } } });
 function deferred<T>() { let resolve!: (value: T) => void; let reject!: (reason: Error) => void; const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
 describe("Codex quota route isolation", () => {
   let container: HTMLDivElement;
@@ -22,7 +22,7 @@ describe("Codex quota route isolation", () => {
   let connected: () => void;
   let stop: ReturnType<typeof vi.fn>;
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     vi.useFakeTimers(); vi.setSystemTime(NOW * 1000);
     stop = vi.fn();
     vi.mocked(listenCodexQuotaChanged).mockImplementation(async callback => { changed = callback; return stop; });
@@ -60,13 +60,95 @@ describe("Codex quota route isolation", () => {
     await act(async () => vi.advanceTimersByTimeAsync(60_000));
     expect(vi.mocked(ipc.codexQuotaRead).mock.calls.filter(([options]) => options?.cacheOnly === false)).toHaveLength(1);
   });
-  it("does not bootstrap authentication failures or stale caches", async () => {
+  it("retries one transient startup query failure after the native cooldown", async () => {
+    let activeReads = 0;
+    let saved: CodexQuotaSnapshot | undefined;
+    vi.mocked(ipc.codexQuotaRead).mockImplementation(async options => {
+      if (options?.cacheOnly) return saved ?? { status: "unavailable", windows: {}, errorCode: "not_loaded" };
+      activeReads += 1;
+      if (activeReads === 1) return { status: "unavailable", windows: {}, errorCode: "query_failed" };
+      saved = { ...quota(37), collectedAt: Date.now() / 1000 };
+      return saved;
+    });
+    await render();
+    expect(activeReads).toBe(1);
+    await act(async () => vi.advanceTimersByTimeAsync(121_000));
+    expect(activeReads).toBe(2);
+    expect(container.textContent).toBe("37 ready");
+    await act(async () => vi.advanceTimersByTimeAsync(180_000));
+    expect(activeReads).toBe(2);
+  });
+  it("does not bootstrap authentication failures", async () => {
     vi.mocked(ipc.codexQuotaRead).mockResolvedValueOnce({ status: "unavailable", windows: {}, errorCode: "auth_metadata_unavailable" });
     await render();
     expect(ipc.codexQuotaRead).toHaveBeenCalledOnce();
-    vi.mocked(ipc.codexQuotaRead).mockResolvedValueOnce({ ...quota(), status: "stale" });
-    await render(undefined, "D:/other");
     expect(vi.mocked(ipc.codexQuotaRead).mock.calls.every(([options]) => options?.cacheOnly)).toBe(true);
+  });
+  it("retries startup after temporarily unavailable authentication metadata", async () => {
+    vi.mocked(ipc.codexQuotaRead)
+      .mockResolvedValueOnce({ status: "unavailable", windows: {}, errorCode: "auth_metadata_unavailable" })
+      .mockResolvedValueOnce({ ...quota(45), status: "stale" })
+      .mockResolvedValueOnce({ ...quota(55), collectedAt: NOW + 60 });
+    await render();
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(vi.mocked(ipc.codexQuotaRead).mock.calls.map(([options]) => options?.cacheOnly)).toEqual([true, true, false]);
+    expect(container.textContent).toBe("55 ready");
+  });
+  it("cancels a scheduled startup retry when the route changes", async () => {
+    vi.mocked(ipc.codexQuotaRead)
+      .mockResolvedValueOnce({ status: "unavailable", windows: {}, errorCode: "not_loaded" })
+      .mockResolvedValueOnce({ status: "unavailable", windows: {}, errorCode: "query_failed" });
+    await render();
+    await render("custom-api");
+    await act(async () => vi.advanceTimersByTimeAsync(180_000));
+    expect(vi.mocked(ipc.codexQuotaRead).mock.calls.filter(([options]) => options?.cacheOnly === false)).toHaveLength(1);
+  });
+  it("shows the restored sample while refreshing once without opening a popup", async () => {
+    const fresh = deferred<CodexQuotaSnapshot>();
+    vi.mocked(ipc.codexQuotaRead).mockResolvedValueOnce({ ...quota(45), status: "stale", collectedAt: NOW - 3600 }).mockReturnValueOnce(fresh.promise);
+    await render();
+    expect(container.textContent).toBe("45 stale");
+    expect(controls.loading).toBe(true);
+    expect(vi.mocked(ipc.codexQuotaRead).mock.calls.map(([options]) => options?.cacheOnly)).toEqual([true, false]);
+    await act(async () => fresh.resolve(quota(55)));
+    expect(container.textContent).toBe("55 ready");
+    expect(controls.loading).toBe(false);
+  });
+  it("revalidates a partial initial snapshot once and fills the missing 5h window", async () => {
+    vi.mocked(ipc.codexQuotaRead).mockResolvedValueOnce({ ...quota(), windows: { sevenDay: { usedPercentage: 29 } } }).mockResolvedValueOnce(quota(35));
+    await render();
+    expect(container.textContent).toBe("35 ready");
+    expect(vi.mocked(ipc.codexQuotaRead).mock.calls.map(([options]) => options?.cacheOnly)).toEqual([true, false]);
+  });
+  it("does not loop account queries if the initial refresh stays partial or fails", async () => {
+    const partial: CodexQuotaSnapshot = { ...quota(), windows: { sevenDay: { usedPercentage: 29 } } };
+    vi.mocked(ipc.codexQuotaRead).mockResolvedValue(partial).mockRejectedValueOnce(new Error("disconnected"));
+    await render();
+    // First successful cache read after a reconnect can still bootstrap.
+    await act(async () => connected());
+    expect(vi.mocked(ipc.codexQuotaRead).mock.calls.filter(([options]) => options?.cacheOnly === false)).toHaveLength(1);
+    await act(async () => { changed(); connected(); window.dispatchEvent(new Event("focus")); });
+    await act(async () => vi.advanceTimersByTimeAsync(180_000));
+    expect(vi.mocked(ipc.codexQuotaRead).mock.calls.filter(([options]) => options?.cacheOnly === false)).toHaveLength(1);
+  });
+  it("keeps restored data after a failed initial refresh and never queries an invalid account", async () => {
+    vi.mocked(ipc.codexQuotaRead).mockResolvedValueOnce({ ...quota(), status: "stale" }).mockRejectedValueOnce(new Error("offline"));
+    await render();
+    expect(container.textContent).toBe("20 stale");
+    expect(controls.snapshot?.errorCode).toBe("read_failed");
+    await render("custom-api");
+    vi.mocked(ipc.codexQuotaRead).mockResolvedValue({ ...quota(), status: "stale", errorCode: "auth_changed" });
+    await render(undefined);
+    expect(vi.mocked(ipc.codexQuotaRead).mock.calls.filter(([options]) => options?.cacheOnly === false)).toHaveLength(1);
+  });
+  it("ignores a late startup refresh after changing the account route", async () => {
+    const fresh = deferred<CodexQuotaSnapshot>();
+    vi.mocked(ipc.codexQuotaRead).mockResolvedValueOnce({ ...quota(), status: "stale" }).mockReturnValueOnce(fresh.promise);
+    await render();
+    await render("custom-api");
+    await act(async () => fresh.resolve(quota(90)));
+    expect(controls.snapshot).toBeUndefined();
+    expect(controls.loading).toBe(false);
   });
   it("revalidates a newly missing native cache after a previously successful session without polling", async () => {
     await render();
@@ -81,7 +163,7 @@ describe("Codex quota route isolation", () => {
     await render();
     vi.mocked(ipc.codexQuotaRead).mockRejectedValueOnce(new Error("disconnected"));
     await act(async()=>changed());
-    expect(controls.snapshot?.account).toBeUndefined();
+    expect(controls.snapshot).toMatchObject({ status: "stale", account: quota().account, collectedAt: NOW, errorCode: "read_failed" });
     vi.mocked(ipc.codexQuotaRead).mockResolvedValueOnce(quota(45));
     await act(async()=>connected());
     expect(container.textContent).toBe("45 ready");
@@ -155,46 +237,53 @@ describe("Codex quota route isolation", () => {
     vi.mocked(ipc.codexQuotaRead).mockResolvedValueOnce(quota(0));
     await act(async () => controls.refresh()); expect(container.textContent).toBe("0 ready");
   });
-  it("drops previous percentages when IPC cannot revalidate the account", async () => {
+  it("keeps the last sample stale on IPC failure, then clears on confirmed identity change", async () => {
     await render(); expect(container.textContent).toBe("20 ready");
     expect(controls.snapshot?.account?.email).toBe("reader@example.com");
     vi.mocked(ipc.codexQuotaRead).mockRejectedValueOnce(new Error("transport unavailable"));
     await act(async () => controls.refresh());
+    expect(container.textContent).toBe("20 stale");
+    expect(controls.snapshot?.collectedAt).toBe(NOW);
+    expect(controls.snapshot?.account).toEqual(quota().account);
+    vi.mocked(ipc.codexQuotaRead).mockResolvedValueOnce({ status: "unavailable", windows: {}, errorCode: "auth_changed" });
+    await act(async () => changed());
     expect(container.textContent).toBe("unknown unavailable");
-    expect(controls.snapshot?.collectedAt).toBeUndefined();
     expect(controls.snapshot?.account).toBeUndefined();
   });
   it("does not postpone a reset when the streaming parent rerenders", async () => {
-    vi.mocked(ipc.codexQuotaRead).mockResolvedValueOnce({ ...quota(), windows: { fiveHour: { usedPercentage: 20, resetsAt: NOW + 5 } } });
+    vi.mocked(ipc.codexQuotaRead).mockResolvedValueOnce({ ...quota(), windows: { ...quota().windows, fiveHour: { usedPercentage: 20, resetsAt: NOW + 5 } } });
     await render();
     await act(async () => vi.advanceTimersByTimeAsync(4_000));
     await render();
     expect(container.textContent).toBe("20 ready");
     await act(async () => vi.advanceTimersByTimeAsync(1_000));
-    expect(container.textContent).toBe("unknown unavailable");
+    expect(container.textContent).toBe("20 stale");
     expect(ipc.codexQuotaRead).toHaveBeenCalledOnce();
   });
-  it("retains native-validated stale data, expires reset windows and clears old cache", async () => {
-    vi.mocked(ipc.codexQuotaRead).mockResolvedValueOnce({ ...quota(), windows: { fiveHour: { usedPercentage: 20, resetsAt: NOW + 5 } } });
+  it("retains native-validated stale data across reset boundaries", async () => {
+    vi.mocked(ipc.codexQuotaRead).mockResolvedValueOnce({ ...quota(), windows: { ...quota().windows, fiveHour: { usedPercentage: 20, resetsAt: NOW + 5 } } });
     await render();
-    vi.mocked(ipc.codexQuotaRead).mockResolvedValue({ ...quota(), status: "stale", errorCode: "protection_unavailable", windows: { fiveHour: { usedPercentage: 20, resetsAt: NOW + 5 } } });
+    vi.mocked(ipc.codexQuotaRead).mockResolvedValue({ ...quota(), status: "stale", errorCode: "protection_unavailable", windows: { ...quota().windows, fiveHour: { usedPercentage: 20, resetsAt: NOW + 5 } } });
     await act(async () => controls.refresh());
     expect(container.textContent).toBe("20 stale");
     await act(async () => vi.advanceTimersByTimeAsync(5_000));
-    expect(container.textContent).toBe("unknown unavailable");
+    expect(container.textContent).toBe("20 stale");
     await act(async () => vi.advanceTimersByTimeAsync(595_000));
-    expect(container.textContent).toBe("unknown unavailable");
+    expect(container.textContent).toBe("20 stale");
     expect(vi.mocked(ipc.codexQuotaRead).mock.calls.filter(([options]) => options?.cacheOnly === false)).toHaveLength(1);
   });
-  it("keeps idle usage visibly stale beyond ten minutes and clears it at one hour without active queries", async () => {
+  it("keeps idle usage past one hour and revalidates the old cache once on remount", async () => {
     await render();
     await act(async () => vi.advanceTimersByTimeAsync(601_000));
     expect(container.textContent).toBe("20 stale");
     await act(async () => vi.advanceTimersByTimeAsync(2_998_000));
     expect(container.textContent).toBe("20 stale");
     await act(async () => vi.advanceTimersByTimeAsync(1_000));
-    expect(container.textContent).toBe("unknown unavailable");
-    expect(controls.snapshot?.errorCode).toBe("quota_expired");
-    expect(vi.mocked(ipc.codexQuotaRead).mock.calls.every(([options]) => options?.cacheOnly === true)).toBe(true);
+    expect(container.textContent).toBe("20 stale");
+    expect(controls.snapshot?.collectedAt).toBe(NOW);
+    await act(async () => root.render(null));
+    await render();
+    expect(container.textContent).toBe("20 stale");
+    expect(vi.mocked(ipc.codexQuotaRead).mock.calls.filter(([options]) => options?.cacheOnly === false)).toHaveLength(1);
   });
 });

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { cursorContextOccupancyKnown, latestMessageUsage, mergeUsage, parseUsage, reportedContextWindow, selectCursorContext } from "./usage";
 import { usageBreakdown } from "./components/usage-breakdown";

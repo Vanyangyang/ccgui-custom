@@ -1,11 +1,14 @@
 pub mod agent_catalog;
 pub mod app_cache;
+mod handoff_progress;
 pub mod auto_title;
 pub mod composer_prediction;
 pub mod agents;
 pub mod browser;
 pub mod cc_switch;
 pub mod cli_lifecycle;
+mod cli_plugins;
+mod cli_hooks;
 pub mod claude_quota;
 pub mod codex_quota;
 pub mod codex_context_window;
@@ -24,6 +27,8 @@ pub mod dsh_host;
 pub mod engine;
 pub mod event_sink;
 pub mod files;
+pub mod image_preview;
+pub mod workspace_projects;
 pub mod fonts;
 pub mod git;
 pub mod git_worktree;
@@ -45,6 +50,15 @@ pub mod test_harness;
 pub mod pet_overlay;
 pub mod pets;
 pub mod plugin_caps;
+pub mod plugin_tasks;
+mod plugin_memory;
+mod plugin_conversations;
+mod session_sidebar;
+mod session_sidebar_host;
+mod plugin_images;
+mod plugin_windows;
+mod host_confirmation;
+mod task_workspace_access;
 pub mod plugins;
 pub mod prompts;
 pub mod provider_files;
@@ -96,6 +110,7 @@ pub struct AppState {
     pub relay: relay::RelayState,
     pub dsh_host: std::sync::Arc<dsh_host::DshHostState>,
     pub opencode_server: std::sync::Arc<engine::opencode_server::OpencodeServerState>,
+    pub agy_acp: std::sync::Arc<engine::agy_acp::AgyAcpState>,
     /// In-flight worktree creations (git_worktree_create) by creationId —
     /// the cancel command signals through this registry.
     pub worktree_creations: git_worktree::CreationRegistry,
@@ -119,6 +134,13 @@ pub fn run() {
     // Protect both the installed launcher and retained self-update releases.
     // Service modes inherit the strict environment without opening a dialog.
     launch_protection::arm(&mode);
+    if mode == startup::Mode::WorkerRecovery {
+        if let Err(error) = worker_host::run_recovery_stdio() {
+            eprintln!("[worker-recovery] {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if mode == startup::Mode::UpdateSupervisor {
         if let Err(error) = live_update::activation::run_stdio() {
             eprintln!("[live-update] {error}");
@@ -312,6 +334,7 @@ pub fn run() {
                 opencode_server: std::sync::Arc::new(
                     engine::opencode_server::OpencodeServerState::default(),
                 ),
+                agy_acp: std::sync::Arc::new(engine::agy_acp::AgyAcpState::default()),
                 worktree_creations: git_worktree::CreationRegistry::default(),
             };
             // Clone what the initial scan needs before state moves into manage.
@@ -355,6 +378,11 @@ pub fn run() {
             }
             tauri::async_runtime::block_on(worker_host::initialize(app.handle(), running_workers))
                 .map_err(std::io::Error::other)?;
+            if let Err(error) = tauri::async_runtime::block_on(
+                app.state::<AppState>().agy_acp.start_desktop_broker(),
+            ) {
+                eprintln!("[agy-acp] broker listener init failed (falling back to local pool): {error}");
+            }
             if restored { worker_host::set_paused(true); }
             tauri::async_runtime::block_on(handoff::restore_sources()).map_err(std::io::Error::other)?;
             app.manage(metrics::MetricsState::load().map_err(std::io::Error::other)?);
@@ -497,6 +525,11 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {
+                // CloseRequested is important: detached close waits for the
+                // action queue, whose current Handoff may await this dialog.
+                host_confirmation::cancel_parent(window.app_handle(), window.label());
+            }
             if let tauri::WindowEvent::Destroyed = event {
                 // The pet is a secondary window.  It must not run the main
                 // window's process/terminal teardown, and the main window
@@ -504,6 +537,8 @@ pub fn run() {
                 if window.label() != "main" {
                     return;
                 }
+                plugin_windows::shutdown(window.app_handle());
+                plugin_memory::cancel_all(true);
                 // A secondary reminder window must not keep the process alive
                 // after the main window is gone. stop() never waits on presentation.
                 if let Some(notices) = window.try_state::<Arc<assistant_notices::Service>>() {
@@ -523,6 +558,7 @@ pub fn run() {
                     state.processes.kill_all();
                     state.dsh_host.kill_spawned();
                     state.opencode_server.kill_spawned();
+                    state.agy_acp.kill_spawned();
                     plugin_caps::kill_all_tracked_children();
                     tauri::async_runtime::block_on(terminal::kill_all(&state.terminals));
                     computer_use::disarm_esc(&window.app_handle());
@@ -542,6 +578,7 @@ pub fn run() {
             handoff::live_update_confirm,
             handoff::runtime_observer_respond,
             worker_host::runtime_worker_sources,
+            worker_host::runtime_worker_terminal_outcome,
             worker_host::runtime_worker_events,
             worker_host::runtime_worker_control,
             worker_host::runtime_worker_start,
@@ -550,8 +587,13 @@ pub fn run() {
             interactive_answer_state::interactive_answer_write,
             interactive_answer_state::interactive_answer_reset,
             assistant_notices::assistant_notices_status,
+            assistant_notices::assistant_notices_models,
             assistant_notices::assistant_notices_configure,
             assistant_notices::assistant_notices_displays,
+            assistant_notices::assistant_notices_audio_settings,
+            assistant_notices::assistant_notices_audio_configure,
+            assistant_notices::assistant_notices_audio_voices,
+            assistant_notices::assistant_notices_audio_preview,
             assistant_notices::assistant_notices_attach,
             assistant_notices::assistant_notices_sync,
             assistant_notices::assistant_notices_list,
@@ -569,15 +611,30 @@ pub fn run() {
             // Private desktop chat relay; only the main webview may answer.
             host_chat::host_chat_ready,
             host_chat::host_chat_respond,
+            host_chat::host_chat_request_active,
+            #[cfg(all(feature = "test-harness", debug_assertions))]
+            host_chat::host_chat_plugin_fixture_call,
             host_chat::host_chat_is_running,
             host_chat::host_chat_ledger_get,
             host_chat::host_chat_ledger_set,
             host_chat::host_chat_ledger_delete,
             leader::task_snapshot,
+            task_workspace_access::list_task_workspace_access,
+            task_workspace_access::grant_task_workspace_access,
+            task_workspace_access::revoke_task_workspace_access,
+            leader::parent_wakeup::task_parent_wakeups,
+            leader::parent_wakeup::task_claim_parent_wakeup,
+            leader::parent_wakeup::task_resolve_parent_wakeup,
             leader::task_branch_action,
             leader::task_delete_branch,
             leader::task_resolve_cost_approval,
+            leader::task_handoff_child,
+            leader::task_managed_child_handoff_supported,
+            leader::task_managed_child_handoff_selection_supported,
+            leader::task_resolve_handoff_selection,
             leader::task_group_action,
+            leader::task_group_archive_checked,
+            leader::task_subtree_archive_checked,
             // config
             config::get_cli_config,
             claude_quota::claude_quota_read,
@@ -616,6 +673,7 @@ pub fn run() {
             // settings
             settings::get_app_settings,
             settings::update_app_settings,
+            settings::update_cursor_model_selection,
             settings::set_window_theme,
             // uploaded font files (设置 → 外观 字体行)
             fonts::read_font_file,
@@ -632,6 +690,7 @@ pub fn run() {
             updater::fetch_latest_release_info,
             // plugins
             plugins::plugin_list,
+            plugins::plugin_inspect_path,
             plugins::plugin_install_from_path,
             plugins::plugin_uninstall,
             plugins::plugin_set_enabled,
@@ -642,6 +701,32 @@ pub fn run() {
             plugins::plugin_storage_get,
             plugins::plugin_storage_set,
             plugins::plugin_storage_delete,
+            plugin_windows::plugin_window_open,
+            host_confirmation::host_confirmation_open,
+            host_confirmation::host_confirmation_read,
+            host_confirmation::host_confirmation_ready,
+            host_confirmation::host_confirmation_respond,
+            plugin_windows::plugin_window_presentation_register,
+            plugin_windows::plugin_window_presentation_set,
+            plugin_windows::plugin_window_init,
+            plugin_windows::plugin_window_publish,
+            plugin_windows::plugin_window_capabilities,
+            plugin_windows::plugin_window_snapshot,
+            plugin_windows::plugin_window_publish_update,
+            plugin_windows::plugin_window_respond_update,
+            plugin_windows::plugin_window_action_update,
+            plugin_windows::plugin_window_inspect_action_update,
+            plugin_windows::plugin_window_action,
+            plugin_windows::plugin_window_inspect_action,
+            plugin_windows::plugin_window_focus_owner,
+            plugin_windows::plugin_window_confirm_cost_review,
+            plugin_windows::plugin_window_respond,
+            plugin_windows::plugin_window_return,
+            plugin_windows::plugin_window_request_return,
+            plugin_windows::plugin_window_cancel_return,
+            plugin_windows::plugin_window_dispose,
+            plugin_windows::plugin_window_owner_alive,
+            plugin_windows::plugin_window_status,
             // plugin marketplace (Phase 3, plan §6)
             plugins::market::plugin_fetch_index,
             plugins::market::plugin_fetch_market_readme,
@@ -649,6 +734,7 @@ pub fn run() {
             plugins::market::plugin_check_updates,
             // engine
             engine::send_message,
+            engine::codex_service_tier_override_supported,
             engine::send_side_message,
             engine::cleanup_side_session,
             engine::promote_side_session,
@@ -679,6 +765,10 @@ pub fn run() {
             mcp::mcp_inventory,
             mcp::mcp_set_enabled,
             mcp::probe::mcp_probe,
+            cli_plugins::cli_plugins_inventory,
+            cli_hooks::cli_hooks_inventory,
+            cli_hooks::cli_hooks_set_enabled,
+            cli_plugins::cli_plugins_action,
             // skills hub (设置 → 能力扩展 → Skills)
             skills_hub::skills_hub_query,
             skills_hub::skills_hub_mutate,
@@ -689,6 +779,7 @@ pub fn run() {
             history::reader::restore_session,
             usage::usage_record,
             usage::usage_summary,
+            usage::usage_window_totals,
             usage::usage_clear,
             history::reader::load_session_page,
             history::reader::load_remote_session_page,
@@ -701,6 +792,9 @@ pub fn run() {
             auto_title::auto_title_models,
             composer_prediction::predict_next_prompt,
             app_cache::summarize_session_handoff,
+            app_cache::cancel_session_handoff,
+            app_cache::handoff_full_history_supported,
+            handoff_progress::handoff_progress_supported,
             app_cache::inspect_app_cache,
             app_cache::prune_app_cache,
             history::reader::remember_session_model,
@@ -717,6 +811,21 @@ pub fn run() {
             files::list_dir,
             files::read_file,
             files::read_image_bytes,
+            image_preview::read_preview_image_bytes,
+            image_preview::read_preview_image,
+            image_preview::image_preview_scope,
+            image_preview::list_image_preview_grants,
+            image_preview::grant_image_preview,
+            image_preview::revoke_image_preview_grant,
+            workspace_projects::list_workspace_projects,
+            workspace_projects::management::host_get_workspace_organization,
+            workspace_projects::management::host_save_workspace_project,
+            session_sidebar::get_session_sidebar_workspaces,
+            session_sidebar::assign_session_sidebar_workspaces,
+            session_sidebar_host::host_get_session_sidebar_workspaces,
+            session_sidebar_host::host_assign_session_sidebar_workspaces,
+            workspace_projects::save_workspace_project,
+            workspace_projects::remove_workspace_project,
             image_export::save_image_as,
             files::write_file,
             files::create_dir,
@@ -793,12 +902,34 @@ pub fn run() {
             metrics::performance_diagnostics_set_enabled,
             // plugin capability egress (network:/exec: manifest grants)
             plugin_caps::plugin_http_request,
+            plugin_caps::plugin_fixed_instructions_supported,
+            plugin_caps::plugin_fixed_instructions_engines,
             plugin_caps::plugin_add_workspace,
+            plugin_caps::plugin_publish_workspace_project,
             plugin_caps::plugin_exec_run,
             plugin_caps::plugin_exec_spawn,
             plugin_caps::plugin_exec_kill,
             plugin_caps::plugin_agent_start,
             plugin_caps::plugin_agent_interrupt,
+            // plugin task routing (host:tasks)
+            plugin_tasks::plugin_task_plan,
+            plugin_memory::plugin_memory_status,
+            plugin_memory::plugin_memory_checkpoint,
+            plugin_memory::plugin_memory_prepare,
+            plugin_memory::plugin_memory_extract,
+            plugin_memory::review::plugin_memory_review,
+            plugin_memory::plugin_memory_cancel,
+            plugin_tasks::plugin_task_plan_cancel,
+            plugin_tasks::plugin_task_resolve,
+            plugin_tasks::plugin_task_pending_claims,
+            plugin_tasks::plugin_task_attachment_capabilities,
+            leader::task_lifecycle::task_session_lifecycle,
+            plugin_conversations::plugin_conversation_claim,
+            plugin_conversations::plugin_conversation_resolve,
+            plugin_conversations::plugin_summarize_handoff,
+            plugin_images::plugin_image_import,
+            plugin_images::plugin_image_preview,
+            plugin_images::plugin_image_resolve,
             mission::mission_agent_start,
             mission::mission_agent_interrupt,
             // web access
@@ -833,6 +964,8 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                plugin_memory::cancel_all(true);
+                plugin_windows::shutdown(app);
                 if let Some(host) = app.try_state::<Arc<assistant_notices::Service>>() {
                     host.stop();
                 }

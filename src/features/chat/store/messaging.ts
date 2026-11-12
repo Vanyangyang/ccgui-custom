@@ -1,3 +1,4 @@
+import { matchesHostTaskSelection, type HostLaunchChoices } from "./host-task-selection";
 import { ipc } from "@/lib/ipc";
 import { cursorLaunchModel, cursorRememberedModel } from "@/components/application/ai-chat/cursor-models";
 import { engineSupportsCompact } from "@/components/application/ai-chat/app-commands";
@@ -12,8 +13,12 @@ import {
   sessionKey,
   type ActiveSession,
 } from "./persistence";
+import { isBackgroundDraftAvailable } from "./tabs";
+import { hostPendingKey, pendingHostOrigin } from "./host-pending-chat";
+import { workspaceCatalogPathKey } from "@/lib/workspace-path";
 import {
   EMPTY_SESSION,
+  isUnloadedHistory,
   adoptedDraftKeys,
   resolveLiveSessionKey,
   resolveLiveSessionTab,
@@ -35,9 +40,10 @@ import {
   type SessionState,
 } from "./stream";
 import { latestMessageUsage, mergeUsage, parseUsage } from "../usage";
-import { crossSessionCostReview, requiresQueueDrainCostApproval, useSessionSendCostGuardStore } from "../cross-session-cost";
+import { crossSessionCostReview, requiresQueueDrainCostApproval, sameSessionCostWorkspace, useSessionSendCostGuardStore } from "../cross-session-cost";
 import { settleThroughput } from "../throughput";
 import { persistClaudeUltracode } from "./claude-ultracode";
+import { resolveClaudeHaikuAssist } from "../claude-haiku-assist";
 import { beginRuntimeOperation, guardRuntimeActions, isRuntimeSubmissionPaused } from "@/lib/runtime-checkpoint";
 import {
   dropRunUsage,
@@ -51,6 +57,8 @@ import {
   rememberProviderForRun,
   routeAndReconcileRun,
   upsertSessionMetaInto,
+  adoptHostPendingSession,
+  forgetPendingSessionSelection,
 } from "./engine-events";
 import { ASK_OTHER_OPTION, askLoops, beginAskSubmit, revertAskSubmit } from "./ask-loop";
 import { engineSupportsComputerUse } from "../computer-use";
@@ -112,6 +120,12 @@ function keyOfTarget(
     : "";
 }
 
+function sendKey(tab: ActiveSession, options?: SendOptions): string {
+  return options?.hostIndependentDraft && options.hostNewChat && options.requestedRunId && tab.sessionId === null
+    ? hostPendingKey(tab.engine, options.requestedRunId)
+    : sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+}
+
 /** 已经算好 key 的调用点直接用 key，没给就回退到激活会话。 */
 function resolveKey(key: string | undefined, active: ActiveSession | null): string {
   return resolveLiveSessionKey(key ?? keyOfTarget(null, active));
@@ -146,6 +160,7 @@ export function createMessagingActions(
   | "resendLastUser"
   | "queueMessage"
   | "sendWhileBusy"
+  | "prepareImmediateFollowUp"
   | "removeQueued"
   | "moveQueued"
   | "clearQueue"
@@ -163,6 +178,14 @@ export function createMessagingActions(
   markUnseenIfBackground: (key: string) => void;
 } {
   const { set, get, loadHistoryPage, subscribe } = deps;
+  const assertHostSelection = (tab: ActiveSession, launch?: HostLaunchChoices) => {
+    const state = get();
+    const currentTab = state.openTabs.find(t => t.engine === tab.engine && t.sessionId === tab.sessionId && t.workspacePath === tab.workspacePath);
+    if (!currentTab) throw new HostChatBusyError("Exact host chat target is no longer reachable");
+    if (launch && !matchesHostTaskSelection(currentTab, state.bySession[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)], launch)) {
+      throw new HostChatBusyError("Host task session selection changed before delivery");
+    }
+  };
   // Stop can arrive before send_message registers the child. A false reply
   // then means "not yet"; retry once when that exact launch is registered.
   const pendingNativeLaunches = new Map<string, { runId: string; ready: boolean; retryInterrupt: boolean }>();
@@ -224,14 +247,26 @@ export function createMessagingActions(
     if (tab.sessionId !== null || live || (!prompt.trim() && !images.length)) {
       return sendPreparedPrompt(tab, prompt, images, options, live);
     }
-    const key = sessionKey(tab.engine, null, tab.workspacePath);
+    const key = sendKey(tab, options);
     const draft = get().bySession[key];
-    if (draft?.loading || draft?.streaming || draft?.draftLaunching) return;
+    if (draft?.loading || draft?.streaming || draft?.draftLaunching) {
+      if (options?.requestedRunId) throw new HostChatBusyError();
+      return;
+    }
     const draftLaunch = { id: newId(), invoked: false };
-    patchSession(set, key, { draftLaunching: draftLaunch.id, interrupted: false });
+    patchSession(set, key, { draftLaunching: draftLaunch.id, interrupted: false,
+      ...(options?.hostIndependentDraft ? { hostTaskOrigin: { engine: tab.engine, workspacePath: tab.workspacePath, runId: options.requestedRunId! } } : {}) });
     try {
       await sendPreparedPrompt(tab, prompt, images, options, live, draftLaunch);
     } finally {
+      if (options?.hostIndependentDraft && !draftLaunch.invoked && pendingHostOrigin(key, get().bySession[key])?.runId === options.requestedRunId) {
+        set(s => {
+          const bySession = { ...s.bySession }; delete bySession[key];
+          return { bySession, streamingByKey: setStreamingFlag(s.streamingByKey, key, false), retryingByKey: setRetryingFlag(s.retryingByKey, key, false) };
+        });
+        runRouting.delete(options.requestedRunId!); untrackRun(options.requestedRunId!); dropRunUsage(options.requestedRunId!);
+        forgetPendingSessionSelection(key);
+      }
       if (get().bySession[key]?.draftLaunching === draftLaunch.id) {
         patchSession(set, key, { draftLaunching: undefined });
         if (draftLaunch.invoked && !get().bySession[key]?.interrupted) drainQueue(key);
@@ -252,13 +287,45 @@ export function createMessagingActions(
     const assertHostIdle = () => {
       if (!options?.requestedRunId) return;
       const state = get();
-      const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+      const key = sendKey(tab, options);
       const session = state.bySession[key];
-      if (!state.initialized || !tab.sessionId || !session || session.loading || state.archivedSessionKeys[key] ||
-        !state.openTabs.some((t) => t.engine === tab.engine && t.sessionId === tab.sessionId && t.workspacePath === tab.workspacePath)) {
-        throw new Error("Exact host chat target is no longer reachable");
+      if (options.hostIndependentDraft) {
+        const origin = pendingHostOrigin(key, session);
+        const workspace = state.workspaces.find(w => workspaceCatalogPathKey(w.path) === workspaceCatalogPathKey(tab.workspacePath));
+        if (!options.hostNewChat || tab.sessionId !== null || !state.initialized || !workspace || state.archivedWorkspaces.includes(workspace.id) ||
+          workspace.meta && typeof workspace.meta === "object" && "wsl" in workspace.meta ||
+          !origin || origin.runId !== options.requestedRunId || origin.engine !== tab.engine || origin.workspacePath !== tab.workspacePath ||
+          !draftLaunch || session?.draftLaunching !== draftLaunch.id || session.interrupted ||
+          !state.engines.some(e => e.id === tab.engine && e.available && e.enabled)) throw new HostChatBusyError("Independent task start changed before delivery");
+        return;
       }
-      if (session.streaming || session.queue.length || hasOpenCard(session)) {
+      if (options.hostNewChat) {
+        // A first task turn targets exactly one open pending chat; an adopted,
+        // closed, focused or user-edited draft is a pre-spawn refusal, never a
+        // send elsewhere or an overwrite of the user's draft.
+        if (
+          tab.sessionId !== null ||
+          !draftLaunch ||
+          session?.draftLaunching !== draftLaunch.id ||
+          !isBackgroundDraftAvailable(state, tab.engine, tab.workspacePath, options.hostLaunch, {
+            requireOpenTab: true,
+            allowDraftLaunchingId: draftLaunch.id,
+          })
+        ) {
+          throw new HostChatBusyError();
+        }
+        return;
+      }
+      if (!state.initialized || !tab.sessionId || !session || session.loading || isUnloadedHistory(session) || state.archivedSessionKeys[key] ||
+        !state.openTabs.some((t) => t.engine === tab.engine && t.sessionId === tab.sessionId && t.workspacePath === tab.workspacePath)) {
+        throw new HostChatBusyError("Exact host chat target is no longer reachable");
+      }
+      const current = state.openTabs.find((t) => t.engine === tab.engine && t.sessionId === tab.sessionId && t.workspacePath === tab.workspacePath)!;
+      if (options.hostLaunch && !matchesHostTaskSelection(current, session, options.hostLaunch)) {
+        throw new HostChatBusyError("Host task session selection changed before delivery");
+      }
+      if ((session.streaming && !(live && options.hostContinuation)) ||
+        (session.queue.length && !options.hostContinuation?.priority) || hasOpenCard(session)) {
         throw new HostChatBusyError();
       }
     };
@@ -267,7 +334,7 @@ export function createMessagingActions(
     // transcript keeps (the bubble strips it back out for display). Slash
     // prompts ("/compact") never get it, and a re-sent committed message
     // already carries its block, so re-injecting would duplicate it.
-    const selectedAgent = getSelectedAgent(tab.workspacePath, tab.sessionId);
+    const selectedAgent = options?.hostIndependentDraft ? null : getSelectedAgent(tab.workspacePath, tab.sessionId);
     // Built-in resolve failures are re-flagged after the optimistic-turn
     // patch below (which resets `error` for the new turn).
     let agentResolveError: string | null = null;
@@ -295,6 +362,7 @@ export function createMessagingActions(
         // A Stop during this await cancels the prepared delivery even if the
         // run's final done already cleared its per-run parking flags.
         if (preparation?.stopped) {
+          if (options?.hostContinuation) throw new HostChatBusyError("Host continuation stopped during preparation");
           patchSession(set, preparation.key, { followUpAt: null });
           const putBack = tab.engine === "codex" ? requeueCodexInput : requeueFirst;
           putBack(preparation.key, live!.item ?? {
@@ -310,12 +378,23 @@ export function createMessagingActions(
         });
       }
     }
+    if (options?.requestedRunId) {
+      await options.hostBeforeSend?.();
+      assertHostIdle();
+      if (!options.hostIndependentDraft) tab = get().openTabs.find((t) => t.engine === tab.engine && t.sessionId === tab.sessionId && t.workspacePath === tab.workspacePath)!;
+    }
     const engine = tab.engine;
-    const key = sessionKey(engine, tab.sessionId, tab.workspacePath);
+    const key = sendKey(tab, options);
     // Closing or retargeting during agent resolution cancels this first launch.
-    if (tab.sessionId === null && !get().openTabs.some((t) =>
-      t.engine === engine && t.sessionId === null && t.workspacePath === tab.workspacePath)) return;
-    if (draftLaunch && (get().bySession[key]?.draftLaunching !== draftLaunch.id || get().bySession[key]?.interrupted)) return;
+    if (!options?.hostIndependentDraft && tab.sessionId === null && !get().openTabs.some((t) =>
+      t.engine === engine && t.sessionId === null && t.workspacePath === tab.workspacePath)) {
+      if (options?.hostNewChat) throw new HostChatBusyError();
+      return;
+    }
+    if (draftLaunch && (get().bySession[key]?.draftLaunching !== draftLaunch.id || get().bySession[key]?.interrupted)) {
+      if (options?.hostNewChat) throw new HostChatBusyError();
+      return;
+    }
     // Computer use asks for the driver; engines without an MCP-mount path
     // would run the prompt text-only while the user believes the machine is
     // under agent control. Refuse loudly instead of downgrading silently.
@@ -328,8 +407,12 @@ export function createMessagingActions(
     // write instead of the session's history.
     // The session's own model, not the engine default: continuing a
     // conversation keeps running the model that conversation uses.
+    const engineDefaultModel =
+      options?.hostLaunch && "defaultModel" in options.hostLaunch
+        ? (options.hostLaunch.defaultModel || undefined)
+        : get().models[engine];
     const storedModel =
-      resolveSessionModel(tab, get().bySession[key], get().models[engine]) ||
+      resolveSessionModel(tab, get().bySession[key], engineDefaultModel) ||
       null;
     // 【cursor模型】会话记住基础 id；启动参数另写进 CLI 配置，不进会话记录。
     const model = engine === "cursor" ? cursorRememberedModel(storedModel) : storedModel;
@@ -348,14 +431,19 @@ export function createMessagingActions(
         rememberModelForRun(key, model);
       }
     }
+    const engineDefaultEffort =
+      options?.hostLaunch && "defaultEffort" in options.hostLaunch
+        ? ((options.hostLaunch.defaultEffort as typeof get extends () => infer S ? S extends { efforts: Record<string, infer E> } ? E : never : never) || undefined)
+        : get().efforts[engine];
     const effort =
-      resolveSessionEffort(tab, get().bySession[key], get().efforts[engine], get().models[engine]) ??
+      resolveSessionEffort(tab, get().bySession[key], engineDefaultEffort, engineDefaultModel) ??
       null;
     // Read the latest pending tab: resolving an agent block above can yield
     // while the user changes the starting switch.
-    const currentTab = get().openTabs.find((t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key) ?? tab;
+    const currentTab = get().openTabs.find((t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key &&
+      (!options?.hostContinuation || t.workspacePath === tab.workspacePath)) ?? tab;
     const claudeUltracode = resolveClaudeUltracode(currentTab, get().bySession[key], get().defaultClaudeUltracode);
-    const claudeHaikuAssist = engine === "claude" && currentTab.claudeHaikuAssist === true;
+    const claudeHaikuAssist = resolveClaudeHaikuAssist(currentTab);
     if (engine === "claude" && tab.sessionId) {
       void persistClaudeUltracode(set, claudeUltracode, tab.sessionId);
     }
@@ -375,7 +463,8 @@ export function createMessagingActions(
       resolveSessionProvider(
         tab,
         get().bySession[key],
-        get().providers[engine],
+        options?.hostLaunch && "defaultProvider" in options.hostLaunch
+          ? (options.hostLaunch.defaultProvider || undefined) : get().providers[engine],
       ) ?? null;
     if (provider) {
       if (tab.sessionId) {
@@ -399,9 +488,14 @@ export function createMessagingActions(
     }
     // Optimistic user message.
     const requestedRunId = options?.requestedRunId ?? `run-${newId()}`;
+    if (options?.hostContinuation) {
+      await options.hostContinuation.beforeDelivery("turn", requestedRunId);
+      assertHostIdle();
+    }
     // Built-in agent resolution above can yield: recheck immediately before
     // claiming this timeline so an external queued send cannot overlap a user.
     assertHostIdle();
+    const beforeOptimisticTurn = options?.hostContinuation ? { ...get().bySession[key] } : undefined;
     set((s) => ({
       streamingByKey: setStreamingFlag(s.streamingByKey, key, true),
     }));
@@ -443,6 +537,17 @@ export function createMessagingActions(
       },
     );
     // Refresh independently: a slow history read must not delay sending or Stop.
+    const hostUserRow = get().bySession[key]?.messages.at(-1);
+    const optimisticTurn = options?.hostContinuation ? { ...get().bySession[key] } : undefined;
+    // Our optimistic turn resolves inherited choices into active* fields.
+    // Freeze that exact post-write state, not the pre-write null choices, so
+    // persistence can be followed by a final check without rejecting our writes.
+    const optimisticTab = get().openTabs.find(t => t.engine === tab.engine && t.sessionId === tab.sessionId && t.workspacePath === tab.workspacePath) ?? tab;
+    const finalSelection = options?.hostContinuation ? { expectedNativeSelection: {
+      model: resolveSessionModel(optimisticTab, optimisticTurn) ?? null,
+      effort: resolveSessionEffort(optimisticTab, optimisticTurn) ?? null,
+      providerId: resolveSessionProvider(optimisticTab, optimisticTurn) ?? null,
+    } } : undefined;
     options?.onCommitted?.();
     void get().refreshSessionUsage(key);
     routeAndReconcileRun(set, requestedRunId, key);
@@ -459,8 +564,27 @@ export function createMessagingActions(
       ? { runId: requestedRunId, ready: false, retryInterrupt: false }
       : undefined;
     if (nativeLaunch) pendingNativeLaunches.set(requestedRunId, nativeLaunch);
+    let nativeInvoked = false;
     try {
+      if (options?.hostUserRow && hostUserRow?.role === "user") {
+        await options.hostUserRow({ runId: requestedRunId, seq: hostUserRow.seq, ts: hostUserRow.ts, text: hostUserRow.text, ...(hostUserRow.images ? { images: [...hostUserRow.images] } : {}) });
+      }
+      if (options?.hostContinuation || (options?.hostUserRow && hostUserRow?.role === "user")) {
+        // Correlation persistence may yield to cancellation or an ownership fence.
+        // Continuations also need the final fence when no row is correlated.
+        await options.hostBeforeSend?.();
+        const current = get().bySession[key];
+        const independent = options.hostIndependentDraft && pendingHostOrigin(key, current)?.runId === requestedRunId;
+        if ((!independent && !get().openTabs.some(t => t.engine === tab.engine && t.sessionId === tab.sessionId && t.workspacePath === tab.workspacePath)) ||
+          runRouting.get(requestedRunId) !== key || current?.interrupted || current?.queueParked ||
+          (options?.hostContinuation && (!current || current.settledRunIds?.includes(requestedRunId) ||
+            (engine === "claude" ? current.nativeTaskRunId !== requestedRunId : engine === "codex" ? current.codexRunId !== requestedRunId : current.throughput?.runId !== requestedRunId)))) {
+          throw new HostChatBusyError("Exact host delivery was stopped during row persistence");
+        }
+      }
+      if (finalSelection) assertHostSelection(tab, finalSelection);
       if (draftLaunch) draftLaunch.invoked = true;
+      nativeInvoked = true;
       const result = await ipc.sendMessage({
         runId: requestedRunId,
         engine,
@@ -471,16 +595,22 @@ export function createMessagingActions(
         model: launchModel,
         effort,
         ...(engine === "claude" ? { claudeUltracode, claudeHaikuAssist } : {}),
+        ...(options?.hostLaunch?.codexServiceTierOverride !== undefined
+          ? { codexServiceTierOverride: options.hostLaunch.codexServiceTierOverride } : {}),
         permission,
         providerId: provider,
         computerUse: options?.computerUse === true,
       });
+      if (options?.hostIndependentDraft && result.runId !== requestedRunId) {
+        throw Object.assign(new Error("Independent task run identity was not acknowledged"), { outcomeUnknown: true, nativeIdentityMismatch: true });
+      }
       if (nativeLaunch) {
         nativeLaunch.runId = result.runId;
         nativeLaunch.ready = true;
         pendingNativeLaunches.delete(requestedRunId);
       }
       options?.onRunStarted?.(result);
+      options?.hostContinuation?.onReceived("turn", result.runId);
       // Older backends choose their own id. Retire the provisional route.
       if (result.runId !== requestedRunId) {
         runRouting.delete(requestedRunId);
@@ -498,7 +628,11 @@ export function createMessagingActions(
       // forever and no one clears its streaming flag. If onSession already
       // migrated the state, bySession[key] is gone and this stays a no-op.
       const stillPending = get().bySession[key] !== undefined;
-      if (result.sessionId && !tab.sessionId
+      if (options?.hostIndependentDraft && result.sessionId) {
+        if (!adoptHostPendingSession({ set, get }, engine, result.runId, result.sessionId)) {
+          throw Object.assign(new Error("Independent task session identity could not be bound"), { outcomeUnknown: true, nativeIdentityMismatch: true });
+        }
+      } else if (result.sessionId && !tab.sessionId
           && (!settled || (knownKey && get().bySession[knownKey]?.interrupted) || stillPending)) {
         // Preassigned native id (grok): adopt immediately.
         migrateSelectedAgent(tab.workspacePath, result.sessionId);
@@ -603,7 +737,8 @@ export function createMessagingActions(
       // A native id adopted
       // just above moved the state to a new key, so read the key the turn
       // actually lives under.
-      const liveKey = runRouting.get(result.runId) ?? knownKey ?? (
+      const liveKey = options?.hostIndependentDraft && result.sessionId ? sessionKey(engine, result.sessionId, tab.workspacePath)
+        : runRouting.get(result.runId) ?? knownKey ?? (
         result.sessionId && !tab.sessionId
           ? sessionKey(engine, result.sessionId, tab.workspacePath)
           : key);
@@ -613,7 +748,10 @@ export function createMessagingActions(
       if (result.runId !== requestedRunId && get().bySession[liveKey]?.codexRunId === requestedRunId) {
         patchSession(set, liveKey, { codexRunId: result.runId });
       }
-      if (get().bySession[liveKey]?.interrupted && !usesNativeInterrupt(liveKey)) {
+      const liveState = get().bySession[liveKey];
+      const ownsIndependentTurn = !options?.hostIndependentDraft ||
+        (engine === "claude" ? liveState?.nativeTaskRunId : engine === "codex" ? liveState?.codexRunId : liveState?.throughput?.runId) === result.runId;
+      if (ownsIndependentTurn && liveState?.interrupted && !usesNativeInterrupt(liveKey)) {
         patchSession(set, liveKey, { settledRunIds: rememberSettledRun(get().bySession[liveKey], result.runId) });
         runRouting.delete(result.runId);
         untrackRun(result.runId);
@@ -629,6 +767,53 @@ export function createMessagingActions(
         await interruptReplyOnly(liveKey, get().bySession[liveKey]?.queueParked === true, true);
       }
     } catch (error) {
+      if (options?.hostIndependentDraft && !nativeInvoked) {
+        throw new HostChatBusyError(errorText(error));
+      }
+      if (options?.hostIndependentDraft && nativeInvoked && !isDeliveryOutcomeUnknown(error)) {
+        // The task ledger cannot treat an IPC rejection as proof that native
+        // delivery never happened. Retain its exact private Stop/event route.
+        error = Object.assign(new Error(errorText(error)), { outcomeUnknown: true });
+      }
+      if (options?.hostContinuation && !nativeInvoked && beforeOptimisticTurn && optimisticTurn) {
+        // No native request exists yet: remove only this exact optimistic row.
+        // A newer run or concurrent history/draft edit must survive a late fence.
+        set((s) => {
+          const current = s.bySession[key];
+          if (!current) return {};
+          const ownsRun = engine === "claude" ? current.nativeTaskRunId === requestedRunId
+            : engine === "codex" ? current.codexRunId === requestedRunId
+            : current.throughput?.runId === requestedRunId;
+          const restored = { ...current, messages: current.messages.filter(row => row !== hostUserRow) };
+          if (ownsRun) {
+            const restoreField = <K extends keyof SessionState>(field: K) => {
+              // Restore only our own unchanged writes, preserving Stop and any
+              // newer per-field state that arrived while the callback awaited.
+              if (field === "messages" || Object.is(beforeOptimisticTurn[field], optimisticTurn[field]) ||
+                !Object.is(current[field], optimisticTurn[field])) return;
+              if (Object.prototype.hasOwnProperty.call(beforeOptimisticTurn, field)) {
+                restored[field] = beforeOptimisticTurn[field] as SessionState[K];
+              } else {
+                delete restored[field];
+              }
+            };
+            (Object.keys(optimisticTurn) as (keyof SessionState)[]).forEach(restoreField);
+          }
+          return {
+            bySession: { ...s.bySession, [key]: restored },
+            ...(ownsRun ? { streamingByKey: setStreamingFlag(s.streamingByKey, key, restored.streaming) } : {}),
+          };
+        });
+        runRouting.delete(requestedRunId);
+        untrackRun(requestedRunId);
+        dropRunUsage(requestedRunId);
+        if (options.computerUse && !Object.values(get().bySession).some(session => session.streaming && session.activeComputerUse)) {
+          void ipc.computerUseSetActive?.(false)?.catch(() => {});
+        }
+        // The durable caller decides queued/unknown from the original failure.
+        // Never drain the composer queue or turn this into a native failure.
+        throw error;
+      }
       const failedKey = runRouting.get(requestedRunId) ?? Object.keys(get().bySession).find(
         (candidate) => get().bySession[candidate]?.nativeTaskRunId === requestedRunId || get().bySession[candidate]?.codexRunId === requestedRunId,
       ) ?? key;
@@ -713,10 +898,10 @@ export function createMessagingActions(
         (item) =>
           item.engine === tab.engine &&
           item.sessionId === tab.sessionId &&
-          (!item.workspacePath || item.workspacePath === tab.workspacePath),
+          (!item.workspacePath || sameSessionCostWorkspace(item.workspacePath, tab.workspacePath)),
       );
       if (meta) {
-        const review = crossSessionCostReview(meta, s, "idle");
+        const review = crossSessionCostReview({ ...meta, workspacePath: tab.workspacePath }, s, "idle");
         const cache = review.cache;
         const ttlMs = cache ? (cache.reference?.maxTtlSeconds ?? cache.ttlSeconds) * 1000 : 0;
         const stalePreTurnCache = !!cache && cache.observedAt < head.queuedAt &&
@@ -893,6 +1078,7 @@ export function createMessagingActions(
     images: string[],
     options?: SendOptions,
   ) {
+    if (options?.hostContinuation) throw new HostChatBusyError("Host continuation remains in its durable queue");
     const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
     enqueue(tab, text, images, options);
     if (get().bySession[key]?.queueParked) {
@@ -920,9 +1106,14 @@ export function createMessagingActions(
     const current = get().bySession[key];
     const runId = current?.codexRunId;
     if (!current || !runId || codexSteerBlocker(get(), tab, current, options)) {
+      if (options?.hostContinuation) throw new HostChatBusyError();
       // The turn/settings may have changed while the selected agent resolved.
       if (get().bySession[key]) requeueCodexInput(key, item);
       return;
+    }
+    if (options?.hostContinuation) {
+      await options.hostContinuation.beforeDelivery("steer", runId);
+      if (get().bySession[key]?.codexRunId !== runId || codexSteerBlocker(get(), tab, get().bySession[key], options)) throw new HostChatBusyError();
     }
     // Fold all received text before input, but steering is not an item end:
     // subsequent deltas of the same native document must keep Markdown whole.
@@ -937,6 +1128,7 @@ export function createMessagingActions(
       images: images.length ? [...images] : undefined,
     }], { error: agentResolveError });
     const userSeq = get().bySession[key]?.messages.at(-1)?.seq;
+    const hostUserRow = get().bySession[key]?.messages.at(-1);
     const rollback = () => set((s) => {
       const session = s.bySession[key];
       return session ? { bySession: { ...s.bySession, [key]: {
@@ -944,15 +1136,24 @@ export function createMessagingActions(
       } } } : {};
     });
     try {
+      if (options?.hostUserRow && hostUserRow?.role === "user") await options.hostUserRow({ runId, seq: hostUserRow.seq, ts: hostUserRow.ts, text: hostUserRow.text, ...(hostUserRow.images ? { images: [...hostUserRow.images] } : {}) });
+      if (options?.hostUserRow && (get().bySession[key]?.codexRunId !== runId || codexSteerBlocker(get(), tab, get().bySession[key], options))) throw new HostChatBusyError("Exact host steer changed during row persistence");
+      if (options?.hostContinuation) assertHostSelection(tab, options.hostLaunch);
       const accepted = await ipc.sendFollowUp({
         sessionId: runId, engine: tab.engine, workspacePath: tab.workspacePath,
         prompt, imagePaths: images.length ? images : null,
       });
       if (!accepted) {
         rollback();
+        if (options?.hostContinuation) throw new HostChatBusyError("Native turn did not accept the continuation");
         requeueCodexInput(key, item);
       }
+      if (accepted) options?.hostContinuation?.onReceived("steer", runId);
     } catch (error) {
+      if (options?.hostContinuation) {
+        if (!isDeliveryOutcomeUnknown(error)) rollback();
+        throw error;
+      }
       if (isDeliveryOutcomeUnknown(error)) {
         // An accepted steer cannot become a second queued instruction. Keep
         // the committed row and let actual native events settle the run.
@@ -986,6 +1187,7 @@ export function createMessagingActions(
     if (!cur || !runId || (live.origin === "queue" && cur.queueParked) ||
       liveFollowUpBlocker(get(), tab, cur, { computerUse: options?.computerUse === true })) {
       patchSession(set, key, { followUpAt: null });
+      if (options?.hostContinuation) throw new HostChatBusyError();
       if (live.origin === "queue" && live.item) {
         requeueFirst(key, live.item);
         // The run may have ended during the preparation: its final done drained
@@ -998,6 +1200,10 @@ export function createMessagingActions(
         await sendPrompt(tab, typedPrompt, images, options);
       }
       return;
+    }
+    if (options?.hostContinuation) {
+      await options.hostContinuation.beforeDelivery("live", runId);
+      if (get().bySession[key]?.nativeTaskRunId !== runId || liveFollowUpBlocker(get(), tab, get().bySession[key], options)) throw new HostChatBusyError();
     }
     const claimedAt = Date.now();
     const before = {
@@ -1034,6 +1240,7 @@ export function createMessagingActions(
       },
     );
     const userSeq = get().bySession[key]?.messages.at(-1)?.seq;
+    const hostUserRow = get().bySession[key]?.messages.at(-1);
     if (agentResolveError) patchSession(set, key, { error: agentResolveError });
     // Take the optimistic state back. What the CLI itself reported since (it
     // clears followUpAt) is newer than the snapshot and stays.
@@ -1066,6 +1273,10 @@ export function createMessagingActions(
       });
     let delivered: boolean;
     try {
+      if (options?.hostUserRow && hostUserRow?.role === "user") await options.hostUserRow({ runId, seq: hostUserRow.seq, ts: hostUserRow.ts, text: hostUserRow.text, ...(hostUserRow.images ? { images: [...hostUserRow.images] } : {}) });
+      if (options?.hostUserRow && (get().bySession[key]?.nativeTaskRunId !== runId || get().bySession[key]?.queueParked ||
+        liveFollowUpBlocker(get(), tab, get().bySession[key], { activity: "running" }))) throw new HostChatBusyError("Exact host live input changed during row persistence");
+      if (options?.hostContinuation) assertHostSelection(tab, options.hostLaunch);
       delivered = await ipc.sendFollowUp({
         sessionId: runId,
         engine: tab.engine,
@@ -1074,6 +1285,10 @@ export function createMessagingActions(
         imagePaths: images.length ? images : null,
       });
     } catch (error) {
+      if (options?.hostContinuation) {
+        if (!isDeliveryOutcomeUnknown(error)) rollback();
+        throw error;
+      }
       if (isDeliveryOutcomeUnknown(error)) {
         // A lost ACK is not permission to launch this prompt again. Retain the
         // optimistic row/activity and park later work without requeueing it.
@@ -1101,6 +1316,7 @@ export function createMessagingActions(
       // closed): nothing took it, so it is an ordinary send now. The row it
       // would have shown twice is taken back first.
       rollback();
+      if (options?.hostContinuation) throw new HostChatBusyError("Native process did not accept the continuation");
       const item = live.item ?? { id: newId(), text: typedPrompt, images, queuedAt: Date.now() };
       if (get().bySession[key]?.interrupted || get().bySession[key]?.queueParked) {
         // Stop may have interrupted the reply while the write was pending.
@@ -1122,12 +1338,13 @@ export function createMessagingActions(
       }
       await sendPrompt(tab, prompt, images, options);
     }
+    if (delivered) options?.hostContinuation?.onReceived("live", runId);
   }
 
   /** Native Esc never escalates to a process kill. Keep routing and partial
    *  output until the CLI ends the reply; a write is not an acknowledgement.
    *  A later click resends an ignored request, and an IPC failure stays visible. */
-  async function interruptReplyOnly(key: string, park: boolean, afterSpawn = false): Promise<boolean> {
+  async function interruptReplyOnly(key: string, park: boolean, afterSpawn = false, throwOnError = false): Promise<boolean> {
     const session = get().bySession[key];
     if (!shouldInterruptTurn(session, key)) return false;
     const runId = session!.nativeTaskRunId!;
@@ -1168,7 +1385,7 @@ export function createMessagingActions(
         // Registration won the race against this false reply. Readdress the
         // registered child once (including an older backend's chosen run id).
         interruptsInFlight.delete(runId);
-        await interruptReplyOnly(currentKey, get().bySession[currentKey]?.queueParked === true, true);
+        await interruptReplyOnly(currentKey, get().bySession[currentKey]?.queueParked === true, true, throwOnError);
       } else {
         // The backend confirmed there is no live input channel. Settle locally;
         // there is nothing to kill. Send Now may now drain, Stop remains parked.
@@ -1186,7 +1403,14 @@ export function createMessagingActions(
       }
     } catch (error) {
       const currentKey = ownerKey();
-      if (currentKey) patchSession(set, currentKey, { error: i18n.t("chat.interruptFailed", { error: errorText(error) }) });
+      const message = i18n.t("chat.interruptFailed", { error: errorText(error) });
+      if (currentKey) patchSession(set, currentKey, {
+        error: message,
+        // This caller keeps the original durable inbox message. An IPC
+        // failure must allow its explicit retry without the successful-write grace.
+        ...(throwOnError ? { interruptRequestedAt: null } : {}),
+      });
+      if (throwOnError) throw new Error(message);
     } finally {
       if (interruptsInFlight.get(runId) === request) interruptsInFlight.delete(runId);
     }
@@ -1234,6 +1458,10 @@ export function createMessagingActions(
 
   /** 按会话 key 停止，并取消仍在准备中的发送。 */
   async function interruptByKey(key: string) {
+    const current = get().bySession[key], origin = pendingHostOrigin(key, current);
+    // Done may beat both the launch ACK and native session identity. The
+    // retained launch flag cannot turn completed work into a cancelled turn.
+    if (origin && current?.settledRunIds?.includes(origin.runId)) return;
     if (get().bySession[key]?.draftLaunching && !get().bySession[key]?.streaming) {
       patchSession(set, key, { interrupted: true, queueParked: true, draftLaunching: undefined });
       return;
@@ -1337,6 +1565,13 @@ export function createMessagingActions(
     markUnseenIfBackground,
 
     send: async (prompt, images, options, target) => {
+      if (options?.hostIndependentDraft) {
+        if (!options.hostNewChat || !options.requestedRunId || !target || target.sessionId !== null) throw new HostChatBusyError("Invalid independent task start");
+        if (runRouting.has(options.requestedRunId) || Object.values(get().bySession).some(s => s.hostTaskOrigin?.runId === options.requestedRunId))
+          throw new HostChatBusyError("Independent task run already exists; not replayed");
+        await sendPrompt(target, prompt, images, options);
+        return;
+      }
       const session = resolveLiveSessionTab(target === undefined ? get().active : target, get().openTabs);
       if (session) await sendPrompt(session, prompt, images, options);
     },
@@ -1495,7 +1730,10 @@ export function createMessagingActions(
      *  with background tasks running takes it at once (as the native CLI
      *  does); anything else queues, as before. */
     sendWhileBusy: async (text, images, options, target) => {
-      const tab = resolveLiveSessionTab(target === undefined ? get().active : target, get().openTabs);
+      const tab = options?.hostContinuation
+        ? get().openTabs.find(t => target && t.engine === target.engine && t.sessionId === target.sessionId && t.workspacePath === target.workspacePath)
+        : resolveLiveSessionTab(target === undefined ? get().active : target, get().openTabs);
+      if (options?.hostContinuation && !tab) throw new HostChatBusyError("Exact host conversation is no longer open");
       if (!tab || (!text.trim() && images.length === 0)) return;
       const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
       const session = get().bySession[key];
@@ -1526,6 +1764,59 @@ export function createMessagingActions(
         return;
       }
       enqueueExplicit(tab, text, images, options);
+    },
+
+    prepareImmediateFollowUp: async (target, expectedRunId) => {
+      const s = get();
+      const tab = s.openTabs.find(t => t.engine === target.engine && t.sessionId === target.sessionId && t.workspacePath === target.workspacePath);
+      const key = sessionKey(target.engine, target.sessionId, target.workspacePath);
+      const session = s.bySession[key];
+      const unavailable = () => new HostChatBusyError(i18n.t("chat.steerUnavailable"));
+      if (!s.initialized || !target.sessionId || !tab || !session || session.loading || s.archivedSessionKeys[key] ||
+        session.queue.length || hasOpenCard(session)) throw unavailable();
+      if (!session.streaming) return;
+      const runId = tab.engine === "codex" ? session.codexRunId : session.nativeTaskRunId ??
+        (tab.engine === "agy" && !session.throughput?.ended ? session.throughput?.runId : undefined);
+      if (!runId || runId !== expectedRunId) throw unavailable();
+      if (tab.engine === "codex") {
+        if (codexSteerBlocker(s, tab, session)) throw unavailable();
+        return;
+      }
+      if (tab.engine === "agy") {
+        // AGY has no live steer channel. End this exact native run and let the
+        // ordinary terminal event release the durable inbox on the same chat.
+        // Do not settle optimistically or stop the coordinator's child tree.
+        if (runRouting.get(runId) !== key || session.interrupted || session.queueParked || session.activeComputerUse ||
+          session.handoff || session.compaction || session.draftLaunching || session.settledRunIds?.includes(runId)) throw unavailable();
+        const at = session.interruptRequestedAt;
+        if (interruptsInFlight.has(runId) || at != null && Date.now() - at < INTERRUPT_GRACE_MS) return;
+        const request = { at: Date.now() };
+        interruptsInFlight.set(runId, request);
+        patchSession(set, key, { interruptRequestedAt: request.at });
+        const stillOwns = () => {
+          const current = get().bySession[key];
+          const currentRunId = current?.nativeTaskRunId ?? (current?.throughput?.ended ? undefined : current?.throughput?.runId);
+          return interruptsInFlight.get(runId) === request && runRouting.get(runId) === key && current?.streaming &&
+            currentRunId === runId && current.interruptRequestedAt === request.at;
+        };
+        try {
+          const accepted = await ipc.interruptSession(runId);
+          if (!accepted && stillOwns()) throw unavailable();
+        } catch (error) {
+          const message = i18n.t("chat.interruptFailed", { error: errorText(error) });
+          if (stillOwns()) patchSession(set, key, { interruptRequestedAt: null, error: message });
+          throw new Error(message);
+        } finally {
+          if (interruptsInFlight.get(runId) === request) interruptsInFlight.delete(runId);
+        }
+        return;
+      }
+      if (tab.engine !== "claude") throw unavailable();
+      if (!liveFollowUpBlocker(s, tab, session)) return;
+      if (liveFollowUpBlocker(s, tab, session, { activity: "running" })) throw unavailable();
+      // A successful Esc write is not an idle acknowledgement. The task
+      // bridge waits for the ordinary event pump and retains its own message.
+      await interruptReplyOnly(key, false, false, true);
     },
 
     removeQueued: (id, key) => {
@@ -1606,10 +1897,10 @@ export function createMessagingActions(
       const tab = get().openTabs.find((t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === targetKey);
       if (tab?.sessionId) {
         const meta = get().sessions?.find(
-          (m) => m.engine === tab.engine && m.sessionId === tab.sessionId && (!m.workspacePath || m.workspacePath === tab.workspacePath),
+          (m) => m.engine === tab.engine && m.sessionId === tab.sessionId && (!m.workspacePath || sameSessionCostWorkspace(m.workspacePath, tab.workspacePath)),
         );
         if (meta) {
-          useSessionSendCostGuardStore.getState().markApproved(targetKey, crossSessionCostReview(meta, get(), running ? "busy" : "idle"));
+          useSessionSendCostGuardStore.getState().markApproved(targetKey, crossSessionCostReview({ ...meta, workspacePath: tab.workspacePath }, get(), running ? "busy" : "idle"));
         } else {
           useSessionSendCostGuardStore.getState().dismiss(targetKey);
         }
@@ -1652,8 +1943,9 @@ export function createMessagingActions(
       drainQueue(targetKey);
     },
 
-    interrupt: async (target) => {
-      const key = keyOfTarget(target === undefined ? get().active : target, null);
+    interrupt: async (target, hostPendingRunId) => {
+      const pending = hostPendingRunId ? Object.entries(get().bySession).find(([key, session]) => pendingHostOrigin(key, session)?.runId === hostPendingRunId) : undefined;
+      const key = hostPendingRunId ? pending?.[0] : keyOfTarget(target === undefined ? get().active : target, null);
       if (!key) return;
       await interruptByKey(key);
     },
@@ -1826,5 +2118,5 @@ export function createMessagingActions(
       }
     },
   }, ["send", "respondToGrant", "respondToPlanReview", "respondToQuestion", "resumePlanReview",
-    "resendLastUser", "queueMessage", "sendWhileBusy", "removeQueued", "moveQueued", "clearQueue", "sendQueuedNow", "interrupt", "compactContext"]);
+    "resendLastUser", "queueMessage", "sendWhileBusy", "prepareImmediateFollowUp", "removeQueued", "moveQueued", "clearQueue", "sendQueuedNow", "interrupt", "compactContext"]);
 }
