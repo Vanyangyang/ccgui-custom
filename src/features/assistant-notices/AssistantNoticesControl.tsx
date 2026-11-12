@@ -11,17 +11,21 @@ import Check from "lucide-react/dist/esm/icons/check";
 import { isWeb } from "./api";
 import { noticeModelKey, useNoticeSettings, vertexModel } from "./use-notice-settings";
 import { NoticeFeedFeedback } from "./AssistantNoticesOverlay";
+import { CompletionAudioSettings } from "./CompletionAudioSettings";
+import { useCompletionAudio } from "./use-completion-audio";
 
 const trigger = "h-8 max-w-72";
 export function AssistantNoticesControl() {
   const { t } = useTranslation();
   const { status, draft, busy, error, models, displays, providers, catalogError, dirty, change, save, retry } = useNoticeSettings();
   const feedback = useActionFeedback();
+  // Audio preferences load only after the service reports itself usable.
+  const audio = useCompletionAudio(Boolean(status?.available && status.voiceAvailable));
   if (isWeb) return null;
   const disabled = !draft || busy;
   const selectedKey = draft ? noticeModelKey({ engine: draft.observerEngine, id: draft.observerModel }) : noticeModelKey(vertexModel);
   const selected = models.find(model => noticeModelKey(model) === selectedKey);
-  const choices = selected || !draft ? models : [{ engine: draft.observerEngine, id: draft.observerModel, name: draft.observerModel, provider: "", supportsEffort: false, resolvedModel: null }, ...models];
+  const choices = selected || !draft ? models : [{ engine: draft.observerEngine, id: draft.observerModel, name: draft.observerModel, provider: providers[draft.observerEngine] ?? "", supportsEffort: false, resolvedModel: null }, ...models];
   const levels: string[] = selected?.engine === "agy_vertex" ? ["medium"] : getEffortLevels(draft?.observerEngine ?? "claude").filter(level => !selected?.effortLevels || selected.effortLevels.includes(level));
   const efforts = draft && !levels.includes(draft.observerEffort) ? [draft.observerEffort, ...levels] : levels;
   const target = draft?.displayTarget;
@@ -39,13 +43,14 @@ export function AssistantNoticesControl() {
     <SettingsSectionLabel>{t("assistantNotices.observerGroup")}</SettingsSectionLabel>
     <p className="text-body-2-regular text-text-secondary">{t("assistantNotices.controlsDescription")}</p>
     <SettingsCard>{toggles(["observerEnabled", "paused", "focusMode"])}
-      <SettingsRow anchor="observerModel" label={t("assistantNotices.observerModel")} description={t(!selected ? "assistantNotices.modelUnavailable" : "assistantNotices.modelDescription")}>
+      <SettingsRow anchor="observerModel" label={t("assistantNotices.observerModel")} description={t(!selected ? "assistantNotices.modelUnavailable" : selected.engine === "agy" ? "assistantNotices.agyModelDescription" : "assistantNotices.modelDescription")}>
         <Select aria-label={t("assistantNotices.observerModel")} selectedKey={selectedKey} isDisabled={disabled} triggerClassName={trigger} onSelectionChange={key => {
           const model = models.find(item => noticeModelKey(item) === key); if (!model) return;
-          const effort = model.id === "" && draft?.observerEngine === model.engine && getEffortLevels(model.engine).some(level => level === draft.observerEffort)
-            ? draft.observerEffort : model.engine === "agy_vertex" ? "medium" : model.effortLevels?.includes(getDefaultEffort(model.engine)) ? getDefaultEffort(model.engine) : model.effortLevels?.[0] ?? getDefaultEffort(model.engine);
+          const effort = model.engine === "agy_vertex" ? "medium" : !model.supportsEffort && model.effortLevels?.[0] ? model.effortLevels[0]
+            : model.id === "" && draft?.observerEngine === model.engine && getEffortLevels(model.engine).some(level => level === draft.observerEffort)
+            ? draft.observerEffort : model.effortLevels?.includes(getDefaultEffort(model.engine)) ? getDefaultEffort(model.engine) : model.effortLevels?.[0] ?? getDefaultEffort(model.engine);
           change({ observerEngine: model.engine, observerModel: model.id, observerEffort: effort });
-        }}>{choices.map(model => <SelectItem key={noticeModelKey(model)} id={noticeModelKey(model)}>{[...new Set([model.id === "" ? t("assistantNotices.engineDefaultModel") : model.name, model.engine === "agy_vertex" ? "Vertex" : CLI_DISPLAY_NAMES[model.engine] ?? model.engine, model.provider].filter(Boolean))].join(" · ")}</SelectItem>)}</Select>
+        }}>{choices.map(model => <SelectItem key={noticeModelKey(model)} id={noticeModelKey(model)}>{[...new Set([model.id === "" ? t("assistantNotices.engineDefaultModel") : model.name, model.engine === "agy_vertex" ? "Vertex" : CLI_DISPLAY_NAMES[model.engine] ?? model.engine, model.provider || providers[model.engine]].filter(Boolean))].join(" · ")}</SelectItem>)}</Select>
       </SettingsRow>
       <SettingsRow anchor="observerEffort" label={t("assistantNotices.observerEffort")}>
         <Select aria-label={t("assistantNotices.observerEffort")} selectedKey={draft?.observerEffort ?? "medium"} isDisabled={disabled || !selected?.supportsEffort || selected.engine === "agy_vertex"} triggerClassName={trigger} onSelectionChange={key => change({ observerEffort: String(key) })}>
@@ -54,7 +59,10 @@ export function AssistantNoticesControl() {
       </SettingsRow>
     </SettingsCard>
     <SettingsSectionLabel>{t("assistantNotices.voiceGroup")}</SettingsSectionLabel>
-    <SettingsCard>{toggles(["voiceEnabled"])}<SettingsRow label={t("assistantNotices.voiceRules")} description={t("assistantNotices.voiceRulesDescription")} /></SettingsCard>
+    <SettingsCard>{toggles(["voiceEnabled"])}<CompletionAudioSettings audio={audio} engines={status?.sourceEngines ?? []} disabled={disabled || audio.busy} /></SettingsCard>
+    {audio.previewError && <p role="alert" className="text-body-2-regular text-text-error-primary">{t(audio.previewError)}</p>}
+    {audio.voicesError && audio.draft && <p role="status" className="text-body-2-regular text-text-secondary">{t("assistantNotices.audioVoicesError")}</p>}
+    <NoticeFeedFeedback error={Boolean(audio.error)} retry={audio.reload} errorKey={audio.error || "assistantNotices.audioSettingsError"} retryLabelKey="assistantNotices.audioReload" />
     <SettingsSectionLabel>{t("assistantNotices.displayGroup")}</SettingsSectionLabel>
     <SettingsCard>
       <SettingsRow anchor="displayTarget" label={t("assistantNotices.displayTarget")} description={disconnected ? t("assistantNotices.displayDisconnected") : undefined}>
@@ -80,6 +88,9 @@ export function AssistantNoticesControl() {
     {status && !status.voiceAvailable && <p role="status">{t("assistantNotices.voiceUnavailable")}</p>}
     <NoticeFeedFeedback error={Boolean(error)} retry={retry} errorKey={error || "assistantNotices.settingsError"} retryLabelKey="assistantNotices.reloadSettings" />
     <NoticeFeedFeedback error={catalogError} retry={retry} errorKey="assistantNotices.catalogError" retryLabelKey="assistantNotices.reloadSettings" />
-    <Button size="small" disabled={disabled || (!dirty && status?.reason !== "legacy_preferences_unavailable")} onClick={() => { void feedback.start(save).catch(() => {}); }}><ActionFeedbackIcon icon={Check} feedback={feedback.feedback} />{t("assistantNotices.save")}</Button>
+    <Button size="small" disabled={disabled || audio.busy || (!dirty && !audio.dirty && status?.reason !== "legacy_preferences_unavailable")} onClick={() => { void feedback.start(async () => {
+      if (dirty || status?.reason === "legacy_preferences_unavailable") await save();
+      if (audio.dirty) await audio.save();
+    }).catch(() => {}); }}><ActionFeedbackIcon icon={Check} feedback={feedback.feedback} />{t("assistantNotices.save")}</Button>
   </section>;
 }
