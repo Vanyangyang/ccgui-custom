@@ -24,10 +24,18 @@ const IDLE_ADVISORY_MS: i64 = 300_000;
 const RETIRE_TIMEOUT: Duration = Duration::from_secs(20);
 static MANAGER: OnceLock<Arc<LeaderManager>> = OnceLock::new();
 mod archive;
+pub(crate) mod task_lifecycle;
 mod branch_delete;
 mod cost_approval;
+mod attachments;
+mod delegation;
+mod delegation_storage;
+pub(crate) mod parent_wakeup;
 mod model_policy;
+mod worker_handoff;
 pub use cost_approval::TaskCostApproval;
+pub use attachments::TaskImage;
+pub use delegation::TaskDelegation;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -43,13 +51,23 @@ pub struct LeaderBranch {
     pub id: String,
     pub parent_engine: String,
     pub parent_session_id: String,
+    /// Exact native parent source. Legacy records used the child cwd for both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_workspace_path: Option<String>,
+    /// Child execution cwd; never rewrite this when resuming an existing chat.
     pub workspace_path: String,
     pub engine: String,
     pub session_id: Option<String>,
     pub title: String,
     pub task: String,
+    /// Immutable host-owned copies of the latest assignment's image files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<TaskImage>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Explicit handoff route; absent on legacy branches which use the current channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
     pub run_id: Option<String>,
     pub state: String,
     pub created_at: i64,
@@ -62,6 +80,22 @@ pub struct LeaderBranch {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_approval: Option<TaskCostApproval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<TaskDelegation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_to: Option<TaskHandoffLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_from: Option<TaskHandoffLink>,
+}
+
+/// Host-authored durable relationship; never supplied by an agent or worker.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TaskHandoffLink {
+    pub branch_id: String,
+    pub request_id: String,
+    pub operation_id: String,
+    pub payload_fingerprint: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -70,6 +104,15 @@ pub struct LeaderSnapshot {
     pub leaders: Vec<LeaderIdentity>,
     pub branches: Vec<LeaderBranch>,
     pub archived_groups: Vec<LeaderArchivedGroup>,
+}
+
+/// The group the cleanup dialog displayed before requesting whole-group archive.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GroupCleanupExpectation {
+    pub branch_ids: Vec<String>,
+    pub members: Vec<LeaderIdentity>,
+    pub last_activity_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -96,6 +139,12 @@ pub struct Caller {
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnArgs {
+    /// Optional registered local execution workspace. Cross-workspace targets must be
+    /// available development members of the parent's registered project or covered by a
+    /// human-confirmed source-to-target permission in desktop Collaboration settings.
+    /// Registration alone grants no access. Omit to inherit cwd.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
     /// Idempotency key you choose (1-128 characters). Reuse it only to retry this exact call.
     pub request_id: String,
     /// "claude", "codex", "agy" or "cursor".
@@ -105,6 +154,10 @@ pub struct SpawnArgs {
     /// Everything the child receives: it cannot see this conversation, so include the goal,
     /// relevant paths and facts, constraints, and what its final reply should report.
     pub task: String,
+    /// Optional image file references, relative to the parent's workspace or
+    /// inside the host's pasted-images sandbox. Up to eight; copied durably.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
     /// Optional exact model ID. Omit to use the host's default for this engine.
     pub model: Option<String>,
     /// Reasoning effort such as low, medium, high, xhigh or max. Omit to use the user's default.
@@ -121,6 +174,10 @@ pub struct SendArgs {
     pub branch_id: String,
     pub request_id: String,
     pub message: String,
+    /// Optional image files; captured with this exact assignment and retained
+    /// through human cost review, restart and Handoff. Omit for text only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
@@ -136,18 +193,35 @@ pub struct RenewArgs {
     pub ttl_seconds: u64,
 }
 
+const TASK_PREVIEW_CHARS: usize = 160;
+const RUNNING_RESULT_PREVIEW_CHARS: usize = 500;
+const TASK_WAIT_MAX_TIMEOUT_SECS: u64 = 120;
+const TASK_WAIT_DEFAULT_TIMEOUT_SECS: u64 = 20;
+const TASK_WAIT_ACTIVE_HINT: &str = "Selected child task is still running. If you have no other local parallel work, stop calling tools and end this turn now: CC GUI will automatically schedule a parent continuation when the child completes, fails, or needs approval. Do not poll task_wait in a loop.";
+
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WaitArgs {
     /// Direct children to watch. Omit to watch all unreclaimed direct children.
     pub branch_ids: Option<Vec<String>>,
-    /// At most 20 (the default).
+    /// Seconds to wait (0-120, default 20). Long tasks may pass 60-120, then end the turn if still running so the host's completion continuation wakes the parent.
+    #[schemars(range(min = 0, max = 120))]
     pub timeout_seconds: Option<u64>,
+    /// Set true only when the full delegated task prompt text is needed; default false returns compact `taskPreview` (up to 160 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_task: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ListArgs {}
+pub struct ListArgs {
+    /// Set true only when the full delegated task prompt text is needed; default false returns compact `taskPreview` (up to 160 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_task: Option<bool>,
+    /// Include bounded terminal results. Default false returns at most 500 characters per result; use task_wait for selected children.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_result: Option<bool>,
+}
 
 pub fn is_method(method: &str) -> bool {
     matches!(
@@ -168,6 +242,23 @@ fn text_limit(value: &str, name: &str, max: usize) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn validate_image_arguments(images: &[String]) -> Result<(), String> {
+    if images.len() > 8 {
+        return Err("Task assignments support at most eight images".into());
+    }
+    for image in images { text_limit(image, "image path", 8192)?; }
+    Ok(())
+}
+
+/// A stop or replacement during an unlocked read must invalidate that read,
+/// including multiple state transitions in the same millisecond.
+fn same_assignment_source(current: &LeaderBranch, sampled: &LeaderBranch) -> bool {
+    current.engine == sampled.engine && current.session_id == sampled.session_id
+        && current.workspace_path == sampled.workspace_path && current.model == sampled.model
+        && current.run_id == sampled.run_id && current.updated_at == sampled.updated_at
+        && current.state == sampled.state && current.task == sampled.task && current.images == sampled.images
 }
 
 fn ttl(value: u64) -> Result<u64, String> {
@@ -209,15 +300,56 @@ fn trim_tool_field(value: &mut Value, field: &str, chars: usize) -> bool {
     true
 }
 
-// Unreclaimed durable/UI records retain their content. These previews stay below the
-// relay's 1 MiB envelope, even with 128 children or a large native error.
-fn tool_branch(branch: &LeaderBranch, budget: usize) -> Result<Value, String> {
-    let mut value = encoded(branch)?;
-    trim_tool_field(&mut value, "task", 512);
-    while serde_json::to_vec(&value).map_err(|e| e.to_string())?.len() > budget {
+fn trim_tool_field_tail(value: &mut Value, field: &str, chars: usize) -> bool {
+    let Some(text) = value.get(field).and_then(Value::as_str) else {
+        return false;
+    };
+    let total = text.chars().count();
+    if total <= chars {
+        return false;
+    }
+    let tail: String = text.chars().skip(total - chars).collect();
+    value[field] = Value::String(tail);
+    value[format!("{field}Truncated")] = Value::Bool(true);
+    true
+}
+
+fn compact_task_field(value: &mut Value, include_task: bool) {
+    let Some(text) = value.get("task").and_then(Value::as_str).map(str::to_owned) else {
+        return;
+    };
+    let total = text.chars().count();
+    let preview: String = text.chars().take(TASK_PREVIEW_CHARS).collect();
+    value["taskPreview"] = Value::String(preview);
+    if total > TASK_PREVIEW_CHARS {
+        value["taskTruncated"] = Value::Bool(true);
+    }
+    if include_task {
+        trim_tool_field(value, "task", 512);
+    } else if let Some(obj) = value.as_object_mut() {
+        obj.shift_remove("task");
+    }
+}
+
+fn compact_result_field(value: &mut Value, include_terminal_result: bool) {
+    let nonterminal = value
+        .get("state")
+        .and_then(Value::as_str)
+        .is_some_and(|state| matches!(state, "starting" | "queued" | "running"));
+    if include_terminal_result && !nonterminal {
+        return;
+    }
+    if trim_tool_field_tail(value, "result", RUNNING_RESULT_PREVIEW_CHARS) {
+        value["resultPreview"] = Value::Bool(true);
+    }
+}
+
+fn fit_tool_branch_budget(value: &mut Value, budget: usize) -> Result<(), String> {
+    while serde_json::to_vec(value).map_err(|e| e.to_string())?.len() > budget {
         let largest = [
             "result",
             "task",
+            "taskPreview",
             "error",
             "workspacePath",
             "title",
@@ -232,12 +364,50 @@ fn tool_branch(branch: &LeaderBranch, budget: usize) -> Result<Value, String> {
                 .map(|text| (field, text.len(), text.chars().count()))
         })
         .filter(|(_, _, chars)| *chars > 0)
-        .max_by_key(|(_, bytes, _)| *bytes);
-        let Some((field, _, chars)) = largest else {
+        .map(|(field, bytes, chars)| (false, field, bytes, chars))
+        .chain(["result", "task", "taskPreview", "error"].into_iter().filter_map(|field| {
+            value.get("delegation")?.get(field)?.as_str()
+                .filter(|text| !text.is_empty()).map(|text| (true, field, text.len(), text.chars().count()))
+        }))
+        .max_by_key(|(_, _, bytes, _)| *bytes);
+        let Some((nested, field, _, chars)) = largest else {
             return Err("Leader identity metadata exceeds the tool response budget".into());
         };
-        trim_tool_field(&mut value, field, chars / 2);
+        let target = if nested { &mut value["delegation"] } else { &mut *value };
+        trim_tool_field(target, field, chars / 2);
+        if field == "result" { target["resultPreview"] = Value::Bool(true); }
     }
+    Ok(())
+}
+
+// Unreclaimed durable/UI records retain their content. These previews stay below the
+// relay's 1 MiB envelope, even with 128 children or a large native error.
+fn tool_branch(branch: &LeaderBranch, budget: usize) -> Result<Value, String> {
+    let mut value = encoded(branch)?;
+    trim_tool_field(&mut value, "task", 512);
+    if let Some(delegation) = value.get_mut("delegation") {
+        trim_tool_field(delegation, "task", 512);
+    }
+    fit_tool_branch_budget(&mut value, budget)?;
+    Ok(value)
+}
+
+fn compact_tool_branch(branch: &LeaderBranch, budget: usize, include_task: bool, include_result: bool) -> Result<Value, String> {
+    let mut value = encoded(branch)?;
+    // Keep current activity visible without repeating the same long assignment
+    // body. The durable branch and delegation records remain untouched.
+    let shared_result = branch.delegation.as_ref().is_some_and(|delegation| {
+        delegation.run_id == branch.run_id && delegation.result == branch.result
+            && branch.result.chars().count() > RUNNING_RESULT_PREVIEW_CHARS
+    });
+    compact_task_field(&mut value, include_task);
+    compact_result_field(&mut value, include_result && !shared_result);
+    if shared_result { value["resultSource"] = json!("delegation.result"); }
+    if let Some(delegation) = value.get_mut("delegation") {
+        compact_task_field(delegation, include_task);
+        compact_result_field(delegation, include_result);
+    }
+    fit_tool_branch_budget(&mut value, budget)?;
     Ok(value)
 }
 
@@ -249,6 +419,10 @@ pub fn validate_arguments(method: &str, arguments: Value) -> Result<Value, Strin
             text_limit(&a.request_id, "request_id", 128)?;
             text_limit(&a.title, "title", 256)?;
             text_limit(&a.task, "task", MAX_INPUT_CHARS)?;
+            validate_image_arguments(&a.images)?;
+            if let Some(path) = &a.workspace_path {
+                text_limit(path, "workspace_path", 4096)?;
+            }
             for (name, value) in [("model", &a.model), ("effort", &a.effort)] {
                 if let Some(value) = value {
                     text_limit(value, name, 256)?;
@@ -262,6 +436,7 @@ pub fn validate_arguments(method: &str, arguments: Value) -> Result<Value, Strin
             text_limit(&a.branch_id, "branch_id", 128)?;
             text_limit(&a.request_id, "request_id", 128)?;
             text_limit(&a.message, "message", MAX_INPUT_CHARS)?;
+            validate_image_arguments(&a.images)?;
             encoded(&a)
         }
         "task_stop" => {
@@ -278,8 +453,8 @@ pub fn validate_arguments(method: &str, arguments: Value) -> Result<Value, Strin
         "task_list" => encoded(&decode::<ListArgs>(arguments)?),
         "task_wait" => {
             let a: WaitArgs = decode(arguments)?;
-            if a.timeout_seconds.unwrap_or(20) > 20 {
-                return Err("timeout_seconds must be at most 20".into());
+            if a.timeout_seconds.unwrap_or(TASK_WAIT_DEFAULT_TIMEOUT_SECS) > TASK_WAIT_MAX_TIMEOUT_SECS {
+                return Err("timeout_seconds must be at most 120".into());
             }
             if let Some(ids) = &a.branch_ids {
                 if ids.len() > MAX_DIRECT_BRANCHES {
@@ -308,9 +483,16 @@ struct Request {
     #[serde(default)]
     arguments_fingerprint: Option<String>,
     branch_id: String,
+    /// Original public selector when a parent addressed a predecessor alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_branch_id: Option<String>,
     state: String,
     response: Option<Value>,
     error: Option<String>,
+    #[serde(skip)]
+    projection: Option<delegation_storage::Projection>,
+    #[serde(skip)]
+    projection_invalid: bool,
 }
 
 // serde_json uses preserve_order in this crate. Object order must not change
@@ -350,7 +532,8 @@ impl Request {
     }
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Output {
     /// Uncommitted streamed assistant text; a following assistant snapshot
     /// replaces this segment instead of appending the same text twice.
@@ -379,12 +562,14 @@ struct BranchRecord {
 fn erase_branch_content(record: &mut BranchRecord) {
     record.branch.title.clear();
     record.branch.task.clear();
+    record.branch.images.clear();
     record.branch.model = None;
     record.branch.effort = None;
     record.branch.result.clear();
     record.branch.result_truncated = false;
     record.branch.error = None;
     record.branch.cost_approval = None;
+    record.branch.delegation = None;
     record.output = Output::default();
     record.questions.clear();
     record.plans.clear();
@@ -404,6 +589,8 @@ fn erase_reclaimed_request(
     request.erase_arguments()?;
     request.state = "reclaimed".into();
     request.error = None;
+    request.projection = None;
+    request.projection_invalid = false;
     request.response = Some(reclaimed_response(&request.request_id, branch)?);
     Ok(())
 }
@@ -433,9 +620,12 @@ struct Run {
     launch_pending: bool,
     retired: bool,
     last_seq: HashMap<String, u64>,
+    // A live process can serve several turns. Terminal events settle only
+    // their exact event run id, so late tails cannot mutate a later turn.
+    settled_turns: HashSet<String>,
 }
 
-/// Native-only continuation of an already admitted ordinary worker. This is
+/// Native-only continuation of an already admitted worker. This is
 /// carried by the existing authenticated host-chat checkpoint, never by tool
 /// arguments or an independently discovered worker manifest.
 #[derive(Clone, Serialize, Deserialize)]
@@ -451,9 +641,15 @@ pub(crate) struct WorkerTaskRegistration {
     root_saved_baseline: Option<HashSet<String>>,
     root_foreign_claims: Option<HashSet<String>>,
     verified_new_root: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed: Option<worker_handoff::ManagedWorkerRegistration>,
 }
 
 impl WorkerTaskRegistration {
+    pub(crate) fn managed_branch_id(&self) -> Option<&str> {
+        self.managed.as_ref().map(|managed| managed.branch_id())
+    }
+
     pub(crate) fn matches_origin(&self, run_id: &str, engine: &str, workspace: &str, session: Option<&str>) -> bool {
         self.run_id == run_id && self.engine == engine
             && same_workspace(&self.workspace_path, workspace)
@@ -468,6 +664,9 @@ struct Inner {
     branches: HashMap<String, BranchRecord>,
     requests: HashMap<RequestKey, Request>,
     runs: HashMap<String, Run>,
+    // Only startup tombstones may be revived by an authenticated worker
+    // checkpoint. finish_run in this process never grants recovery authority.
+    worker_recovery_runs: HashSet<String>,
     // Successful native first-root binding is exact-workspace provenance for
     // the history scan gap. It is bounded, memory-only, and never reconstructed
     // from durable role flags on restart; worker checkpoints carry their proof.
@@ -507,9 +706,9 @@ fn identity(engine: &str, session: &str, workspace: &str) -> LeaderIdentity {
     }
 }
 
-/// Only Windows drive-absolute paths have interchangeable separators. Keep
-/// case, dot components and directory boundaries intact; never resolve aliases.
-fn workspace_key(path: &str) -> String {
+/// The historical spelling is part of persisted receipt/handoff fingerprints.
+/// Keep it stable even when comparison rules gain another equivalent spelling.
+fn legacy_workspace_key(path: &str) -> String {
     let bytes = path.as_bytes();
     if cfg!(windows) && bytes.len() >= 3 && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\')
@@ -533,7 +732,19 @@ fn workspace_key(path: &str) -> String {
     }
 }
 
-fn same_workspace(a: &str, b: &str) -> bool {
+/// Normalize separators and the drive letter only. Directory casing, trailing
+/// separators, dot segments and non-Windows paths retain their identity.
+fn workspace_key(path: &str) -> String {
+    let mut normalized = legacy_workspace_key(path);
+    let bytes = path.as_bytes();
+    if cfg!(windows) && bytes.len() >= 3 && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\') {
+        normalized.get_mut(..1).expect("ASCII drive letter").make_ascii_uppercase();
+    }
+    normalized
+}
+
+pub(crate) fn same_workspace(a: &str, b: &str) -> bool {
     workspace_key(a) == workspace_key(b)
 }
 
@@ -545,10 +756,20 @@ fn key(parent: &LeaderIdentity) -> IdentityKey {
     )
 }
 
+fn legacy_key(parent: &LeaderIdentity) -> IdentityKey {
+    (parent.engine.clone(), parent.session_id.clone(), legacy_workspace_key(&parent.workspace_path))
+}
+
 fn belongs(branch: &LeaderBranch, parent: &LeaderIdentity) -> bool {
     branch.parent_engine == parent.engine
         && branch.parent_session_id == parent.session_id
-        && same_workspace(&branch.workspace_path, &parent.workspace_path)
+        && same_workspace(branch.parent_workspace(), &parent.workspace_path)
+}
+
+impl LeaderBranch {
+    pub(crate) fn parent_workspace(&self) -> &str {
+        self.parent_workspace_path.as_deref().unwrap_or(&self.workspace_path)
+    }
 }
 
 fn refresh_parents(inner: &mut Inner) {
@@ -556,7 +777,7 @@ fn refresh_parents(inner: &mut Inner) {
         .filter(|record| record.branch.state != "reclaimed")
         .map(|record| {
             let b = &record.branch;
-            let parent = identity(&b.parent_engine, &b.parent_session_id, &b.workspace_path);
+            let parent = identity(&b.parent_engine, &b.parent_session_id, b.parent_workspace());
             (key(&parent), parent)
         }).collect();
     inner.disabled.clear();
@@ -604,16 +825,18 @@ fn write_role(conn: &mut rusqlite::Connection, parent: &LeaderIdentity, enabled:
 /// A branch view's readiness for `task_wait`, and what has to change for it
 /// to count as news: its run, state or attention flag.
 fn wait_mark(view: &Value) -> (bool, Value) {
+    let task = view.get("delegation").filter(|value| value.is_object()).unwrap_or(view);
     let ready = view.get("needsAttention") == Some(&Value::Bool(true))
-        || view
+        || task
             .get("state")
             .and_then(Value::as_str)
             .is_some_and(terminal);
     (
         ready,
         json!([
-            view.get("runId"),
-            view.get("state"),
+            task.get("requestId"),
+            task.get("runId"),
+            task.get("state"),
             view.get("needsAttention")
         ]),
     )
@@ -644,7 +867,7 @@ fn fenced(state: &str) -> bool {
 fn terminal(state: &str) -> bool {
     matches!(
         state,
-        "completed" | "failed" | "stopped" | "unknown" | "reclaimed"
+        "completed" | "failed" | "stopped" | "unknown" | "reclaimed" | "handed_off"
     )
 }
 
@@ -693,17 +916,20 @@ pub(crate) fn schema_contract_descriptor() -> Value {
         session_id: String::new(),
         workspace_path: String::new(),
     };
-    let branch = LeaderBranch {
+    let mut branch = LeaderBranch {
         id: String::new(),
         parent_engine: String::new(),
         parent_session_id: String::new(),
+        parent_workspace_path: Some(String::new()),
         workspace_path: String::new(),
         engine: String::new(),
         session_id: Some(String::new()),
         title: String::new(),
         task: String::new(),
+        images: Vec::new(),
         model: Some(String::new()),
         effort: Some(String::new()),
+        provider_id: None,
         run_id: Some(String::new()),
         state: String::new(),
         created_at: 0,
@@ -729,8 +955,23 @@ pub(crate) fn schema_contract_descriptor() -> Value {
                 }),
             }),
             model: Some(String::new()),
+            image_refs: Vec::new(),
+        }),
+        delegation: None,
+        handoff_to: Some(TaskHandoffLink {
+            branch_id: String::new(),
+            request_id: String::new(),
+            operation_id: String::new(),
+            payload_fingerprint: String::new(),
+        }),
+        handoff_from: Some(TaskHandoffLink {
+            branch_id: String::new(),
+            request_id: String::new(),
+            operation_id: String::new(),
+            payload_fingerprint: String::new(),
         }),
     };
+    branch.delegation = Some(TaskDelegation::new("", &branch, 0));
     let request = Request {
         parent: identity.clone(),
         request_id: String::new(),
@@ -738,9 +979,12 @@ pub(crate) fn schema_contract_descriptor() -> Value {
         arguments: Value::Null,
         arguments_fingerprint: Some(String::new()),
         branch_id: String::new(),
+        requested_branch_id: Some(String::new()),
         state: String::new(),
         response: Some(Value::Null),
         error: Some(String::new()),
+        projection: None,
+        projection_invalid: false,
     };
     let archived_group = LeaderArchivedGroup {
         root: identity.clone(),
@@ -751,7 +995,7 @@ pub(crate) fn schema_contract_descriptor() -> Value {
         deletion_started: false,
     };
     json!({
-        "branchRecord": branch,
+        "branchRecord": delegation_storage::branch_value(&branch).expect("schema branch encoding"),
         "requestRecord": request,
         "requestStates": [
             "starting",
@@ -759,6 +1003,7 @@ pub(crate) fn schema_contract_descriptor() -> Value {
             "acknowledged",
             "failed",
             "cancelled",
+            "handed_off",
             "unknown",
             "reclaimed",
         ],
@@ -769,6 +1014,7 @@ pub(crate) fn schema_contract_descriptor() -> Value {
             "waiting",
             "awaiting_cost_approval",
             "completed",
+            "handed_off",
             "failed",
             "stopped",
             "unknown",
@@ -782,15 +1028,25 @@ pub(crate) fn schema_contract_descriptor() -> Value {
 pub fn initialize_worker_fixture_schema(db:&Db) -> Result<(),String> { ensure_schema(db) }
 
 fn write_branch(conn: &rusqlite::Connection, record: &BranchRecord) -> Result<(), String> {
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        write_branch_in_transaction(&tx, record)?;
+        return tx.commit().map_err(|e| e.to_string());
+    }
+    write_branch_in_transaction(conn, record)
+}
+
+fn write_branch_in_transaction(conn: &rusqlite::Connection, record: &BranchRecord) -> Result<(), String> {
     let b = &record.branch;
-    let serialized = serde_json::to_string(b).map_err(|e| e.to_string())?;
+    let serialized = delegation_storage::branch_value(b)?.to_string();
     conn.execute(
         "INSERT INTO leader_branches(id,parent_engine,parent_session_id,workspace_path,engine,session_id,state,record_json,permission)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(id) DO UPDATE SET
          session_id=excluded.session_id,state=excluded.state,record_json=excluded.record_json,permission=excluded.permission",
         params![b.id,b.parent_engine,b.parent_session_id,b.workspace_path,b.engine,b.session_id,b.state,serialized,record.permission]
     ).map_err(|e| e.to_string())?;
-    Ok(())
+    parent_wakeup::persist(conn, b)?;
+    delegation_storage::persist(conn, b)
 }
 
 fn write_request(conn: &rusqlite::Connection, request: &Request) -> Result<(), String> {
@@ -799,12 +1055,23 @@ fn write_request(conn: &rusqlite::Connection, request: &Request) -> Result<(), S
          VALUES(?1,?2,?3,?4,?5) ON CONFLICT(parent_engine,parent_session_id,workspace_path,request_id)
          DO UPDATE SET record_json=excluded.record_json",
         params![request.parent.engine,request.parent.session_id,request.parent.workspace_path,
-            request.request_id,serde_json::to_string(request).map_err(|e| e.to_string())?]
+            request.request_id,delegation_storage::encode_preserving(conn, request)?]
     ).map_err(|e| e.to_string())?;
     Ok(())
 }
 
 impl LeaderManager {
+    fn spawn_workspace(&self, parent: &LeaderIdentity, target: Option<&str>) -> Result<String, String> {
+        let Some(target) = target.filter(|target| !same_workspace(target, &parent.workspace_path)) else {
+            // Preserve the original exact cwd and all legacy same-workspace behavior.
+            return Ok(parent.workspace_path.clone());
+        };
+        let archived = crate::settings::read_settings()?.archived_workspaces;
+        let conn = self.db.0.lock();
+        authorize_task_workspace(&conn, &archived, &parent.workspace_path, target)?;
+        Ok(target.to_owned())
+    }
+
     fn new(
         db: Arc<Db>,
         processes: Arc<crate::engine::ProcessRegistry>,
@@ -848,13 +1115,9 @@ impl LeaderManager {
                     b.state.as_str(),
                     "starting" | "running" | "waiting" | "reclaiming"
                 );
-                if uncertain {
-                    b.state = "unknown".into();
-                    b.error = Some("Application restarted; the previous run's outcome is unknown. Inspect before sending again.".into());
-                    b.updated_at = clock();
-                }
                 b.expired = clock() >= b.deadline_at;
                 if let Some(run_id) = &b.run_id {
+                    inner.worker_recovery_runs.insert(run_id.clone());
                     inner.runs.insert(
                         run_id.clone(),
                         Run {
@@ -871,7 +1134,7 @@ impl LeaderManager {
                             isolated_resume_session: None,
                             launch_pending: false,
                             retired: true,
-                            last_seq: HashMap::new(),
+                            last_seq: HashMap::new(), settled_turns: HashSet::new(),
                         },
                     );
                 }
@@ -891,7 +1154,8 @@ impl LeaderManager {
                         || record.branch.effort.is_some()
                         || !record.branch.result.is_empty()
                         || record.branch.result_truncated
-                        || record.branch.error.is_some();
+                        || record.branch.error.is_some()
+                        || record.branch.delegation.is_some();
                     erase_branch_content(&mut record);
                 }
                 inner.branches.insert(record.branch.id.clone(), record);
@@ -907,8 +1171,7 @@ impl LeaderManager {
             drop(stmt);
             let mut migrated_requests = Vec::new();
             for raw in rows {
-                let mut request: Request = serde_json::from_str(&raw)
-                    .map_err(|e| format!("invalid Leader request record: {e}"))?;
+                let mut request = delegation_storage::decode_request(&raw)?;
                 let mut changed =
                     request.arguments_fingerprint.is_none() || !request.arguments.is_null();
                 // Migrate only durable receipts. Old public method names are
@@ -944,11 +1207,26 @@ impl LeaderManager {
                     .requests
                     .insert((key(&request.parent), request.request_id.clone()), request);
             }
+            delegation_storage::hydrate(&mut inner, clock())?;
+            delegation::migrate(&mut inner, clock());
+            for record in inner.branches.values_mut() {
+                if record.branch.delegation.as_ref().is_some_and(|d| matches!(d.state.as_str(), "starting" | "running" | "waiting" | "reclaiming")) {
+                    delegation::cold_restart(&mut record.branch, clock());
+                    record.dirty = true;
+                }
+                if matches!(record.branch.state.as_str(), "starting" | "running" | "waiting" | "reclaiming") {
+                    record.branch.state = "unknown".into();
+                    record.branch.error = Some("Application restarted; the previous run's outcome is unknown. Inspect before sending again.".into());
+                    record.branch.updated_at = clock();
+                    record.dirty = true;
+                }
+            }
             // Publish no manager until every legacy argument and reclaimed
             // record has been scrubbed durably. A storage failure rolls the
             // whole migration back and is returned to the caller.
             let tx = conn.transaction().map_err(|e| e.to_string())?;
             archive::load_groups(&tx, &mut inner)?;
+            parent_wakeup::recover(&tx)?;
             for request in &migrated_requests {
                 write_request(&tx, request)?;
             }
@@ -979,6 +1257,7 @@ impl LeaderManager {
     }
 
     fn save(&self, record: &mut BranchRecord) -> Result<(), String> {
+        delegation::sync(&mut record.branch);
         write_branch(&self.db.0.lock(), record)?;
         record.dirty = false;
         Ok(())
@@ -1000,6 +1279,7 @@ impl LeaderManager {
                     changed = true;
                 }
                 if record.dirty {
+                    delegation::sync(&mut record.branch);
                     write_branch(&conn, record)?;
                     record.dirty = false;
                     changed = true;
@@ -1096,6 +1376,7 @@ impl LeaderManager {
                     "failed" | "unknown" | "stopped"
                 )
                 || record.stopping
+                || record.branch.handoff_to.is_some()
                 || record.branch.engine != caller.engine
                 || record.branch.session_id.as_deref() != Some(&caller.session_id)
                 || !same_workspace(&record.branch.workspace_path, &caller.workspace_path)
@@ -1153,10 +1434,13 @@ impl LeaderManager {
             )
             .map(Some);
         }
+        if request.state == "handed_off" {
+            return self.handoff_response(inner, request).map(Some);
+        }
         if let Some(response) = &request.response {
             let mut response = response.clone();
             if let Some(record) = inner.branches.get(&request.branch_id) {
-                response["branch"] = tool_branch(&record.branch, MAX_TOOL_RESPONSE_BYTES - 8192)?;
+                response["branch"] = delegation::response_branch(request, &record.branch)?;
             }
             return Ok(Some(response));
         }
@@ -1169,7 +1453,7 @@ impl LeaderManager {
         let branch = inner
             .branches
             .get(&request.branch_id)
-            .map(|r| tool_branch(&r.branch, MAX_TOOL_RESPONSE_BYTES - 8192))
+            .map(|r| delegation::response_branch(request, &r.branch))
             .transpose()?;
         Ok(Some(
             json!({"requestId":request_id,"requestState":request.state,"branch":branch,
@@ -1206,17 +1490,22 @@ impl LeaderManager {
         let id = uuid::Uuid::new_v4().to_string();
         let run_id = uuid::Uuid::new_v4().to_string();
         let now = (self.clock)();
-        let branch = LeaderBranch {
+        let workspace = self.spawn_workspace(parent, args.workspace_path.as_deref())?;
+        let images = attachments::capture(&args.images, &parent.workspace_path)?;
+        let mut branch = LeaderBranch {
             id: id.clone(),
             parent_engine: parent.engine.clone(),
             parent_session_id: parent.session_id.clone(),
-            workspace_path: parent.workspace_path.clone(),
+            parent_workspace_path: (workspace != parent.workspace_path).then(|| parent.workspace_path.clone()),
+            workspace_path: workspace.clone(),
             engine: args.engine.clone(),
             session_id: None,
             title: args.title.clone(),
             task: args.task.clone(),
+            images,
             model,
             effort,
+            provider_id: None,
             run_id: Some(run_id.clone()),
             state: "starting".into(),
             created_at: now,
@@ -1228,7 +1517,11 @@ impl LeaderManager {
             result_truncated: false,
             error: None,
             cost_approval: None,
+            delegation: None,
+            handoff_to: None,
+            handoff_from: None,
         };
+        delegation::begin(&mut branch, &args.request_id);
         let record = BranchRecord {
             branch,
             permission: permission.into(),
@@ -1245,21 +1538,24 @@ impl LeaderManager {
             arguments_fingerprint: Some(arguments_fingerprint(&arguments)?),
             arguments: Value::Null,
             branch_id: id.clone(),
+            requested_branch_id: None,
             state: "starting".into(),
             response: None,
             error: None,
+            projection: None,
+            projection_invalid: false,
         };
         let mut conn = self.db.0.lock();
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        write_branch(&tx, &record)?;
         write_request(&tx, &request)?;
+        write_branch(&tx, &record)?;
         tx.commit().map_err(|e| e.to_string())?;
         inner.runs.insert(
             run_id.clone(),
             Run {
                 engine: args.engine.clone(),
                 session_id: None,
-                workspace_path: parent.workspace_path.clone(),
+                workspace_path: workspace,
                 permission: permission.into(),
                 branch_id: Some(id.clone()),
                 leader_eligible: true,
@@ -1270,7 +1566,7 @@ impl LeaderManager {
                 isolated_resume_session: None,
                 launch_pending: true,
                 retired: false,
-                last_seq: HashMap::new(),
+                last_seq: HashMap::new(), settled_turns: HashSet::new(),
             },
         );
         inner.branches.insert(id.clone(), record);
@@ -1279,6 +1575,32 @@ impl LeaderManager {
             .requests
             .insert((key(parent), args.request_id.clone()), request);
         Ok(Reservation::Start((id, run_id)))
+    }
+
+    fn sendable_child<'a>(
+        &self,
+        inner: &'a Inner,
+        parent: &LeaderIdentity,
+        branch_id: &str,
+    ) -> Result<&'a BranchRecord, String> {
+        let previous = self.child(inner, parent, branch_id)?;
+        if fenced(&previous.branch.state)
+            || previous.stopping
+            || previous.branch.handoff_to.is_some()
+            || self.active(inner, &previous.branch)
+            || previous.branch.cost_approval.is_some()
+            || previous.branch.state == "awaiting_cost_approval"
+        {
+            return Err(
+                "Child is still running or being reclaimed; wait or stop it before sending".into(),
+            );
+        }
+        if previous.branch.session_id.is_none() {
+            return Err(
+                "Child has no native session identity; inspect it in task management".into(),
+            );
+        }
+        Ok(previous)
     }
 
     fn reserve_send(
@@ -1296,30 +1618,65 @@ impl LeaderManager {
         {
             return Ok(Reservation::Replay(response));
         }
-        let previous = self.child(&inner, parent, &args.branch_id)?;
-        if fenced(&previous.branch.state)
-            || previous.stopping
-            || self.active(&inner, &previous.branch)
-            || previous.branch.cost_approval.is_some()
-            || previous.branch.state == "awaiting_cost_approval"
-        {
-            return Err(
-                "Child is still running or being reclaimed; wait or stop it before sending".into(),
-            );
-        }
-        if previous.branch.session_id.is_none() {
-            return Err(
-                "Child has no native session identity; inspect it in task management".into(),
-            );
-        }
-        let cache = self.send_cache(&previous.branch)?;
-        if cost_approval::requires_approval(cache.as_ref(), (self.clock)()) {
-            let response = self.hold_send(&mut inner, parent, permission, args, &arguments, cache)?;
+        let resolved_id = self.resolve_child_id(&inner, parent, &args.branch_id)?;
+        let args = &SendArgs { branch_id: resolved_id, ..args.clone() };
+        let sampled = self.sendable_child(&inner, parent, &args.branch_id)?.branch.clone();
+        // File validation/copying can be slow; keep stop and unrelated task
+        // actions responsive, then revalidate authority and physical identity.
+        let images = if args.images.is_empty() { Vec::new() } else {
             drop(inner);
-            self.emit();
-            return Ok(Reservation::Replay(response));
+            let images = attachments::capture(&args.images, &parent.workspace_path)?;
+            inner = self.inner.lock();
+            self.authorize(&inner, caller)?;
+            if let Some(response) = self.replay(&inner, parent, &args.request_id, "task_send", &arguments)? {
+                return Ok(Reservation::Replay(response));
+            }
+            let current = &self.sendable_child(&inner, parent, &args.branch_id)?.branch;
+            if !same_assignment_source(current, &sampled) {
+                return Err("Child changed while its assignment images were being prepared; nothing was sent".into());
+            }
+            images
+        };
+        let previous = self.sendable_child(&inner, parent, &args.branch_id)?;
+        let cache = self.send_cache(&previous.branch)?;
+        if !crate::history::prompt_cache::cache_time_limit_disabled(
+            &previous.branch.engine,
+            previous.branch.model.as_deref(),
+        ) && cost_approval::requires_approval(cache.as_ref(), (self.clock)())
+        {
+            // History can be large. Release the ledger lock while reading it,
+            // then revalidate cancellation, competing sends and the identity.
+            let sampled = previous.branch.clone();
+            drop(inner);
+            let small_context = self.read_small_context(&sampled)?;
+            inner = self.inner.lock();
+            self.authorize(&inner, caller)?;
+            if let Some(response) =
+                self.replay(&inner, parent, &args.request_id, "task_send", &arguments)?
+            {
+                return Ok(Reservation::Replay(response));
+            }
+            let current = &self.sendable_child(&inner, parent, &args.branch_id)?.branch;
+            let unchanged = same_assignment_source(current, &sampled);
+            if !unchanged {
+                return Err("Child changed while its cost review was being prepared; nothing was sent".into());
+            }
+            let small = match small_context.as_ref().filter(|_| unchanged) {
+                Some(evidence) => self.small_context_still_matches(current, evidence)?,
+                None => false,
+            };
+            let cache = self.send_cache(current)?;
+            if !small && !crate::history::prompt_cache::cache_time_limit_disabled(
+                &current.engine, current.model.as_deref(),
+            ) && cost_approval::requires_approval(cache.as_ref(), (self.clock)()) {
+                let response =
+                    self.hold_send(&mut inner, parent, permission, args, &arguments, images, cache)?;
+                drop(inner);
+                self.emit();
+                return Ok(Reservation::Replay(response));
+            }
         }
-        self.start_send(&mut inner, parent, permission, args, arguments)
+        self.start_send(&mut inner, parent, permission, args, arguments, images)
     }
 
     fn start_send(
@@ -1329,8 +1686,11 @@ impl LeaderManager {
         permission: &str,
         args: &SendArgs,
         arguments: Value,
+        images: Vec<TaskImage>,
     ) -> Result<Reservation<(LeaderBranch, String)>, String> {
         let previous = self.child(inner, parent, &args.branch_id)?;
+        self.spawn_workspace(parent, Some(&previous.branch.workspace_path))?;
+        let frozen = delegation::freeze_request(inner, &previous.branch, &args.request_id)?;
         let run_id = uuid::Uuid::new_v4().to_string();
         let mut record = BranchRecord {
             branch: previous.branch.clone(),
@@ -1344,12 +1704,14 @@ impl LeaderManager {
         record.branch.run_id = Some(run_id.clone());
         record.branch.cost_approval = None;
         record.branch.task = args.message.clone();
+        record.branch.images = images;
         record.branch.state = "starting".into();
         record.branch.updated_at = (self.clock)();
         record.branch.last_activity_at = record.branch.updated_at;
         record.branch.result.clear();
         record.branch.result_truncated = false;
         record.branch.error = None;
+        delegation::begin(&mut record.branch, &args.request_id);
         let request = Request {
             parent: parent.clone(),
             request_id: args.request_id.clone(),
@@ -1357,14 +1719,19 @@ impl LeaderManager {
             arguments_fingerprint: Some(arguments_fingerprint(&arguments)?),
             arguments: Value::Null,
             branch_id: args.branch_id.clone(),
+            requested_branch_id: arguments.get("branch_id").and_then(Value::as_str)
+                .filter(|id| *id != args.branch_id).map(str::to_owned),
             state: "starting".into(),
             response: None,
             error: None,
+            projection: None,
+            projection_invalid: false,
         };
         let mut conn = self.db.0.lock();
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        write_branch(&tx, &record)?;
+        if let Some(request) = &frozen { write_request(&tx, request)?; }
         write_request(&tx, &request)?;
+        write_branch(&tx, &record)?;
         tx.commit().map_err(|e| e.to_string())?;
         let branch = record.branch.clone();
         inner.runs.insert(
@@ -1383,13 +1750,16 @@ impl LeaderManager {
                 isolated_resume_session: None,
                 launch_pending: true,
                 retired: false,
-                last_seq: HashMap::new(),
+                last_seq: HashMap::new(), settled_turns: HashSet::new(),
             },
         );
         if let Some(session) = branch.session_id.as_deref() {
             record_pending_root_foreign_claim(inner, &run_id, &branch.engine, session);
         }
         inner.branches.insert(branch.id.clone(), record);
+        if let Some(request) = frozen {
+            inner.requests.insert((key(&request.parent), request.request_id.clone()), request);
+        }
         inner
             .requests
             .insert((key(parent), args.request_id.clone()), request);
@@ -1475,14 +1845,15 @@ impl LeaderManager {
                     }
                 }
                 request.state = "acknowledged".into();
+                delegation::sync(&mut record.branch);
                 request.response = Some(
-                    json!({"requestId":request_id,"requestState":"acknowledged","branch":tool_branch(&record.branch,MAX_TOOL_RESPONSE_BYTES-8192)?}),
+                    json!({"requestId":request_id,"requestState":"acknowledged","branch":delegation::response_branch(&request, &record.branch)?}),
                 );
                 let response = request.response.clone().unwrap_or(Value::Null);
                 let mut conn = self.db.0.lock();
                 let tx = conn.transaction().map_err(|e| e.to_string())?;
-                write_branch(&tx, record)?;
                 write_request(&tx, &request)?;
+                write_branch(&tx, record)?;
                 tx.commit().map_err(|e| e.to_string())?;
                 record.dirty = false;
                 inner.requests.insert(request_key, request);
@@ -1509,10 +1880,11 @@ impl LeaderManager {
                 }
                 request.state = "failed".into();
                 request.error = Some(error.clone());
+                delegation::sync(&mut record.branch);
                 let mut conn = self.db.0.lock();
                 let tx = conn.transaction().map_err(|e| e.to_string())?;
-                write_branch(&tx, record)?;
                 write_request(&tx, &request)?;
+                write_branch(&tx, record)?;
                 tx.commit().map_err(|e| e.to_string())?;
                 record.dirty = false;
                 inner.requests.insert(request_key, request);
@@ -1626,27 +1998,43 @@ pub fn shutdown() {
 }
 
 fn validate_workspace(db: &Db, workspace: &str) -> Result<(), String> {
-    let conn = db.0.lock();
+    validate_workspace_registration(&db.0.lock(), workspace,
+        &crate::settings::read_settings()?.archived_workspaces, false)
+}
+
+fn validate_workspace_registration(
+    conn: &rusqlite::Connection, workspace: &str, archived: &[String], strict_local: bool,
+) -> Result<(), String> {
     let mut stmt = conn.prepare("SELECT id,path,meta FROM workspaces").map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))
         .map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
     drop(stmt);
     let matches: Vec<_> = rows.into_iter().filter(|(_, path, _)| same_workspace(path, workspace)).collect();
     if matches.is_empty() { return Err("Workspace is not a registered local workspace".into()); }
-    let archived = crate::settings::read_settings()?.archived_workspaces;
     for (id, _, meta) in matches {
         if archived.contains(&id) { return Err("Workspace is archived".into()); }
         if let Some(raw) = meta {
             let meta: Value =
                 serde_json::from_str(&raw).map_err(|_| "Workspace metadata is invalid")?;
-            if meta.get("wsl").is_some() {
+            if meta.get("wsl").is_some() || (strict_local && meta.get("remote").is_some()) {
                 return Err("Child tasks do not support WSL or remote workspaces".into());
             }
         }
     }
-    drop(conn);
     if !std::path::Path::new(workspace).is_dir() {
         return Err("Local workspace directory is unavailable".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn authorize_task_workspace(
+    conn: &rusqlite::Connection, archived: &[String], parent: &str, target: &str,
+) -> Result<(), String> {
+    if same_workspace(parent, target) { return Ok(()); }
+    validate_workspace_registration(conn, parent, archived, true)?;
+    validate_workspace_registration(conn, target, archived, true)?;
+    if crate::workspace_projects::authorize_task_target(conn, parent, target, same_workspace).is_err() {
+        crate::task_workspace_access::authorize(conn, archived, parent, target)?;
     }
     Ok(())
 }
@@ -1695,9 +2083,12 @@ fn require_main(window: &tauri::WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
+mod parent_messages;
+pub(crate) use parent_messages::{managed_parent_message, validate_parent_message, ManagedParent};
+
 fn role(child: bool) -> String {
     let description = if child {
-        "Work within the assigned managed task. Return a self-contained report of results, verification and uncertainty to your parent. Questions and approvals wait for the human in this chat."
+        "Work within the assigned managed task. Write progress and your self-contained final report of results, verification and uncertainty in normal assistant output: the host captures it for your parent's task_list/task_wait. Do not call send_message to report progress or completion to your parent, and do not wait for a reply to a report. task_send is parent-to-child only. Only an actual question requiring a parent reply may use send_message with intent=\"question\", subject to the existing human authorization and cost approval rules; it may queue while the parent is busy. Human approvals remain in this chat."
     } else {
         "Collaboration is available for this task without a separate mode. You retain responsibility for decisions, integration and acceptance. Delegate within the user's task when useful and verify deliverables before reporting completion."
     };
@@ -1709,6 +2100,8 @@ pub(crate) fn unscoped_task_instructions() -> String { role(false) }
 pub(crate) fn owned_task_instructions() -> String {
     format!("This chat owns managed child tasks and must retain its CC GUI task controls.\n\n{}", role(false))
 }
+
+pub(crate) fn managed_child_instructions() -> String { role(true) }
 
 pub(crate) fn run_owns_tasks(run_id: &str) -> bool {
     MANAGER.get().is_some_and(|manager| {
@@ -1729,16 +2122,9 @@ pub(crate) fn validate_worker_session(
     session_id: Option<&str>,
 ) -> Result<(), String> {
     if !matches!(engine, "claude" | "codex" | "agy" | "cursor") { return Ok(()); }
+    validate_host_worker_session(db, engine, session_id)?;
     let conn = db.0.lock();
-    for sql in [
-        "SELECT engine,session_id,workspace_path,enabled FROM leader_roles LIMIT 0",
-        "SELECT id,parent_engine,parent_session_id,workspace_path,engine,session_id,state,record_json,permission FROM leader_branches LIMIT 0",
-        "SELECT engine,session_id,workspace_path,root_engine,root_session_id,root_workspace_path FROM leader_archived_members LIMIT 0",
-    ] {
-        conn.prepare(sql).map_err(|_| "Detached worker requires the host's initialized compatible Leader schema".to_string())?;
-    }
     if let Some(session) = session_id {
-        archive::ensure_not_archived(&conn, engine, session)?;
         let managed: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM leader_branches WHERE engine=?1 AND session_id=?2)",
             params![engine, session], |row| row.get(0),
@@ -1748,9 +2134,77 @@ pub(crate) fn validate_worker_session(
     Ok(())
 }
 
+pub(crate) fn validate_host_worker_session(
+    db: &Db, engine: &str, session_id: Option<&str>,
+) -> Result<(), String> {
+    worker_handoff::validate_host_worker_session(db, engine, session_id)
+}
+
+#[cfg(test)]
+fn validate_detached_worker_session(
+    db: &Db, run_id: &str, engine: &str, session_id: Option<&str>,
+    workspace_path: &str, managed_branch_id: Option<&str>,
+) -> Result<(), String> {
+    detached_worker_presentation(
+        db, run_id, engine, session_id, workspace_path, managed_branch_id,
+    ).map(|_| ())
+}
+
+/// Validate the native launch reservation and freeze its presentation metadata
+/// before the detached worker writes any immutable journal events.
+pub(crate) fn detached_worker_presentation(
+    db: &Db, run_id: &str, engine: &str, session_id: Option<&str>,
+    workspace_path: &str, managed_branch_id: Option<&str>,
+) -> Result<Option<Value>, String> {
+    worker_handoff::detached_worker_presentation(
+        db, run_id, engine, session_id, workspace_path, managed_branch_id,
+    )
+}
+
 #[cfg(test)]
 mod worker_schema_tests {
     use super::*;
+
+    #[test]
+    fn v4_reads_and_rewrites_v3_records_without_handoff_fields_or_data_loss() {
+        let descriptor = schema_contract_descriptor();
+        let mut old_branch = descriptor["branchRecord"].clone();
+        old_branch.as_object_mut().unwrap().shift_remove("handoffTo");
+        old_branch.as_object_mut().unwrap().shift_remove("handoffFrom");
+        old_branch["id"] = json!("legacy-branch");
+        old_branch["state"] = json!("completed");
+        old_branch["task"] = json!("保留原任务 🧭\n```rust\nlet n = 1;\n```");
+        old_branch["result"] = json!("旧结果及引用 [source](https://example.test/source)");
+        let branch: LeaderBranch = serde_json::from_value(old_branch.clone()).unwrap();
+        assert!(branch.handoff_to.is_none());
+        assert!(branch.handoff_from.is_none());
+        let mut old_request = descriptor["requestRecord"].clone();
+        old_request.as_object_mut().unwrap().shift_remove("requested_branch_id");
+        old_request["request_id"] = json!("legacy-request");
+        old_request["branch_id"] = json!("legacy-branch");
+        old_request["state"] = json!("acknowledged");
+        old_request["arguments"] = json!({"branch_id":"legacy-branch", "message":"继续 🧭"});
+        old_request["response"] = json!({"saved":"原始响应", "nested":[1,true,null]});
+        let request: Request = serde_json::from_value(old_request.clone()).unwrap();
+        assert!(request.requested_branch_id.is_none());
+
+        let db = Db::open_in_memory().unwrap();
+        ensure_schema(&db).unwrap();
+        let conn = db.0.lock();
+        write_branch(&conn, &BranchRecord {
+            branch, permission: "manual".into(), output: Output::default(),
+            questions: HashSet::new(), plans: HashSet::new(), stopping: false, dirty: false,
+        }).unwrap();
+        write_request(&conn, &request).unwrap();
+        let saved_branch: String = conn.query_row(
+            "SELECT record_json FROM leader_branches WHERE id='legacy-branch'", [], |row| row.get(0),
+        ).unwrap();
+        let saved_request: String = conn.query_row(
+            "SELECT record_json FROM leader_requests WHERE request_id='legacy-request'", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&saved_branch).unwrap(), old_branch);
+        assert_eq!(serde_json::from_str::<Value>(&saved_request).unwrap(), old_request);
+    }
 
     #[test]
     fn worker_rejects_legacy_schema_without_migrating_it() {
@@ -1806,11 +2260,10 @@ pub(crate) fn prepare_worker_run(
     db: &Db, run_id: &str, engine: &str, session_id: Option<&str>,
     workspace_path: &str, permission: Option<&str>,
 ) -> Result<(), String> {
-    validate_worker_session(db, engine, session_id)?;
-    if is_managed_child(run_id) {
-        return Err("Managed child launches require the task coordinator's native path".into());
-    }
-    let Some(manager) = MANAGER.get() else { return Ok(()); };
+    validate_host_worker_session(db, engine, session_id)?;
+    let Some(manager) = MANAGER.get() else {
+        return validate_worker_session(db, engine, session_id);
+    };
     let entry = manager.processes.get(run_id).ok_or("Worker has no trusted run reservation")?;
     if entry.pid != 0 || entry.child.is_some() || entry.killed.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("Worker does not own an active new run reservation".into());
@@ -1820,85 +2273,22 @@ pub(crate) fn prepare_worker_run(
     Ok(())
 }
 
-pub(crate) fn capture_worker_registration(run_id: &str) -> Option<WorkerTaskRegistration> {
-    MANAGER.get()?.capture_worker_registration(run_id)
+pub(crate) fn capture_worker_registration(run_id: &str) -> Result<Option<WorkerTaskRegistration>, String> {
+    match MANAGER.get() {
+        Some(manager) => manager.try_capture_worker_registration(run_id),
+        None => Ok(None),
+    }
 }
 
 pub(crate) fn restore_worker_registration(registration: &WorkerTaskRegistration) -> Result<(), String> {
     manager()?.restore_worker_registration(registration)
 }
 
-impl LeaderManager {
-    fn capture_worker_registration(&self, run_id: &str) -> Option<WorkerTaskRegistration> {
-        let inner = self.inner.lock();
-        let run = inner.runs.get(run_id)?;
-        if run.retired || !run.leader_eligible || run.branch_id.is_some() { return None; }
-        let entry = self.processes.get(run_id)?;
-        if entry.killed.load(std::sync::atomic::Ordering::SeqCst) { return None; }
-        Some(WorkerTaskRegistration {
-            run_id: run_id.into(), engine: run.engine.clone(), session_id: run.session_id.clone(),
-            workspace_path: run.workspace_path.clone(), permission: run.permission.clone(),
-            root_on_start: run.root_on_start, root_identity_bound: run.root_identity_bound,
-            root_saved_baseline: run.root_saved_baseline.as_deref().cloned(),
-            root_foreign_claims: run.root_foreign_claims.clone(),
-            verified_new_root: run.session_id.as_deref().is_some_and(|session|
-                inner.verified_new_roots.contains_key(&key(&identity(&run.engine, session, &run.workspace_path)))),
-        })
-    }
-
-    fn restore_worker_registration(&self, saved: &WorkerTaskRegistration) -> Result<(), String> {
-        supported(&saved.engine)?;
-        text_limit(&saved.run_id, "worker run_id", 128)?;
-        text_limit(&saved.workspace_path, "worker workspace", 4096)?;
-        if let Some(session) = &saved.session_id { text_limit(session, "worker session_id", 256)?; }
-        if !matches!(saved.permission.as_str(), "auto" | "manual" | "plan" | "bypass")
-            || saved.root_on_start != saved.session_id.is_none()
-            || saved.root_identity_bound != saved.session_id.is_some()
-            || saved.root_on_start != saved.root_saved_baseline.is_some()
-            || saved.root_on_start != saved.root_foreign_claims.is_some()
-            || (saved.verified_new_root && saved.session_id.is_none()) {
-            return Err("Invalid worker task registration".into());
-        }
-        validate_worker_session(&self.db, &saved.engine, saved.session_id.as_deref())?;
-        let entry = self.processes.get(&saved.run_id).ok_or("Recovered worker has no live routing proxy")?;
-        if entry.run_id != saved.run_id || entry.pid == 0 || entry.killed.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err("Recovered worker routing proxy is not active".into());
-        }
-        let mut inner = self.inner.lock();
-        if inner.shutdown { return Err("Task coordinator is shutting down".into()); }
-        if let Some(run) = inner.runs.get(&saved.run_id) {
-            if run.retired || !run.leader_eligible || run.branch_id.is_some()
-                || run.engine != saved.engine || run.session_id != saved.session_id
-                || !same_workspace(&run.workspace_path, &saved.workspace_path) || run.permission != saved.permission {
-                return Err("Recovered worker conflicts with an existing task registration".into());
-            }
-            return Ok(());
-        }
-        if let Some(session) = &saved.session_id {
-            archive::ensure_available(&inner, &saved.engine, session, None)?;
-            self.ensure_no_isolated_run(&inner, &saved.engine, session)?;
-            if saved.verified_new_root {
-                inner.verified_new_roots.insert(key(&identity(&saved.engine, session, &saved.workspace_path)), (self.clock)());
-            }
-        }
-        inner.runs.insert(saved.run_id.clone(), Run {
-            engine: saved.engine.clone(), session_id: saved.session_id.clone(),
-            workspace_path: saved.workspace_path.clone(), permission: saved.permission.clone(),
-            branch_id: None, leader_eligible: true, root_on_start: saved.root_on_start,
-            root_identity_bound: saved.root_identity_bound,
-            root_saved_baseline: saved.root_saved_baseline.clone().map(Arc::new),
-            root_foreign_claims: saved.root_foreign_claims.clone(), isolated_resume_session: None,
-            launch_pending: false, retired: false, last_seq: HashMap::new(),
-        });
-        Ok(())
-    }
-}
-
 /// Whether an admitted run belongs to a managed child chat, launched by its
 /// parent or sent from the child's own tab. A run's branch never changes
 /// after `prepare_run`.
 pub fn is_managed_child(run_id: &str) -> bool {
-    MANAGER.get().is_some_and(|manager| {
+    crate::host_chat::worker_is_managed_child(run_id) || MANAGER.get().is_some_and(|manager| {
         manager
             .inner
             .lock()
@@ -1906,6 +2296,34 @@ pub fn is_managed_child(run_id: &str) -> bool {
             .get(run_id)
             .is_some_and(|run| run.branch_id.is_some())
     })
+}
+
+/// Delivery may happen after the producing process or host has restarted.
+/// Use the durable child identity, never titles or whether a chat owns tasks.
+pub(crate) fn is_managed_child_session(
+    db: &Db,
+    engine: &str,
+    session_id: &str,
+    workspace_path: &str,
+) -> Result<bool, String> {
+    let conn = db.0.lock();
+    let mut query = conn.prepare(
+        "SELECT workspace_path FROM leader_branches WHERE engine=?1 AND session_id=?2",
+    ).map_err(|error| error.to_string())?;
+    let rows = query.query_map(params![engine, session_id], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())?;
+    for row in rows {
+        if same_workspace(&row.map_err(|error| error.to_string())?, workspace_path) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A managed worker must finish its native identity handshake before a host
+/// switch; otherwise history scanning can race the first ownership binding.
+pub(crate) fn managed_worker_is_starting(run_id: &str) -> bool {
+    MANAGER.get().is_some_and(|manager| manager.managed_worker_is_starting(run_id))
 }
 
 /// Presentation capability only. Tool dispatch still verifies the active caller.
@@ -2089,7 +2507,7 @@ impl LeaderManager {
                 isolated_resume_session: session_id.map(str::to_string),
                 launch_pending: true,
                 retired: false,
-                last_seq: HashMap::new(),
+                last_seq: HashMap::new(), settled_turns: HashSet::new(),
             },
         );
         if let Some(session) = session_id {
@@ -2152,7 +2570,7 @@ impl LeaderManager {
             root_on_start: true, root_identity_bound: false,
             root_saved_baseline: Some(Arc::new(baseline)),
             root_foreign_claims: Some(foreign_claims), isolated_resume_session: None,
-            launch_pending: true, retired: false, last_seq: HashMap::new(),
+            launch_pending: true, retired: false, last_seq: HashMap::new(), settled_turns: HashSet::new(),
         });
         if inner.runs.len() > 2048 {
             inner.runs.retain(|_, run| !run.retired || run.branch_id.is_some());
@@ -2231,11 +2649,17 @@ impl LeaderManager {
             {
                 return Err("Managed run identity does not match its branch".into());
             }
+            self.spawn_workspace(&identity(&record.branch.parent_engine,
+                &record.branch.parent_session_id, record.branch.parent_workspace()),
+                Some(&record.branch.workspace_path))?;
             if fenced(&record.branch.state) || record.stopping {
                 return Err("This branch is being retired or has been reclaimed".into());
             }
             if record.branch.cost_approval.is_some() || record.branch.state == "awaiting_cost_approval" {
                 return Err("This branch is awaiting human cost approval; approve or cancel the pending request first".into());
+            }
+            if record.branch.handoff_to.is_some() {
+                return Err("This child was handed off; continue its successor through the parent task".into());
             }
             if record.branch.run_id.as_deref() != Some(run_id)
                 && self.active(&inner, &record.branch)
@@ -2298,7 +2722,7 @@ impl LeaderManager {
                 isolated_resume_session: None,
                 launch_pending: true,
                 retired: false,
-                last_seq: HashMap::new(),
+                last_seq: HashMap::new(), settled_turns: HashSet::new(),
             },
         );
         if let Some(session) = session_id {
@@ -2310,6 +2734,7 @@ impl LeaderManager {
                 .get_mut(&id)
                 .ok_or("Managed branch is missing")?;
             if record.branch.run_id.as_deref() != Some(run_id) {
+                delegation::transfer_pending(&mut record.branch, run_id);
                 record.branch.run_id = Some(run_id.into());
                 record.branch.result.clear();
                 record.branch.result_truncated = false;
@@ -2613,6 +3038,7 @@ impl LeaderManager {
         if run.engine != engine
             || record.branch.engine != engine
             || run.retired
+            || record.branch.handoff_to.is_some()
             || (fenced(&record.branch.state) && !cleanup)
         {
             return Err(INACTIVE_MANAGED_BINDING.into());
@@ -2719,6 +3145,21 @@ fn append_bounded(target: &mut String, text: &str, truncated: &mut bool) {
     }
 }
 
+fn annotate_assignment(metadata: &mut Value, branch: &LeaderBranch, run_id: &str) {
+    let assigned = branch.delegation.as_ref().map_or(
+        branch.run_id.as_deref() == Some(run_id),
+        |delegation| delegation.run_id.as_deref() == Some(run_id) && !terminal(&delegation.state),
+    );
+    if assigned {
+        metadata["assignment"] = Value::String(branch.task.clone());
+        metadata["assignmentSource"] = json!({
+            "engine": branch.parent_engine,
+            "sessionId": branch.parent_session_id,
+            "workspacePath": branch.parent_workspace(),
+        });
+    }
+}
+
 impl LeaderManager {
     fn observe(&self, event: &mut Value) {
         let Some(run_id) = event
@@ -2775,6 +3216,8 @@ impl LeaderManager {
             }
             entry.run_id
         };
+        let interrupted = data.get("interrupted").and_then(Value::as_bool) == Some(true)
+            || self.processes.get(&base).is_some_and(|entry| entry.killed.load(std::sync::atomic::Ordering::SeqCst));
         let Some(run) = inner.runs.get(&base) else {
             return;
         };
@@ -2783,6 +3226,11 @@ impl LeaderManager {
         }
         let branch_id = run.branch_id.clone();
         let retired = run.retired;
+        let settled_turn = run.settled_turns.contains(&run_id);
+        let first_session = kind == "session" && session.is_some()
+            && (run.session_id.is_none() || branch_id.as_ref().is_some_and(|id| {
+                inner.branches.get(id).is_some_and(|record| record.branch.session_id.is_none())
+            }));
         if let Some(id) = &branch_id {
             let Some(record) = inner.branches.get(id) else {
                 return;
@@ -2792,11 +3240,11 @@ impl LeaderManager {
                 event["leader"]["reclaimed"] = Value::Bool(true);
                 return;
             }
-            if kind == "session" {
-                event["leader"]["assignment"] = Value::String(record.branch.task.clone());
-            }
             if record.branch.run_id.as_deref() != Some(base.as_str()) || retired {
                 return;
+            }
+            if kind == "session" {
+                annotate_assignment(&mut event["leader"], &record.branch, &base);
             }
         } else if retired {
             return;
@@ -2805,7 +3253,7 @@ impl LeaderManager {
             if let Err(error) = self.check_binding(&inner, &base, &engine, session) {
                 if let Some(id) = &branch_id {
                     event["leader"]["identityRejected"] = Value::Bool(true);
-                    if let Some(record) = inner.branches.get_mut(id) {
+                    if let Some(record) = inner.branches.get_mut(id).filter(|_| !settled_turn) {
                         record.branch.state = "failed".into();
                         record.branch.error = Some(error);
                         record.branch.updated_at = now;
@@ -2817,6 +3265,11 @@ impl LeaderManager {
                 self.emit();
                 return;
             }
+        }
+        // Preserve envelope and identity checks above. A first session id may
+        // still arrive after completion; it can bind identity, never reopen it.
+        if settled_turn && !first_session {
+            return;
         }
         let Some(run) = inner.runs.get_mut(&base) else {
             return;
@@ -2830,6 +3283,9 @@ impl LeaderManager {
         run.launch_pending = false;
         if let Some(session) = &session {
             run.session_id = Some(session.clone());
+        }
+        if branch_id.is_none() && matches!(kind.as_str(), "done" | "error") {
+            run.settled_turns.insert(run_id.clone());
         }
         if let Some(session) = session.as_deref() {
             record_pending_root_foreign_claim(&mut inner, &base, &engine, session);
@@ -2852,6 +3308,18 @@ impl LeaderManager {
                 }
                 lifecycle = true;
             }
+        }
+        if settled_turn {
+            if lifecycle {
+                record.branch.updated_at = now;
+                record.dirty = true;
+                let _ = self.save(record);
+            }
+            drop(inner);
+            if lifecycle {
+                self.emit();
+            }
+            return;
         }
         let previous = record.branch.state.clone();
         // Continuation ids identify genuinely new turns on a still-live Claude
@@ -2957,10 +3425,16 @@ impl LeaderManager {
                     .and_then(Value::as_str)
                     .map(str::to_string);
             }
+            "turn_complete" if can_progress && interrupted => {
+                // A reply-only interrupt need not retire Claude's live process
+                // or its background tasks, but this delegated reply has ended.
+                delegation::interrupted_turn(&mut record.branch, now);
+                lifecycle = true;
+            }
             "done" if can_progress => {
                 record.output.stream_start = None;
                 record.output.active_tool = None;
-                record.branch.state = if record.stopping {
+                record.branch.state = if record.stopping || interrupted {
                     "stopped"
                 } else if !record.questions.is_empty() || !record.plans.is_empty() {
                     "waiting"
@@ -2973,7 +3447,7 @@ impl LeaderManager {
             "error" if can_progress => {
                 record.output.stream_start = None;
                 record.output.active_tool = None;
-                record.branch.state = if record.stopping { "stopped" } else { "failed" }.into();
+                record.branch.state = if record.stopping || interrupted { "stopped" } else { "failed" }.into();
                 record.branch.error = data.as_str().map(str::to_string).or_else(|| {
                     data.get("message")
                         .and_then(Value::as_str)
@@ -2993,10 +3467,18 @@ impl LeaderManager {
         record.branch.last_activity_at = now;
         record.branch.updated_at = now;
         record.branch.expired = now >= record.branch.deadline_at;
+        delegation::sync(&mut record.branch);
         record.dirty = true;
         lifecycle |= previous != record.branch.state || kind == "session";
         if lifecycle {
             let _ = self.save(record);
+        }
+        // A done emitted while approvals remain pending is still waiting, not
+        // a terminal turn: same-turn approval settlement must keep working.
+        if matches!(kind.as_str(), "done" | "error") && terminal(&record.branch.state) {
+            if let Some(run) = inner.runs.get_mut(&base) {
+                run.settled_turns.insert(run_id);
+            }
         }
         drop(inner);
         if lifecycle {
@@ -3006,6 +3488,7 @@ impl LeaderManager {
 
     fn finish(&self, run_id: &str) {
         let mut inner = self.inner.lock();
+        inner.worker_recovery_runs.remove(run_id);
         inner.pending_bindings.remove(run_id);
         let Some(run) = inner.runs.get_mut(run_id) else {
             return;
@@ -3056,7 +3539,48 @@ pub async fn task_group_action(
     action: String,
 ) -> Result<LeaderSnapshot, String> {
     require_main(&window)?;
+    let _task_action = crate::worker_host::task_action_guard().await?;
     group_action(&state.db, engine, session_id, workspace_path, action).await
+}
+
+#[tauri::command]
+pub async fn task_group_archive_checked(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, crate::AppState>,
+    engine: String,
+    session_id: String,
+    workspace_path: String,
+    expected: GroupCleanupExpectation,
+) -> Result<LeaderSnapshot, String> {
+    require_main(&window)?;
+    let _task_action = crate::worker_host::task_action_guard().await?;
+    group_archive_checked(&state.db, engine, session_id, workspace_path, expected).await
+}
+
+pub(crate) async fn group_archive_checked(db: &Db, engine: String, session_id: String, workspace_path: String,
+    expected: GroupCleanupExpectation) -> Result<LeaderSnapshot, String> {
+    archive::group_archive_checked(db, engine, session_id, workspace_path, expected).await
+}
+
+/// Cleanup archive of one expired child subtree; the direct parent stays live.
+#[tauri::command]
+pub async fn task_subtree_archive_checked(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, crate::AppState>,
+    parent_engine: String,
+    parent_session_id: String,
+    workspace_path: String,
+    branch_id: String,
+    expected: GroupCleanupExpectation,
+) -> Result<LeaderSnapshot, String> {
+    require_main(&window)?;
+    let _task_action = crate::worker_host::task_action_guard().await?;
+    subtree_archive_checked(&state.db, parent_engine, parent_session_id, workspace_path, branch_id, expected).await
+}
+
+pub(crate) async fn subtree_archive_checked(db: &Db, parent_engine: String, parent_session_id: String,
+    workspace_path: String, branch_id: String, expected: GroupCleanupExpectation) -> Result<LeaderSnapshot, String> {
+    archive::subtree_archive_checked(db, parent_engine, parent_session_id, workspace_path, branch_id, expected).await
 }
 
 /// Shared by the native window and the authenticated web dispatcher.
@@ -3086,19 +3610,139 @@ pub async fn task_resolve_cost_approval(
     reviewed_model: Option<String>,
 ) -> Result<LeaderSnapshot, String> {
     require_main(&window)?;
+    let _task_action = crate::worker_host::task_action_guard().await?;
     let manager = manager()?;
     let parent = identity(&parent_engine, &parent_session_id, &workspace_path);
+    submit_cost_decision(&state, &manager, &parent, &branch_id, &request_id, approve, reviewed_model.as_deref()).await
+}
+
+fn assignment_prompt(branch: &LeaderBranch) -> String {
+    // Reuse the host correspondence wrapper so native history retains the
+    // parent identity without matching task text to an unrelated human input.
+    format!("[Message from CC GUI {}]\n\n{}", json!({
+        "engine": branch.parent_engine, "session_id": branch.parent_session_id,
+    }), branch.task)
+}
+
+async fn launch_assignment(state: &crate::AppState, branch: LeaderBranch, permission: String, run_id: &str) -> Result<crate::engine::SendResult, String> {
+    let images = attachments::paths(&branch.images)?;
+    let prompt = assignment_prompt(&branch);
+    crate::engine::send_message_inner(state, branch.engine, branch.workspace_path, branch.session_id,
+        prompt, images, branch.model, branch.effort, Some(permission), branch.provider_id, Some(run_id.into()), None, None).await
+}
+
+async fn submit_cost_decision(state: &crate::AppState, manager: &LeaderManager, parent: &LeaderIdentity,
+    branch_id: &str, request_id: &str, approve: bool, reviewed_model: Option<&str>) -> Result<LeaderSnapshot, String> {
     if let Some((branch, run_id, permission)) = manager.resolve_cost_approval(
-        &parent, &branch_id, &request_id, approve, reviewed_model.as_deref(),
+        parent, branch_id, request_id, approve, reviewed_model,
     )? {
-        let result = crate::engine::send_message_inner(
-            &state, branch.engine, branch.workspace_path, branch.session_id,
-            branch.task, None, branch.model, branch.effort, Some(permission),
-            None, Some(run_id.clone()), None, None,
-        ).await;
-        manager.acknowledge(&parent, &request_id, &run_id, result)?;
+        let result = launch_assignment(state, branch, permission, &run_id).await;
+        manager.acknowledge(parent, request_id, &run_id, result)?;
     }
     manager.snapshot()
+}
+
+#[tauri::command]
+pub fn task_managed_child_handoff_supported(window: tauri::WebviewWindow) -> Result<bool, String> {
+    require_main(&window)?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn task_managed_child_handoff_selection_supported(window: tauri::WebviewWindow) -> Result<bool, String> {
+    require_main(&window)?;
+    Ok(true)
+}
+
+async fn resolve_handoff_selection(selection: crate::plugin_conversations::Selection) -> Result<crate::plugin_conversations::Selection, String> {
+    crate::plugin_conversations::validate_selection(&selection).map_err(|_| "HANDOFF_TARGET_INVALID".to_owned())?;
+    if !crate::engine::list_engines().await.map_err(|_| "HANDOFF_TARGET_UNAVAILABLE".to_owned())?.iter().any(|engine|
+        engine.id == selection.engine && engine.available && engine.enabled) {
+        return Err("HANDOFF_TARGET_UNAVAILABLE".into());
+    }
+    let resolved = crate::plugin_conversations::resolve_selection(selection)
+        .map_err(|_| "HANDOFF_TARGET_RESOLUTION_FAILED".to_owned())?;
+    let settings = crate::settings::read_settings().map_err(|_| "HANDOFF_TARGET_RESOLUTION_FAILED".to_owned())?;
+    model_policy::validate_handoff(&settings, &resolved.engine, &resolved.model, &resolved.provider_id)?;
+    Ok(resolved)
+}
+
+#[tauri::command]
+pub(crate) async fn task_resolve_handoff_selection(window: tauri::WebviewWindow,
+    selection: crate::plugin_conversations::Selection) -> Result<crate::plugin_conversations::Selection, String> {
+    require_main(&window)?;
+    resolve_handoff_selection(selection).await
+}
+
+#[tauri::command]
+pub(crate) async fn task_handoff_child(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, crate::AppState>,
+    parent_engine: String,
+    parent_session_id: String,
+    workspace_path: String,
+    branch_id: String,
+    request_id: String,
+    source_session_id: String,
+    reviewed_model: Option<String>,
+    operation_id: String,
+    summary: String,
+    target_selection: Option<crate::plugin_conversations::Selection>,
+) -> Result<LeaderSnapshot, String> {
+    require_main(&window)?;
+    let _task_action = crate::worker_host::task_action_guard().await?;
+    let manager = manager()?;
+    let parent = identity(&parent_engine, &parent_session_id, &workspace_path);
+    submit_managed_handoff(&state, &manager, &parent, &branch_id, &request_id, &source_session_id,
+        reviewed_model.as_deref(), &operation_id, &summary, target_selection).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn submit_managed_handoff(state: &crate::AppState, manager: &LeaderManager, parent: &LeaderIdentity,
+    branch_id: &str, request_id: &str, source_session_id: &str, reviewed_model: Option<&str>,
+    operation_id: &str, summary: &str, target_selection: Option<crate::plugin_conversations::Selection>) -> Result<LeaderSnapshot, String> {
+    if let Some(selection) = &target_selection {
+        let resolved = resolve_handoff_selection(selection.clone()).await?;
+        if resolved != *selection {
+            return Err("HANDOFF_TARGET_CHANGED".into());
+        }
+    }
+    if let Some((branch, run_id, spawn_request_id, permission)) = manager.reserve_handoff_with_selection(
+        parent, branch_id, request_id, source_session_id, reviewed_model, operation_id, summary, target_selection.as_ref(),
+    )? {
+        let result = launch_assignment(state, branch, permission, &run_id).await;
+        manager.acknowledge(parent, &spawn_request_id, &run_id, result)?;
+    }
+    manager.snapshot()
+}
+
+/// Isolated send-path fixtures exercise the same post-confirmation code. The
+/// feature cannot be enabled in release builds and grants no shipping IPC.
+#[cfg(feature = "test-harness")]
+pub async fn test_human_handoff(state: &crate::AppState, parent: &LeaderIdentity, branch_id: &str,
+    request_id: &str, source_session_id: &str, model: Option<&str>, operation_id: &str, summary: &str) -> Result<LeaderSnapshot, String> {
+    submit_managed_handoff(state, manager()?.as_ref(), parent, branch_id, request_id, source_session_id, model, operation_id, summary, None).await
+}
+
+#[cfg(feature = "test-harness")]
+pub async fn test_resolve_handoff_selection(selection: Value) -> Result<Value, String> {
+    let selection = serde_json::from_value(selection).map_err(|_| "HANDOFF_TARGET_INVALID".to_owned())?;
+    serde_json::to_value(resolve_handoff_selection(selection).await?).map_err(|_| "HANDOFF_TARGET_RESOLUTION_FAILED".to_owned())
+}
+
+#[cfg(feature = "test-harness")]
+pub async fn test_human_handoff_with_selection(state: &crate::AppState, parent: &LeaderIdentity, branch_id: &str,
+    request_id: &str, source_session_id: &str, model: Option<&str>, operation_id: &str, summary: &str,
+    selection: Value) -> Result<LeaderSnapshot, String> {
+    let selection = serde_json::from_value(selection).map_err(|error| error.to_string())?;
+    submit_managed_handoff(state, manager()?.as_ref(), parent, branch_id, request_id, source_session_id,
+        model, operation_id, summary, Some(selection)).await
+}
+
+#[cfg(feature = "test-harness")]
+pub async fn test_human_cost_decision(state: &crate::AppState, parent: &LeaderIdentity, branch_id: &str,
+    request_id: &str, approve: bool, model: Option<&str>) -> Result<LeaderSnapshot, String> {
+    submit_cost_decision(state, manager()?.as_ref(), parent, branch_id, request_id, approve, model).await
 }
 
 pub(crate) fn snapshot() -> Result<LeaderSnapshot, String> {
@@ -3290,51 +3934,152 @@ pub fn forget_session(db: &Db, engine: &str, session_id: &str) -> Result<(), Str
 }
 
 impl LeaderManager {
+    #[cfg(test)]
     fn views(
         &self,
         inner: &Inner,
         parent: &LeaderIdentity,
         ids: Option<&[String]>,
     ) -> Result<Vec<Value>, String> {
-        self.views_with_budget(inner, parent, ids, MAX_TOOL_RESPONSE_BYTES - 8192)
+        self.views_with_options(inner, parent, ids, MAX_TOOL_RESPONSE_BYTES - 8192, false, true)
     }
 
+    #[cfg(test)]
     fn list_response(
         &self,
         inner: &Inner,
         parent: &LeaderIdentity,
     ) -> Result<Value, String> {
-        Ok(json!({"branches":self.views(inner,parent,None)?}))
+        self.list_response_with_options(inner, parent, false, false)
     }
 
-    fn views_with_budget(
+    fn list_response_with_options(
+        &self,
+        inner: &Inner,
+        parent: &LeaderIdentity,
+        include_task: bool,
+        include_result: bool,
+    ) -> Result<Value, String> {
+        Ok(json!({
+            "branches": self.views_with_options(
+                inner,
+                parent,
+                None,
+                MAX_TOOL_RESPONSE_BYTES - 8192,
+                include_task,
+                include_result,
+            )?
+        }))
+    }
+
+    async fn wait_for_children(
+        &self,
+        caller: &Caller,
+        parent: &LeaderIdentity,
+        args: &WaitArgs,
+    ) -> Result<Value, String> {
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_secs(args.timeout_seconds.unwrap_or(TASK_WAIT_DEFAULT_TIMEOUT_SECS));
+        let include_task = args.include_task.unwrap_or(false);
+        let mut start: Option<HashMap<String, Value>> = None;
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            self.checkpoint()?;
+            let (views, news, pending) = {
+                let inner = self.inner.lock();
+                self.authorize(&inner, caller)?;
+                let views = self.views_with_options(
+                    &inner,
+                    parent,
+                    args.branch_ids.as_deref(),
+                    MAX_TOOL_RESPONSE_BYTES - 8192,
+                    include_task,
+                    true,
+                )?;
+                let start = start.get_or_insert_with(|| {
+                    views
+                        .iter()
+                        .map(|v| {
+                            let id = v.get("id").and_then(Value::as_str).unwrap_or_default();
+                            (id.to_string(), wait_mark(v).1)
+                        })
+                        .collect()
+                });
+                let (news, pending) = wait_news(start, &views);
+                (views, news, pending)
+            };
+            if !news.is_empty() || !pending || tokio::time::Instant::now() >= deadline {
+                let timed_out = news.is_empty() && pending;
+                self.consume_parent_wakeups(parent, &views)?;
+                let mut response = json!({
+                    "branches": views,
+                    "changedBranchIds": news,
+                    "timedOut": timed_out,
+                });
+                if timed_out
+                    && response["branches"].as_array().is_some_and(|branches| {
+                        branches.iter().any(|view| {
+                            let task = view
+                                .get("delegation")
+                                .filter(|value| value.is_object())
+                                .unwrap_or(view);
+                            task.get("state")
+                                .and_then(Value::as_str)
+                                .is_some_and(|state| matches!(state, "starting" | "queued" | "running"))
+                        })
+                    })
+                {
+                    response["waitHint"] = Value::String(TASK_WAIT_ACTIVE_HINT.into());
+                }
+                return Ok(response);
+            }
+            tokio::select! {_=notified=>{},_=tokio::time::sleep_until(deadline)=>{}}
+        }
+    }
+
+    fn views_with_options(
         &self,
         inner: &Inner,
         parent: &LeaderIdentity,
         ids: Option<&[String]>,
         response_budget: usize,
+        include_task: bool,
+        include_result: bool,
     ) -> Result<Vec<Value>, String> {
-        let mut records: Vec<&BranchRecord> = match ids {
+        let mut records: Vec<(String, &BranchRecord)> = match ids {
             Some(ids) => ids
                 .iter()
-                .map(|id| self.child(inner, parent, id))
+                .map(|id| {
+                    let actual = self.resolve_child_id(inner, parent, id)?;
+                    Ok::<_, String>((id.clone(), self.child(inner, parent, &actual)?))
+                })
                 .collect::<Result<_, _>>()?,
+            // Children the user archived are retained history, not working state.
             None => inner
                 .branches
                 .values()
-                .filter(|r| belongs(&r.branch, parent) && r.branch.state != "reclaimed")
+                .filter(|r| belongs(&r.branch, parent) && r.branch.state != "reclaimed"
+                    && archive::ensure_available(inner, &r.branch.engine,
+                        r.branch.session_id.as_deref().unwrap_or_default(), Some(&r.branch.id)).is_ok())
+                .map(|r| (r.branch.id.clone(), r))
                 .collect(),
         };
         records.sort_by(|a, b| {
-            (a.branch.created_at, &a.branch.id).cmp(&(b.branch.created_at, &b.branch.id))
+            (a.1.branch.created_at, &a.0).cmp(&(b.1.branch.created_at, &b.0))
         });
         let budget = response_budget / records.len().max(1);
         let now = (self.clock)();
         let cache_windows = crate::history::prompt_cache::load_all(&self.db.0.lock()).map_err(|e| e.to_string())?;
         records
             .into_iter()
-            .map(|r| {
-                let mut view = tool_branch(&r.branch, budget.saturating_sub(256))?;
+            .map(|(requested_id, r)| {
+                let mut view = compact_tool_branch(&r.branch, budget.saturating_sub(256), include_task, include_result)?;
+                if requested_id != r.branch.id {
+                    view["id"] = Value::String(requested_id);
+                    view["actualBranchId"] = Value::String(r.branch.id.clone());
+                }
                 let alive = self.active(inner, &r.branch);
                 let idle_ms = (now - r.branch.last_activity_at).max(0);
                 let idle_secs = (idle_ms / 1000) as u64;
@@ -3342,12 +4087,10 @@ impl LeaderManager {
                 let cache_window = r.branch.session_id.as_ref().and_then(|id| cache_windows.get(&format!("{}:{id}", r.branch.engine)));
                 let cache_warmth = cache_window.map_or("unknown", |w| w.heat(now));
                 view["processAlive"] = Value::Bool(alive);
+                let task_state = r.branch.delegation.as_ref().map_or(r.branch.state.as_str(), |d| d.state.as_str());
                 view["needsAttention"] = Value::Bool(
-                    r.branch.expired
-                        || r.branch.state == "waiting"
-                        || r.branch.state == "awaiting_cost_approval"
-                        || r.branch.state == "unknown"
-                        || r.branch.state == "failed",
+                    (r.branch.expired && !terminal(task_state))
+                        || matches!(task_state, "waiting" | "awaiting_cost_approval" | "unknown" | "failed"),
                 );
                 view["idleProgressAdvisory"] = Value::Bool(
                     alive
@@ -3388,6 +4131,8 @@ impl LeaderManager {
             ttl(seconds)?;
         }
         let mut inner = self.inner.lock();
+        let id = self.resolve_child_id(&inner, parent, id)?;
+        let id = id.as_str();
         let record = self.child(&inner, parent, id)?;
         if fenced(&record.branch.state) || record.stopping {
             return Err("Child is being stopped or reclaimed".into());
@@ -3437,21 +4182,32 @@ impl LeaderManager {
         }
     }
 
-    fn stop_runs(&self, ids: &[String]) {
+    async fn stop_runs(&self, ids: &[String]) -> Result<(), String> {
         let runs: Vec<_> = {
             let inner = self.inner.lock();
             ids.iter()
                 .filter_map(|id| inner.branches.get(id).and_then(|r| r.branch.run_id.clone()))
                 .collect()
         };
+        let mut failure = None;
         for run in runs {
-            self.processes.kill(&run);
+            match crate::worker_host::control(
+                &run, &format!("leader-stop-{run}"), crate::task_worker::Command::Interrupt,
+            ).await {
+                Some(Ok(_)) => {}
+                Some(Err(error)) => { failure.get_or_insert(error); }
+                None => { self.processes.kill(&run); }
+            }
         }
+        failure.map_or(Ok(()), Err)
     }
 
     async fn stop(&self, parent: &LeaderIdentity, id: &str) -> Result<LeaderBranch, String> {
+        let resolved;
         {
             let mut inner = self.inner.lock();
+            resolved = self.resolve_child_id(&inner, parent, id)?;
+            let id = resolved.as_str();
             let record = self.child(&inner, parent, id)?;
             if fenced(&record.branch.state) || record.stopping {
                 return Err("Child is already being stopped or reclaimed".into());
@@ -3464,8 +4220,12 @@ impl LeaderManager {
             }
             inner.branches.get_mut(id).ok_or("Unknown branch")?.stopping = true;
         }
-        self.stop_runs(&[id.into()]);
-        if let Err(error) = self.wait_retired(&[id.into()]).await {
+        let id = resolved.as_str();
+        let retirement = match self.stop_runs(&[id.into()]).await {
+            Ok(()) => self.wait_retired(&[id.into()]).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = retirement {
             let mut inner = self.inner.lock();
             let record = inner.branches.get_mut(id).ok_or("Unknown branch")?;
             record.branch.state = "unknown".into();
@@ -3480,7 +4240,7 @@ impl LeaderManager {
         let mut inner = self.inner.lock();
         let record = inner.branches.get_mut(id).ok_or("Unknown branch")?;
         record.branch.state = "stopped".into();
-        record.branch.updated_at = (self.clock)();
+        record.branch.updated_at = (self.clock)().max(record.branch.updated_at.saturating_add(1));
         record.stopping = false;
         self.save(record)?;
         let result = record.branch.clone();
@@ -3634,7 +4394,7 @@ impl LeaderManager {
                     .get(&key(root))
                     .ok_or("Archived Leader group is missing")?;
                 if !inner.deleting_groups.contains(&key(root))
-                    || !group.branch_ids.iter().any(|candidate| candidate == id)
+                    || !archive::owned_branch_ids(&inner, group).iter().any(|candidate| candidate == id)
                 {
                     return Err("Branch deletion is not owned by this whole-group action".into());
                 }
@@ -3656,8 +4416,15 @@ impl LeaderManager {
                     .archived_groups
                     .get(&key(root))
                     .ok_or("Archived Leader group is missing")?;
-                if ids.iter().any(|id| !group.branch_ids.contains(id)) {
+                if ids.iter().any(|id| !archive::owned_branch_ids(&inner, group).contains(id)) {
                     return Err("Descendant deletion escapes this archived Leader group".into());
+                }
+            } else {
+                // A separately archived descendant is user-retained history;
+                // only its own restore or deletion may change it.
+                for id in &ids {
+                    let branch = &inner.branches.get(id).ok_or("Subtree branch is missing")?.branch;
+                    archive::ensure_available(&inner, &branch.engine, branch.session_id.as_deref().unwrap_or_default(), Some(id))?;
                 }
             }
             if ids.iter().any(|id| {
@@ -3721,8 +4488,11 @@ impl LeaderManager {
         };
         self.emit();
         if !idle_only {
-            self.stop_runs(&ids);
-            if let Err(error) = self.wait_retired(&ids).await {
+            let retirement = match self.stop_runs(&ids).await {
+                Ok(()) => self.wait_retired(&ids).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = retirement {
                 self.reclaim_failed(&ids, &error)?;
                 return Err(error);
             }
@@ -3784,6 +4554,7 @@ pub async fn task_branch_action(
     ttl_seconds: Option<u64>,
 ) -> Result<LeaderBranch, String> {
     require_main(&window)?;
+    let _task_action = crate::worker_host::task_action_guard().await?;
     branch_action(&state.db, parent_engine, parent_session_id, workspace_path, branch_id, action, ttl_seconds).await
 }
 
@@ -3888,101 +4659,44 @@ pub async fn dispatch(
                 }
             };
             manager.emit();
-            let result = crate::engine::send_message_inner(
-                state,
-                args.engine,
-                parent.workspace_path.clone(),
-                None,
-                args.task,
-                None,
-                model,
-                effort,
-                Some(permission),
-                None,
-                Some(run_id.clone()),
-                None,
-                None,
-            )
-            .await;
+            let branch = manager.inner.lock().branches.get(&id)
+                .ok_or("Reserved child is missing")?.branch.clone();
+            let result = launch_assignment(state, branch, permission, &run_id).await;
             // `id` stays in the durable ledger even when launch fails.
             let _ = id;
             manager.acknowledge(&parent, &args.request_id, &run_id, result)
         }
         "task_send" => {
             let args: SendArgs = decode(arguments.clone())?;
-            let (branch, run_id) = {
-                let inner = manager.inner.lock();
-                manager.authorize(&inner, &caller)?;
-                if let Some(response) =
-                    manager.replay(&inner, &parent, &args.request_id, method, &arguments)?
-                {
-                    return Ok(response);
-                }
-                drop(inner);
-                match manager.reserve_send(&caller, &parent, &permission, &args, arguments)? {
-                    Reservation::Replay(response) => return Ok(response),
-                    Reservation::Start(start) => start,
-                }
+            let reservation = tauri::async_runtime::spawn_blocking({
+                let manager = Arc::clone(&manager);
+                let caller = caller.clone();
+                let parent = parent.clone();
+                let permission = permission.clone();
+                let args = args.clone();
+                move || manager.reserve_send(&caller, &parent, &permission, &args, arguments)
+            }).await.map_err(|error| format!("Task continuation review failed: {error}"))??;
+            let (branch, run_id) = match reservation {
+                Reservation::Replay(response) => return Ok(response),
+                Reservation::Start(start) => start,
             };
             manager.emit();
-            let result = crate::engine::send_message_inner(
-                state,
-                branch.engine,
-                branch.workspace_path,
-                branch.session_id,
-                args.message,
-                None,
-                branch.model,
-                branch.effort,
-                Some(permission),
-                None,
-                Some(run_id.clone()),
-                None,
-                None,
-            )
-            .await;
+            let result = launch_assignment(state, branch, permission, &run_id).await;
             manager.acknowledge(&parent, &args.request_id, &run_id, result)
         }
         "task_list" => {
+            let args: ListArgs = decode(arguments)?;
             manager.checkpoint()?;
             let inner = manager.inner.lock();
             manager.authorize(&inner, &caller)?;
-            manager.list_response(&inner, &parent)
+            let result = manager.list_response_with_options(&inner, &parent, args.include_task.unwrap_or(false), args.include_result.unwrap_or(false))?;
+            drop(inner);
+            if let Some(views) = result["branches"].as_array() { manager.consume_parent_wakeups(&parent, views)?; }
+            Ok(result)
         }
         "task_wait" => {
             let args: WaitArgs = decode(arguments)?;
-            let deadline = tokio::time::Instant::now()
-                + Duration::from_secs(args.timeout_seconds.unwrap_or(20));
-            let mut start: Option<HashMap<String, Value>> = None;
-            loop {
-                let notified = manager.changed.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                manager.checkpoint()?;
-                let (views, news, pending) = {
-                    let inner = manager.inner.lock();
-                    manager.authorize(&inner, &caller)?;
-                    let views = manager.views(&inner, &parent, args.branch_ids.as_deref())?;
-                    let start = start.get_or_insert_with(|| {
-                        views
-                            .iter()
-                            .map(|v| {
-                                let id = v.get("id").and_then(Value::as_str).unwrap_or_default();
-                                (id.to_string(), wait_mark(v).1)
-                            })
-                            .collect()
-                    });
-                    let (news, pending) = wait_news(start, &views);
-                    (views, news, pending)
-                };
-                if !news.is_empty() || !pending || tokio::time::Instant::now() >= deadline {
-                    let timed_out = news.is_empty() && pending;
-                    return Ok(
-                        json!({"branches":views,"changedBranchIds":news,"timedOut":timed_out}),
-                    );
-                }
-                tokio::select! {_=notified=>{},_=tokio::time::sleep_until(deadline)=>{}}
-            }
+            manager.wait_for_children(&caller, &parent, &args).await
         }
         "task_renew" => {
             let args: RenewArgs = decode(arguments)?;
@@ -4016,6 +4730,7 @@ pub async fn task_delete_branch(
     expected_branch_ids: Vec<String>,
 ) -> Result<LeaderSnapshot, String> {
     require_main(&window)?;
+    let _task_action = crate::worker_host::task_action_guard().await?;
     supported(&parent_engine)?;
     text_limit(&parent_session_id, "parent_session_id", 256)?;
     text_limit(&branch_id, "branch_id", 256)?;
