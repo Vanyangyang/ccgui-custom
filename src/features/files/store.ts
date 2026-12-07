@@ -13,12 +13,81 @@ import {
   type RepositorySummary,
 } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
-import { writeStored } from "@/lib/storage";
+import { readStoredJson, writeStored } from "@/lib/storage";
 import { installFilesBridge, readRemoteAware } from "./remote-files";
 import { distinctProjectRoots, type FileProjectRoot } from "./project-roots";
 
 export const FILES_ROOT_KEY = "ccgui-next.filesRoot";
+export const OPEN_FILES_KEY = "ccgui-next.openFiles:v1";
+const MAX_PERSISTED_OPEN_FILES = 32;
+
 let treeGeneration = 0;
+let openFilesRestored = false;
+let openFilesRestorePromise: Promise<void> | null = null;
+let openFilesInteractionNonce = 0;
+
+interface PersistedOpenFiles {
+  openFiles: string[];
+  activeFilePath: string | null;
+}
+
+function normalizeOpenFiles(
+  openFiles: readonly string[],
+  activeFilePath: string | null,
+): PersistedOpenFiles {
+  const seen = new Set<string>();
+  const deduped: string[] = [];
+  for (const path of openFiles) {
+    if (typeof path !== "string" || !path.trim() || seen.has(path)) continue;
+    seen.add(path);
+    deduped.push(path);
+    if (deduped.length >= MAX_PERSISTED_OPEN_FILES) break;
+  }
+  const active =
+    typeof activeFilePath === "string" && seen.has(activeFilePath)
+      ? activeFilePath
+      : null;
+  return { openFiles: deduped, activeFilePath: active };
+}
+
+export function readPersistedOpenFiles(): PersistedOpenFiles {
+  return (
+    readStoredJson(OPEN_FILES_KEY, (raw): PersistedOpenFiles | null => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+      const obj = raw as Record<string, unknown>;
+      if (!Array.isArray(obj.openFiles)) return null;
+      const paths = obj.openFiles.filter((p): p is string => typeof p === "string");
+      const active = typeof obj.activeFilePath === "string" ? obj.activeFilePath : null;
+      return normalizeOpenFiles(paths, active);
+    }) ?? { openFiles: [], activeFilePath: null }
+  );
+}
+
+function persistOpenFiles(openFiles: readonly string[], activeFilePath: string | null): void {
+  const normalized = normalizeOpenFiles(openFiles, activeFilePath);
+  if (normalized.openFiles.length === 0) {
+    try {
+      localStorage.removeItem(OPEN_FILES_KEY);
+    } catch {
+      // Storage unavailable is non-fatal.
+    }
+    return;
+  }
+  writeStored(OPEN_FILES_KEY, JSON.stringify(normalized));
+}
+
+/** Called when an app runtime checkpoint synchronously restored file tabs so
+ *  cold-start localStorage restoration does not overwrite or race with it. */
+export function markOpenFilesCheckpointRestored(): void {
+  openFilesRestored = true;
+}
+
+/** Test-only helper to reset the one-shot cold-start restore guard. */
+export function resetOpenFilesRestoreStateForTest(): void {
+  openFilesRestored = false;
+  openFilesRestorePromise = null;
+  openFilesInteractionNonce = 0;
+}
 
 /** Join a directory path and a child name. Backend paths are POSIX-style on
  * macOS/Linux; Rust's fs APIs also accept "/" separators on Windows. */
@@ -120,6 +189,8 @@ interface FilesStore {
   openSearch: (searchRoot: string) => void;
   /** Close the workspace file search overlay. */
   closeSearch: () => void;
+  /** Cold-start restoration of persisted file tabs; drops missing files silently. */
+  restoreOpenFiles: () => Promise<void>;
 }
 
 /** 文件抢到中心前，非文件面（差异/浏览器/插件页/插件中心/任务工作台/版本
@@ -306,6 +377,7 @@ export const useFilesStore = create<FilesStore>((set, get) => ({
   selectPath: (path, isDir = false) => set({ selectedPath: path, selectedIsDir: isDir }),
 
   openFile: async (path) => {
+    openFilesInteractionNonce += 1;
     dismissNonFileSurfaces();
     if (get().fileStates[path]) {
       set({ activeFilePath: path, selectedPath: path, selectedIsDir: false });
@@ -325,13 +397,17 @@ export const useFilesStore = create<FilesStore>((set, get) => ({
   },
 
   activateFile: (path) => {
+    openFilesInteractionNonce += 1;
     if (get().fileStates[path]) set({ activeFilePath: path });
     // A file taking the center dismisses every other surface in view
     // (mutual exclusion enforced here so file-tree opens cover it too).
     dismissNonFileSurfaces();
   },
 
-  clearActiveFile: () => set({ activeFilePath: null }),
+  clearActiveFile: () => {
+    openFilesInteractionNonce += 1;
+    set({ activeFilePath: null });
+  },
 
   reloadFile: async (path) => {
     set((s) => {
@@ -365,7 +441,8 @@ export const useFilesStore = create<FilesStore>((set, get) => ({
     }
   },
 
-  closeFile: (path) =>
+  closeFile: (path) => {
+    openFilesInteractionNonce += 1;
     set((s) => {
       if (!s.fileStates[path]) return s;
       const openFiles = s.openFiles.filter((p) => p !== path);
@@ -380,7 +457,8 @@ export const useFilesStore = create<FilesStore>((set, get) => ({
         activeFilePath = openFiles[Math.min(idx, openFiles.length - 1)] ?? null;
       }
       return { openFiles, fileStates, dirtyPaths, activeFilePath };
-    }),
+    });
+  },
   moveOpenFile: (path, toIndex) =>
     set((s) => {
       const from = s.openFiles.indexOf(path);
@@ -479,7 +557,89 @@ export const useFilesStore = create<FilesStore>((set, get) => ({
   openSearch: (searchRoot) => set({ searchRoot }),
 
   closeSearch: () => set({ searchRoot: null }),
+
+  restoreOpenFiles: async () => {
+    if (openFilesRestorePromise) return openFilesRestorePromise;
+    if (openFilesRestored) return;
+    openFilesRestored = true;
+    if (get().openFiles.length > 0) return;
+
+    const persisted = readPersistedOpenFiles();
+    if (persisted.openFiles.length === 0) return;
+
+    const nonceAtStart = openFilesInteractionNonce;
+    const task = (async () => {
+      const results = await Promise.all(
+        persisted.openFiles.map(async (path) => {
+          try {
+            const content = await readRemoteAware(path, (p) => ipc.readFile(p));
+            return { path, content };
+          } catch {
+            return null;
+          }
+        }),
+      );
+      const loaded = results.filter(
+        (item): item is { path: string; content: FileContent } => item !== null,
+      );
+      const loadedSet = new Set(loaded.map((item) => item.path));
+      let restoredActive = false;
+
+      if (loaded.length > 0) {
+        set((s) => {
+          const existingSet = new Set(s.openFiles);
+          const restoredPaths = loaded
+            .map((item) => item.path)
+            .filter((path) => !existingSet.has(path));
+          const fileStates = { ...s.fileStates };
+          for (const item of loaded) {
+            if (!fileStates[item.path]) {
+              fileStates[item.path] = {
+                path: item.path,
+                content: item.content,
+                loading: false,
+                error: null,
+                loadNonce: 1,
+              };
+            }
+          }
+          const openFiles = [...restoredPaths, ...s.openFiles];
+          let activeFilePath = s.activeFilePath;
+          if (
+            openFilesInteractionNonce === nonceAtStart &&
+            activeFilePath === null &&
+            persisted.activeFilePath &&
+            loadedSet.has(persisted.activeFilePath)
+          ) {
+            activeFilePath = persisted.activeFilePath;
+            restoredActive = true;
+          }
+          return { openFiles, fileStates, activeFilePath };
+        });
+      }
+      if (restoredActive) {
+        dismissNonFileSurfaces();
+      }
+      const latest = get();
+      persistOpenFiles(latest.openFiles, latest.activeFilePath);
+    })();
+
+    openFilesRestorePromise = task;
+    try {
+      await task;
+    } finally {
+      if (openFilesRestorePromise === task) {
+        openFilesRestorePromise = null;
+      }
+    }
+  },
 }));
+
+useFilesStore.subscribe((state, prev) => {
+  if (state.openFiles !== prev.openFiles || state.activeFilePath !== prev.activeFilePath) {
+    persistOpenFiles(state.openFiles, state.activeFilePath);
+  }
+});
 
 // WSL 插件(独立 bundle)经 window.__ccguiFiles 拿到中央编辑器的打开入口,
 // 并注册远程读取器 —— 见 remote-files.ts。

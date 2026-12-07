@@ -3,7 +3,7 @@ import type { DirEntry } from "@/lib/ipc";
 
 const mocks = vi.hoisted(() => ({
   listDir: vi.fn(),
-  readFile: vi.fn(async () => ({ kind: "text", text: "", dataUrl: null, truncated: false })),
+  readFile: vi.fn(async (_path: string) => ({ kind: "text", text: "", dataUrl: null, truncated: false })),
   gitTreeStatus: vi.fn(),
   gitRepositorySummaries: vi.fn(),
   gitFileColors: vi.fn(),
@@ -17,7 +17,13 @@ import { useGitStore } from "@/features/git/store";
 import { resetMissionStore, useMissionStore } from "@/features/mission/store";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
-import { useFilesStore } from "./store";
+import {
+  markOpenFilesCheckpointRestored,
+  OPEN_FILES_KEY,
+  readPersistedOpenFiles,
+  resetOpenFilesRestoreStateForTest,
+  useFilesStore,
+} from "./store";
 
 const entry = (name: string, isDir = false): DirEntry => ({ name, isDir, size: 0, mtimeMs: 0 });
 const emptyStatus = () => ({ repositories: [], fileColors: {} });
@@ -191,5 +197,85 @@ describe("文件打开时的中心面互斥", () => {
     useFilesStore.getState().activateFile("/repo/a.ts");
     expectOnlyFileLeft();
     expect(useFilesStore.getState().activeFilePath).toBe("/repo/a.ts");
+  });
+});
+
+describe("已打开文件页签持久化与冷启动恢复", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    resetOpenFilesRestoreStateForTest();
+    mocks.readFile.mockResolvedValue({ kind: "text", text: "hello", dataUrl: null, truncated: false });
+    useFilesStore.setState({
+      openFiles: [],
+      fileStates: {},
+      activeFilePath: null,
+      dirtyPaths: {},
+    });
+  });
+
+  afterEach(() => {
+    localStorage.clear();
+    resetOpenFilesRestoreStateForTest();
+  });
+
+  it("记录打开的文件顺序与激活态，并在全部关闭后清除存储", async () => {
+    await useFilesStore.getState().openFile("/repo/a.ts");
+    await useFilesStore.getState().openFile("/repo/b.ts");
+    expect(readPersistedOpenFiles()).toEqual({
+      openFiles: ["/repo/a.ts", "/repo/b.ts"],
+      activeFilePath: "/repo/b.ts",
+    });
+
+    useFilesStore.getState().clearActiveFile();
+    expect(readPersistedOpenFiles()).toEqual({
+      openFiles: ["/repo/a.ts", "/repo/b.ts"],
+      activeFilePath: null,
+    });
+
+    useFilesStore.getState().moveOpenFile("/repo/b.ts", 0);
+    expect(readPersistedOpenFiles().openFiles).toEqual(["/repo/b.ts", "/repo/a.ts"]);
+
+    useFilesStore.getState().closeFile("/repo/a.ts");
+    useFilesStore.getState().closeFile("/repo/b.ts");
+    expect(localStorage.getItem(OPEN_FILES_KEY)).toBeNull();
+  });
+
+  it("冷启动恢复存在的文件并静默丢弃已删除文件", async () => {
+    localStorage.setItem(
+      OPEN_FILES_KEY,
+      JSON.stringify({
+        openFiles: ["/repo/keep.ts", "/repo/deleted.ts", "/repo/also.ts"],
+        activeFilePath: "/repo/keep.ts",
+      }),
+    );
+    mocks.readFile.mockImplementation(async (path: string) => {
+      if (path === "/repo/deleted.ts") throw new Error("ENOENT");
+      return { kind: "text", text: `content:${path}`, dataUrl: null, truncated: false };
+    });
+
+    await useFilesStore.getState().restoreOpenFiles();
+
+    expect(useFilesStore.getState().openFiles).toEqual(["/repo/keep.ts", "/repo/also.ts"]);
+    expect(useFilesStore.getState().activeFilePath).toBe("/repo/keep.ts");
+    expect(useFilesStore.getState().fileStates["/repo/keep.ts"].content).toMatchObject({
+      text: "content:/repo/keep.ts",
+    });
+    expect(readPersistedOpenFiles()).toEqual({
+      openFiles: ["/repo/keep.ts", "/repo/also.ts"],
+      activeFilePath: "/repo/keep.ts",
+    });
+  });
+
+  it("热更新 checkpoint 已恢复时不再触发冷启动恢复", async () => {
+    localStorage.setItem(
+      OPEN_FILES_KEY,
+      JSON.stringify({ openFiles: ["/repo/stale.ts"], activeFilePath: "/repo/stale.ts" }),
+    );
+    markOpenFilesCheckpointRestored();
+
+    await useFilesStore.getState().restoreOpenFiles();
+    expect(useFilesStore.getState().openFiles).toEqual([]);
+    expect(mocks.readFile).not.toHaveBeenCalled();
   });
 });

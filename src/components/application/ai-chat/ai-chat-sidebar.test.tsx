@@ -8,10 +8,9 @@ import { AiChatSidebar } from "./ai-chat-sidebar";
 import type { AiChatRepo } from "./ai-chat-sidebar";
 import { useCrossSessionActivityStore } from "@/features/chat/cross-session";
 import { CacheHeatHoverBadge } from "./repo-tree";
-import { cacheHeatChipStyle } from "@/features/chat/session-cleanup";
 
 vi.mock("react-i18next", () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({ t: (key: string, values?: { path?: string }) => values?.path ? `${key}: ${values.path}` : key }),
   // The palette's content-hit rows format relative time via the real i18n
   // instance (time.ts), which initializes i18next with this plugin.
   initReactI18next: { type: "3rdParty", init: () => {} },
@@ -55,23 +54,45 @@ async function render(repos: AiChatRepo[]) {
   });
 }
 
-it("keeps the Codex time badge permanently red after its old cache window expires", async () => {
+it.each(["workspace", "recent"])("%s rows expose grouping and execution paths on title hover, including children", async (mode) => {
+  localStorage.setItem("ccgui-next.sidebarChatListMode:v1", mode);
+  await act(async () => root.render(<AiChatSidebar activeThreadId="codex/child" repos={[{
+    id: "organized", label: "归属项目", path: "/grouped", defaultOpen: true,
+    threads: [{ id: "codex/root", label: "父任务", time: "2m", workspacePath: "/source", sidebarWorkspacePath: "/grouped",
+      children: [{ id: "codex/child", label: "子任务", time: "1m", workspacePath: "/child-source" }] }],
+  }]} />));
+  for (const [label, path] of [["父任务", "/source"], ["子任务", "/child-source"]]) {
+    const button = threadRow(label).querySelector<HTMLButtonElement>("button[data-thread-select]")!;
+    expect(button.title).toContain("归属项目");
+    expect(button.title).toContain("/grouped");
+    expect(button.title).toContain(path);
+    // The title span must not override its button with the old title-only hint.
+    const title = button.querySelector<HTMLSpanElement>("span.truncate")!;
+    expect(title.getAttribute("title") ?? button.title).toBe(button.title);
+  }
+  if (mode === "recent") expect(threadRow("子任务").textContent).not.toContain("归属项目");
+});
+
+it("keeps the Codex time badge neutral without red tint after its old cache window expires", async () => {
   vi.useFakeTimers();
   const props = { engine: "codex", time: "codex-age", cacheHeat: "cold" as const, heatRatio: 0,
     cache: { startedAt: Date.now(), observedAt: Date.now(), ttlSeconds: 300, source: "anthropic-usage" as const } };
   await act(async () => root.render(<CacheHeatHoverBadge {...props} />));
   const badge = node.querySelector("span")!;
-  expect(badge.style.color).toBe(cacheHeatChipStyle(1).color);
+  expect(badge.style.color).toBe("");
+  expect(badge.style.backgroundColor).toBe("");
+  expect(badge.dataset.cachePermanent).toBe("true");
+  expect(badge.hasAttribute("data-cache-heat-ratio")).toBe(false);
   expect(badge.title).toBe("chat.cachePermanent");
   await act(async () => vi.advanceTimersByTimeAsync(86_400_000));
   await act(async () => root.render(<CacheHeatHoverBadge {...props} />));
-  expect(badge.style.color).toBe(cacheHeatChipStyle(1).color);
-  expect(badge.dataset.cacheHeatRatio).toBe("1");
+  expect(badge.style.color).toBe("");
+  expect(badge.dataset.cachePermanent).toBe("true");
   expect(node.querySelector('[data-cache-expiring-soon]')).toBeNull();
   expect(document.querySelector('[data-testid="cache-window-hover-card"]')).toBeNull();
 });
 
-it("shows AGY reference evidence, keeps Codex permanently hot, and shows Cursor's five-minute cache", async () => {
+it("shows AGY reference evidence, keeps Codex neutral, and shows Cursor's five-minute cache", async () => {
   const cache = { startedAt: Date.now() - 120_000, observedAt: Date.now() - 60_000, ttlSeconds: 900,
     source: "agy-vertex-reference" as const, reference: { maxTtlSeconds: 1200, cacheReadTokens: 900, promptTokens: 1000 } };
   const expiringCache = { startedAt: Date.now() - 55 * 60_000, observedAt: Date.now() - 55 * 60_000 + 10_000, ttlSeconds: 3600,
@@ -122,7 +143,9 @@ it("shows AGY reference evidence, keeps Codex permanently hot, and shows Cursor'
   const cursorCard = document.body.querySelector<HTMLElement>('[data-testid="cache-window-hover-card"]');
   expect(cursorCard?.querySelector<HTMLElement>('[data-testid="cache-window-progress-bar"]')?.style.width).toBe("60%");
   expect(age("codex-age").hasAttribute("data-cache-heat")).toBe(false);
-  expect(age("codex-age").getAttribute("data-cache-heat-ratio")).toBe("1");
+  expect(age("codex-age").hasAttribute("data-cache-heat-ratio")).toBe(false);
+  expect(age("codex-age").getAttribute("data-cache-permanent")).toBe("true");
+  expect(age("codex-age").style.color).toBe("");
   expect(age("codex-age").getAttribute("title")).toBe("chat.cachePermanent");
   expect(age("codex-age").querySelector('[data-testid="cache-expiring-hourglass"]')).toBeNull();
 });
@@ -364,6 +387,19 @@ it("opens the thread context menu on right-click and dispatches its entries", as
   menu = openMenu();
   await act(async () => menuItem(menu, "chat.copySessionId").click());
   expect(onCopyThreadId).toHaveBeenCalledWith("claude/abc-123");
+
+  const previousClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  try {
+    await rightClick(threadRow("整理发布脚本"));
+    menu = openMenu();
+    await act(async () => menuItem(menu, "chat.copySessionLink").click());
+    expect(writeText).toHaveBeenCalledWith("ccgui://chat/claude/abc-123");
+  } finally {
+    if (previousClipboard) Object.defineProperty(navigator, "clipboard", previousClipboard);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  }
 
   await rightClick(threadRow("整理发布脚本"));
   menu = openMenu();

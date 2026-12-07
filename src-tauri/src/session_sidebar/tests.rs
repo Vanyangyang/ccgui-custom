@@ -139,18 +139,33 @@ fn sidebar_target_removal_and_session_deletion_clean_only_mapping() {
 }
 
 #[test]
-fn sidebar_rejects_archived_and_managed_children_but_allows_roots() {
+fn sidebar_rejects_archived_and_auxiliary_but_allows_roots_and_managed_children() {
     let db = fixture();
     db.0.lock().execute("INSERT INTO leader_branches(id,parent_engine,parent_session_id,workspace_path,engine,session_id,state,record_json,permission) VALUES('branch','codex','one','C:/Source','claude','two','done','{}','manual')",[]).unwrap();
-    assert!(assign(&db, "child".into(), vec![assignment("two")])
-        .unwrap_err()
-        .contains("Managed child"));
+    let assigned = assign(&db, "child".into(), vec![assignment("two")]).unwrap();
+    assert_eq!(assigned.assignments[0].sidebar_workspace_path.as_deref(), Some("D:/Target"));
+    let listed = list(&db).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(
+        listed.iter().find(|s| s.session_id == "two").unwrap().sidebar_workspace_path.as_deref(),
+        Some("D:/Target")
+    );
+    let mut reset_child = assignment("two");
+    reset_child.expected_sidebar_workspace_path = Some("D:/Target".into());
+    reset_child.sidebar_workspace_path = None;
+    let restored = assign(&db, "child-reset".into(), vec![reset_child]).unwrap();
+    assert_eq!(restored.assignments[0].sidebar_workspace_path, None);
+
     assign(&db, "root".into(), vec![assignment("one")]).unwrap();
-    assert_eq!(list(&db).unwrap().len(), 1);
+    assert_eq!(list(&db).unwrap().len(), 2);
     db.0.lock().execute("INSERT INTO session_archives(engine,session_id,workspace_path,snapshot_json,archived_at) VALUES('codex','one','C:/Source','{}',1)",[]).unwrap();
     let mut root = assignment("one");
     root.expected_sidebar_workspace_path = Some("D:/Target".into());
     assert!(assign(&db, "archived".into(), vec![root])
+        .unwrap_err()
+        .contains("Archived"));
+    db.0.lock().execute("INSERT INTO leader_archived_members(root_engine,root_session_id,root_workspace_path,engine,session_id,workspace_path) VALUES('codex','one','C:/Source','claude','two','C:/Source')", []).unwrap();
+    assert!(assign(&db, "group-archived".into(), vec![assignment("two")])
         .unwrap_err()
         .contains("Archived"));
 }

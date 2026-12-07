@@ -50,7 +50,10 @@ it("keeps the dialog open and shows session identity and reason on conflict", as
   expect(sidebarAssignmentError({ message: "unavailable" }, i18n.t.bind(i18n))).toContain("unavailable");
 });
 
-it("offers sidebar assignment for a root, but not a managed child", async () => {
+// Managed children are assignable too: the host dropped its MANAGED_CHILD
+// conflict (session_sidebar::tests::sidebar_rejects_archived_and_auxiliary_but_allows_roots_and_managed_children),
+// so the menu offers the entry for roots and collaboration members alike.
+it("offers sidebar assignment for roots and managed children, but not auxiliary tasks", async () => {
   const original = useLeaderStore.getState().snapshot;
   useChatStore.setState({ sessions: [session], workspaces: [{ id: "source", path: session.workspacePath, name: "Source" } as Workspace] });
   useLeaderStore.setState({ snapshot: { leaders: [], branches: [] } });
@@ -64,10 +67,8 @@ it("offers sidebar assignment for a root, but not a managed child", async () => 
     await act(async () => useLeaderStore.setState({ snapshot: { leaders: [], branches: [{
       id: "branch", engine: "codex", sessionId: "test-root", parentEngine: "codex", parentSessionId: "parent", workspacePath: session.workspacePath, state: "completed",
     } as LeaderBranch] } }));
-    expect(entries()).not.toContain(i18n.t("chat.sidebarWorkspace"));
-    await act(async () => useLeaderStore.setState({ snapshot: { leaders: [], branches: [{
-      id: "branch", engine: "codex", sessionId: "test-root", parentEngine: "codex", parentSessionId: "parent", workspacePath: session.workspacePath, state: "reclaimed",
-    } as LeaderBranch] } }));
+    expect(entries()).toContain(i18n.t("chat.sidebarWorkspace"));
+    await act(async () => useChatStore.setState({ sessions: [{ ...session, auxiliaryKind: "cursor_cce" }] }));
     expect(entries()).not.toContain(i18n.t("chat.sidebarWorkspace"));
   } finally { await act(async () => useLeaderStore.setState({ snapshot: original })); }
 });

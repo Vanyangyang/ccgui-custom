@@ -1,11 +1,14 @@
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import Archive from "lucide-react/dist/esm/icons/archive";
+import ArrowRight from "lucide-react/dist/esm/icons/arrow-right";
 import Columns2 from "lucide-react/dist/esm/icons/columns-2";
 import Copy from "lucide-react/dist/esm/icons/copy";
+import Link2 from "lucide-react/dist/esm/icons/link-2";
 import Pencil from "lucide-react/dist/esm/icons/pencil";
 import Rows2 from "lucide-react/dist/esm/icons/rows-2";
 import Trash2 from "lucide-react/dist/esm/icons/trash-2";
+import { toChatLink } from "@/lib/chatLinks";
 import {
   sessionMenuRegistry,
   useRegistry,
@@ -15,8 +18,15 @@ import {
 import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import type { ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 import { openSessionBeside, sessionFromThreadId } from "@/features/chat/split/store";
-import { useChatStore } from "@/features/chat/store";
+import { sessionKey, useChatStore } from "@/features/chat/store";
 import { useLeaderStore, manageLeader, branchDeletionState } from "@/features/leader/store";
+import {
+  effectiveGroupAnchor,
+  findExplicitGroupWithLeaderTree,
+  groupHasActiveDelegation,
+  isExplicitGroupMember,
+  useChatGroupStore,
+} from "@/features/leader/chat-groups";
 import { isLeaderGroupMember, parentWorkspacePath } from "@/features/leader/types";
 import { isManagedLeaderSession } from "@/features/leader/event-state";
 import { parentOfBranch } from "@/features/leader/tree";
@@ -56,6 +66,8 @@ function parseThreadTarget(threadId: string): SessionMenuTarget | null {
 function buildHostSections({
   threadId,
   isDraft,
+  canHandoff,
+  handoffDisabled,
   t,
   onThreadAction,
   onCopyId,
@@ -63,12 +75,24 @@ function buildHostSections({
 }: {
   threadId: string;
   isDraft: boolean;
+  canHandoff: boolean;
+  handoffDisabled: boolean;
   t: TFunction;
   onThreadAction?: (id: string, action: ThreadAction) => void;
   onCopyId?: (id: string) => void;
   protectedFromDeletion?: boolean;
 }): MenuEntry[][] {
   const actions: MenuEntry[] = [];
+  if (onThreadAction && canHandoff) {
+    actions.push({
+      id: "handoff",
+      label: t("chat.sidebarHandoffSession"),
+      icon: <ArrowRight className="size-4" aria-hidden />,
+      disabled: handoffDisabled,
+      title: handoffDisabled ? t("chat.handoffWhileStreaming") : undefined,
+      onSelect: () => onThreadAction(threadId, "handoff"),
+    });
+  }
   if (onThreadAction && !isDraft) {
     actions.push({
       id: "rename",
@@ -84,6 +108,19 @@ function buildHostSections({
       icon: <Copy className="size-4" aria-hidden />,
       onSelect: () => onCopyId(threadId),
     });
+    const parsedTarget = parseThreadTarget(threadId);
+    if (parsedTarget) {
+      actions.push({
+        id: "copy-link",
+        label: t("chat.copySessionLink"),
+        icon: <Link2 className="size-4" aria-hidden />,
+        onSelect: () => {
+          void navigator.clipboard
+            .writeText(toChatLink(parsedTarget.engine, parsedTarget.sessionId))
+            .catch(() => {});
+        },
+      });
+    }
   }
   if (onThreadAction && !isDraft && !protectedFromDeletion) {
     actions.push({
@@ -175,6 +212,8 @@ export function ThreadContextMenu({
   const isDraft = menu.threadId.startsWith("new:") || menu.threadId.startsWith("leader-branch:");
   const snapshot = useLeaderStore((s) => s.snapshot);
   const busy = useLeaderStore((s) => s.busy);
+  const chatGroups = useChatGroupStore((s) => s.snapshot);
+  const groupBusy = useChatGroupStore((s) => s.busy);
   const chat = useChatStore();
   const candidates = chat.sessions.filter((m) => `${m.engine}/${m.sessionId}` === menu.threadId);
   const meta = menu.workspacePath ? candidates.find((m) => m.workspacePath === menu.workspacePath) : candidates.length === 1 ? candidates[0] : undefined;
@@ -184,11 +223,21 @@ export function ThreadContextMenu({
   const workspacePath = menu.workspacePath ?? meta?.workspacePath ?? branch?.workspacePath ?? (parentBranch ? parentWorkspacePath(parentBranch) : undefined);
   const identity = target && workspacePath != null ? { ...target, workspacePath } : null;
   const managed = !!identity && isLeaderGroupMember(snapshot, identity);
+  const explicitGroup = identity ? findExplicitGroupWithLeaderTree(chatGroups, snapshot, identity) : undefined;
+  const isExplicitAttached = !!identity && isExplicitGroupMember(chatGroups, identity);
+  const inGroup = managed || !!explicitGroup;
+  const groupAnchor = identity && inGroup ? effectiveGroupAnchor(chatGroups, snapshot, identity) : null;
+  const isAnchor = !!identity && !!groupAnchor && groupAnchor.engine === identity.engine && groupAnchor.sessionId === identity.sessionId;
+  const anchorBlocked = !!identity && inGroup && groupHasActiveDelegation(chatGroups, snapshot, identity);
   const leaderEntries: MenuEntry[] = [];
   if (branch) leaderEntries.push({ id: "leader-parent", icon: null, label: t("leader.goParent"), onSelect: () => {
     const parent = parentOfBranch(branch);
     void useChatStore.getState().selectSession(parent.engine, parent.sessionId, parent.workspacePath);
   } });
+  if (branch && !branch.sessionId) leaderEntries.push({
+    id: "leader-manage", icon: null, label: t("leader.manage"),
+    onSelect: () => manageLeader(parentOfBranch(branch), branch.id),
+  });
   const deletion = branch ? branchDeletionState(snapshot, branch.id, chat) : null;
   if (branch && deletion?.available) leaderEntries.push({
     id: "leader-delete-branch", icon: <Trash2 className="size-4" aria-hidden />, danger: true,
@@ -197,18 +246,69 @@ export function ThreadContextMenu({
     onSelect: () => useLeaderStore.setState({ deletingBranch: { parent: parentOfBranch(branch), branchId: branch.id }, error: null }),
   });
   if (identity && !meta?.remote && !isDraft && ["claude", "codex", "agy", "cursor"].includes(identity.engine)) {
-    if (managed) leaderEntries.push({ id: "leader-manage", icon: null, label: t("leader.manage"), onSelect: () => manageLeader(identity) });
-    if (!branch && managed) {
-      leaderEntries.push({ id: "leader-archive-group", icon: <Archive className="size-4" aria-hidden />, label: t("leader.archiveGroup"), disabled: busy, onSelect: () => manageLeader(identity) });
-      // Whole-group actions share the management view, where activity checks
-      // and an explicit permanent-delete confirmation protect the task tree.
-      leaderEntries.push({ id: "leader-delete-group", icon: <Trash2 className="size-4" aria-hidden />, label: t("leader.deleteGroup"), danger: true, disabled: busy, onSelect: () => manageLeader(identity) });
+    if (inGroup) {
+      leaderEntries.push({ id: "leader-manage", icon: null, label: t("leader.manage"), onSelect: () => manageLeader(identity) });
+      if (!isAnchor) {
+        leaderEntries.push({
+          id: "chat-group-set-anchor",
+          icon: null,
+          label: t("leader.setAsAnchor"),
+          disabled: busy || groupBusy || anchorBlocked,
+          title: anchorBlocked ? t("leader.setAnchorBlocked") : undefined,
+          onSelect: () => {
+            void useChatGroupStore.getState().setAnchor({
+              groupId: explicitGroup?.id,
+              currentAnchor: groupAnchor ?? undefined,
+              newAnchor: identity,
+            }).catch(() => {});
+          },
+        });
+      }
+      if (isExplicitAttached && explicitGroup && !branch) {
+        leaderEntries.push({
+          id: "chat-group-remove-member",
+          icon: null,
+          label: t("leader.removeMember"),
+          disabled: busy || groupBusy,
+          onSelect: () => {
+            void useChatGroupStore.getState().removeMember(explicitGroup.id, identity).catch(() => {});
+          },
+        });
+      }
+      if (isAnchor && (explicitGroup || (!branch && managed))) {
+        leaderEntries.push({ id: "leader-archive-group", icon: <Archive className="size-4" aria-hidden />, label: t("leader.archiveGroup"), disabled: busy || groupBusy, onSelect: () => manageLeader(identity) });
+      }
+      if (!branch && managed) {
+        // Whole-group deletion remains gated to managed leader roots with an explicit confirmation dialog.
+        leaderEntries.push({ id: "leader-delete-group", icon: <Trash2 className="size-4" aria-hidden />, label: t("leader.deleteGroup"), danger: true, disabled: busy || groupBusy, onSelect: () => manageLeader(identity) });
+      }
+    } else {
+      leaderEntries.push({
+        id: "chat-group-create",
+        icon: null,
+        label: t("leader.createGroup"),
+        disabled: busy || groupBusy,
+        onSelect: () => manageLeader(identity),
+      });
     }
   }
 
+  const sessionStateKey = meta
+    ? sessionKey(meta.engine, meta.sessionId, meta.workspacePath)
+    : target && workspacePath
+      ? sessionKey(target.engine, target.sessionId, workspacePath)
+      : menu.threadId;
+  const handoffDisabled = Boolean(
+    chat.streamingByKey[sessionStateKey] ||
+    chat.streamingByKey[menu.threadId] ||
+    chat.bySession[sessionStateKey]?.streaming ||
+    chat.bySession[sessionStateKey]?.draftLaunching,
+  );
   const hostSections = buildHostSections({
     threadId: menu.threadId,
     isDraft,
+    canHandoff: !isDraft && !meta?.remote && !meta?.auxiliaryKind,
+    handoffDisabled,
     t,
     onThreadAction,
     onCopyId,
@@ -220,7 +320,7 @@ export function ThreadContextMenu({
       : [];
   const entries = joinSections([
     buildSplitEntries(menu.threadId, t),
-    meta && !isDraft && !snapshot.branches.some((b) => b.engine === meta.engine && b.sessionId === meta.sessionId) && !meta.remote && !meta.auxiliaryKind
+    meta && !isDraft && !meta.remote && !meta.auxiliaryKind
       && chat.workspaces.some((w) => workspaceCatalogPathKey(w.path) === workspaceCatalogPathKey(meta.workspacePath) && isLocalSidebarWorkspace(w))
       && onSidebarWorkspace ? [{
       id: "sidebar-workspace", icon: null, label: t("chat.sidebarWorkspace"),

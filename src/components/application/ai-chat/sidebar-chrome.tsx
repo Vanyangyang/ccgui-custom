@@ -23,8 +23,6 @@ import {
 } from "@/components/application/ai-chat/thread-context-menu";
 import type { ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
-import { needsWindowControls, useTitlebarStyle } from "@/features/settings/titlebar";
-import { WindowControls } from "@/components/application/window-controls";
 import { useRemoteControl } from "@/hooks/use-remote-control";
 import { compareByOrder, sidebarNavRegistry, useRegistry } from "@ccgui/plugin-sdk";
 import { OnboardingEntryButton } from "@/features/onboarding/OnboardingTour";
@@ -42,20 +40,27 @@ const headerButtonClasses = cx(
   "text-foreground-icon-secondary hover:bg-background-secondary-hover hover:text-foreground-icon-primary",
 );
 
-/** Top-level nav row — icon + label, p 8, radius/2lg. */
+/** Top-level nav row — icon + label, p 8, radius/2lg. `data-sidebar-nav-item`
+ *  and `data-emphasis` are stable styling hooks (black-red preset chrome in
+ *  src/styles/black-red.css); they carry no behavior. */
 function NavItem({
   icon: Icon,
   label,
   onClick,
+  emphasis,
 }: {
   icon: IconComponent;
   label: string;
   onClick?: () => void;
+  /** The column's primary action (新建会话). */
+  emphasis?: "primary";
 }) {
   return (
     <button
       type="button"
       aria-label={label}
+      data-sidebar-nav-item=""
+      data-emphasis={emphasis}
       onClick={onClick}
       className={cx(
         "flex w-full cursor-pointer items-center gap-2 rounded-2lg p-2 transition-colors duration-150 ease",
@@ -126,9 +131,8 @@ export function DisabledNavItem({
   );
 }
 
-/** Icon button opening the session search palette (⌘L); shared by the drag
- *  strip and the flat variant's brand row. */
-function SearchPaletteButton({ onOpen }: { onOpen?: () => void }) {
+/** Icon button opening the session search palette (⌘L). */
+export function SearchPaletteButton({ onOpen }: { onOpen?: () => void }) {
   const { t } = useTranslation();
   return (
     <button
@@ -145,8 +149,7 @@ function SearchPaletteButton({ onOpen }: { onOpen?: () => void }) {
 
 /** Window drag strip reaching the overlay titlebar: macOS traffic lights
  *  float over its left edge, action icons pin right. "deep" lets the container wrappers
- *  (icon gaps) drag/zoom too; the icon buttons stay clickable. Windows
- *  仿 mac 模式在这里放自绘三色按钮。 */
+ *  (icon gaps) drag/zoom too. */
 export function SidebarDragStrip({
   onClose,
   onOpenSearch,
@@ -155,14 +158,12 @@ export function SidebarDragStrip({
   onOpenSearch?: () => void;
 }) {
   const { t } = useTranslation();
-  const titlebarStyle = useTitlebarStyle();
   return (
     <div
       data-tauri-drag-region="deep"
       className="flex h-10 w-full shrink-0 items-center justify-between gap-1 border-b border-separator-border px-3"
     >
       <div className="flex min-w-0 items-center">
-        {needsWindowControls(titlebarStyle) && <WindowControls />}
         <OnboardingEntryButton />
       </div>
       <div className="flex items-center gap-1">
@@ -214,7 +215,7 @@ export function SidebarPrimaryNav({
   const pluginEntries = [...useRegistry(sidebarNavRegistry)].sort(compareByOrder);
   return (
     <nav className="flex w-full shrink-0 flex-col gap-1">
-      <NavItem icon={MessageSquarePlus} label={t("chat.newSession")} onClick={onNewSession} />
+      <NavItem icon={MessageSquarePlus} label={t("chat.newSession")} onClick={onNewSession} emphasis="primary" />
       <NavItem icon={LayoutGrid} label={t("plugins.hub.title")} onClick={onOpenPlugins} />
       {onNewBrowser && (
         <NavItem icon={Globe} label={t("chat.newBrowser")} onClick={onNewBrowser} />
@@ -272,6 +273,7 @@ export function SidebarContextMenus({
   onCloseThreadMenu,
   onCloseBlankMenu,
   onWorkspaceAlias,
+  onWorkspaceEngineAccess,
   onSetWorkspaceArchived,
   onNewWorktree,
   onDeleteWorktree,
@@ -288,6 +290,7 @@ export function SidebarContextMenus({
   onCloseThreadMenu: () => void;
   onCloseBlankMenu: () => void;
   onWorkspaceAlias?: (id: string) => void;
+  onWorkspaceEngineAccess?: (id: string) => void;
   onSetWorkspaceArchived?: (id: string, archived: boolean) => void;
   /** 工作区菜单「新建 Worktree…」：目标行是普通工作区或 worktree 子行均可。 */
   onNewWorktree?: (workspaceId: string) => void;
@@ -303,11 +306,12 @@ export function SidebarContextMenus({
   return (
     <>
       {sidebarSession && <SessionSidebarWorkspaceDialog key={`${sidebarSession.engine}/${sidebarSession.sessionId}/${sidebarSession.workspacePath}`} session={sidebarSession} onClose={() => setSidebarSession((current) => current === sidebarSession ? null : current)} />}
-      {workspaceMenu && (onWorkspaceAlias || onSetWorkspaceArchived) && (
+      {workspaceMenu && (onWorkspaceAlias || onWorkspaceEngineAccess || onSetWorkspaceArchived) && (
         <WorkspaceContextMenu
           menu={workspaceMenu}
           onClose={onCloseWorkspaceMenu}
           onSetAlias={onWorkspaceAlias}
+          onSetEngineAccess={onWorkspaceEngineAccess}
           onSetArchived={onSetWorkspaceArchived}
           onNewWorktree={onNewWorktree}
           onDeleteWorktree={onDeleteWorktree}

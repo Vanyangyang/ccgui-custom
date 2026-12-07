@@ -6,6 +6,7 @@ import FolderOpen from "lucide-react/dist/esm/icons/folder-open";
 import FolderPlus from "lucide-react/dist/esm/icons/folder-plus";
 import GitBranchPlus from "lucide-react/dist/esm/icons/git-branch-plus";
 import Pencil from "lucide-react/dist/esm/icons/pencil";
+import ShieldOff from "lucide-react/dist/esm/icons/shield-off";
 import Trash2 from "lucide-react/dist/esm/icons/trash-2";
 import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import { useChatStore } from "@/features/chat/store";
@@ -43,6 +44,7 @@ interface WorkspaceMenuEntriesOptions {
   lockReason: string | undefined;
   t: TFunction;
   onSetAlias?: (workspaceId: string) => void;
+  onSetEngineAccess?: (workspaceId: string) => void;
   onSetArchived?: (workspaceId: string, archived: boolean) => void;
   onNewWorktree?: (workspaceId: string) => void;
   onDeleteWorktree?: (workspaceId: string) => void;
@@ -58,6 +60,7 @@ function buildWorkspaceMenuEntries({
   lockReason,
   t,
   onSetAlias,
+  onSetEngineAccess,
   onSetArchived,
   onNewWorktree,
   onDeleteWorktree,
@@ -77,6 +80,14 @@ function buildWorkspaceMenuEntries({
       label: t("chat.setWorkspaceAlias"),
       icon: <Pencil className="size-4" aria-hidden />,
       onSelect: () => onSetAlias(menu.workspaceId),
+    });
+  }
+  if (onSetEngineAccess && !isWorktree && workspace) {
+    entries.push({
+      id: "engine-access",
+      label: t("chat.workspaceEngineAccess"),
+      icon: <ShieldOff className="size-4" aria-hidden />,
+      onSelect: () => onSetEngineAccess(menu.workspaceId),
     });
   }
   if ((isWorktree || isSelfDev) && workspace) {
@@ -128,6 +139,7 @@ export function WorkspaceContextMenu({
   menu,
   onClose,
   onSetAlias,
+  onSetEngineAccess,
   onSetArchived,
   onNewWorktree,
   onDeleteWorktree,
@@ -135,6 +147,7 @@ export function WorkspaceContextMenu({
   menu: WorkspaceMenuState;
   onClose: () => void;
   onSetAlias?: (workspaceId: string) => void;
+  onSetEngineAccess?: (workspaceId: string) => void;
   onSetArchived?: (workspaceId: string, archived: boolean) => void;
   onNewWorktree?: (workspaceId: string) => void;
   onDeleteWorktree?: (workspaceId: string) => void;
@@ -159,6 +172,7 @@ export function WorkspaceContextMenu({
     lockReason,
     t,
     onSetAlias,
+    onSetEngineAccess,
     onSetArchived,
     onNewWorktree,
     onDeleteWorktree,

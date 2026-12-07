@@ -35,7 +35,14 @@ export function ProjectViewsCard({ workspaces }: { workspaces: Workspace[] }) {
   const save = () => void run(async () => {
     if (!draft) return;
     if (!draft.name.trim() || !draft.members.length || draft.members.some((m) => !m.label.trim()) || !draft.members.some((m) => normalizeProjectPath(m.path) === normalizeProjectPath(draft.defaultPath))) throw new Error(t("projects.required"));
-    await useProjectsStore.getState().save(draft);
+    const normalized: ProjectInput = {
+      ...draft,
+      members: draft.members.map((m) => {
+        const desc = m.description?.trim();
+        return desc ? { ...m, description: desc } : { id: m.id, path: m.path, label: m.label, role: m.role };
+      }),
+    };
+    await useProjectsStore.getState().save(normalized);
     setDraft(null);
   });
   return <section className="flex flex-col gap-2" data-testid="project-views-card">
@@ -50,7 +57,7 @@ export function ProjectViewsCard({ workspaces }: { workspaces: Workspace[] }) {
       {projects.map((project) => <div key={project.id} className="flex items-center justify-between gap-3 p-4 max-sm:flex-col max-sm:items-stretch">
         <div className="min-w-0 flex-1"><p className="text-body-medium text-text-primary">{project.name}</p><p className="break-all text-body-2-regular text-text-tertiary">{project.defaultPath}</p>
           {project.sourcePluginId && <p className="text-body-2-regular text-text-tertiary">{t("projects.source", { source: project.sourcePluginId })} · {t("projects.pluginManaged")}</p>}
-          <ul className="text-body-2-regular text-text-secondary">{project.members.map((m) => <li key={m.id}>{m.label}{m.status !== "available" && ` · ${t(`projects.${m.status}`)}`}</li>)}</ul>
+          <ul className="text-body-2-regular text-text-secondary">{project.members.map((m) => <li key={m.id}>{m.label}{m.description ? ` — ${m.description}` : ""}{m.status !== "available" && ` · ${t(`projects.${m.status}`)}`}</li>)}</ul>
         </div>
         <div className="flex shrink-0 flex-wrap gap-2">
           {!project.sourcePluginId && <Button variant="secondary" size="small" disabled={busy || !!draft} onClick={() => { setError(null); setDraft({ id: project.id, name: project.name, defaultPath: project.defaultPath, members: project.members.map(({ status: _status, ...m }) => m) }); }}>{t("projects.edit")}</Button>}
@@ -66,6 +73,7 @@ export function ProjectViewsCard({ workspaces }: { workspaces: Workspace[] }) {
         {draft.members.map((member) => <div key={member.id} className="flex flex-col gap-2 rounded-xl border border-border-secondary p-3">
           <p className="break-all text-body-2-regular text-text-tertiary">{member.path}</p>
           <Input label={t("projects.label")} value={member.label} isDisabled={busy} onChange={(label) => setDraft({ ...draft, members: draft.members.map((m) => m.id === member.id ? { ...m, label } : m) })} />
+          <Input label={t("projects.memberDescription")} placeholder={t("projects.memberDescriptionPlaceholder")} value={member.description ?? ""} isDisabled={busy} onChange={(description) => setDraft({ ...draft, members: draft.members.map((m) => m.id === member.id ? { ...m, description } : m) })} />
           <div><Button variant="secondary" size="small" disabled={busy} onClick={() => setDraft({ ...draft, members: draft.members.filter((m) => m.id !== member.id) })}>{t("projects.removeMember")}</Button></div>
         </div>)}
         <div className="flex flex-wrap gap-2">

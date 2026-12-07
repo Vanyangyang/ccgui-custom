@@ -17,7 +17,7 @@ import {
 import { ARCHIVED_SECTION_ID } from "@/components/application/ai-chat/use-sidebar-state";
 import { Input } from "@/components/base/input/input";
 import { RecentThreadList, RepoItem, SidebarDisclosure } from "@/components/application/ai-chat/repo-tree";
-import type { AiChatRepo, AiChatRepoSection, AiChatThread, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
+import type { AiChatRepo, AiChatRepoSection, AiChatThread, ThreadAction, ThreadBatchDelete } from "@/components/application/ai-chat/sidebar-types";
 import type { SidebarChatListMode } from "@/components/application/ai-chat/use-sidebar-state";
 import {
   CrossSessionCommsToggleButton,
@@ -215,6 +215,7 @@ export function WorkspaceSection({
   activeThreadId,
   onThreadSelect,
   onThreadAction,
+  onDeleteThreads,
   onThreadContextMenu,
   onAddWorkspace,
   onRemoveWorkspace,
@@ -243,6 +244,7 @@ export function WorkspaceSection({
   activeThreadId?: string;
   onThreadSelect?: (id: string) => void;
   onThreadAction?: (id: string, action: ThreadAction) => void;
+  onDeleteThreads?: ThreadBatchDelete;
   /** Right-click on a thread row (thread context menu). */
   onThreadContextMenu?: (event: ReactMouseEvent<HTMLElement>, threadId: string, workspacePath?: string) => void;
   onAddWorkspace?: () => void;
@@ -396,6 +398,7 @@ export function WorkspaceSection({
           activeThreadId={activeThreadId}
           onThreadSelect={onThreadSelect}
           onThreadAction={onThreadAction}
+          onDeleteThreads={onDeleteThreads}
           onThreadContextMenu={onThreadContextMenu}
         />
       )}

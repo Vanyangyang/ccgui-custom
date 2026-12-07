@@ -50,15 +50,26 @@ export function useCollapsedGroups() {
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(readCollapsedGroups);
   const toggleGroup = useCallback(
     (groupId: string) => {
-      const next = new Set(collapsedGroups);
-      if (next.has(groupId)) next.delete(groupId);
-      else next.add(groupId);
-      setCollapsedGroups(next);
-      writeCollapsedGroups(next);
+      setCollapsedGroups((prev) => {
+        const next = new Set(prev);
+        if (next.has(groupId)) next.delete(groupId);
+        else next.add(groupId);
+        writeCollapsedGroups(next);
+        return next;
+      });
     },
-    [collapsedGroups],
+    [],
   );
-  return { collapsedGroups, toggleGroup };
+  const expandGroup = useCallback((groupId: string) => {
+    setCollapsedGroups((prev) => {
+      if (!prev.has(groupId)) return prev;
+      const next = new Set(prev);
+      next.delete(groupId);
+      writeCollapsedGroups(next);
+      return next;
+    });
+  }, []);
+  return { collapsedGroups, toggleGroup, expandGroup };
 }
 
 /** localStorage key for the expanded workspace id set. */
@@ -121,6 +132,26 @@ export function useExpandedWorkspaces(allRepos: AiChatRepo[], activeThreadId?: s
     },
     [allRepos],
   );
+  const expandRepo = useCallback(
+    (repo: AiChatRepo) => {
+      const id = repo.id;
+      if (!id) return;
+      setExpandedWorkspaces((prev) => {
+        if (prev?.has(id)) return prev;
+        if (!prev && repo.defaultOpen) return prev;
+        const base =
+          prev ??
+          new Set(
+            allRepos.flatMap((r) => (r.defaultOpen && r.id ? [r.id] : [])),
+          );
+        if (base.has(id)) return prev;
+        const next = new Set(base);
+        next.add(id);
+        return next;
+      });
+    },
+    [allRepos],
+  );
   // Persist after commit, not inside the updater: React may replay updater
   // functions, and a replayed localStorage write would be a duplicate side
   // effect. null = the user never toggled, so there is nothing to store yet;
@@ -144,7 +175,7 @@ export function useExpandedWorkspaces(allRepos: AiChatRepo[], activeThreadId?: s
       if (!isRepoExpanded(repo)) toggleRepoExpanded(repo);
     }
   }
-  return { isRepoExpanded, toggleRepoExpanded };
+  return { isRepoExpanded, toggleRepoExpanded, expandRepo };
 }
 
 /** Workspace right-click menu: pointer-anchored, one open at a time. The
@@ -152,15 +183,16 @@ export function useExpandedWorkspaces(allRepos: AiChatRepo[], activeThreadId?: s
 export function useWorkspaceMenu(
   onWorkspaceAlias?: (id: string) => void,
   onSetWorkspaceArchived?: (id: string, archived: boolean) => void,
+  onWorkspaceEngineAccess?: (id: string) => void,
 ) {
   const [workspaceMenu, setWorkspaceMenu] = useState<WorkspaceMenuState | null>(null);
   const openWorkspaceMenu = useCallback(
     (event: ReactMouseEvent<HTMLElement>, workspaceId: string, archived = false) => {
-      if (!onWorkspaceAlias && !onSetWorkspaceArchived) return;
+      if (!onWorkspaceAlias && !onSetWorkspaceArchived && !onWorkspaceEngineAccess) return;
       event.preventDefault();
       setWorkspaceMenu({ x: event.clientX, y: event.clientY, workspaceId, archived });
     },
-    [onWorkspaceAlias, onSetWorkspaceArchived],
+    [onWorkspaceAlias, onSetWorkspaceArchived, onWorkspaceEngineAccess],
   );
   const openArchivedMenu = useCallback(
     (event: ReactMouseEvent<HTMLElement>, workspaceId: string) =>
@@ -208,15 +240,21 @@ export function useThreadMenu(
 /** Session search palette: ⌘L toggles it from anywhere. The binding lives
  *  in the shortcut runtime (default ⌘L, configurable in Settings →
  *  Shortcuts); the palette itself owns its query state. */
-export function useSearchPalette() {
+export function useSearchPalette(registerShortcut = true) {
   const [searchOpen, setSearchOpen] = useState(false);
   const openSearch = useCallback(() => setSearchOpen(true), []);
   const closeSearch = useCallback(() => setSearchOpen(false), []);
 
-  useEffect(() => registerShortcutHandler("sidebarSearch", () => setSearchOpen((v) => !v)), []);
+  useEffect(() => {
+    if (registerShortcut) {
+      return registerShortcutHandler("sidebarSearch", () => setSearchOpen((v) => !v));
+    }
+  }, [registerShortcut]);
 
   return { searchOpen, openSearch, closeSearch };
 }
+
+export type SearchPaletteState = ReturnType<typeof useSearchPalette>;
 
 /** 【全部会话】侧栏列表模式：按工作区分组，或合成一张按最后对话时间排序的表。 */
 const CHAT_LIST_MODE_KEY = "ccgui-next.sidebarChatListMode:v1";

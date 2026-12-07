@@ -32,6 +32,8 @@ pub struct ProjectMember {
     pub label: String,
     pub role: MemberRole,
     pub status: MemberStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -52,6 +54,8 @@ pub struct ProjectMemberInput {
     pub path: String,
     pub label: String,
     pub role: MemberRole,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -71,11 +75,28 @@ fn valid_text(value: &str, max: usize, field: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn normalize_description(value: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = value else { return Ok(None); };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    valid_text(trimmed, 200, "member description")?;
+    Ok(Some(trimmed.to_owned()))
+}
+
 pub(crate) fn local_path(value: &str) -> Result<&Path, String> {
     let slash = value.replace('\\', "/");
+    // canonicalize() produces a verbatim drive prefix on Windows. UNC shares
+    // and device namespaces remain ineligible for native workspace authority.
+    #[cfg(windows)]
+    let local_verbatim = matches!(Path::new(value).components().next(),
+        Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_)));
+    #[cfg(not(windows))]
+    let local_verbatim = false;
     if value.trim() != value
         || value.chars().any(char::is_control)
-        || slash.starts_with("//")
+        || (slash.starts_with("//") && !local_verbatim)
         || slash.contains("://")
         || !Path::new(value).is_absolute()
     {
@@ -234,52 +255,6 @@ fn authorize_memory_source_with_archives(
     Ok(format!("{}:{}:{}:{:?}", project.id, member.id, current, member.role))
 }
 
-/// Read-only native authorization. Both paths must still name their recorded
-/// local identities; a retargeted symlink cannot inherit the old membership.
-/// Exact executable workspace registration/archive checks belong to the caller.
-pub(crate) fn authorize_task_target(
-    conn: &Connection, parent: &str, target: &str, same_path: fn(&str, &str) -> bool,
-) -> Result<(), String> {
-    let parent_identity = identity(local_path(parent)?)?;
-    let target_identity = identity(local_path(target)?)?;
-    let roots = registered_roots(conn)?;
-    let projects = storage::read(conn).map_err(|e| e.to_string())?;
-    let available = |member: &StoredMember, path: &str, expected: &str| {
-        // Use the caller's established workspace spelling equivalence. Canonical
-        // identity detects retargeting; it must not grant an unlisted alias a role.
-        same_path(&member.path, path) && member.canonical_identity == expected
-            && member_status(&member.path, &member.canonical_identity, &roots) == MemberStatus::Available
-    };
-    if projects.iter().any(|project| {
-        project.members.iter().any(|m| available(m, parent, &parent_identity))
-            && project.members.iter().any(|m| m.role == MemberRole::Development && available(m, target, &target_identity))
-    }) {
-        Ok(())
-    } else {
-        Err("Cross-workspace child must target an available development member of the parent's registered project".into())
-    }
-}
-
-/// Explicit external grants cannot turn a reference (including a registered
-/// descendant/alias) into an execution target or bless stale member identities.
-pub(crate) fn external_task_target_reason(conn: &Connection, target: &str, target_identity: &str) -> Result<Option<&'static str>, String> {
-    let within = |root: &str, value: &str| value == root || value.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'));
-    for project in storage::read(conn).map_err(|e| e.to_string())? {
-        for member in project.members {
-            if member.role == MemberRole::Reference {
-                let current = local_path(&member.path).and_then(identity).ok();
-                if within(&member.canonical_identity, target_identity) || current.as_deref().is_some_and(|root| within(root, target_identity)) {
-                    return Ok(Some("reference"));
-                }
-            }
-            if crate::leader::same_workspace(&member.path, target) && member.canonical_identity != target_identity {
-                return Ok(Some("changed"));
-            }
-        }
-    }
-    Ok(None)
-}
-
 fn materialize(project: StoredProject, roots: &[String]) -> WorkspaceProject {
     WorkspaceProject {
         id: project.id,
@@ -296,6 +271,7 @@ fn materialize(project: StoredProject, roots: &[String]) -> WorkspaceProject {
                 path: m.path,
                 label: m.label,
                 role: m.role,
+                description: m.description,
             })
             .collect(),
     }
@@ -367,6 +343,7 @@ fn save_in_transaction(
     for member in &input.members {
         valid_text(&member.id, 200, "member id")?;
         valid_text(&member.label, 120, "member label")?;
+        normalize_description(member.description.as_deref())?;
         let path = local_path(&member.path)?;
         if !ids.insert(&member.id) {
             return Err("duplicate member id".into());
@@ -399,14 +376,18 @@ fn save_in_transaction(
             .members
             .into_iter()
             .zip(validated)
-            .map(|(m, canonical_identity)| StoredMember {
-                id: m.id,
-                path: m.path,
-                label: m.label,
-                role: m.role,
-                canonical_identity,
+            .map(|(m, canonical_identity)| {
+                let description = normalize_description(m.description.as_deref())?;
+                Ok(StoredMember {
+                    id: m.id,
+                    path: m.path,
+                    label: m.label,
+                    role: m.role,
+                    description,
+                    canonical_identity,
+                })
             })
-            .collect(),
+            .collect::<Result<Vec<_>, String>>()?,
     };
     if let Some(index) = projects.iter().position(|p| p.id == id) {
         projects[index] = saved.clone();
@@ -473,6 +454,370 @@ pub(crate) fn publish_workspace_project(
         .emitters
         .emit_json("workspace-projects://changed", "null");
     Ok(result)
+}
+
+pub(crate) const WORKSPACE_ROUTING_HEADER: &str = "[CCGUI Workspace Routing Map (read-only)]";
+const MAX_ROUTING_WORKSPACES: usize = 24;
+const MAX_ROUTING_BYTES: usize = 4096;
+
+/// Read-only workspace routing context for local conversations.
+/// - Lists matching `WorkspaceProject`s (with default root, labels, paths and
+///   responsibility notes); when outside any project, expands registered
+///   projects first and lists remaining standalone workspaces without duplication.
+/// - When inside a sub-project, compactly surfaces other registered projects so
+///   single-member projects never mask sibling project groups.
+/// - If `current_workspace` contains nested registered local child workspaces,
+///   adds a gentle reminder to dispatch via `task_spawn(workspace_path)` rather
+///   than editing across workspace boundaries.
+pub(crate) fn routing_instructions(
+    db: &crate::db::Db,
+    current_workspace: &str,
+) -> Result<Option<String>, String> {
+    routing_instructions_for_engine(db, current_workspace, None)
+}
+
+pub(crate) fn routing_instructions_for_engine(
+    db: &crate::db::Db,
+    current_workspace: &str,
+    engine: Option<&str>,
+) -> Result<Option<String>, String> {
+    let settings = crate::settings::read_settings().unwrap_or_default();
+    let conn = db.0.lock();
+    let denied = match engine {
+        Some(engine) => crate::workspace_engine_access::DeniedSet::from_map(
+            &conn,
+            &settings.workspace_denied_engines,
+            engine,
+        )?,
+        None => crate::workspace_engine_access::DeniedSet::default(),
+    };
+    routing_instructions_inner_with_denied(&conn, current_workspace, &settings.archived_workspaces, &denied)
+}
+
+pub(crate) fn routing_instructions_inner(
+    conn: &Connection,
+    current_workspace: &str,
+    archived: &[String],
+) -> Result<Option<String>, String> {
+    routing_instructions_inner_with_denied(
+        conn,
+        current_workspace,
+        archived,
+        &crate::workspace_engine_access::DeniedSet::default(),
+    )
+}
+
+pub(crate) fn routing_instructions_inner_with_denied(
+    conn: &Connection,
+    current_workspace: &str,
+    archived: &[String],
+    denied: &crate::workspace_engine_access::DeniedSet,
+) -> Result<Option<String>, String> {
+    let Ok(current_path) = local_path(current_workspace) else {
+        return Ok(None);
+    };
+    let Ok(current_id) = identity(current_path) else {
+        return Ok(None);
+    };
+    if denied.denies_path(current_workspace) || denied.denies_path(&current_id) {
+        return Ok(None);
+    }
+    let has_workspaces: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspaces')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !has_workspaces {
+        return Ok(None);
+    }
+    let columns: Vec<String> = conn
+        .prepare("PRAGMA table_info(workspaces)")
+        .map_err(|e| e.to_string())?
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let has_name_col = columns.iter().any(|c| c == "name");
+    let has_meta_col = columns.iter().any(|c| c == "meta");
+    let query_sql = match (has_name_col, has_meta_col) {
+        (true, true) => "SELECT id,path,name,meta FROM workspaces ORDER BY path",
+        (false, true) => "SELECT id,path,'',meta FROM workspaces ORDER BY path",
+        (true, false) => "SELECT id,path,name,NULL FROM workspaces ORDER BY path",
+        (false, false) => "SELECT id,path,'',NULL FROM workspaces ORDER BY path",
+    };
+    let mut stmt = conn.prepare(query_sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut local_workspaces: Vec<(String, String, String)> = Vec::new();
+    for row in rows {
+        let (id, path, raw_name, meta) = row.map_err(|e| e.to_string())?;
+        if archived.contains(&id)
+            || denied.denies_workspace_id(&id)
+            || denied.denies_path(&path)
+        {
+            continue;
+        }
+        if let Some(meta) = meta {
+            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&meta) else {
+                continue;
+            };
+            if parsed.get("wsl").is_some() || parsed.get("remote").is_some() {
+                continue;
+            }
+        }
+        if let Ok(local) = local_path(&path) {
+            if let Ok(canon) = identity(local) {
+                if !local_workspaces.iter().any(|(_, c, _)| c == &canon) {
+                    let display_name = if raw_name.trim().is_empty() {
+                        local
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.clone())
+                    } else {
+                        raw_name
+                    };
+                    local_workspaces.push((path, canon, display_name));
+                }
+            }
+        }
+    }
+    let current_prefix = format!("{current_id}/");
+    let nested: Vec<&(String, String, String)> = local_workspaces
+        .iter()
+        .filter(|(_, canon, _)| canon.starts_with(&current_prefix))
+        .collect();
+    let has_kv: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='plugin_kv')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let projects: Vec<StoredProject> = if has_kv {
+        storage::read(conn)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|mut project| {
+                if !denied.is_empty() {
+                    project.members.retain(|member| {
+                        !denied.denies_path(&member.path)
+                            && !denied.denies_path(&member.canonical_identity)
+                    });
+                }
+                (!project.members.is_empty()).then_some(project)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (matching_projects, other_projects): (Vec<&StoredProject>, Vec<&StoredProject>) = projects
+        .iter()
+        .partition(|project| {
+            project.members.iter().any(|member| {
+                member.canonical_identity == current_id
+                    || crate::leader::same_workspace(&member.path, current_workspace)
+            })
+        });
+    let other_workspaces: Vec<&(String, String, String)> = local_workspaces
+        .iter()
+        .filter(|(_, canon, _)| canon != &current_id)
+        .collect();
+
+    if matching_projects.is_empty()
+        && other_projects.is_empty()
+        && nested.is_empty()
+        && other_workspaces.is_empty()
+    {
+        return Ok(None);
+    }
+
+    let matching_member_ids: HashSet<&str> = matching_projects
+        .iter()
+        .flat_map(|p| p.members.iter().map(|m| m.canonical_identity.as_str()))
+        .collect();
+
+    let mut footer_lines: Vec<String> = Vec::new();
+    if !nested.is_empty() {
+        let nested_list = nested
+            .iter()
+            .take(12)
+            .map(|(path, canon, name)| {
+                if matching_member_ids.contains(canon.as_str()) {
+                    name.clone()
+                } else {
+                    format!("{name} ({path})")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        footer_lines.push(format!(
+            "Nested atomic workspaces under current directory (each owns its own skills/rules; prefer task_spawn(workspace_path) instead of editing across boundaries): {nested_list}"
+        ));
+    }
+    footer_lines.push("Solve tasks directly in your current workspace when atomic here; dispatch via task_spawn(workspace_path) when another workspace's skills, rules or files are needed.".into());
+
+    let footer_bytes: usize = footer_lines.iter().map(|l| l.len() + 1).sum();
+    let body_budget = MAX_ROUTING_BYTES.saturating_sub(footer_bytes);
+
+    let format_project_header = |project: &StoredProject| -> String {
+        let visible_default = project
+            .members
+            .iter()
+            .any(|m| m.path == project.default_path)
+            && !denied.denies_path(&project.default_path);
+        if visible_default {
+            format!("Project: {} (default root: {})", project.name, project.default_path)
+        } else {
+            format!("Project: {}", project.name)
+        }
+    };
+
+    let mut lines: Vec<String> = vec![WORKSPACE_ROUTING_HEADER.into()];
+    let mut shown_project_canonicals: HashSet<&str> = HashSet::new();
+
+    let expand_projects: &[&StoredProject] = if !matching_projects.is_empty() {
+        &matching_projects
+    } else {
+        &other_projects
+    };
+    let summary_projects: &[&StoredProject] = if !matching_projects.is_empty() {
+        &other_projects
+    } else {
+        &[]
+    };
+
+    for project in expand_projects {
+        let header = format_project_header(project);
+        let used: usize = lines.iter().map(|l| l.len() + 1).sum();
+        if used + header.len() + 1 > body_budget {
+            break;
+        }
+        lines.push(header);
+        let mut omitted = 0usize;
+        for member in &project.members {
+            let is_current = member.canonical_identity == current_id
+                || crate::leader::same_workspace(&member.path, current_workspace);
+            if is_current && matching_projects.is_empty() {
+                continue;
+            }
+            let current_tag = if is_current { "[Current] " } else { "" };
+            let role_tag = if member.role == MemberRole::Reference {
+                "[Read-only] "
+            } else {
+                ""
+            };
+            let entry = match member.description.as_deref().filter(|d| !d.trim().is_empty()) {
+                Some(desc) => format!(
+                    "- {current_tag}{role_tag}{} ({}): {}",
+                    member.label, member.path, desc
+                ),
+                None => format!("- {current_tag}{role_tag}{} ({})", member.label, member.path),
+            };
+            let used: usize = lines.iter().map(|l| l.len() + 1).sum();
+            if used + entry.len() + 64 > body_budget {
+                omitted += 1;
+                continue;
+            }
+            lines.push(entry);
+            shown_project_canonicals.insert(member.canonical_identity.as_str());
+        }
+        if omitted > 0 {
+            lines.push(format!(
+                "- ... and {omitted} more project members (call get_workspace_organization)"
+            ));
+        }
+    }
+
+    if !summary_projects.is_empty() {
+        let section = "Other workspace projects (call get_workspace_organization for member details):";
+        let used: usize = lines.iter().map(|l| l.len() + 1).sum();
+        if used + section.len() + 96 <= body_budget {
+            let mut added_any = false;
+            for project in summary_projects {
+                let visible_default = project
+                    .members
+                    .iter()
+                    .any(|m| m.path == project.default_path)
+                    && !denied.denies_path(&project.default_path);
+                let line = if visible_default {
+                    format!(
+                        "- {} (default root: {}, {} members)",
+                        project.name,
+                        project.default_path,
+                        project.members.len()
+                    )
+                } else {
+                    format!("- {} ({} members)", project.name, project.members.len())
+                };
+                let current_used: usize = lines.iter().map(|l| l.len() + 1).sum::<usize>()
+                    + if added_any { 0 } else { section.len() + 1 };
+                if current_used + line.len() + 64 > body_budget {
+                    break;
+                }
+                if !added_any {
+                    lines.push(section.into());
+                    added_any = true;
+                }
+                lines.push(line);
+            }
+        }
+    }
+
+    if matching_projects.is_empty() {
+        let standalone_workspaces: Vec<&&(String, String, String)> = other_workspaces
+            .iter()
+            .filter(|(_, canon, _)| !shown_project_canonicals.contains(canon.as_str()))
+            .collect();
+        if !standalone_workspaces.is_empty() {
+            let section = "Registered local workspaces (call get_workspace_organization for full details):";
+            let used: usize = lines.iter().map(|l| l.len() + 1).sum();
+            if used + section.len() + 64 <= body_budget {
+                lines.push(section.into());
+                let mut shown = 0usize;
+                for (path, _, name) in &standalone_workspaces {
+                    if shown >= MAX_ROUTING_WORKSPACES {
+                        break;
+                    }
+                    let candidate = format!("- {name} ({path})");
+                    let current_bytes: usize = lines.iter().map(|l| l.len() + 1).sum();
+                    if current_bytes + candidate.len() + 96 > body_budget {
+                        break;
+                    }
+                    lines.push(candidate);
+                    shown += 1;
+                }
+                if shown < standalone_workspaces.len() {
+                    lines.push(format!(
+                        "- ... and {} more workspaces (call get_workspace_organization to inspect all)",
+                        standalone_workspaces.len() - shown
+                    ));
+                }
+            }
+        }
+    }
+    lines.extend(footer_lines);
+
+    let mut out = String::new();
+    for line in lines {
+        if !out.is_empty() && out.len() + 1 + line.len() > MAX_ROUTING_BYTES {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&line);
+    }
+    Ok(Some(out))
 }
 
 #[cfg(test)]

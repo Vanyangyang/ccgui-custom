@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ArchivedSessionsSection } from "./ArchivedSessionsSection";
+import { EMPTY_CHAT_GROUPS, useChatGroupStore } from "@/features/leader/chat-groups";
 import { useLeaderStore } from "@/features/leader/store";
 import { useChatStore } from "@/features/chat/store";
 import { invoke, listen } from "@/lib/transport";
@@ -42,10 +43,12 @@ beforeEach(async () => {
   snapshot = { leaders: [identity], branches: [child, grandchild], archivedGroups: [{ root: identity, title: "Saved research group", archivedAt: 100,
     members: [identity, { engine: child.engine, sessionId: child.sessionId!, workspacePath: child.workspacePath }, { engine: grandchild.engine, sessionId: grandchild.sessionId!, workspacePath: grandchild.workspacePath }], branchIds: [child.id, grandchild.id] }] };
   useLeaderStore.setState({ snapshot: { leaders: [], branches: [] }, error: null, busy: false, managing: null });
+  useChatGroupStore.setState({ snapshot: EMPTY_CHAT_GROUPS, error: null, busy: false });
   useChatStore.setState({ workspaces: [{ id: "ws", path: "/workspace", name: "Workspace", lastOpenedAt: null, sortOrder: null, groupId: null }], active: null, openTabs: [], bySession: {}, archivedSessionKeys: {} });
   vi.spyOn(useChatStore.getState(), "refreshSessions").mockResolvedValue();
   vi.mocked(ipc.listArchivedSessions).mockImplementation(async () => [...(snapshot.archivedGroups?.length ? flatMembers : []), ordinary]);
   vi.mocked(invoke).mockReset().mockImplementation(async (command) => {
+    if (command === "chat_group_snapshot") return EMPTY_CHAT_GROUPS;
     if (command === "task_group_action") snapshot = { ...snapshot, archivedGroups: [] };
     return snapshot;
   });
@@ -58,7 +61,11 @@ describe("archived task groups", () => {
     runtime.web = true;
     let connected!: (event: { payload: unknown }) => void;
     const offConnected = vi.fn(), offSessions = vi.fn();
-    vi.mocked(listen).mockImplementation(async (_event, callback) => { connected = callback; return offConnected; });
+    vi.mocked(listen).mockImplementation(async (event, callback) => {
+      if (event !== "transport://connected") return () => {};
+      connected = callback;
+      return offConnected;
+    });
     vi.mocked(listenSessionsChanged).mockResolvedValueOnce(offSessions);
     vi.mocked(invoke).mockRejectedValueOnce(new Error("Leader snapshot denied"));
     await render();
@@ -100,13 +107,13 @@ describe("archived task groups", () => {
     await act(async () => relationship.querySelector("summary")!.click());
     expect(relationship.open).toBe(true);
     expect(card.querySelectorAll("li")).toHaveLength(2); expect(card.querySelector("li li")?.textContent).toContain("Nested child");
-    expect(card.textContent).toContain("Parent: codex/archived-ui-child"); expect(card.textContent).toContain("Completed"); expect(card.textContent).toContain("Failed");
+    expect(card.textContent).toContain(i18n.t("leader.groupParent", { parent: "codex/archived-ui-child" })); expect(card.textContent).toContain("Completed"); expect(card.textContent).toContain("Failed");
     expect(card.textContent).toContain("Child result"); expect(card.textContent).toContain("Partial result"); expect(card.textContent).toContain("Review failed");
   });
   it.each([false, true])("restores the complete group through root IPC and rescan, preserving ordinary session routes (web=%s)", async (web) => {
     runtime.web = web;
     await render();
-    await act(async () => button(container, "Restore entire task group").click());
+    await act(async () => button(container, "Restore entire group").click());
     expect(invoke).toHaveBeenCalledWith("task_group_action", { ...identity, action: "restore" });
     expect(ipc.rescanSessions).toHaveBeenCalledOnce(); expect(useChatStore.getState().refreshSessions).toHaveBeenCalledOnce();
     expect(ipc.restoreSession).not.toHaveBeenCalled(); expect(container.querySelector("[data-leader-archived-group]")).toBeNull();
@@ -116,13 +123,13 @@ describe("archived task groups", () => {
   it.each([false, true])("requires explicit whole-root/all descendants irreversible deletion confirmation and sends no child deletes (web=%s)", async (web) => {
     runtime.web = web;
     await render();
-    await act(async () => button(container, "Delete entire task group").click());
+    await act(async () => button(container, "Delete entire group").click());
     expect(invoke).not.toHaveBeenCalledWith("task_group_action", expect.anything());
     let dialog = document.body.querySelector('[role="dialog"]')!;
-    expect(dialog.textContent).toContain("root and all 2 descendant conversations"); expect(dialog.textContent).toContain("cannot be undone");
+    expect(dialog.textContent).toContain("anchor and all 2 member conversations"); expect(dialog.textContent).toContain("cannot be undone");
     await act(async () => button(dialog, "Cancel").click()); expect(snapshot.archivedGroups).toHaveLength(1);
-    await act(async () => button(container, "Delete entire task group").click()); dialog = document.body.querySelector('[role="dialog"]')!;
-    await act(async () => button(dialog, "Delete entire task group").click());
+    await act(async () => button(container, "Delete entire group").click()); dialog = document.body.querySelector('[role="dialog"]')!;
+    await act(async () => button(dialog, "Delete entire group").click());
     expect(invoke).toHaveBeenCalledWith("task_group_action", { ...identity, action: "delete" });
     expect(ipc.deleteSession).not.toHaveBeenCalled(); expect(ipc.deleteRemoteSession).not.toHaveBeenCalled();
   });
@@ -136,17 +143,17 @@ describe("archived task groups", () => {
     await render();
     const card = container.querySelector("[data-leader-archived-group]")!;
     expect(card.textContent).toContain("Archived research child");
-    expect(card.textContent).toContain("Archived child task");
+    expect(card.textContent).toContain("Archived collaboration session");
     await act(async () => card.querySelector("summary")!.click());
     // The tree starts at the child's own branch under its parent.
     expect(card.querySelectorAll("li")).toHaveLength(2);
     expect(card.querySelector("li")!.textContent).toContain("Research child");
-    expect(card.querySelector("li")!.textContent).toContain("Parent: claude/archived-ui-root");
-    await act(async () => button(container, "Delete child task").click());
+    expect(card.querySelector("li")!.textContent).toContain(i18n.t("leader.groupParent", { parent: "claude/archived-ui-root" }));
+    await act(async () => button(container, "Delete collaboration session").click());
     const dialog = document.body.querySelector('[role="dialog"]')!;
-    expect(dialog.textContent).toContain("its 2 conversations"); expect(dialog.textContent).toContain("parent conversation is kept");
+    expect(dialog.textContent).toContain("its 2 conversations"); expect(dialog.textContent).toContain("The main session is kept");
     await act(async () => button(dialog, "Cancel").click());
-    await act(async () => button(container, "Restore child task").click());
+    await act(async () => button(container, "Restore collaboration session").click());
     expect(invoke).toHaveBeenCalledWith("task_group_action", { ...childChat, action: "restore" });
     expect(container.querySelector("[data-leader-archived-group]")).toBeNull();
   });
@@ -154,13 +161,13 @@ describe("archived task groups", () => {
     await render();
     let reject!: (error: Error) => void;
     vi.mocked(invoke).mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }));
-    await act(async () => { button(container, "Restore entire task group").click(); button(container, "Restore entire task group").click(); });
+    await act(async () => { button(container, "Restore entire group").click(); button(container, "Restore entire group").click(); });
     expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "task_group_action")).toHaveLength(1);
-    expect(button(container, "Restore").disabled).toBe(true); expect(button(container, "Delete entire task group").disabled).toBe(true);
+    expect(button(container, "Restore").disabled).toBe(true); expect(button(container, "Delete entire group").disabled).toBe(true);
     await act(async () => reject(new Error("Group restore unavailable")));
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("Group restore unavailable");
-    expect(container.querySelector("[data-leader-archived-group]")).toBeTruthy(); expect(button(container, "Restore entire task group").disabled).toBe(false);
-    await act(async () => button(container, "Restore entire task group").click()); expect(container.querySelector("[data-leader-archived-group]")).toBeNull();
+    expect(container.querySelector("[data-leader-archived-group]")).toBeTruthy(); expect(button(container, "Restore entire group").disabled).toBe(false);
+    await act(async () => button(container, "Restore entire group").click()); expect(container.querySelector("[data-leader-archived-group]")).toBeNull();
   });
   it("accepts old snapshots without archivedGroups and keeps normal archive deletion behavior", async () => {
     snapshot = { leaders: [], branches: [] };
@@ -175,17 +182,17 @@ describe("archived task groups", () => {
     await render();
     const card = container.querySelector("[data-leader-archived-group]")!;
     expect(card.querySelector('[role="alert"]')?.textContent).toBe("Deletion incomplete; already deleted records cannot be restored. Retry deleting the whole group to finish.");
-    expect(button(card, "Restore entire task group").disabled).toBe(true);
+    expect(button(card, "Restore entire group").disabled).toBe(true);
     expect(container.textContent).not.toContain("Duplicated");
-    await act(async () => button(card, "Restore entire task group").click());
+    await act(async () => button(card, "Restore entire group").click());
     expect(invoke).not.toHaveBeenCalledWith("task_group_action", expect.anything());
     expect(ipc.restoreSession).not.toHaveBeenCalled();
-    const retry = button(card, "Retry deleting entire task group"); expect(retry.disabled).toBe(false);
+    const retry = button(card, "Retry deleting entire group"); expect(retry.disabled).toBe(false);
     await act(async () => retry.click());
     expect(invoke).not.toHaveBeenCalledWith("task_group_action", expect.anything());
     const dialog = document.body.querySelector('[role="dialog"]')!;
-    expect(dialog.textContent).toContain("root and all 2 descendant conversations");
-    await act(async () => button(dialog, "Delete entire task group").click());
+    expect(dialog.textContent).toContain("anchor and all 2 member conversations");
+    await act(async () => button(dialog, "Delete entire group").click());
     expect(invoke).toHaveBeenCalledWith("task_group_action", { ...identity, action: "delete" });
     expect(ipc.deleteSession).not.toHaveBeenCalled();
   });

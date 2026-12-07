@@ -37,8 +37,9 @@ it("keeps handoff history collapsed while the successor is selected and preserve
   expect(historyButton()?.tabIndex).toBe(0);
   await act(async () => historyButton()!.click());
   expect(historyButton()?.getAttribute("aria-expanded")).toBe("true");
-  expect(node.textContent).toContain("leader.state.handed_off");
   const select = (label: string) => [...node.querySelectorAll<HTMLButtonElement>("button[data-thread-select]")].find((button) => button.textContent?.includes(label))!;
+  expect(select("Old task").closest(".group")?.querySelector('[data-testid="leader-branch-status"]')).toBeNull();
+  expect(select("Old task").title).toContain("leader.state.handed_off");
   await act(async () => select("Old task").click());
   await act(async () => select("Next task").click());
   expect(onThreadSelect.mock.calls).toEqual([["codex/old-collapse"], ["codex/next-collapse"]]);

@@ -31,7 +31,31 @@ describe("project settings", () => {
     expect(container.textContent).not.toContain("projects.roleHint");
     await click("projects.edit");
     expect(container.querySelector('select[aria-label="projects.role"]')).toBeNull();
-    expect([...container.querySelectorAll("input")].map((input) => input.value)).toEqual(["P", "Game"]);
+    expect([...container.querySelectorAll("input")].map((input) => input.value)).toEqual(["P", "Game", ""]);
+  });
+  it("edits and saves optional member responsibility descriptions", async () => {
+    mocks.save.mockImplementation(async (input) => ({
+      ...input,
+      id: input.id ?? "p",
+      members: input.members.map((m: Record<string, unknown>) => ({ ...m, status: "available" })),
+    }));
+    await click("projects.edit");
+    const inputs = [...container.querySelectorAll("input")];
+    const descInput = inputs[2]!;
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      setValue.call(descInput, "  负责 Godot 游戏实现  ");
+      descInput.dispatchEvent(new Event("input", { bubbles: true }));
+      descInput.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await click("common.save");
+    expect(mocks.save).toHaveBeenCalledWith({
+      id: "p",
+      name: "P",
+      defaultPath: "G:/game",
+      members: [{ id: "m", path: "G:/game", label: "Game", role: "development", description: "负责 Godot 游戏实现" }],
+    });
+    expect(container.textContent).toContain("Game — 负责 Godot 游戏实现");
   });
   it("keeps the editor and fields when save fails", async () => {
     mocks.save.mockRejectedValue(new Error("disk full"));

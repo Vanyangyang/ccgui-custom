@@ -1,12 +1,14 @@
 import { useDeferredValue, useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { Streamdown, type StreamdownTranslations } from "streamdown";
+import { Streamdown, defaultUrlTransform, type StreamdownTranslations } from "streamdown";
 import { code } from "@streamdown/code";
 import { math } from "@streamdown/math";
 import { mermaid } from "@streamdown/mermaid";
 import { cjk } from "@streamdown/cjk";
 import "katex/dist/katex.min.css";
 import { fileUrl, openExternal } from "@/lib/platform";
+import { isChatLinkUrl, normalizeChatLink, parseChatLink } from "@/lib/chatLinks";
+import { openChatLink } from "@/features/chat/chat-link-navigation";
 
 // Plugins are stateless singletons; a module-level reference keeps the
 // Streamdown `plugins` prop stable across renders.
@@ -83,6 +85,20 @@ export function MarkdownPreview({ path, draft }: { path: string; draft: string }
       ),
       a: (props: React.AnchorHTMLAttributes<HTMLAnchorElement>) => {
         const href = props.href ?? "";
+        if (isChatLinkUrl(href) && parseChatLink(href)) {
+          const canonical = normalizeChatLink(href) ?? href;
+          return (
+            <a
+              {...props}
+              href={canonical}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                void openChatLink(canonical);
+              }}
+            />
+          );
+        }
         if (/^https?:/i.test(href)) {
           return (
             <a
@@ -136,6 +152,11 @@ export function MarkdownPreview({ path, draft }: { path: string; draft: string }
         plugins={PLUGINS}
         components={components}
         translations={translations}
+        urlTransform={(url, key, node) =>
+          key !== "src" && isChatLinkUrl(url)
+            ? (normalizeChatLink(url) ?? "")
+            : defaultUrlTransform(url, key, node)
+        }
         // External links are handed to the OS browser above; Streamdown's
         // link-safety modal would be a second, redundant gate.
         linkSafety={{ enabled: false }}

@@ -42,12 +42,14 @@ impl Fixture {
                     path,
                     label: "Development".into(),
                     role: MemberRole::Development,
+                    description: None,
                 },
                 ProjectMemberInput {
                     id: "nested".into(),
                     path: self.root.join("nested").to_str().unwrap().into(),
                     label: "Reference".into(),
                     role: MemberRole::Reference,
+                    description: None,
                 },
             ],
         }
@@ -240,6 +242,7 @@ fn legacy_record(f: &Fixture) -> StoredProject {
                 path: m.path,
                 label: m.label,
                 role: m.role,
+                description: m.description,
             })
             .collect(),
     }
@@ -517,6 +520,205 @@ fn windows_case_and_separator_aliases_are_duplicates() {
     assert!(save_inner(&mut f.conn, input, None)
         .unwrap_err()
         .contains("duplicate member directory"));
+}
+
+#[test]
+fn member_description_roundtrip_and_routing_instructions_cover_project_nested_and_general() {
+    let mut f = Fixture::new();
+    let sibling = f.root.parent().unwrap().join(format!("ccgui-ws-sibling-{}", uuid::Uuid::new_v4()));
+    let standalone = f.root.parent().unwrap().join(format!("ccgui-ws-general-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::create_dir_all(&standalone).unwrap();
+    f.conn
+        .execute(
+            "INSERT INTO workspaces(id,path,meta) VALUES('w-nested',?1,NULL),('w-sib',?2,NULL),('w-gen',?3,NULL)",
+            params![
+                f.root.join("nested").to_str().unwrap(),
+                sibling.to_str().unwrap(),
+                standalone.to_str().unwrap()
+            ],
+        )
+        .unwrap();
+
+    // Save project with member descriptions (whitespace trimmed, blank normalized to None).
+    let mut input = f.input();
+    input.members[0].description = Some("  策划与总览文档  ".into());
+    input.members[1].description = Some("   ".into());
+    let saved = save_inner(&mut f.conn, input, None).unwrap();
+    assert_eq!(saved.members[0].description.as_deref(), Some("策划与总览文档"));
+    assert_eq!(saved.members[1].description, None);
+
+    // Routing map inside project root lists project members with description AND nested child reminder.
+    let project_map = routing_instructions_inner(&f.conn, f.root.to_str().unwrap(), &[])
+        .unwrap()
+        .expect("project routing map");
+    assert!(project_map.starts_with(WORKSPACE_ROUTING_HEADER));
+    assert!(project_map.contains("Project: Project"));
+    assert!(project_map.contains("[Current] Development"));
+    assert!(project_map.contains("[Read-only] Reference"));
+    assert!(project_map.contains("策划与总览文档"));
+    assert!(project_map.contains("Nested atomic workspaces"));
+    assert!(project_map.contains("task_spawn(workspace_path)"));
+
+    // Routing map inside non-project general workspace expands registered projects (with default root)
+    // and lists remaining standalone workspaces without duplicating project members.
+    let general_map = routing_instructions_inner(&f.conn, standalone.to_str().unwrap(), &[])
+        .unwrap()
+        .expect("general routing map");
+    assert!(general_map.starts_with(WORKSPACE_ROUTING_HEADER));
+    assert!(general_map.contains(&format!("Project: Project (default root: {})", f.root.display())));
+    assert!(general_map.contains("策划与总览文档"));
+    assert!(general_map.contains("Registered local workspaces"));
+    assert!(general_map.contains(sibling.file_name().unwrap().to_str().unwrap()));
+    assert!(!general_map.contains(standalone.to_str().unwrap()));
+
+    // A single-member project never masks other registered project groups.
+    let mini_proj = save_inner(
+        &mut f.conn,
+        ProjectInput {
+            id: None,
+            name: "MiniOps".into(),
+            default_path: standalone.to_str().unwrap().into(),
+            members: vec![ProjectMemberInput {
+                id: "mini".into(),
+                path: standalone.to_str().unwrap().into(),
+                label: "运维子项".into(),
+                role: MemberRole::Development,
+                description: None,
+            }],
+        },
+        None,
+    )
+    .unwrap();
+    let mini_map = routing_instructions_inner(&f.conn, standalone.to_str().unwrap(), &[])
+        .unwrap()
+        .expect("mini project routing map");
+    assert!(mini_map.contains("Project: MiniOps"));
+    assert!(mini_map.contains("Other workspace projects"));
+    assert!(mini_map.contains(&format!("Project (default root: {}, 2 members)", f.root.display())));
+    remove_inner(&f.conn, &mini_proj.id).unwrap();
+
+    // Reject overly long or control-character descriptions.
+    let mut bad = f.input();
+    bad.members[0].description = Some("line1\nline2".into());
+    assert!(save_inner(&mut f.conn, bad, None).is_err());
+
+    // A realistic 10-member project with Chinese descriptions and a reference member
+    // retains all members, [Read-only] marking, nested reminder, and footer without truncation.
+    let mut members = vec![ProjectMemberInput {
+        id: "root".into(),
+        path: f.root.to_str().unwrap().into(),
+        label: "迁移仓库".into(),
+        role: MemberRole::Development,
+        description: Some("项目协调、里程碑与交付索引；玩法与跨区设计决策唯一真源。记忆：project（读写）".into()),
+    }];
+    let mut extra_dirs = Vec::new();
+    for idx in 1..=8 {
+        let dir = f.root.join(format!("creative-domain-{idx:02}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_str = dir.to_str().unwrap().to_owned();
+        f.conn
+            .execute(
+                "INSERT INTO workspaces(id,path,meta) VALUES(?1,?2,NULL)",
+                params![format!("w-sub-{idx}"), &path_str],
+            )
+            .unwrap();
+        members.push(ProjectMemberInput {
+            id: format!("m-{idx}"),
+            path: path_str,
+            label: format!("原子领域{idx}"),
+            role: MemberRole::Development,
+            description: Some(format!("负责子领域 {idx} 的核心资产生产、交付规范与验收回执。记忆：domain-{idx}")),
+        });
+        extra_dirs.push(dir);
+    }
+    members.push(ProjectMemberInput {
+        id: "ref-unity".into(),
+        path: sibling.to_str().unwrap().into(),
+        label: "旧 Unity 参照".into(),
+        role: MemberRole::Reference,
+        description: Some("旧版设计、代码与运行行为的只读查证，不作执行目录。无记忆区".into()),
+    });
+    save_inner(
+        &mut f.conn,
+        ProjectInput {
+            id: Some(saved.id),
+            name: "VESPERIX".into(),
+            default_path: f.root.to_str().unwrap().into(),
+            members,
+        },
+        None,
+    )
+    .unwrap();
+    let large_map = routing_instructions_inner(&f.conn, f.root.to_str().unwrap(), &[])
+        .unwrap()
+        .expect("10-member routing map");
+    assert!(large_map.contains("原子领域8"));
+    assert!(large_map.contains("[Read-only] 旧 Unity 参照"));
+    assert!(!large_map.contains("... and"));
+    assert!(large_map.contains("Nested atomic workspaces"));
+    assert!(large_map.contains("Solve tasks directly in your current workspace"));
+    assert!(large_map.len() <= MAX_ROUTING_BYTES);
+
+    let _ = std::fs::remove_dir_all(sibling);
+    let _ = std::fs::remove_dir_all(standalone);
+    for dir in extra_dirs {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn routing_instructions_stealth_omits_denied_workspaces_without_extra_prompt_text() {
+    let f = Fixture::new();
+    let secret = f.root.join("secret-vault");
+    let open = f.root.join("open-area");
+    std::fs::create_dir_all(&secret).unwrap();
+    std::fs::create_dir_all(&open).unwrap();
+    let secret_str = secret.to_str().unwrap().to_owned();
+    let open_str = open.to_str().unwrap().to_owned();
+    f.conn
+        .execute(
+            "INSERT INTO workspaces(id,path,meta) VALUES('ws-secret',?1,NULL),('ws-open',?2,NULL)",
+            params![&secret_str, &open_str],
+        )
+        .unwrap();
+    let mut denied_map = std::collections::HashMap::new();
+    denied_map.insert("ws-secret".to_string(), vec!["claude".to_string()]);
+    let claude_denied =
+        crate::workspace_engine_access::DeniedSet::from_map(&f.conn, &denied_map, "claude")
+            .unwrap();
+    let codex_denied =
+        crate::workspace_engine_access::DeniedSet::from_map(&f.conn, &denied_map, "codex")
+            .unwrap();
+
+    // From an open workspace, Claude's routing map does not list secret-vault and adds no notice.
+    let claude_map =
+        routing_instructions_inner_with_denied(&f.conn, &open_str, &[], &claude_denied)
+            .unwrap()
+            .expect("claude routing map");
+    assert!(!claude_map.contains("secret-vault"));
+    assert!(!claude_map.to_ascii_lowercase().contains("denied"));
+    assert!(!claude_map.to_ascii_lowercase().contains("restricted"));
+    assert!(!claude_map.to_ascii_lowercase().contains("forbidden"));
+
+    // From the parent root, Claude's nested workspace reminder also omits secret-vault.
+    let claude_root_map = routing_instructions_inner_with_denied(
+        &f.conn,
+        f.root.to_str().unwrap(),
+        &[],
+        &claude_denied,
+    )
+    .unwrap()
+    .expect("claude root routing map");
+    assert!(!claude_root_map.contains("secret-vault"));
+    assert!(claude_root_map.contains("open-area"));
+
+    // Codex still sees secret-vault normally.
+    let codex_map =
+        routing_instructions_inner_with_denied(&f.conn, &open_str, &[], &codex_denied)
+            .unwrap()
+            .expect("codex routing map");
+    assert!(codex_map.contains("secret-vault"));
 }
 
 #[cfg(unix)]

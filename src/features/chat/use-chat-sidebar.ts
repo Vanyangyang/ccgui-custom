@@ -6,17 +6,21 @@ import { useBrowserStore } from "@/features/browser/store";
 import { useMissionStore } from "@/features/mission/store";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
 import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/ai-chat-sidebar";
+import type { ThreadBatchDelete } from "@/components/application/ai-chat/sidebar-types";
 import { ARCHIVED_SECTION_ID } from "@/components/application/ai-chat/use-sidebar-state";
+import { errorText } from "@/lib/errors";
 import { ipc, worktreeMetaOf, type SessionMeta, type Workspace } from "@/lib/ipc";
 import { pickDirectory } from "@/lib/platform";
 import { recentPointerAnchor } from "@/lib/pointer-anchor";
 import { parseDraftSessionKey, sessionKey, useChatStore, sortedWorkspaceGroups } from "./store";
+import { startHandoffFromSession, useHandoffStore, type PendingHandoffSession } from "./session-cleanup";
 import { dismissCenterSurfaces } from "./center-surfaces";
 import { focusComposerWhenVisible } from "./focus-composer";
 import { relativeTime } from "./time";
 import { useWorkspaceUIHooks, workspaceLabelSuffix } from "./workspace-ui-bridge";
 import type { ChatPageDialog } from "./ChatPageDialogs";
 import { useLeaderStore, manageLeader } from "@/features/leader/store";
+import { useChatGroupStore } from "@/features/leader/chat-groups";
 import { groupLeaderThreads } from "@/features/leader/tree";
 import { isLeaderGroupMember } from "@/features/leader/types";
 import { isManagedLeaderSession } from "@/features/leader/event-state";
@@ -50,8 +54,10 @@ export function useChatSidebar({
   const projects = useProjectsStore((s) => s.projects);
   const launchingProject = useRef(false);
   const leaderSnapshot = useLeaderStore((s) => s.snapshot);
+  const chatGroupSnapshot = useChatGroupStore((s) => s.snapshot);
   const selfDev = useSelfDevWorkspace();
   const selfDevWorkspaceId = selfDev.workspace?.id ?? null;
+  const handoffByWorkspace = useHandoffStore((s) => s.byWorkspace);
   const { active, openTabs, workspaces, sessions, threadLimit, workspaceGroups, workspaceAliases, archivedWorkspaces, unseen } = useChatStore(
     useShallow((s) => ({
       active: s.active,
@@ -138,6 +144,14 @@ export function useChatSidebar({
       unseen: unseen[`${s.engine}/${s.sessionId}`] ?? false,
       protectedFromDeletion: isLeaderGroupMember(leaderSnapshot, s) || isManagedLeaderSession(`${s.engine}/${s.sessionId}`),
     }));
+    // Include nested worktrees: project organization only relabels top-level
+    // members, but every registered directory needs the same launch guard.
+    const unavailablePaths = new Map<string, "missing" | "changed">();
+    for (const project of projects) {
+      for (const member of project.members) {
+        if (member.status !== "available") unavailablePaths.set(normalizeProjectPath(member.path), member.status);
+      }
+    }
     const buildRepo = (w: Workspace, defaultOpen: boolean): AiChatRepo => {
       // Sidebar alias: a user-set name replaces the folder name in the
       // sidebar only; the original stays on the row tooltip.
@@ -148,6 +162,7 @@ export function useChatSidebar({
       return {
         id: w.id,
         path: w.path,
+        unavailable: unavailablePaths.get(normalizeProjectPath(w.path)),
         // Worktree 子行的主名是分支名（mockup 场景 1），目录名进 tooltip。
         label: alias || (meta?.branch ?? w.name),
         originalLabel: alias || meta ? w.name : undefined,
@@ -160,22 +175,44 @@ export function useChatSidebar({
         threads: groupLeaderThreads([
           ...openTabs.flatMap((tab) => {
             if (tab.sessionId !== null || workspaceCatalogPathKey(tab.workspacePath) !== workspaceCatalogPathKey(w.path)) return [];
+            const pendingHandoff = handoffByWorkspace[tab.workspacePath] as
+              | (PendingHandoffSession & { targetEngine?: string; queuedRerunPending?: boolean })
+              | undefined;
+            const ownsHandoff = Boolean(
+              pendingHandoff &&
+                (!pendingHandoff.targetEngine || pendingHandoff.targetEngine === tab.engine),
+            );
+            const handoffCompressing = Boolean(
+              ownsHandoff &&
+                (pendingHandoff!.grokStatus === "running" || pendingHandoff!.queuedRerunPending === true),
+            );
+            const handoffLabel = !ownsHandoff
+              ? t("chat.newChat")
+              : handoffCompressing
+                ? t("chat.sidebarHandoffCompressing", { title: pendingHandoff!.sourceTitle })
+                : pendingHandoff!.mode === "grok" && pendingHandoff!.grokStatus === "error"
+                  ? t("chat.sidebarHandoffFailed", { title: pendingHandoff!.sourceTitle })
+                  : pendingHandoff!.mode === "grok" && pendingHandoff!.grokStatus === "done"
+                    ? t("chat.sidebarHandoffReady", { title: pendingHandoff!.sourceTitle })
+                    : t("chat.sidebarHandoffDraft", { title: pendingHandoff!.sourceTitle });
             return [
               {
                 id: sessionKey(tab.engine, null, tab.workspacePath),
-                label: t("chat.newChat"),
+                label: handoffLabel,
                 engine: tab.engine,
+                workspacePath: tab.workspacePath,
                 time: "",
                 isDraft: true,
+                ...(handoffCompressing ? { streaming: true } : {}),
               },
             ];
           }),
           ...sessionRows.filter((s) => workspaceCatalogPathKey(s.sidebarWorkspacePath ?? s.workspacePath) === workspaceCatalogPathKey(w.path)),
-        ], leaderSnapshot, w.path, sessionRows),
+        ], leaderSnapshot, w.path, sessionRows, chatGroupSnapshot),
       };
     };
     return parentWorkspaces.map((w, index) => buildRepo(w, index === 0));
-  }, [parentWorkspaces, childrenByParent, workspaceAliases, sessions, openTabs, threadLimit, threadStreaming, threadRetrying, unseen, i18n.language, uiHooks, t, leaderSnapshot, selfDevWorkspaceId]);
+  }, [parentWorkspaces, childrenByParent, workspaceAliases, sessions, openTabs, threadLimit, threadStreaming, threadRetrying, unseen, i18n.language, uiHooks, t, leaderSnapshot, chatGroupSnapshot, selfDevWorkspaceId, projects, handoffByWorkspace]);
   // 工作区二级分类: bucket repos by their workspace's group assignment.
   // Ungrouped repos come first (no header), then groups in settings order.
   // Empty groups stay in the tree — the sidebar renders them like populated
@@ -289,8 +326,27 @@ export function useChatSidebar({
     [sessionById, selectSession, focusTab, collapseSidebarOnMobile, leaderSnapshot],
   );
 
+  const handleHandoffThread = useCallback(
+    (id: string) => {
+      const session = sessionById.get(id);
+      if (!session) return;
+      const chatState = useChatStore.getState();
+      const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
+      const state = chatState.bySession[key];
+      if (chatState.streamingByKey[key] || state?.streaming || state?.draftLaunching) return;
+      dismissCenterSurfaces();
+      startHandoffFromSession(session);
+      collapseSidebarOnMobile();
+    },
+    [sessionById, collapseSidebarOnMobile],
+  );
+
   const handleThreadAction = useCallback(
     (id: string, action: ThreadAction) => {
+      if (action === "handoff") {
+        handleHandoffThread(id);
+        return;
+      }
       const session = sessionById.get(id);
       if (session) {
         const currentLeaderSnapshot = useLeaderStore.getState().snapshot;
@@ -314,8 +370,30 @@ export function useChatSidebar({
         closeTab(draft.engine, null, draft.workspacePath);
       }
     },
-    [sessionById, pinSession, archiveSession, setDialog, closeTab],
+    [sessionById, pinSession, archiveSession, setDialog, closeTab, handleHandoffThread],
   );
+
+  const handleDeleteThreads = useCallback<ThreadBatchDelete>(async (ids) => {
+    const failures = [];
+    for (const id of ids) {
+      const state = useChatStore.getState();
+      const session = state.sessions.find((s) => `${s.engine}/${s.sessionId}` === id);
+      if (!session) continue;
+      const label = session.customTitle || session.title || session.sessionId.slice(0, 8);
+      if (state.streamingByKey[id] || state.retryingByKey[id]
+        || isLeaderGroupMember(useLeaderStore.getState().snapshot, session) || isManagedLeaderSession(id)) {
+        failures.push({ id, label, reason: t("chat.batchDeleteUnavailable") });
+        continue;
+      }
+      try {
+        await state.deleteSession(session.engine, session.sessionId, { throwOnError: true });
+      } catch (error) {
+        failures.push({ id, label, reason: errorText(error) });
+      }
+    }
+    return failures;
+  }, [t]);
+
   // 右键菜单「复制 ID」:写入原生会话 uuid(CLI --resume 可用的那个),与
   // 文件树「复制路径」一致——静默写剪贴板,失败不打扰。
   const handleCopyThreadId = useCallback(
@@ -344,6 +422,12 @@ export function useChatSidebar({
       setDialog({ kind: "workspaceAlias", workspaceId });
     },
     [setDialog, projects, workspaces, selfDevWorkspaceId],
+  );
+  const handleWorkspaceEngineAccess = useCallback(
+    (workspaceId: string) => {
+      setDialog({ kind: "workspaceEngineAccess", workspaceId });
+    },
+    [setDialog],
   );
   const handleSetWorkspaceArchived = useCallback(
     (workspaceId: string, archived: boolean) => {
@@ -377,25 +461,6 @@ export function useChatSidebar({
     [setDialog],
   );
 
-  // Sidebar 新建会话 nav entry: new chat in the active workspace (fallback:
-  // first visible workspace; archived ones never pick up new chats, and no
-  // workspace yet → add one first).
-  const handleNewSession = useCallback(() => {
-    const workspace =
-      workspaces.find((w) => w.path === active?.workspacePath && !archivedIds.has(w.id)) ??
-      visibleWorkspaces[0];
-    if (!workspace) {
-      handleAddWorkspace();
-      return;
-    }
-    dismissCenterSurfaces();
-    startNewChat(workspace.path);
-    // 中心面可能刚从别处（插件中心/浏览器）切回来，那时直接 focus() 会被
-    // 浏览器忽略（隐藏元素），交给等可见的助手。
-    focusComposerWhenVisible(composerInputRef);
-    collapseSidebarOnMobile();
-  }, [workspaces, visibleWorkspaces, archivedIds, active?.workspacePath, startNewChat, handleAddWorkspace, collapseSidebarOnMobile, composerInputRef]);
-
   // Workspace row + button: start (or re-focus) the pending new chat in that
   // workspace.
   const handleNewSessionInWorkspace = useCallback(
@@ -416,7 +481,7 @@ export function useChatSidebar({
         return;
       }
       const workspace = workspaces.find((w) => w.id === workspaceId);
-      if (!workspace) return;
+      if (!workspace || archivedIds.has(workspace.id)) return;
       const member = projects.flatMap((p) => p.members).find((m) => normalizeProjectPath(m.path) === normalizeProjectPath(workspace.path) && m.status !== "available");
       if (member) {
         useChatStore.setState({ actionError: t("projects.unavailable") });
@@ -427,8 +492,24 @@ export function useChatSidebar({
       focusComposerWhenVisible(composerInputRef);
       collapseSidebarOnMobile();
     },
-    [workspaces, startNewChat, collapseSidebarOnMobile, composerInputRef, projects, t],
+    [workspaces, archivedIds, startNewChat, collapseSidebarOnMobile, composerInputRef, projects, t],
   );
+  // Sidebar, tab-strip + and shortcut share this entry. Multiple workspaces
+  // require an explicit choice before creating/focusing a draft.
+  const handleNewSession = useCallback(() => {
+    const workspace =
+      visibleWorkspaces.find((w) => active && workspaceCatalogPathKey(w.path) === workspaceCatalogPathKey(active.workspacePath)) ??
+      visibleWorkspaces[0];
+    if (!workspace) {
+      handleAddWorkspace();
+      return;
+    }
+    if (visibleWorkspaces.length > 1) {
+      setDialog({ kind: "newSession", workspaceId: workspace.id });
+      return;
+    }
+    handleNewSessionInWorkspace(workspace.id);
+  }, [visibleWorkspaces, active?.workspacePath, handleNewSessionInWorkspace, handleAddWorkspace, setDialog]);
   // Sidebar 新建浏览器 nav entry: open a fresh browser tab in the center
   // strip. Other center surfaces step aside (same mutual exclusion as
   // handleTabSelect) — otherwise an active plugin hub/workbench keeps the
@@ -497,9 +578,12 @@ export function useChatSidebar({
     handleAddWorkspace,
     handleThreadSelect,
     handleThreadAction,
+    handleHandoffThread,
+    handleDeleteThreads,
     handleCopyThreadId,
     handleRemoveWorkspace,
     handleWorkspaceAlias,
+    handleWorkspaceEngineAccess,
     handleSetWorkspaceArchived,
     handleNewSession,
     handleNewSessionInWorkspace,

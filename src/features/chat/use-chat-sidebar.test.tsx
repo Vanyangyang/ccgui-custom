@@ -3,7 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@/lib/i18n";
 import type { AiChatRepo } from "@/components/application/ai-chat/ai-chat-sidebar";
-import type { SessionMeta, Workspace } from "@/lib/ipc";
+import { ipc, type SessionMeta, type Workspace } from "@/lib/ipc";
 import { useBrowserStore } from "@/features/browser/store";
 import { useFilesStore } from "@/features/files/store";
 import { useGitStore } from "@/features/git/store";
@@ -11,6 +11,7 @@ import { resetMissionStore, useMissionStore } from "@/features/mission/store";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
 import { useChatStore } from "./store";
+import { useHandoffStore } from "./session-cleanup";
 import { useChatSidebar } from "./use-chat-sidebar";
 import { useLeaderStore } from "@/features/leader/store";
 import { pickDirectory } from "@/lib/platform";
@@ -22,6 +23,8 @@ vi.mock("@/lib/ipc", async (importOriginal) => ({
   ipc: {
     getAppSettings: vi.fn(async () => ({})),
     updateAppSettings: vi.fn(async () => {}),
+    deleteSession: vi.fn(async () => {}),
+    deleteRemoteSession: vi.fn(async () => {}),
 
   
   },
@@ -68,6 +71,7 @@ let container: HTMLDivElement;
 let root: Root;
 let captured: AiChatRepo[];
 let sidebar: ReturnType<typeof useChatSidebar>;
+const setDialog = vi.fn();
 
 function Harness() {
   const streaming = useChatStore((s) => s.streamingByKey["codex/s-1"] === true);
@@ -78,7 +82,7 @@ function Harness() {
     threadRetrying: [retrying],
     collapseSidebarOnMobile: () => {},
     composerInputRef: { current: null },
-    setDialog: () => {},
+    setDialog,
   });
   captured = sidebar.repos;
   return null;
@@ -92,6 +96,7 @@ describe("useChatSidebar repo mapping", () => {
     expect(captured[0].threads[0].auxiliaryKind).toBeUndefined();
   });
   beforeEach(async () => {
+    setDialog.mockClear();
     useProjectsStore.setState({ projects: [], loaded: true, error: null });
     useChatStore.setState({
       workspaces: [WS],
@@ -126,6 +131,30 @@ describe("useChatSidebar repo mapping", () => {
     expect(captured[0]?.threads.map((t) => t.id)).toEqual(["codex/s-1"]);
   });
 
+  it("deletes only the selected idle sessions and reports failures without masking later successes", async () => {
+    const failed = { ...SESSION, sessionId: "failed", title: "failed" };
+    const active = { ...SESSION, sessionId: "active" };
+    const retained = { ...SESSION, sessionId: "retained" };
+    const remote = {
+      ...SESSION, sessionId: "remote", remote: true, remotePath: "/remote/session.jsonl",
+    };
+    vi.mocked(ipc.deleteSession).mockClear().mockRejectedValueOnce("Could not delete transcript");
+    vi.mocked(ipc.deleteRemoteSession).mockClear();
+    await act(async () => useChatStore.setState({
+      sessions: [SESSION, failed, active, retained, remote],
+      streamingByKey: { "codex/active": true },
+    }));
+
+    await act(async () => {
+      const failures = await sidebar.handleDeleteThreads(["codex/failed", "codex/active", "codex/remote", "codex/s-1"]);
+      expect(failures.map(({ id }) => id)).toEqual(["codex/failed", "codex/active"]);
+      expect(failures[0]).toMatchObject({ label: "failed", reason: "Could not delete transcript" });
+    });
+    expect(vi.mocked(ipc.deleteSession).mock.calls).toEqual([["codex", "failed"], ["codex", SESSION.sessionId]]);
+    expect(ipc.deleteRemoteSession).toHaveBeenCalledExactlyOnceWith(remote.workspacePath, "codex", remote.remotePath);
+    expect(useChatStore.getState().sessions.map(({ sessionId }) => sessionId)).toEqual(["failed", "active", "retained"]);
+  });
+
   it("groups by sidebar assignment but selects the real execution directory, and restores on clear", async () => {
     const originalSelect = useChatStore.getState().selectSession;
     const select = vi.fn(async () => {});
@@ -144,7 +173,7 @@ describe("useChatSidebar repo mapping", () => {
     } finally { await act(async () => useChatStore.setState({ selectSession: originalSelect })); }
   });
 
-  it("project organization retains other workspaces and new chat follows the active workspace", async () => {
+  it("new chat offers workspace selection with the active workspace preferred without creating a draft", async () => {
     const originalStart = useChatStore.getState().startNewChat;
     const start = vi.fn();
     const other = { ...WS, id: "w2", path: "/ws/b", name: "b" };
@@ -159,8 +188,11 @@ describe("useChatSidebar repo mapping", () => {
       expect(sidebar.sections?.[0]).toMatchObject({ name: "My project", repos: [{ label: "Custom name" }] });
       expect(sidebar.sections?.[1].repos[0].id).toBe("w2");
       await act(async () => sidebar.handleNewSession());
-      expect(start).toHaveBeenCalledExactlyOnceWith(other.path);
+      expect(setDialog).toHaveBeenCalledExactlyOnceWith({ kind: "newSession", workspaceId: other.id });
+      expect(start).not.toHaveBeenCalled();
       expect(useChatStore.getState().active?.sessionId).toBe("other-chat");
+      await act(async () => sidebar.handleNewSessionInWorkspace(WS.id));
+      expect(start).toHaveBeenCalledExactlyOnceWith(WS.path);
     } finally { await act(async () => useChatStore.setState({ startNewChat: originalStart })); }
   });
 
@@ -180,6 +212,21 @@ describe("useChatSidebar repo mapping", () => {
       "codex/s-1",
     ]);
     expect(captured[0]?.path).toBe(workspacePath);
+  });
+
+  it("marks unavailable project worktrees in the nested workspace picker data", async () => {
+    const worktree = { ...WS, id: "unavailable-wt", path: "/ws/a-feature", parentId: WS.id };
+    await act(async () => {
+      useChatStore.setState({ workspaces: [WS, worktree] });
+      useProjectsStore.setState({ projects: [{ id: "p", name: "Project", defaultPath: WS.path, members: [
+        { id: "root", path: WS.path, label: "Root", role: "development", status: "available" },
+        { id: "wt", path: worktree.path, label: "Feature", role: "development", status: "missing" },
+      ] }] });
+    });
+    expect(sidebar.repos[0].worktrees?.[0].unavailable).toBe("missing");
+    expect(sidebar.sections?.[0].repos[0].worktrees?.[0].unavailable).toBe("missing");
+    await act(async () => useProjectsStore.setState({ projects: [] }));
+    expect(sidebar.repos[0].worktrees?.[0].unavailable).toBeUndefined();
   });
 
   it("shows sessions and drafts without an override across drive-case and trailing-slash aliases", async () => {
@@ -424,6 +471,28 @@ describe("会话入口切回对话中心面", () => {
     expect(useChatStore.getState().active).toMatchObject({ sessionId: null, workspacePath: "/ws/a" });
   });
 
+  it("多个工作区先选择，选中 worktree 后才切换中心面，归档后的旧选项不再启动", async () => {
+    const worktree = { ...WS, id: "wt", path: "/ws/a-feature", parentId: WS.id };
+    setDialog.mockClear();
+    await act(async () => useChatStore.setState({ workspaces: [WS, worktree] }));
+    await act(async () => sidebar.handleNewSession());
+    expect(setDialog).toHaveBeenCalledExactlyOnceWith({ kind: "newSession", workspaceId: WS.id });
+    expect(useChatStore.getState().active).toBeNull();
+    expect(usePluginHubStore.getState().active).toBe(true);
+    expect(usePluginTabsStore.getState().activeId).toBe("plugin:demo:main");
+    await act(async () => sidebar.handleNewSessionInWorkspace(worktree.id));
+    expectOnlyChatLeft();
+    expect(useChatStore.getState().active).toMatchObject({ sessionId: null, workspacePath: worktree.path });
+
+    await act(async () => useChatStore.setState({ archivedWorkspaces: [worktree.id], active: null }));
+    await act(async () => sidebar.handleNewSessionInWorkspace(worktree.id));
+    expect(useChatStore.getState().active).toBeNull();
+    setDialog.mockClear();
+    await act(async () => sidebar.handleNewSession());
+    expect(setDialog).not.toHaveBeenCalled();
+    expect(useChatStore.getState().active).toMatchObject({ workspacePath: WS.path });
+  });
+
   it("点击会话线程切回对话（草稿态走 focusTab）", async () => {
     await act(async () => {
       sidebar.handleThreadSelect("new:codex:/ws/a");
@@ -452,5 +521,32 @@ describe("会话入口切回对话中心面", () => {
     expect(useFilesStore.getState().activeFilePath).toBeNull();
     expect(useGitStore.getState().diffView).toBeNull();
     expect(useBrowserStore.getState().activeId).not.toBeNull();
+  });
+
+  it("右键菜单触发 handoff 时关闭中心面并启动工作区交接，流式运行中忽略", async () => {
+    await act(async () => {
+      useHandoffStore.setState({ byWorkspace: {} });
+      useChatStore.setState({ streamingByKey: { "codex/s-1": true } });
+    });
+    await act(async () => {
+      sidebar.handleThreadAction("codex/s-1", "handoff");
+    });
+    expect(useHandoffStore.getState().byWorkspace["/ws/a"]).toBeUndefined();
+
+    await act(async () => {
+      useChatStore.setState({ streamingByKey: {} });
+    });
+    await act(async () => {
+      sidebar.handleThreadAction("codex/s-1", "handoff");
+    });
+    expectOnlyChatLeft();
+    expect(useHandoffStore.getState().byWorkspace["/ws/a"]).toMatchObject({
+      sourceEngine: "codex",
+      sourceSessionId: "s-1",
+      workspacePath: "/ws/a",
+    });
+    await act(async () => {
+      useHandoffStore.getState().dismissHandoff("/ws/a");
+    });
   });
 });

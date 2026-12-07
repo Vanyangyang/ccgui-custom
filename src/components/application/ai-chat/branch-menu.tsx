@@ -78,6 +78,7 @@ export function BranchMenu({
       <AriaButton
         ref={triggerRef}
         aria-label={t("git.branch")}
+        data-conversation-status-location="branch"
         className={cx(
           "flex max-w-[260px] cursor-pointer items-center gap-1.5 rounded-full border border-border-button-default bg-background-secondary-default px-2.5 py-1 outline-none transition-colors duration-150 ease hover:bg-background-tertiary-default focus-visible:ring-2 focus-visible:ring-border-focus-ring",
           className,

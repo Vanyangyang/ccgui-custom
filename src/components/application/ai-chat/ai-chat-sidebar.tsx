@@ -1,7 +1,7 @@
 "use client";
 
 import type { Ref } from "react";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   ARCHIVED_SECTION_ID,
@@ -12,6 +12,7 @@ import {
   useBlankMenu,
   useSidebarChatListMode,
   useThreadMenu,
+  type SearchPaletteState,
 } from "@/components/application/ai-chat/use-sidebar-state";
 import { recentThreadsByActivity } from "@/components/application/ai-chat/recent-threads";
 import { AuxiliaryTaskSection, canClassifyAuxiliary, useAuxiliaryTasks } from "./auxiliary-tasks";
@@ -25,9 +26,10 @@ import {
 } from "@/components/application/ai-chat/sidebar-chrome";
 import { SessionSearchPalette } from "@/components/application/ai-chat/session-search-palette";
 import { SessionCleanupDialog } from "@/components/application/ai-chat/session-cleanup-dialog";
-import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
+import type { AiChatRepo, AiChatRepoSection, ThreadAction, ThreadBatchDelete } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
-import { flattenLeaderThreads } from "@/features/leader/tree";
+import { flattenLeaderThreads, threadContains } from "@/features/leader/tree";
+import { subscribeChatLinkReveal } from "@/features/chat/chat-link-navigation";
 
 export type { AiChatRepo, AiChatRepoSection, AiChatThread, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 
@@ -55,10 +57,12 @@ export function AiChatSidebar({
   onOpenMission,
   onReorderWorkspaces,
   onThreadAction,
+  onDeleteThreads,
   onCopyThreadId,
   onAddWorkspace,
   onRemoveWorkspace,
   onWorkspaceAlias,
+  onWorkspaceEngineAccess,
   onSetWorkspaceArchived,
   onNewWorktree,
   onDeleteWorktree,
@@ -67,6 +71,8 @@ export function AiChatSidebar({
   onOpenSettings,
   onClose,
   flat = false,
+  showDragStrip = true,
+  searchPalette,
 }: {
   repos?: AiChatRepo[];
   /** Grouped repo tree (工作区二级分类); omitted = flat `repos` list. */
@@ -81,12 +87,15 @@ export function AiChatSidebar({
   activeThreadId?: string;
   onThreadSelect?: (id: string) => void;
   onThreadAction?: (id: string, action: ThreadAction) => void;
+  onDeleteThreads?: ThreadBatchDelete;
   /** Thread context-menu action: copy the session id to the clipboard. */
   onCopyThreadId?: (id: string) => void;
   onAddWorkspace?: () => void;
   onRemoveWorkspace?: (id: string) => void;
   /** Workspace context-menu action: open the set-alias dialog for the row. */
   onWorkspaceAlias?: (id: string) => void;
+  /** Workspace context-menu action: open engine access restrictions dialog for the row. */
+  onWorkspaceEngineAccess?: (id: string) => void;
   /** Workspace context-menu action: move the row into / out of 已归档. */
   onSetWorkspaceArchived?: (id: string, archived: boolean) => void;
   /** Workspace context-menu / WORKTREES ＋: open the worktree create dialog. */
@@ -114,11 +123,15 @@ export function AiChatSidebar({
   onOpenSettings?: () => void;
   onClose?: () => void;
   flat?: boolean;
+  showDragStrip?: boolean;
+  searchPalette?: SearchPaletteState;
 } = {}) {
   const { t } = useTranslation();
-  const { searchOpen, openSearch, closeSearch } = useSearchPalette();
-  const { collapsedGroups, toggleGroup } = useCollapsedGroups();
+  const localSearchPalette = useSearchPalette(!searchPalette);
+  const { searchOpen, openSearch, closeSearch } = searchPalette ?? localSearchPalette;
+  const { collapsedGroups, toggleGroup, expandGroup } = useCollapsedGroups();
   const { listMode, toggleListMode } = useSidebarChatListMode();
+  const scrollListRef = useRef<HTMLDivElement>(null);
   // Worktree 子行也进展开集/搜索面板的数据源：跟着父行扁平化。
   const topLevelRepos = useMemo(
     () => (sections ? sections.flatMap((section) => section.repos) : repos),
@@ -136,9 +149,41 @@ export function AiChatSidebar({
   }, [sections, topLevelRepos, auxiliary.mainRepos]);
   const recentThreads = useMemo(() => recentThreadsByActivity(auxiliary.mainRepos), [auxiliary.mainRepos]);
   const searchRepos = useMemo(() => allRepos.map((repo) => ({ ...repo, threads: flattenLeaderThreads(repo.threads) })), [allRepos]);
-  const { isRepoExpanded, toggleRepoExpanded } = useExpandedWorkspaces(allRepos, activeThreadId);
+  const { isRepoExpanded, toggleRepoExpanded, expandRepo } = useExpandedWorkspaces(allRepos, activeThreadId);
+  useEffect(() => {
+    let rafId: number | null = null;
+    const unsubscribe = subscribeChatLinkReveal((threadId) => {
+      const hasThread = (repo: AiChatRepo) =>
+        repo.threads.some((thread) => thread.id === threadId || threadContains(thread, threadId));
+      const matchedRepo = allRepos.find(hasThread);
+      if (matchedRepo) expandRepo(matchedRepo);
+      if (sections) {
+        const matchedSection = sections.find((section) =>
+          section.repos.some((repo) => hasThread(repo) || repo.worktrees?.some(hasThread)),
+        );
+        if (matchedSection?.id) expandGroup(matchedSection.id);
+      }
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        const container = scrollListRef.current;
+        if (!container) return;
+        const rows = container.querySelectorAll<HTMLElement>("[data-sidebar-thread-row]");
+        for (const row of rows) {
+          if (row.getAttribute("data-thread-id") === threadId) {
+            row.scrollIntoView?.({ block: "nearest" });
+            break;
+          }
+        }
+      });
+    });
+    return () => {
+      unsubscribe();
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [allRepos, sections, expandRepo, expandGroup]);
   const { workspaceMenu, closeWorkspaceMenu, openWorkspaceMenu, openArchivedMenu } =
-    useWorkspaceMenu(onWorkspaceAlias, onSetWorkspaceArchived);
+    useWorkspaceMenu(onWorkspaceAlias, onSetWorkspaceArchived, onWorkspaceEngineAccess);
   const { blankMenu, openBlankMenu, closeBlankMenu } = useBlankMenu();
   // Blank-area menu「新建分组」: the inline composer lives at the end of the
   // workspace section until the name commits or the edit is cancelled.
@@ -182,15 +227,16 @@ export function AiChatSidebar({
         "flex h-full shrink-0 flex-col overflow-hidden select-none",
         flat
           ? "bg-background-full"
-          : "bg-background-secondary-default",
+          : "bg-background-secondary-default bg-[image:var(--surface-sidebar-backdrop)]",
         className,
       )}
     >
-      {!flat && <SidebarDragStrip onClose={onClose} onOpenSearch={openSearch} />}
+      {!flat && showDragStrip && <SidebarDragStrip onClose={onClose} onOpenSearch={openSearch} />}
       <div className="flex min-h-0 w-full flex-1 flex-col gap-3 p-3">
         {flat && <SidebarBrandRow onOpenSearch={openSearch} />}
 
         <div
+          ref={scrollListRef}
           className="flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto overscroll-contain scrollbar-none"
           onContextMenu={onCreateGroup ? openBlankMenu : undefined}
         >
@@ -210,6 +256,7 @@ export function AiChatSidebar({
             activeThreadId={activeThreadId}
             onThreadSelect={onThreadSelect}
             onThreadAction={onThreadAction}
+            onDeleteThreads={onDeleteThreads}
             onThreadContextMenu={openThreadMenu}
             onAddWorkspace={onAddWorkspace}
             onRemoveWorkspace={onRemoveWorkspace}
@@ -277,6 +324,7 @@ export function AiChatSidebar({
         onCloseBlankMenu={closeBlankMenu}
         onCreateGroup={onCreateGroup ? () => setCreatingGroup(true) : undefined}
         onWorkspaceAlias={onWorkspaceAlias}
+        onWorkspaceEngineAccess={onWorkspaceEngineAccess}
         onSetWorkspaceArchived={onSetWorkspaceArchived}
         onNewWorktree={onNewWorktree}
         onDeleteWorktree={onDeleteWorktree}

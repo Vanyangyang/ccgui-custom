@@ -1,7 +1,24 @@
-export type ThreadAction = "pin" | "rename" | "archive" | "delete";
+export type ThreadAction = "pin" | "rename" | "archive" | "delete" | "handoff";
+
+export type ThreadBatchDelete = (ids: readonly string[]) => Promise<{
+  id: string;
+  label: string;
+  reason: string;
+}[]>;
+
+export interface AiChatThreadGroupSummary {
+  total: number;
+  active: number;
+  singleActiveLabel?: string;
+  awaitingQuestion: number;
+  awaitingApproval: number;
+  failed: number;
+  unknown: number;
+  expiredActive: number;
+}
 
 export interface AiChatThread {
-  auxiliaryKind?: "cursor_cce" | "cursor_do" | null;
+  auxiliaryKind?: import("@/lib/ipc").SessionMeta["auxiliaryKind"];
   id?: string;
   label: string;
   /** CLI engine id — brand mark rendered left of the label. */
@@ -29,6 +46,10 @@ export interface AiChatThread {
   children?: AiChatThread[];
   /** Display-only disclosure containing retired handoff sessions. */
   handoffHistory?: boolean;
+  /** Display-only disclosure containing settled (completed/stopped) group members. */
+  settledHistory?: boolean;
+  /** Aggregated descendant status summary for collaboration group anchors. */
+  groupSummary?: AiChatThreadGroupSummary;
   /** Has created child tasks; derived from branch relationships, not a mode. */
   isLeader?: boolean;
   leaderBranch?: import("@/features/leader/types").LeaderBranch;

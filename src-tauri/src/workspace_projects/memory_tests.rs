@@ -20,10 +20,11 @@ impl Fixture {
         conn.execute("INSERT INTO workspaces(id,path,name) VALUES(?1,?2,?1)", [id, &path_text]).unwrap();
         let project = StoredProject {
             id: id.into(), name: id.into(), default_path: path_text.clone(),
-            source_plugin_id: Some("vesperix-workbench".into()), source_key: Some(id.into()),
+            source_plugin_id: Some("fixture-workbench".into()), source_key: Some(id.into()),
             members: vec![StoredMember {
                 id: "member".into(), path: path_text, label: id.into(),
                 canonical_identity: identity(path).unwrap(), role: MemberRole::Development,
+                description: None,
             }],
         };
         let mut projects = storage::read(&conn).unwrap();
@@ -34,7 +35,7 @@ impl Fixture {
     fn authorize(&self, id: &str, path: &Path) -> Result<String, String> {
         let host = crate::creator_skill::registered_self_update_source_root(&self.profile)
             .map_err(|_| "host_source_unavailable")?;
-        authorize_memory_source_with_archives(&self.db.0.lock(), "vesperix-workbench", id,
+        authorize_memory_source_with_archives(&self.db.0.lock(), "fixture-workbench", id,
             path.to_str().unwrap(), true, &[], host.as_deref())
     }
 
@@ -234,7 +235,7 @@ fn plugin_memory_exact_project_owner_role_archive_and_identity() {
         id: "game".into(),
         name: "Game".into(),
         default_path: path.clone(),
-        source_plugin_id: Some("vesperix-workbench".into()),
+        source_plugin_id: Some("fixture-workbench".into()),
         source_key: Some("game".into()),
         members: vec![StoredMember {
             id: "member".into(),
@@ -242,45 +243,46 @@ fn plugin_memory_exact_project_owner_role_archive_and_identity() {
             label: "Game".into(),
             canonical_identity: identity(&root).unwrap(),
             role: MemberRole::Development,
+            description: None,
         }],
     };
     storage::write(&conn, &[project.clone()]).unwrap();
     let authorize = |owner: &str, project: &str, path: &str, dev: bool, archives: &[String]| {
         authorize_memory_source_with_archives(&conn, owner, project, path, dev, archives, None)
     };
-    assert!(authorize("vesperix-workbench", "game", &path, true, &[]).is_ok());
+    assert!(authorize("fixture-workbench", "game", &path, true, &[]).is_ok());
     #[cfg(windows)] {
         let spelled = path.replace('\\', "/").to_uppercase() + "/";
-        assert!(authorize("vesperix-workbench", "game", &spelled, true, &[]).is_ok());
-        assert_eq!(authorize("vesperix-workbench", "game", &spelled, true, &["w".into()]).unwrap_err(), "workspace_not_local_or_archived");
+        assert!(authorize("fixture-workbench", "game", &spelled, true, &[]).is_ok());
+        assert_eq!(authorize("fixture-workbench", "game", &spelled, true, &["w".into()]).unwrap_err(), "workspace_not_local_or_archived");
     }
     assert_eq!(authorize("foreign", "game", &path, true, &[]).unwrap_err(), "foreign_project_owner");
-    assert_eq!(authorize("vesperix-workbench", "other", &path, true, &[]).unwrap_err(), "project_not_registered");
+    assert_eq!(authorize("fixture-workbench", "other", &path, true, &[]).unwrap_err(), "project_not_registered");
     assert_eq!(authorize(
-        "vesperix-workbench",
+        "fixture-workbench",
         "game",
         child.to_str().unwrap(),
         true,
         &[]
     )
     .unwrap_err(), "exact_project_member_required");
-    assert_eq!(authorize("vesperix-workbench", "game", &path, true, &["w".into()]).unwrap_err(), "workspace_not_local_or_archived");
+    assert_eq!(authorize("fixture-workbench", "game", &path, true, &["w".into()]).unwrap_err(), "workspace_not_local_or_archived");
     for meta in [r#"{"wsl":{}}"#, r#"{"remote":{}}"#, "invalid json"] {
         conn.execute("UPDATE workspaces SET meta=?1", [meta]).unwrap();
-        assert_eq!(authorize("vesperix-workbench", "game", &path, true, &[]).unwrap_err(), "exact_project_member_required");
+        assert_eq!(authorize("fixture-workbench", "game", &path, true, &[]).unwrap_err(), "exact_project_member_required");
     }
     conn.execute("UPDATE workspaces SET meta=NULL", []).unwrap();
     project.source_plugin_id = None;
     project.source_key = None;
     project.members[0].role = MemberRole::Reference;
     storage::write(&conn, &[project.clone()]).unwrap();
-    assert!(authorize("vesperix-workbench", "game", &path, false, &[]).is_ok());
-    assert_eq!(authorize("vesperix-workbench", "game", &path, true, &[]).unwrap_err(), "exact_project_member_required");
+    assert!(authorize("fixture-workbench", "game", &path, false, &[]).is_ok());
+    assert_eq!(authorize("fixture-workbench", "game", &path, true, &[]).unwrap_err(), "exact_project_member_required");
     project.members[0]
         .canonical_identity
         .push_str("-retargeted");
     storage::write(&conn, &[project]).unwrap();
-    assert_eq!(authorize("vesperix-workbench", "game", &path, false, &[]).unwrap_err(), "exact_project_member_required");
+    assert_eq!(authorize("fixture-workbench", "game", &path, false, &[]).unwrap_err(), "exact_project_member_required");
     assert!(!profile.exists());
     drop(conn);
     drop(db);

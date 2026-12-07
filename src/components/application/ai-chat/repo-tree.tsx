@@ -3,6 +3,7 @@
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import Check from "lucide-react/dist/esm/icons/check";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
 import FolderOpen from "lucide-react/dist/esm/icons/folder-open";
 import FolderCode from "lucide-react/dist/esm/icons/folder-code";
@@ -15,18 +16,21 @@ import Plus from "lucide-react/dist/esm/icons/plus";
 import Trash2 from "lucide-react/dist/esm/icons/trash-2";
 import X from "lucide-react/dist/esm/icons/x";
 import { EngineIcon } from "@/components/foundations/icons/engine-icon";
+import { ConfirmDialog } from "@/components/dialogs";
 import { paginateThreads } from "@/components/application/ai-chat/repo-pagination";
 import { ipc } from "@/lib/ipc";
 import { useWorktreeStore } from "@/features/worktree/store";
 import { WorktreeProgressRow } from "@/features/worktree/WorktreeProgressRow";
-import type { AiChatRepo, AiChatThread, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
+import type { AiChatRepo, AiChatThread, AiChatThreadGroupSummary, ThreadAction, ThreadBatchDelete } from "@/components/application/ai-chat/sidebar-types";
 import { useDragSource } from "@/features/chat/split/drag";
 import { sessionFromThreadId } from "@/features/chat/split/store";
 import { cx } from "@/utils/cx";
-import { threadContains, flattenLeaderThreads } from "@/features/leader/tree";
+import { threadContains, flattenLeaderThreads, parentOfBranch } from "@/features/leader/tree";
+import { manageLeader } from "@/features/leader/store";
 import { useLeaderTreeUI } from "@/features/leader/tree-ui";
 import { threadTreeWorkspaceKey, type RecentThread } from "./recent-threads";
-import { leaderDeadlineInfo } from "@/features/leader/branch-health";
+import { branchPendingAttention, effectiveBranchState, isActiveBranchExpired, leaderDeadlineInfo } from "@/features/leader/branch-health";
+import type { LeaderBranch } from "@/features/leader/types";
 import { Focusable } from "react-aria-components";
 import { Tooltip, TooltipContent } from "@/components/base/tooltip/tooltip";
 import {
@@ -39,6 +43,23 @@ import { CrossSessionThreadIndicator, useCrossSessionThreadActivity } from "@/fe
 import Hourglass from "lucide-react/dist/esm/icons/hourglass";
 import { cacheWindowSummary, cacheWindowText, getPromptCacheHeatRatio, getSessionCacheHeat, isPromptCacheExpiringSoon, promptCacheForEngine, supportsPromptCacheExpiry, type CacheHeat } from "@/features/chat/prompt-cache";
 import type { PromptCacheWindow } from "@/lib/ipc";
+import { workspaceCatalogPathKey } from "@/lib/workspace-path";
+import {
+  activateBlackRedSelectedRow,
+  useBlackRedRowArtSnapshot,
+} from "@/features/settings/black-red-row-art";
+import { errorText } from "@/lib/errors";
+
+type ThreadBatchSelection = {
+  ids: ReadonlySet<string>;
+  toggle: (id: string) => void;
+  clear: () => void;
+};
+
+function canBatchDeleteThread(thread: AiChatThread) {
+  return !!thread.id && thread.selectable !== false && !thread.isDraft
+    && !thread.protectedFromDeletion && !thread.streaming && !thread.retrying;
+}
 
 /** Streaming/unseen status dot on a thread row; renders nothing when the
  *  thread is neither streaming nor waiting to be seen. */
@@ -95,7 +116,7 @@ function ThreadHoverActions({
   if (!onAction) return null;
   const iconClass = "text-foreground-icon-secondary hover:text-foreground-icon-primary";
   return (
-    <span className="hidden shrink-0 items-center gap-1.5 group-hover:inline-flex">
+    <span data-thread-hover-actions="" className="hidden shrink-0 items-center gap-1.5 group-hover:inline-flex">
       {!isDraft && (
         <button
           type="button"
@@ -177,9 +198,8 @@ export function CacheHeatHoverBadge({
   if (!supportsCacheExpiry) {
     return (
       <span
-        style={cacheHeatChipStyle(engine === "codex" ? 1 : 0)}
         title={engine === "codex" ? t("chat.cachePermanent") : undefined}
-        data-cache-heat-ratio={engine === "codex" ? 1 : undefined}
+        data-cache-permanent={engine === "codex" ? "true" : undefined}
         className={cx(
           "inline-flex shrink-0 items-center justify-center rounded-sm bg-background-tertiary-default px-1 py-px text-caption-2-medium whitespace-nowrap text-text-tertiary transition-colors duration-300",
           hideOnGroupHover && "group-hover:hidden",
@@ -320,6 +340,82 @@ export function CacheHeatHoverBadge({
   );
 }
 
+function resolveMemberBadge(
+  effectiveState: LeaderBranch["state"] | undefined,
+  attention: { hasApproval: boolean; hasQuestion: boolean } | null,
+  activeExpired: boolean,
+): { key: string; toneClass: string } | null {
+  if (!effectiveState) return null;
+  if (effectiveState === "awaiting_cost_approval") {
+    return { key: "leader.state.awaiting_cost_approval", toneClass: "bg-background-tertiary-warning text-text-warning-primary" };
+  }
+  if (attention?.hasApproval) {
+    return { key: "leader.childApprovalBadge", toneClass: "bg-background-tertiary-warning text-text-warning-primary" };
+  }
+  if (attention?.hasQuestion) {
+    return { key: "leader.childQuestionBadge", toneClass: "bg-background-tertiary-warning text-text-warning-primary" };
+  }
+  if (effectiveState === "failed") {
+    return { key: "leader.state.failed", toneClass: "bg-background-tertiary-error text-text-error-primary" };
+  }
+  if (effectiveState === "unknown") {
+    return { key: "leader.state.unknown", toneClass: "bg-background-tertiary-warning text-text-warning-primary" };
+  }
+  if (activeExpired) {
+    return { key: "leader.needsCheck", toneClass: "bg-background-tertiary-warning text-text-warning-primary" };
+  }
+  return null;
+}
+
+function resolveGroupSummaryBadge(summary?: AiChatThreadGroupSummary): {
+  key: string;
+  count?: number;
+  title?: string;
+  inline?: boolean;
+  toneClass: string;
+} | null {
+  if (!summary) return null;
+  if (summary.awaitingApproval > 0) {
+    return { key: "leader.groupSummaryApproval", count: summary.awaitingApproval, toneClass: "bg-background-tertiary-warning text-text-warning-primary" };
+  }
+  if (summary.awaitingQuestion > 0) {
+    return { key: "leader.groupSummaryQuestion", count: summary.awaitingQuestion, toneClass: "bg-background-tertiary-warning text-text-warning-primary" };
+  }
+  if (summary.failed > 0) {
+    return { key: "leader.groupSummaryFailed", count: summary.failed, toneClass: "bg-background-tertiary-error text-text-error-primary" };
+  }
+  const needsCheckCount = summary.unknown + summary.expiredActive;
+  if (needsCheckCount > 0) {
+    return { key: "leader.groupSummaryNeedsCheck", count: needsCheckCount, toneClass: "bg-background-tertiary-warning text-text-warning-primary" };
+  }
+  if (summary.active === 1 && summary.singleActiveLabel) {
+    return { key: "leader.groupSummarySingleActive", title: summary.singleActiveLabel, inline: true, toneClass: "text-status-purple-text" };
+  }
+  if (summary.active > 0) {
+    return { key: "leader.groupSummaryActive", count: summary.active, toneClass: "bg-status-purple-background text-status-purple-text" };
+  }
+  return null;
+}
+
+function BlackRedSelectedRowArt({ rowId }: { rowId: string }) {
+  const art = useBlackRedRowArtSnapshot();
+  useEffect(() => {
+    activateBlackRedSelectedRow(rowId);
+  }, [rowId, art.presetActive, art.images]);
+
+  if (!art.presetActive || art.selectionKey !== rowId || !art.blobUrl) {
+    return null;
+  }
+  return (
+    <span data-sidebar-row-art="ready" aria-hidden="true">
+      <span
+        data-sidebar-row-art-image=""
+        style={{ backgroundImage: `url("${art.blobUrl}")` }}
+      />
+    </span>
+  );
+}
+
 function ThreadItem({
   id,
   label,
@@ -329,6 +425,9 @@ function ThreadItem({
   promptCache,
   workspaceLabel,
   workspacePath,
+  sidebarWorkspacePath,
+  workspace,
+  showWorkspaceLabel = false,
   pinned = false,
   isSelected = false,
   streaming = false,
@@ -337,6 +436,8 @@ function ThreadItem({
   isDraft = false,
   protectedFromDeletion,
   selectable = true,
+  isLeader,
+  groupSummary,
   leaderBranch,
   disclosure,
   tabIndex,
@@ -344,7 +445,11 @@ function ThreadItem({
   onAction,
   onContextMenu,
   flat = false,
+  batchSelection,
+  batchSelectable = false,
 }: AiChatThread & {
+  workspace?: Pick<AiChatRepo, "label" | "path">;
+  showWorkspaceLabel?: boolean;
   tabIndex?: number;
   onSelect?: (id: string) => void;
   onAction?: (id: string, action: ThreadAction) => void;
@@ -353,20 +458,57 @@ function ThreadItem({
   disclosure?: ReactNode;
   /** 【全部会话】不缩进到工作区树下。 */
   flat?: boolean;
+  batchSelection?: ThreadBatchSelection;
+  batchSelectable?: boolean;
 }) {
   const { t } = useTranslation();
+  const batchSelected = !!id && batchSelectable && batchSelection?.ids.has(id);
   const branchDeadline = leaderBranch ? leaderDeadlineInfo(leaderBranch) : null;
+  const effectiveState = leaderBranch ? effectiveBranchState(leaderBranch) : undefined;
+  const effectiveError = leaderBranch?.delegation?.error || leaderBranch?.error;
+  const inspectableNoSession = !selectable && !!leaderBranch && !leaderBranch.sessionId;
+  const rowActionable = selectable || inspectableNoSession;
+  const attention = leaderBranch ? branchPendingAttention(leaderBranch) : null;
+  const activeExpired = leaderBranch ? isActiveBranchExpired(leaderBranch) : false;
   const comms = useCrossSessionThreadActivity(isDraft ? undefined : id, workspacePath ?? leaderBranch?.workspacePath, leaderBranch);
+  const rowCommActive = (leaderBranch || (isLeader && groupSummary)) ? comms.nonSubtaskActive : comms.active;
+  const rowCommSummary = (leaderBranch || (isLeader && groupSummary)) ? comms.nonSubtaskSummary : comms.summary;
   const enabledCache = promptCacheForEngine(engine, promptCache);
   const cacheHeat = usePromptCacheHeat(enabledCache);
   const heatRatio = getPromptCacheHeatRatio(enabledCache, updatedAt, streaming);
-  const branchStatus = leaderBranch ? t(`leader.state.${leaderBranch.state}`) : "";
-  const branchTTL = leaderBranch && branchDeadline
-    ? branchDeadline.known ? t(branchDeadline.expired ? "leader.ttlExpiredShort" : "leader.ttlShort", { time: new Date(leaderBranch.deadlineAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }) : t("leader.ttlUnknownShort")
-    : "";
-  const branchTooltip = leaderBranch && branchDeadline ? [branchStatus,
+  const branchStatus = effectiveState ? t(`leader.state.${effectiveState}`) : "";
+  const branchTooltip = leaderBranch && branchDeadline && effectiveState ? [branchStatus,
     branchDeadline.known ? t(branchDeadline.expired ? "leader.expiredDeadline" : "leader.deadline", { time: new Date(leaderBranch.deadlineAt).toLocaleString() }) : t("leader.deadlineUnknown"),
-    leaderBranch.error].filter(Boolean).join("\n") : "";
+    effectiveError,
+    inspectableNoSession && t(effectiveState === "starting" || effectiveState === "awaiting_cost_approval"
+      ? "leader.noSessionStartingHint" : "leader.noSessionFailedHint"),
+  ].filter(Boolean).join("\n") : "";
+  const memberBadge = resolveMemberBadge(effectiveState, attention, activeExpired);
+  const groupBadge = isLeader && !leaderBranch ? resolveGroupSummaryBadge(groupSummary) : null;
+  const groupLiveActive = Boolean(
+    isLeader && !leaderBranch && groupSummary && (
+      groupSummary.active > 0 ||
+      groupSummary.awaitingApproval > 0 ||
+      groupSummary.awaitingQuestion > 0 ||
+      groupSummary.expiredActive > 0
+    ),
+  );
+  const inlineGroupBadge = groupBadge?.inline && !rowCommSummary ? groupBadge : null;
+  const pillGroupBadge = groupBadge && !groupBadge.inline && !rowCommSummary ? groupBadge : null;
+  const inlineGroupText = inlineGroupBadge ? t(inlineGroupBadge.key, { title: inlineGroupBadge.title }) : undefined;
+  const suppressMeta = rowCommActive || !!inlineGroupBadge;
+  const memberActiveStreaming = streaming || effectiveState === "starting" || effectiveState === "running";
+  const showTimeChip = !!time && !suppressMeta && (!leaderBranch || (supportsPromptCacheExpiry(engine) && cacheHeat === "hot"));
+  const sourcePath = workspacePath ?? leaderBranch?.workspacePath;
+  const groupPath = workspace?.path ?? sidebarWorkspacePath ?? sourcePath;
+  const groupLabel = workspace?.label ?? workspaceLabel;
+  const workspaceTooltip = [
+    groupLabel || groupPath ? `${t("chat.sidebarWorkspace")}: ${groupLabel ?? groupPath}` : undefined,
+    groupLabel && groupPath ? groupPath : undefined,
+    sourcePath && groupPath && workspaceCatalogPathKey(sourcePath) !== workspaceCatalogPathKey(groupPath)
+      ? t("chat.sidebarWorkspaceSource", { path: sourcePath }) : undefined,
+  ].filter(Boolean).join("\n");
+  const rowTooltip = [label, workspaceTooltip, time, rowCommSummary, branchTooltip].filter(Boolean).join("\n");
   // 拖到中心区 = 分屏（边=切分到那一侧，中心=替换/互换）：会话在按下时才查，
   // 免得每一行都订阅整个会话列表。
   const startDrag = useDragSource(
@@ -377,7 +519,12 @@ function ThreadItem({
   );
   return (
     <div
-      data-comm-active={comms.active || undefined}
+      data-sidebar-thread-row=""
+      data-thread-id={id || undefined}
+      data-selected={isSelected || undefined}
+      data-unopenable-branch={inspectableNoSession || undefined}
+      data-comm-active={rowCommActive || undefined}
+      data-group-active={groupLiveActive || undefined}
       data-comm-related={comms.related || undefined}
       onContextMenu={
         id && onContextMenu ? (event) => {
@@ -387,11 +534,15 @@ function ThreadItem({
         } : undefined
       }
       className={cx(
-        "group flex w-full cursor-pointer items-center gap-1.5 rounded-2lg py-[5px] pr-2 transition-colors duration-150 ease motion-reduce:transition-none",
+        "group flex w-full items-center gap-1.5 rounded-2lg py-[5px] pr-2 transition-colors duration-150 ease motion-reduce:transition-none",
+        rowActionable && "cursor-pointer",
         flat ? "pl-2" : "pl-9",
-        isSelected ? "bg-background-secondary-hover" : "hover:bg-background-secondary-hover",
-        comms.active && "bg-status-purple-background/50",
+        isSelected
+          ? "bg-[color:var(--color-sidebar-row-selected-bg)] [box-shadow:var(--shadow-sidebar-row-selected)]"
+          : rowActionable && "hover:bg-background-secondary-hover/80",
+        (rowCommActive || groupLiveActive) && "bg-status-purple-background/50",
         comms.related && "ring-1 ring-inset ring-status-purple-text",
+        batchSelected && "bg-background-secondary-hover ring-1 ring-inset ring-border-button-active",
       )}
     >
       {disclosure}
@@ -401,26 +552,46 @@ function ThreadItem({
         type="button"
         tabIndex={tabIndex}
         data-thread-select=""
-        title={comms.active ? [label, workspaceLabel, time].filter(Boolean).join(" · ") : undefined}
+        title={rowTooltip}
         aria-current={isSelected ? "page" : undefined}
-        disabled={!selectable}
-        onPointerDown={selectable ? startDrag : undefined}
-        onClick={() => id && onSelect?.(id)}
-        className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+        aria-pressed={batchSelection && batchSelectable ? !!batchSelected : undefined}
+        disabled={!rowActionable}
+        onPointerDown={selectable ? (event) => {
+          if (!batchSelection || !(event.ctrlKey || event.metaKey)) startDrag(event);
+        } : undefined}
+        onClick={(event) => {
+          if (inspectableNoSession) {
+            manageLeader(parentOfBranch(leaderBranch), leaderBranch.id);
+            return;
+          }
+          if (!selectable || !id) return;
+          if (batchSelection && (event.ctrlKey || event.metaKey)) {
+            if (batchSelectable) batchSelection.toggle(id);
+            return;
+          }
+          batchSelection?.clear();
+          onSelect?.(id);
+        }}
+        className={cx("flex min-w-0 flex-1 items-center gap-1.5 text-left", rowActionable && "cursor-pointer")}
       >
+        {batchSelected && <Check className="size-3 shrink-0 text-text-primary" aria-hidden />}
         {engine && (
           <EngineIcon
             engine={engine}
             size={12}
-            className="size-3 shrink-0 text-foreground-icon-secondary"
+            className={cx(
+              "size-3 shrink-0 transition-colors",
+              isSelected ? "text-accent-600 dark:text-accent-400" : "text-foreground-icon-secondary",
+            )}
           />
         )}
-        <ThreadStatusDot streaming={streaming} retrying={retrying} unseen={unseen} />
+        <ThreadStatusDot streaming={memberActiveStreaming} retrying={retrying} unseen={unseen} />
         {/* Native title tooltip: hover a moment to read the full title when
             the row truncates it (same pattern as the repo row below). */}
         <span
-          className={cx("min-w-0 flex-1 truncate text-body-2-medium", isSelected ? "text-text-primary" : "text-text-secondary")}
-          title={label}
+          data-thread-title=""
+          className={cx("min-w-0 flex-1 truncate text-body-2-medium", inspectableNoSession ? "text-text-tertiary" : isSelected ? "text-text-primary" : "text-text-secondary")}
+          title={rowTooltip}
         >
           {pinned && (
             <Pin
@@ -436,32 +607,40 @@ function ThreadItem({
             if (!topic || !detail) return label;
             return (
               <>
-                <span className="font-medium text-text-primary">{topic}</span>
+                <span className={cx("font-medium", !inspectableNoSession && "text-text-primary")}>{topic}</span>
                 <span aria-hidden className="mx-1.5 text-text-quaternary">·</span>
                 <span className={cx("font-normal", isSelected ? "text-text-secondary" : "text-text-tertiary")}>{detail}</span>
               </>
             );
           })()}
         </span>
-        {comms.summary && !leaderBranch && <span data-testid="thread-cross-session-summary" title={comms.summary}
-          className="max-w-[48%] shrink truncate text-caption-2-medium text-status-purple-text">{comms.summary}</span>}
+        {rowCommSummary && !leaderBranch && <span data-testid="thread-cross-session-summary" title={rowCommSummary}
+          className="max-w-[48%] shrink truncate text-caption-2-medium text-status-purple-text">{rowCommSummary}</span>}
+        {inlineGroupText && <span data-testid="group-summary-chip" title={inlineGroupText}
+          className="max-w-[42%] shrink truncate text-caption-2-medium text-status-purple-text">{inlineGroupText}</span>}
+        {isSelected && id ? <BlackRedSelectedRowArt rowId={id} /> : null}
       </button>
       {id && selectable && (
         <ThreadHoverActions id={id} pinned={pinned} isDraft={isDraft} protectedFromDeletion={protectedFromDeletion} onAction={onAction} />
       )}
-      {leaderBranch && <span className="inline-flex max-w-28 shrink-0 items-center gap-1 rounded-sm bg-background-tertiary-default px-1 py-px text-caption-2-medium text-text-tertiary group-hover:hidden" title={branchTooltip}>
-        <span className="max-w-full truncate">{branchStatus}</span>
-        {!["completed", "failed", "stopped", "handed_off"].includes(leaderBranch.state) && branchTTL && <span className="whitespace-nowrap">{branchTTL}</span>}
+      {memberBadge && <span data-testid="leader-branch-status" title={branchTooltip}
+        className={cx("inline-flex max-w-28 shrink-0 items-center gap-1 rounded-sm px-1.5 py-px text-caption-2-medium whitespace-nowrap group-hover:hidden", memberBadge.toneClass)}>
+        <span className="max-w-full truncate">{t(memberBadge.key)}</span>
       </span>}
-      {workspaceLabel && !comms.active ? (
+      {pillGroupBadge && <span data-testid="group-summary-chip"
+        className={cx("inline-flex max-w-28 shrink-0 items-center gap-1 rounded-sm px-1.5 py-px text-caption-2-medium whitespace-nowrap group-hover:hidden", pillGroupBadge.toneClass)}>
+        <span className="max-w-full truncate">{t(pillGroupBadge.key, { count: pillGroupBadge.count })}</span>
+      </span>}
+      {showWorkspaceLabel && groupLabel && !suppressMeta ? (
         <span
-          title={workspaceLabel}
+          data-thread-workspace-chip=""
+          title={workspaceTooltip}
           className="max-w-28 shrink-0 truncate rounded-sm bg-background-tertiary-default/60 px-1.5 py-px text-caption-2-regular text-text-tertiary group-hover:hidden"
         >
-          {workspaceLabel}
+          {groupLabel}
         </span>
       ) : null}
-      {time && !comms.active ? (
+      {showTimeChip ? (
         <CacheHeatHoverBadge
           engine={engine}
           time={time}
@@ -901,6 +1080,7 @@ function WorktreeGroup({
                 />
                 <div className="ml-4">
                   <RepoThreadList
+                    workspace={child}
                     expanded={expanded}
                     threads={child.threads}
                     threadLimit={child.threadLimit}
@@ -970,11 +1150,20 @@ export function SidebarDisclosure({
   );
 }
 
+function countGroupMembers(children?: AiChatThread[]): number {
+  if (!children?.length) return 0;
+  return children.reduce(
+    (sum, child) => sum + ((child.handoffHistory || child.settledHistory) ? (child.children?.length ?? 0) : 1),
+    0,
+  );
+}
+
 /** The collapsible thread area under a repo row, animated by
  *  `SidebarDisclosure` (height clips shut, no opacity fade). */
 /** Pagination operates on roots; descendants always travel with their parent. */
-function ThreadTreeItem({ thread, activeThreadId, onSelect, onAction, onContextMenu, workspaceKey, flat = false, nested = false }: {
+function ThreadTreeItem({ thread, workspace, activeThreadId, onSelect, onAction, onContextMenu, workspaceKey, flat = false, nested = false, batchSelection }: {
   thread: AiChatThread;
+  workspace?: Pick<AiChatRepo, "label" | "path">;
   activeThreadId?: string;
   onSelect?: (id: string) => void;
   onAction?: (id: string, action: ThreadAction) => void;
@@ -982,39 +1171,60 @@ function ThreadTreeItem({ thread, activeThreadId, onSelect, onAction, onContextM
   workspaceKey: string;
   flat?: boolean;
   nested?: boolean;
+  batchSelection?: ThreadBatchSelection;
 }) {
   const { t } = useTranslation();
   const identity = `${workspaceKey}/${thread.leaderBranch?.id ?? thread.id ?? thread.label}`;
-  const expanded = useLeaderTreeUI((s) => s.expanded.has(identity));
+  const isHistoryBucket = !!(thread.handoffHistory || thread.settledHistory);
+  const autoExpand = !isHistoryBucket && !!thread.groupSummary && (
+    thread.groupSummary.active > 0 ||
+    thread.groupSummary.awaitingQuestion > 0 ||
+    thread.groupSummary.awaitingApproval > 0 ||
+    thread.groupSummary.failed > 0 ||
+    thread.groupSummary.unknown > 0 ||
+    thread.groupSummary.expiredActive > 0
+  );
+  const expanded = useLeaderTreeUI((s) =>
+    s.expanded.has(identity) || (autoExpand && !s.manuallyCollapsed.has(identity))
+  );
   const containsSelectedDescendant = !!activeThreadId && !!thread.children?.some((child) => threadContains(child, activeThreadId));
   useEffect(() => {
     if (containsSelectedDescendant) useLeaderTreeUI.getState().reveal(identity);
   }, [activeThreadId, identity, containsSelectedDescendant]);
-  const count = thread.children?.length ?? 0;
+  const rawCount = thread.children?.length ?? 0;
+  const count = isHistoryBucket ? rawCount : countGroupMembers(thread.children);
   return <div>
-    {thread.handoffHistory ? <button type="button" aria-expanded={expanded}
+    {thread.settledHistory ? <button type="button" data-testid="leader-settled-history-toggle" aria-expanded={expanded}
       className="flex w-full items-center gap-1.5 rounded-2lg px-2 py-[5px] text-left text-caption-2-medium text-text-tertiary hover:bg-background-secondary-hover"
-      onClick={() => useLeaderTreeUI.getState().toggle(identity)}>
+      onClick={() => useLeaderTreeUI.getState().toggle(identity, expanded)}>
+      <ChevronRight aria-hidden className={cx("size-3 transition-transform duration-300 motion-reduce:transition-none", expanded && "rotate-90")} />
+      <span>{t("leader.settledHistory")}</span><span>{count}</span>
+    </button> : thread.handoffHistory ? <button type="button" aria-expanded={expanded}
+      className="flex w-full items-center gap-1.5 rounded-2lg px-2 py-[5px] text-left text-caption-2-medium text-text-tertiary hover:bg-background-secondary-hover"
+      onClick={() => useLeaderTreeUI.getState().toggle(identity, expanded)}>
       <ChevronRight aria-hidden className={cx("size-3 transition-transform duration-300 motion-reduce:transition-none", expanded && "rotate-90")} />
       <span>{t("leader.handoffHistory")}</span><span>{count}</span>
-    </button> : <ThreadItem {...thread} workspaceLabel={flat && nested ? undefined : thread.workspaceLabel}
+    </button> : <ThreadItem {...thread} workspace={workspace} showWorkspaceLabel={flat && !nested}
       flat={flat} isSelected={thread.id ? thread.id === activeThreadId : thread.isSelected}
       onSelect={onSelect} onAction={onAction} onContextMenu={onContextMenu}
+      batchSelection={batchSelection} batchSelectable={!!batchSelection && canBatchDeleteThread(thread)}
       disclosure={count ? <button type="button" aria-expanded={expanded} aria-label={t("leader.toggleChildren", { count })}
-        className={cx("flex shrink-0 items-center gap-0.5 text-foreground-icon-secondary", flat ? "w-7" : "-ml-5")} onClick={() => useLeaderTreeUI.getState().toggle(identity)}>
+        className={cx("flex shrink-0 items-center gap-0.5 text-foreground-icon-secondary", flat ? "w-7" : "-ml-5")} onClick={() => useLeaderTreeUI.getState().toggle(identity, expanded)}>
         <ChevronRight aria-hidden className={cx("size-3 transition-transform duration-300 motion-reduce:transition-none", expanded && "rotate-90")} />
         <span className="text-caption-2-medium">{count}</span>
       </button> : undefined} />}
-    {!!count && <SidebarDisclosure expanded={expanded}>
+    {!!rawCount && <SidebarDisclosure expanded={expanded}>
       <div className="ml-7 border-l border-border-button-default pl-1">
         {thread.children!.map((child) => <ThreadTreeItem key={child.leaderBranch?.id ?? child.id} thread={child} activeThreadId={activeThreadId}
-          onSelect={onSelect} onAction={onAction} onContextMenu={onContextMenu} workspaceKey={workspaceKey} flat={flat} nested />)}
+          onSelect={onSelect} onAction={onAction} onContextMenu={onContextMenu} workspace={workspace} workspaceKey={workspaceKey}
+          flat={flat} nested batchSelection={batchSelection} />)}
       </div>
     </SidebarDisclosure>}
   </div>;
 }
 
 function RepoThreadList({
+  workspace,
   expanded,
   threads,
   threadLimit,
@@ -1024,6 +1234,7 @@ function RepoThreadList({
   onThreadContextMenu,
   trailing,
 }: {
+  workspace: Pick<AiChatRepo, "label" | "path">;
   expanded: boolean;
   threads: AiChatThread[];
   threadLimit?: number;
@@ -1038,6 +1249,7 @@ function RepoThreadList({
   return (
     <SidebarDisclosure expanded={expanded}>
       <PagedThreadList
+        workspace={workspace}
         expanded={expanded}
         threads={threads}
         threadLimit={threadLimit}
@@ -1056,6 +1268,7 @@ function RepoThreadList({
  *  the close animation, then unmounts it; the next expand therefore starts
  *  at page 0 without changing page or connector height mid-collapse. */
 function PagedThreadList({
+  workspace,
   expanded,
   threads,
   threadLimit,
@@ -1064,6 +1277,7 @@ function PagedThreadList({
   onThreadAction,
   onThreadContextMenu,
 }: {
+  workspace: Pick<AiChatRepo, "label" | "path">;
   expanded: boolean;
   threads: AiChatThread[];
   threadLimit?: number;
@@ -1099,6 +1313,7 @@ function PagedThreadList({
         <ThreadTreeItem
           key={thread.id ?? thread.label}
           thread={thread}
+          workspace={workspace}
           activeThreadId={activeThreadId}
           workspaceKey={threadTreeWorkspaceKey(thread, threads)}
           onSelect={onThreadSelect}
@@ -1197,6 +1412,7 @@ export function RepoItem({
         onContextMenu={onContextMenu}
       />
       <RepoThreadList
+        workspace={repo}
         expanded={expanded}
         threads={repo.threads}
         threadLimit={repo.threadLimit}
@@ -1233,6 +1449,7 @@ export function RecentThreadList({
   onThreadSelect,
   onThreadAction,
   onThreadContextMenu,
+  onDeleteThreads,
 }: {
   threads: RecentThread[];
   threadLimit?: number;
@@ -1240,31 +1457,142 @@ export function RecentThreadList({
   onThreadSelect?: (id: string) => void;
   onThreadAction?: (id: string, action: ThreadAction) => void;
   onThreadContextMenu?: (event: ReactMouseEvent<HTMLElement>, id: string, workspacePath?: string) => void;
+  onDeleteThreads?: ThreadBatchDelete;
 }) {
   const { t } = useTranslation();
   const [page, setPage] = useState(0);
   const [revealed, setRevealed] = useState<string | undefined>();
+  const [selection, setSelection] = useState(() => new Set<string>());
+  const [confirmIds, setConfirmIds] = useState<string[] | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const deleteInFlight = useRef(false);
+  const [failures, setFailures] = useState<Awaited<ReturnType<ThreadBatchDelete>>>([]);
+  const [batchError, setBatchError] = useState<string | null>(null);
+  const eligibleIds = useMemo(() => new Set(
+    flattenLeaderThreads(threads).filter(canBatchDeleteThread).map((row) => row.id),
+  ), [threads]);
+  const selectedIds = useMemo(() => new Set(
+    [...selection].filter((id) => eligibleIds.has(id)),
+  ), [eligibleIds, selection]);
+  if (selectedIds.size !== selection.size) setSelection(selectedIds);
+
+  const batchSelection: ThreadBatchSelection | undefined = onDeleteThreads && {
+    ids: selectedIds,
+    toggle: (id) => {
+      if (deleteInFlight.current) return;
+      setFailures([]);
+      setBatchError(null);
+      setSelection((current) => {
+        const next = new Set(current);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      });
+    },
+    clear: () => {
+      if (deleteInFlight.current) return;
+      if (selection.size) setSelection(new Set());
+      if (failures.length) setFailures([]);
+      if (batchError) setBatchError(null);
+    },
+  };
+  function askToDelete() {
+    if (selectedIds.size && !deleteInFlight.current) setConfirmIds([...selectedIds]);
+  }
+  async function deleteConfirmedThreads() {
+    if (!onDeleteThreads || !confirmIds || deleteInFlight.current) return;
+    deleteInFlight.current = true;
+    setConfirmIds(null);
+    setDeleting(true);
+    setFailures([]);
+    setBatchError(null);
+    try {
+      const failed = await onDeleteThreads(confirmIds);
+      setSelection(new Set(failed.map(({ id }) => id)));
+      setFailures(failed);
+    } catch (error) {
+      setBatchError(errorText(error));
+    } finally {
+      deleteInFlight.current = false;
+      setDeleting(false);
+    }
+  }
   if (activeThreadId && revealed !== activeThreadId) {
     setRevealed(activeThreadId);
     const index = threads.findIndex((thread) => threadContains(thread, activeThreadId));
     if (index >= (threadLimit ?? threads.length)) setPage(2);
   }
-  if (threads.length === 0) {
+  const showBatchToolbar = !!batchSelection && (selectedIds.size > 0 || deleting || failures.length > 0 || !!batchError);
+  if (threads.length === 0 && !showBatchToolbar && !confirmIds) {
     return <p className="px-2 text-body-regular text-text-tertiary">{t("chat.noSessions")}</p>;
   }
   const { visibleThreads, hiddenCount } = paginateThreads(threads, threadLimit, page);
   return (
-    <div className="flex w-full flex-col gap-0.5">
+    <div
+      className="flex w-full flex-col gap-0.5"
+      onKeyDown={showBatchToolbar && !confirmIds && !deleting ? (event) => {
+        if (event.defaultPrevented || !event.currentTarget.contains(event.target as Node)) return;
+        if (event.key === "Delete" && selectedIds.size) {
+          event.preventDefault();
+          event.stopPropagation();
+          askToDelete();
+        } else if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          batchSelection.clear();
+        }
+      } : undefined}
+    >
+      {showBatchToolbar && (
+        <div className="sticky top-0 z-10 mb-1 rounded-2lg border border-border-button-default bg-background-secondary-default px-2 py-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span role="status" className="mr-auto text-caption-1-medium text-text-secondary">
+              {deleting ? t("chat.batchDeletingSessions") : t("chat.batchSelectedSessions", { count: selectedIds.size })}
+            </span>
+            {!deleting && selectedIds.size > 0 && (
+              <button type="button" onClick={askToDelete}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-caption-1-medium text-text-error-primary hover:bg-background-tertiary-hover">
+                <Trash2 className="size-3.5" aria-hidden />
+                {t("chat.batchDeleteSessions")}
+              </button>
+            )}
+            {!deleting && (
+              <button type="button" onClick={batchSelection.clear} aria-label={t("chat.batchClearSelection")}
+                title={t("chat.batchClearSelection")}
+                className="flex size-6 cursor-pointer items-center justify-center rounded-md text-foreground-icon-secondary hover:bg-background-tertiary-hover">
+                <X className="size-3.5" aria-hidden />
+              </button>
+            )}
+          </div>
+          {(failures.length > 0 || batchError) && (
+            <div role="alert" className="max-h-24 overflow-y-auto break-words text-caption-1-regular text-text-error-primary">
+              {batchError || t("chat.batchDeleteFailed", { count: failures.length })}
+              {failures.map(({ id, label, reason }) => <p key={id}>{label} · {reason}</p>)}
+            </div>
+          )}
+        </div>
+      )}
+      {confirmIds && (
+        <ConfirmDialog
+          danger
+          message={t("chat.batchConfirmDeleteSessions", { count: confirmIds.length })}
+          confirmLabel={t("chat.batchDeleteSessions")}
+          onConfirm={() => void deleteConfirmedThreads()}
+          onCancel={() => setConfirmIds(null)}
+        />
+      )}
       {visibleThreads.map((thread, index) => (
         <ThreadTreeItem
           key={thread.id ?? thread.label}
           thread={thread}
+          workspace={threads[index].workspace}
           flat
           activeThreadId={activeThreadId}
           workspaceKey={threads[index].treeWorkspaceKey ?? threadTreeWorkspaceKey(thread, threads)}
           onSelect={onThreadSelect}
           onAction={onThreadAction}
           onContextMenu={onThreadContextMenu}
+          batchSelection={batchSelection}
         />
       ))}
       {hiddenCount > 0 && (

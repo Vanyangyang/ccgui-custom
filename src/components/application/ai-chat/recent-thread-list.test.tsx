@@ -12,7 +12,7 @@ let node: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-  useLeaderTreeUI.setState({ expanded: new Set() });
+  useLeaderTreeUI.setState({ expanded: new Set(), manuallyCollapsed: new Set() });
   useCrossSessionActivityStore.getState().reset();
   node = document.createElement("div");
   document.body.append(node);
@@ -22,7 +22,79 @@ afterEach(async () => { await act(async () => root.unmount()); node.remove(); })
 const tree: AiChatThread = { id: "parent", label: "parent", time: "", children: [
   { id: "child", label: "child", time: "", children: [{ id: "grandchild", label: "grandchild", time: "" }] },
 ] };
-const label = (value: string) => node.querySelector(`[title="${value}"]`);
+// Row tooltips include workspace/activity metadata after the complete title.
+const label = (value: string) => [...node.querySelectorAll<HTMLElement>("button[data-thread-select] > span[title]")]
+  .find((element) => element.title.split("\n")[0] === value) ?? null;
+
+it("toggles batch selection independently from opening chats and confirms deletion once", async () => {
+  const select = vi.fn();
+  const deleteThreads = vi.fn(async () => []);
+  const threads: AiChatThread[] = [
+    { id: "claude/one", label: "one", time: "" },
+    { id: "codex/two", label: "two", time: "" },
+    { id: "codex/running", label: "running", time: "", streaming: true },
+    { id: "claude/managed", label: "managed", time: "", protectedFromDeletion: true },
+    { id: "new:claude:/ws", label: "draft", time: "", isDraft: true },
+  ];
+  const button = (name: string) => label(name)!.closest("button")!;
+  const toggle = (name: string, modifier: MouseEventInit = { ctrlKey: true }) =>
+    button(name).dispatchEvent(new MouseEvent("click", { bubbles: true, ...modifier }));
+  const dialogButton = (name: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+    .find((element) => element.textContent === name)!;
+  await act(async () => root.render(<RecentThreadList threads={threads} onThreadSelect={select} onDeleteThreads={deleteThreads} />));
+
+  await act(async () => {
+    toggle("one");
+    toggle("two", { metaKey: true });
+    toggle("one");
+    toggle("running");
+    toggle("managed");
+    toggle("draft");
+  });
+  expect(select).not.toHaveBeenCalled();
+  expect(button("one").getAttribute("aria-pressed")).toBe("false");
+  expect(button("two").getAttribute("aria-pressed")).toBe("true");
+  expect(node.querySelectorAll('[aria-pressed="true"]')).toHaveLength(1);
+
+  await act(async () => toggle("one"));
+  await act(async () => button("one").dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true })));
+  expect(deleteThreads).not.toHaveBeenCalled();
+  await act(async () => dialogButton("common.cancel").click());
+  expect(node.querySelectorAll('[aria-pressed="true"]')).toHaveLength(2);
+
+  const removeSelected = () => [...node.querySelectorAll("button")]
+    .find((element) => element.textContent === "chat.batchDeleteSessions")!;
+  await act(async () => removeSelected().click());
+  await act(async () => dialogButton("chat.batchDeleteSessions").click());
+  expect(deleteThreads).toHaveBeenCalledExactlyOnceWith(["codex/two", "claude/one"]);
+  expect(node.querySelectorAll('[aria-pressed="true"]')).toHaveLength(0);
+
+  await act(async () => toggle("two"));
+  await act(async () => button("one").click());
+  expect(select).toHaveBeenCalledExactlyOnceWith("claude/one");
+  expect(node.querySelector('[aria-pressed="true"]')).toBeNull();
+});
+
+it("reports partial deletion and keeps the eligible failed selection", async () => {
+  const threads = [
+    { id: "claude/one", label: "one", time: "" },
+    { id: "codex/two", label: "two", time: "" },
+  ];
+  const deleteThreads = vi.fn(async () => [{ id: "codex/two", label: "two", reason: "Disk error" }]);
+  await act(async () => root.render(<RecentThreadList threads={threads} onDeleteThreads={deleteThreads} />));
+  await act(async () => {
+    for (const name of ["one", "two"]) {
+      label(name)!.closest("button")!.dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: true }));
+    }
+  });
+  await act(async () => [...node.querySelectorAll("button")]
+    .find((element) => element.textContent === "chat.batchDeleteSessions")!.click());
+  await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+    .find((element) => element.textContent === "chat.batchDeleteSessions")!.click());
+  expect(node.querySelector('[role="alert"]')?.textContent).toContain("two · Disk error");
+  expect(label("one")!.closest("button")!.getAttribute("aria-pressed")).toBe("false");
+  expect(label("two")!.closest("button")!.getAttribute("aria-pressed")).toBe("true");
+});
 
 it("keeps children collapsed until disclosure, with selection and context menu intact", async () => {
   const select = vi.fn();
@@ -77,7 +149,8 @@ it("shows the workspace label only on the root in all-session trees and formats 
   const spans = rootTitle!.querySelectorAll("span");
   expect(spans[0]?.textContent).toBe("🧩 对话 Git 分支");
   expect(spans[2]?.textContent).toBe("排查无法显示");
-  const labels = node.querySelectorAll('[title="ccgui-custom"]');
+  expect(rootTitle!.getAttribute("title")).toBe("🧩 对话 Git 分支 | 排查无法显示\nchat.sidebarWorkspace: ccgui-custom");
+  const labels = node.querySelectorAll('[title="chat.sidebarWorkspace: ccgui-custom"]');
   expect(labels).toHaveLength(1);
   expect(labels[0].className).toContain("max-w-28");
   expect(labels[0].parentElement).toBe(rootTitle!.closest("button")!.parentElement);

@@ -45,6 +45,7 @@ export function ProjectFolderMenu({
     <AriaDialogTrigger isOpen={isOpen} onOpenChange={setOpen}>
       <AriaButton
         ref={triggerRef}
+        data-conversation-status-location="workspace"
         className="flex cursor-pointer items-center gap-1.5 rounded-full bg-background-secondary-default px-2.5 py-1 outline-none transition-colors duration-150 ease hover:bg-background-tertiary-default focus-visible:ring-2 focus-visible:ring-border-focus-ring"
       >
         <FolderSymlink className="size-3.5 shrink-0 text-foreground-icon-secondary" aria-hidden />

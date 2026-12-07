@@ -25,6 +25,7 @@ import { GrantedRootsCard } from "./GrantedRootsCard";
 import { ImagePreviewGrantsSettings } from "@/features/image-preview/ImagePreviewGrantsSettings";
 import { GroupNameEditor, GroupRow } from "./WorkspaceGroupRow";
 import { WorkspaceProjectsCard } from "./WorkspaceProjectsCard";
+import { WorkspaceEngineAccessCard } from "./WorkspaceEngineAccessCard";
 import { ProjectViewsCard } from "@/features/projects/ProjectViewsCard";
 
 /**
@@ -306,6 +307,8 @@ export function WorkspacesSection() {
         selfDevWorkspaceId={selfDev.workspace?.id ?? null}
         onAssign={handleAssign}
       />
+
+      <WorkspaceEngineAccessCard onError={reportFailure} />
 
       {deleting && (
         <ConfirmDialog

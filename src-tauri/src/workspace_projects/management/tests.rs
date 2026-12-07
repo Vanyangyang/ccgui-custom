@@ -15,7 +15,7 @@ impl Fixture {
     fn args(&self) -> SaveArgs {
         let path = self.root.join("nested").to_str().unwrap().to_owned();
         SaveArgs { request_id: "create-1".into(), id: None, expected_current: None, name: "自定义项目 🐾".into(),
-            default_path: path.clone(), members: vec![MemberInput { id: None, path, label: "素材与实现".into() }] }
+            default_path: path.clone(), members: vec![MemberInput { id: None, path, label: "素材与实现".into(), description: None }] }
     }
 }
 impl Drop for Fixture {
@@ -75,7 +75,7 @@ fn create_replay_readback_and_complete_membership_replacement() {
     assert_eq!(replay.project.id, first.project.id);
     assert_eq!(list_inner(&f.conn).unwrap().len(), 1);
     let mut next = edit(&args, &first, "edit-1"); next.name = "人工可再改".into();
-    next.members.push(MemberInput { id: None, path: f.root.to_str().unwrap().into(), label: "根目录".into() });
+    next.members.push(MemberInput { id: None, path: f.root.to_str().unwrap().into(), label: "根目录".into(), description: None });
     let second = save(&mut f.conn, "chat", next.clone()).unwrap();
     assert_eq!(second.project.members.len(), 2);
     assert_eq!(second.project.members[0].id, first.project.members[0].id);
@@ -109,7 +109,7 @@ fn independent_connections_reject_stale_edits_and_keep_latest_snapshot() {
 fn rejects_plugin_ownership_and_preserves_legacy_role_and_offline_identity() {
     let mut f = Fixture::new(); let args = f.args();
     let legacy = ProjectInput { id: None, name: "legacy".into(), default_path: args.default_path.clone(),
-        members: vec![ProjectMemberInput { id: "legacy-member".into(), path: args.default_path.clone(), label: "旧标签".into(), role: MemberRole::Reference }] };
+        members: vec![ProjectMemberInput { id: "legacy-member".into(), path: args.default_path.clone(), label: "旧标签".into(), role: MemberRole::Reference, description: None }] };
     let plugin = save_inner(&mut f.conn, legacy.clone(), Some(("test-plugin", "key"))).unwrap();
     let snapshot = snapshots(&f.conn).unwrap().remove(0);
     assert!(save(&mut f.conn, "chat", edit(&args, &snapshot, "plugin-edit")).err().unwrap().contains("plugin-owned"));

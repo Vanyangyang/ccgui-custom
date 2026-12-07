@@ -15,6 +15,8 @@ pub(super) struct StoredMember {
     pub canonical_identity: String,
     pub label: String,
     pub role: MemberRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -79,6 +81,9 @@ fn validate(projects: &[StoredProject]) -> rusqlite::Result<()> {
         for member in &project.members {
             valid_text(&member.id, 200, "member id").map_err(invalid)?;
             valid_text(&member.label, 120, "member label").map_err(invalid)?;
+            if let Some(description) = &member.description {
+                valid_text(description, 200, "member description").map_err(invalid)?;
+            }
             local_path(&member.path).map_err(invalid)?;
             if member.canonical_identity.chars().any(char::is_control)
                 || !member_ids.insert(&member.id)
@@ -178,6 +183,7 @@ pub(crate) fn migrate_legacy(conn: &Connection) -> rusqlite::Result<()> {
                     "reference" => MemberRole::Reference,
                     _ => return Err(invalid("invalid legacy member role")),
                 },
+                description: None,
             })
         })?;
         project.members = rows.collect::<rusqlite::Result<Vec<_>>>()?;

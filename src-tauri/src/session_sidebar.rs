@@ -148,8 +148,7 @@ fn conflicts_error(conflicts: Vec<serde_json::Value>) -> String {
 
 fn excluded(conn: &Connection, engine: &str, session: &str) -> Result<bool, String> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM leader_branches WHERE engine=?1 AND session_id=?2)
-        OR EXISTS(SELECT 1 FROM leader_archived_members WHERE engine=?1 AND session_id=?2)
+        "SELECT EXISTS(SELECT 1 FROM leader_archived_members WHERE engine=?1 AND session_id=?2)
         OR EXISTS(SELECT 1 FROM plugin_kv WHERE plugin_id=?3 AND key=?1 || ':' || ?2)",
         params![engine, session, crate::db::session_auxiliary::NAMESPACE],
         |r| r.get(0),
@@ -196,14 +195,31 @@ fn rows(conn: &Connection) -> Result<Vec<SidebarSession>, String> {
 }
 
 pub(crate) fn list(db: &Db) -> Result<Vec<SidebarSession>, String> {
+    list_for_engine(db, None)
+}
+
+pub(crate) fn list_for_engine(
+    db: &Db,
+    caller_engine: Option<&str>,
+) -> Result<Vec<SidebarSession>, String> {
     crate::leader::ensure_schema(db)?;
     crate::engine::sidechat::ensure_hidden_loaded(db);
     let conn = db.0.lock();
+    let denied = match caller_engine {
+        Some(engine) => crate::workspace_engine_access::DeniedSet::for_engine(&conn, engine)?,
+        None => crate::workspace_engine_access::DeniedSet::default(),
+    };
     let workspaces = storage::workspaces(&conn)?;
     let mut eligible = Vec::new();
     for row in rows(&conn)? {
         if !excluded(&conn, &row.engine, &row.session_id)?
             && !crate::engine::sidechat::is_hidden_session(&row.engine, &row.session_id)
+            && !denied.denies_session_identity(
+                &row.engine,
+                &row.session_id,
+                &row.workspace_path,
+                row.sidebar_workspace_path.as_deref(),
+            )
             && workspaces
                 .get(&path_key(&row.workspace_path))
                 .is_some_and(|w| w.local)
@@ -219,6 +235,7 @@ fn result(
     request_id: String,
     assignments: &[Assignment],
     replayed: bool,
+    denied: &crate::workspace_engine_access::DeniedSet,
 ) -> Result<AssignmentResult, String> {
     let all = rows(conn)?;
     let mut current = Vec::new();
@@ -227,7 +244,15 @@ fn result(
         if let Some(row) = all
             .iter()
             .find(|r| r.engine == a.engine && r.session_id == a.session_id)
-            .filter(|r| !crate::engine::sidechat::is_hidden_session(&r.engine, &r.session_id))
+            .filter(|r| {
+                !crate::engine::sidechat::is_hidden_session(&r.engine, &r.session_id)
+                    && !denied.denies_session_identity(
+                        &r.engine,
+                        &r.session_id,
+                        &r.workspace_path,
+                        r.sidebar_workspace_path.as_deref(),
+                    )
+            })
         {
             current.push(row.clone());
         } else {
@@ -281,6 +306,15 @@ pub(crate) fn assign(
     request_id: String,
     assignments: Vec<Assignment>,
 ) -> Result<AssignmentResult, String> {
+    assign_for_engine(db, request_id, assignments, None)
+}
+
+pub(crate) fn assign_for_engine(
+    db: &Db,
+    request_id: String,
+    assignments: Vec<Assignment>,
+    caller_engine: Option<&str>,
+) -> Result<AssignmentResult, String> {
     validate(&request_id, &assignments)?;
     let payload = serde_json::to_vec(&assignments).map_err(|e| e.to_string())?;
     let hash = format!("{:x}", Sha256::digest(&payload));
@@ -290,12 +324,16 @@ pub(crate) fn assign(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
+    let denied = match caller_engine {
+        Some(engine) => crate::workspace_engine_access::DeniedSet::for_engine(&tx, engine)?,
+        None => crate::workspace_engine_access::DeniedSet::default(),
+    };
     let receipt = storage::receipt(&tx, &request_id)?;
     if let Some(receipt) = receipt {
         if receipt != hash {
             return Err("requestId already used with another payload".into());
         }
-        let answer = result(&tx, request_id, &assignments, true)?;
+        let answer = result(&tx, request_id, &assignments, true, &denied)?;
         tx.commit().map_err(|e| e.to_string())?;
         return Ok(answer);
     }
@@ -327,6 +365,16 @@ pub(crate) fn assign(
         let current = placements
             .get(&(a.engine.clone(), a.session_id.clone()))
             .map(String::as_str);
+        if denied.denies_session_identity(&a.engine, &a.session_id, &cwd, current) {
+            conflicts.push(conflict(
+                a,
+                "SESSION_NOT_FOUND",
+                "Saved session not found",
+                None,
+            ));
+            targets.push(None);
+            continue;
+        }
         let current_values = Some((cwd.as_str(), current));
         if path_key(&cwd) != path_key(&a.expected_workspace_path) {
             conflicts.push(conflict(
@@ -374,10 +422,9 @@ pub(crate) fn assign(
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
-        let (child, group_archived, auxiliary): (bool, bool, bool) = tx
+        let (group_archived, auxiliary): (bool, bool) = tx
             .query_row(
                 "SELECT
-            EXISTS(SELECT 1 FROM leader_branches WHERE engine=?1 AND session_id=?2),
             EXISTS(SELECT 1 FROM leader_archived_members WHERE engine=?1 AND session_id=?2),
             EXISTS(SELECT 1 FROM plugin_kv WHERE plugin_id=?3 AND key=?1 || ':' || ?2)",
                 params![
@@ -385,7 +432,7 @@ pub(crate) fn assign(
                     a.session_id,
                     crate::db::session_auxiliary::NAMESPACE
                 ],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(|e| e.to_string())?;
         if archived || group_archived {
@@ -393,14 +440,6 @@ pub(crate) fn assign(
                 a,
                 "ARCHIVED_SESSION",
                 "Archived session cannot be assigned",
-                None,
-            ));
-        }
-        if child {
-            conflicts.push(conflict(
-                a,
-                "MANAGED_CHILD",
-                "Managed child follows its root sidebar placement",
                 None,
             ));
         }
@@ -414,7 +453,25 @@ pub(crate) fn assign(
         }
         let target = match &a.sidebar_workspace_path {
             None => None,
+            Some(path) if denied.denies_path(path) => {
+                conflicts.push(conflict(
+                    a,
+                    "UNREGISTERED_TARGET",
+                    "Target workspace is not registered",
+                    None,
+                ));
+                None
+            }
             Some(path) => match workspaces.get(&path_key(path)) {
+                Some(workspace) if denied.denies_workspace_id(&workspace.id) || denied.denies_path(&workspace.path) => {
+                    conflicts.push(conflict(
+                        a,
+                        "UNREGISTERED_TARGET",
+                        "Target workspace is not registered",
+                        None,
+                    ));
+                    None
+                }
                 Some(workspace) if workspace.local => Some(workspace.path.clone()),
                 Some(workspace) if workspace.ambiguous => {
                     conflicts.push(conflict(
@@ -460,7 +517,7 @@ pub(crate) fn assign(
         )?;
     }
     storage::save_receipt(&tx, &request_id, &hash)?;
-    let answer = result(&tx, request_id, &assignments, false)?;
+    let answer = result(&tx, request_id, &assignments, false, &denied)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(answer)
 }

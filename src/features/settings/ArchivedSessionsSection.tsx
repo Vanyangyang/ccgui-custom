@@ -15,6 +15,7 @@ import { listenSessionsChanged } from "@/lib/events";
 import { ipc, type SessionMeta } from "@/lib/ipc";
 import { useChatStore } from "@/features/chat/store";
 import { useLeaderStore } from "@/features/leader/store";
+import { useChatGroupStore, type ChatGroupArchived } from "@/features/leader/chat-groups";
 import { archivedChildBranch, archivedGroupBranches, isDirectChild, type LeaderArchivedGroup, type LeaderBranch, type LeaderIdentity } from "@/features/leader/types";
 import { parentOfBranch } from "@/features/leader/tree";
 import { listen } from "@/lib/transport";
@@ -43,6 +44,8 @@ export function ArchivedSessionsSection() {
   const [deletingGroup, setDeletingGroup] = useState<LeaderArchivedGroup | null>(null);
   const snapshot = useLeaderStore((s) => s.snapshot);
   const leaderBusy = useLeaderStore((s) => s.busy);
+  const chatGroups = useChatGroupStore((s) => s.snapshot);
+  const chatGroupBusy = useChatGroupStore((s) => s.busy);
   const actionPending = useRef(false);
   const mounted = useRef(false);
   const refreshTicket = useRef(0);
@@ -50,9 +53,14 @@ export function ArchivedSessionsSection() {
   const refresh = useCallback(async () => {
     const ticket = ++refreshTicket.current;
     try {
-      const [archived] = await Promise.all([ipc.listArchivedSessions(), useLeaderStore.getState().refresh()]);
+      const [archived] = await Promise.all([
+        ipc.listArchivedSessions(),
+        useLeaderStore.getState().refresh(),
+        useChatGroupStore.getState().refresh(),
+      ]);
       if (!mounted.current || ticket !== refreshTicket.current) return;
       if (useLeaderStore.getState().error) throw new Error(useLeaderStore.getState().error!);
+      if (useChatGroupStore.getState().error) throw new Error(useChatGroupStore.getState().error!);
       setSessions(archived);
       setError(null);
     } catch (e) {
@@ -67,7 +75,7 @@ export function ArchivedSessionsSection() {
     let disposed = false;
     void refresh();
     const unlisteners: Array<() => void> = [];
-    for (const subscription of [listenSessionsChanged(() => { if (!disposed) void refresh(); }), listen("transport://connected", () => { if (!disposed) void refresh(); })]) {
+    for (const subscription of [listenSessionsChanged(() => { if (!disposed) void refresh(); }), listen("chat_groups://changed", () => { if (!disposed) void refresh(); }), listen("transport://connected", () => { if (!disposed) void refresh(); })]) {
       void subscription.then((off) => { if (disposed) off(); else unlisteners.push(off); })
         .catch((e) => { if (!disposed) setError(e instanceof Error ? e.message : String(e)); });
     }
@@ -92,21 +100,31 @@ export function ArchivedSessionsSection() {
     () => new Map(workspaces.map((workspace) => [workspace.path, workspace.name])),
     [workspaces],
   );
+  const archivedExplicitGroups = chatGroups.archivedGroups ?? [];
   const workspacePaths = useMemo(
-    () => [...new Set([...sessions.map((session) => session.workspacePath), ...(snapshot.archivedGroups ?? []).map((group) => group.root.workspacePath)])],
-    [sessions, snapshot.archivedGroups],
+    () => [
+      ...new Set([
+        ...sessions.map((session) => session.workspacePath),
+        ...(snapshot.archivedGroups ?? []).map((group) => group.root.workspacePath),
+        ...archivedExplicitGroups.map((group) => group.anchor.workspacePath),
+      ]),
+    ],
+    [sessions, snapshot.archivedGroups, archivedExplicitGroups],
   );
   const grouped = useMemo(() => {
     const archivedGroups = snapshot.archivedGroups ?? [];
     const normalizedQuery = searchQuery.trim().toLocaleLowerCase();
     const memberKeys = new Set(archivedGroups.flatMap((group) => [group.root, ...group.members].map((member) => JSON.stringify([member.engine, member.sessionId, member.workspacePath]))));
+    const coveredByChatGroup = new Set(archivedExplicitGroups.flatMap((g) => [g.anchor, ...g.members].map((m) => `${m.engine}/${m.sessionId}`)));
+    const coveredLeaderRoots = new Set(archivedExplicitGroups.flatMap((g) => g.leaderGroupRoots.map((r) => `${r.engine}/${r.sessionId}`)));
     const filtered =
       workspacePath === ALL_WORKSPACES
         ? sessions
         : sessions.filter((session) => session.workspacePath === workspacePath);
-    const groups = new Map<string, { sessions: SessionMeta[]; taskGroups: LeaderArchivedGroup[] }>();
+    const groups = new Map<string, { sessions: SessionMeta[]; taskGroups: LeaderArchivedGroup[]; chatGroups: ChatGroupArchived[] }>();
     for (const session of filtered) {
       if (memberKeys.has(JSON.stringify([session.engine, session.sessionId, session.workspacePath]))) continue;
+      if (coveredByChatGroup.has(`${session.engine}/${session.sessionId}`)) continue;
       if (
         normalizedQuery &&
         !sessionTitle(session).toLocaleLowerCase().includes(normalizedQuery) &&
@@ -115,11 +133,12 @@ export function ArchivedSessionsSection() {
       ) {
         continue;
       }
-      const list = groups.get(session.workspacePath) ?? { sessions: [], taskGroups: [] };
+      const list = groups.get(session.workspacePath) ?? { sessions: [], taskGroups: [], chatGroups: [] };
       list.sessions.push(session);
       groups.set(session.workspacePath, list);
     }
     for (const group of archivedGroups) {
+      if (coveredLeaderRoots.has(`${group.root.engine}/${group.root.sessionId}`)) continue;
       if (workspacePath !== ALL_WORKSPACES && group.root.workspacePath !== workspacePath) continue;
       if (
         normalizedQuery &&
@@ -132,14 +151,30 @@ export function ArchivedSessionsSection() {
       ) {
         continue;
       }
-      const list = groups.get(group.root.workspacePath) ?? { sessions: [], taskGroups: [] };
+      const list = groups.get(group.root.workspacePath) ?? { sessions: [], taskGroups: [], chatGroups: [] };
       list.taskGroups.push(group); groups.set(group.root.workspacePath, list);
     }
+    for (const group of archivedExplicitGroups) {
+      if (workspacePath !== ALL_WORKSPACES && group.anchor.workspacePath !== workspacePath) continue;
+      if (
+        normalizedQuery &&
+        !group.title.toLocaleLowerCase().includes(normalizedQuery) &&
+        ![group.anchor, ...group.members].some(
+          (m) =>
+            m.sessionId.toLocaleLowerCase().includes(normalizedQuery) ||
+            `${m.engine}/${m.sessionId}`.toLocaleLowerCase().includes(normalizedQuery),
+        )
+      ) {
+        continue;
+      }
+      const list = groups.get(group.anchor.workspacePath) ?? { sessions: [], taskGroups: [], chatGroups: [] };
+      list.chatGroups.push(group); groups.set(group.anchor.workspacePath, list);
+    }
     return [...groups.entries()];
-  }, [sessions, workspacePath, searchQuery, snapshot.archivedGroups]);
+  }, [sessions, workspacePath, searchQuery, snapshot.archivedGroups, archivedExplicitGroups]);
 
   const run = async (key: string, action: () => Promise<void>) => {
-    if (actionPending.current || useLeaderStore.getState().busy) return;
+    if (actionPending.current || useLeaderStore.getState().busy || useChatGroupStore.getState().busy) return;
     actionPending.current = true;
     setBusyKey(key);
     setError(null);
@@ -175,6 +210,8 @@ export function ArchivedSessionsSection() {
     });
   const runGroup = (group: LeaderArchivedGroup, action: "restore" | "delete") =>
     run(JSON.stringify(group.root), () => useLeaderStore.getState().groupAction(group.root, action));
+  const restoreExplicitGroup = (group: ChatGroupArchived) =>
+    run(`chat-group:${group.groupId}`, async () => { await useChatGroupStore.getState().restoreGroup(group.groupId); });
 
   return (
     <div className="flex w-full flex-col gap-4">
@@ -235,12 +272,28 @@ export function ArchivedSessionsSection() {
               {workspaceLabels.get(path) || pathName(path) || t("settings.archivedUnknownWorkspace")}
             </SettingsSectionLabel>
             <SettingsCard>
+              {rows.chatGroups.map((group) => {
+                const branchCount = group.leaderGroupRoots.reduce((sum, r) => {
+                  const found = snapshot.archivedGroups?.find((g) => g.root.engine === r.engine && g.root.sessionId === r.sessionId);
+                  return sum + (found?.branchIds.length ?? 0);
+                }, 0);
+                return (
+                  <ArchivedChatGroupCard
+                    key={group.groupId}
+                    group={group}
+                    totalCount={1 + group.members.length + branchCount}
+                    when={dateFormatter.format(new Date(group.archivedAt))}
+                    busy={busyKey != null || leaderBusy || chatGroupBusy}
+                    onRestore={() => void restoreExplicitGroup(group)}
+                  />
+                );
+              })}
               {rows.taskGroups.map((group) => <ArchivedLeaderGroupCard key={JSON.stringify(group.root)} group={group}
                 branches={archivedGroupBranches(snapshot, group)} childBranch={archivedChildBranch(snapshot, group)} when={dateFormatter.format(new Date(group.archivedAt))}
-                busy={busyKey != null || leaderBusy} onRestore={() => void runGroup(group, "restore")} onDelete={() => setDeletingGroup(group)} />)}
+                busy={busyKey != null || leaderBusy || chatGroupBusy} onRestore={() => void runGroup(group, "restore")} onDelete={() => setDeletingGroup(group)} />)}
               {rows.sessions.map((session) => {
                 const key = JSON.stringify([session.engine, session.sessionId, session.workspacePath]);
-                const busy = busyKey != null || leaderBusy;
+                const busy = busyKey != null || leaderBusy || chatGroupBusy;
                 const when = session.updatedAt
                   ? dateFormatter.format(new Date(session.updatedAt))
                   : "";
@@ -357,4 +410,54 @@ function ArchivedLeaderGroupCard({ group, branches, childBranch, when, busy, onR
       <ul>{descendants(childBranch ? parentOfBranch(childBranch) : group.root)}</ul>
     </details>
   </div>;
+}
+
+function ArchivedChatGroupCard({
+  group,
+  totalCount,
+  when,
+  busy,
+  onRestore,
+}: {
+  group: ChatGroupArchived;
+  totalCount: number;
+  when: string;
+  busy: boolean;
+  onRestore: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div
+      data-chat-archived-group={group.groupId}
+      className="rounded-lg border border-border-secondary bg-bg-secondary p-3"
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <EngineIcon engine={group.anchor.engine} className="size-4 shrink-0" />
+            <span className="truncate text-body-2-medium text-text-primary">
+              {group.title || group.anchor.sessionId}
+            </span>
+            <span className="rounded bg-bg-tertiary px-1.5 py-0.5 text-caption-1-medium text-text-secondary">
+              {t("leader.archivedChatGroup")}
+            </span>
+          </div>
+          <p className="mt-1 text-caption-1-medium text-text-tertiary">
+            {t("leader.chatGroupSummary", { count: totalCount, attached: group.members.length })} · {when}
+          </p>
+        </div>
+        <div className="flex shrink-0 gap-2">
+          <Button
+            size="small"
+            variant="secondary"
+            leadingIcon={ArchiveRestore}
+            disabled={busy}
+            onClick={onRestore}
+          >
+            {t("leader.restoreChatGroup")}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
 }
