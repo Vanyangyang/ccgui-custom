@@ -368,10 +368,12 @@ test('test-only embedded skill changes invalidate the package while reusing prod
 });
 test('Rust include audit requires explicit classification outside native source tree', () => {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-  // host_chat.rs includes this module under #[cfg(test)]. Scope the exception
-  // to its importer so a future production include still requires classification.
+  // Each importer is a module its parent declares under #[cfg(test)]. Scope the
+  // exception to the importer so a future production include still requires
+  // classification.
   const testOnly = new Set([
     'src-tauri/src/host_chat/tests.rs:src-tauri/resources/skills/ccgui-collab/SKILL.md',
+    'src-tauri/src/collaboration_policy/tests.rs:tests/fixtures/collaboration-dispatch.json',
   ]);
   const seenTestOnly = new Set();
   const seen = new Set();
