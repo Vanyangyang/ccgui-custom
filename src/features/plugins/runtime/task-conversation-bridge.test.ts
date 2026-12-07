@@ -1295,7 +1295,7 @@ describe("owned continuous task conversations", () => {
     const view = await f.bridge.stopConversation("root");
     expect(view).toMatchObject({ status: "stopping", stopRequested: true, canSend: false });
     expect(view.error).toContain("Coordinator stop failed");
-    expect(view.error).toContain("Child stop could not be confirmed: child");
+    expect(view.error).toContain("Collaboration session stop could not be confirmed: child");
     expect(seen.at(-1)).toEqual(view);
     expect(seen.some(value => value.status === "cancelled")).toBe(false);
     expect((await f.bridge.conversation("root")).error).toBe(view.error);
@@ -1595,6 +1595,63 @@ describe("owned continuous task conversations", () => {
       expect((await f.bridge.conversation("root")).canSend).toBe(false);
       expect(f.facade.continueMessage).not.toHaveBeenCalled();
     } finally { f.bridge.dispose(); }
+  });
+  it("stops polling when a retired archive is confirmed unrecoverable while keeping status unknown", async () => {
+    vi.useFakeTimers();
+    try {
+      const original = fixture();
+      original.facade.continueMessage.mockImplementationOnce(async (_r, _p, _i, run, fence) => { await fence("turn", run); throw new Error("lost ACK"); });
+      await original.bridge.sendMessage(message); await original.bridge.drain();
+      const cut = original.bridge.capture(); original.bridge.dispose();
+      const f = fixture();
+      f.facade.recoverSettledRun.mockResolvedValue({ status: "unrecoverable" } as never);
+      f.bridge.restore(cut);
+      try {
+        await f.bridge.conversation("root");
+        await vi.advanceTimersByTimeAsync(60_000);
+        await f.bridge.conversation("root");
+        expect(f.facade.recoverSettledRun).toHaveBeenCalledTimes(1);
+        expect(await f.bridge.messageReceipt("root", "input-one")).toMatchObject({ status: "unknown" });
+        expect((await f.bridge.messageReceipt("root", "input-one"))?.terminalOutcome).toBeUndefined();
+        expect(await f.bridge.conversation("root")).toMatchObject({ status: "unknown", canSend: false });
+        expect(f.facade.continueMessage).not.toHaveBeenCalled();
+      } finally { f.bridge.dispose(); }
+    } finally { vi.useRealTimers(); }
+  });
+  it("backs off exponentially and caps retries for missing terminal archives, waking on a matching native terminal event", async () => {
+    vi.useFakeTimers();
+    try {
+      const original = fixture();
+      original.facade.continueMessage.mockImplementationOnce(async (_r, _p, _i, run, fence) => { await fence("turn", run); throw new Error("lost ACK"); });
+      await original.bridge.sendMessage(message); await original.bridge.drain();
+      const cut = original.bridge.capture(); original.bridge.dispose();
+      const f = fixture();
+      f.facade.recoverSettledRun.mockResolvedValue(null);
+      f.bridge.restore(cut);
+      try {
+        await f.bridge.conversation("root");
+        expect(f.facade.recoverSettledRun).toHaveBeenCalledTimes(1);
+        // Backoff schedule: 5s, 15s, 45s, 135s, 300s (total 6 attempts including initial), then stops.
+        await vi.advanceTimersByTimeAsync(4_900);
+        expect(f.facade.recoverSettledRun).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(f.facade.recoverSettledRun).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(14_900);
+        expect(f.facade.recoverSettledRun).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(f.facade.recoverSettledRun).toHaveBeenCalledTimes(3);
+        await vi.advanceTimersByTimeAsync(600_000);
+        expect(f.facade.recoverSettledRun).toHaveBeenCalledTimes(6);
+        await vi.advanceTimersByTimeAsync(600_000);
+        expect(f.facade.recoverSettledRun).toHaveBeenCalledTimes(6);
+        // A later native terminal event for this exact run clears exhaustion and recovers it.
+        f.facade.recoverSettledRun.mockResolvedValue({ status: "completed" });
+        f.events([{ runId: "follow-run", engine: f.ref.engine, sessionId: f.ref.sessionId, seq: 9, kind: "done", data: {} }]);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.facade.recoverSettledRun).toHaveBeenCalledTimes(7);
+        expect(await f.bridge.messageReceipt("root", "input-one")).toMatchObject({ status: "unknown", terminalOutcome: "completed" });
+      } finally { f.bridge.dispose(); }
+    } finally { vi.useRealTimers(); }
   });
   it("releases a recovered unknown input only after an explicit stop and exact native settlement, without replay", async () => {
     const original = fixture();

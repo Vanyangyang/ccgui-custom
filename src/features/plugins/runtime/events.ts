@@ -148,7 +148,7 @@ export function bridgeUsageEvents(): void {
   });
   void listenEngineEvents((batch) => {
     for (const event of batch) forwardUsageEvent(event);
-  });
+  }, ["usage", "turn_complete", "done"]);
 }
 
 /** A native response may finish while the run still owns background work.

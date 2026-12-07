@@ -187,7 +187,7 @@ fn provenance(r: &Record, project: &str) -> Result<Option<Provenance>, String> {
         || p.scope != "game_project"
         || p.host_project_id != project
         || p.memory_project_id.trim().is_empty()
-        || p.model != MODEL
+        || !matches!(p.model.as_str(), MODEL | AGY_MODEL)
         || !valid_id(&p.source.id)
         || r.source.engine.as_deref() != Some(p.session_ref.engine.as_str())
         || r.source.session_id.as_deref() != Some(p.session_ref.session_id.as_str())
@@ -857,7 +857,7 @@ async fn review_admitted(
             state,
             lease,
             identity,
-            memory::review_request_body(&provider_input),
+            ModelInput::Vertex(memory::review_request_body(&provider_input)),
             async {
                 let checked = read()
                     .await

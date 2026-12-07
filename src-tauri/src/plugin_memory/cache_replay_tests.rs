@@ -40,6 +40,7 @@ impl Fixture {
                         path: path.clone(),
                         label: "member".into(),
                         role: MemberRole::Development,
+                        description: None,
                     }],
                 },
                 Some(("plugin", "game")),

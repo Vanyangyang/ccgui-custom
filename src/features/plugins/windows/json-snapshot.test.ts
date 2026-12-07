@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it, vi } from "vitest";
 import { applySnapshotUpdate, createSnapshotReader, createSnapshotUpdate, snapshotJsonBytes, SnapshotBaselineError } from "./json-snapshot";
 import { copyJson, MAX_JSON_BYTES, MAX_RESULT_BYTES, type DetachedSnapshot, type JsonChange, type JsonValue, type SnapshotUpdate } from "./protocol";

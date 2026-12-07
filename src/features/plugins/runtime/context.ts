@@ -720,6 +720,7 @@ export function createPluginContext(
       async summarize(request) { requirePermission("host:chat"); if (request?.source) requirePermission("host:tasks"); return handoff().summarize(request); },
       async inspect(handoffId) { requirePermission("host:chat"); return handoff().inspect(handoffId); },
       async discard(handoffId, requestId) { requirePermission("host:chat"); return handoff().discard(handoffId, requestId); },
+      async cancel(handoffId, requestId) { requirePermission("host:chat"); return handoff().cancel!(handoffId, requestId); },
       onEvent(callback) { requirePermission("host:chat"); return track(handoff().onEvent(snapshot => runAsPlugin(() => callback(snapshot)))); },
     },
     conversations: {
@@ -850,7 +851,7 @@ export function createPluginContext(
       },
     },
     memoryExtraction: {
-      async status() { requirePermission("host:memory"); return memoryExtraction().status(); },
+      async status(channel) { requirePermission("host:memory"); return memoryExtraction().status(channel); },
       async checkpoint(request) { requirePermission("host:memory"); return memoryExtraction().checkpoint(request); },
       async prepare(request) { requirePermission("host:memory"); return memoryExtraction().prepare(request); },
       async extract(request) { requirePermission("host:memory"); return memoryExtraction().extract(request); },

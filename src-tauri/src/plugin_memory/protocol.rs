@@ -3,6 +3,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub const MODEL: &str = "gemini-4-argon";
+pub const AGY_MODEL: &str = "gemini-4-neon-medium";
 pub const SOURCE_BYTES: usize = 8 * 1024;
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -15,6 +16,11 @@ pub struct Source {
 pub enum SourceKind {
     Conversation,
     Coordination,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ExtractionChannel {
+    Agy,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -106,6 +112,8 @@ pub struct ExtractRequest {
     pub format_version: Option<u8>,
     #[serde(default)]
     pub expected_source_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<ExtractionChannel>,
     #[serde(default)]
     pub reconcile_only: bool,
 }
@@ -114,7 +122,7 @@ impl ExtractRequest {
         self.format_version.unwrap_or(1)
     }
     pub fn validate_version(&self) -> Result<(), String> {
-        if !matches!(self.version(), 1 | 2) {
+        if !matches!(self.version(), 1 | 2) || (self.channel.is_some() && self.version() != 2) {
             return Err("invalid_format_version".into());
         }
         if self

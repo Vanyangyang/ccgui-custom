@@ -42,16 +42,28 @@ describe("managed child questions use independent explicit receipts", () => {
     const disabled = fixture(undefined, false); await expect(disabled.submit()).rejects.toThrow("host capability");
     const f = fixture();
     await expect(f.bridge.submitCorrespondence({ requestId: id(1), target, prompt: "question" }, { sender: { engine: "codex", sessionId: "child", workspacePath: "G:/child" }, requestId: "question",
-      managedParent: parent, relation: { type: "reply", requestId: "other", scopedId: id(2) } })).rejects.toThrow("managed parent relation");
+      managedParent: parent, relation: { type: "reply", requestId: "other", scopedId: id(2) } })).rejects.toThrow("Invalid main-session relation");
   });
 
-  it("uses a tool claim for an idle parent and requires an explicit answer", async () => {
+  it("supports explicit answer override on an idle parent turn without leaking streaming delta before done", async () => {
     const f = fixture(); f.state.status = "idle"; f.state.runId = null;
     const receipt = await f.submit(); await retrieved(f);
     f.emit("delta", "not an answer", receipt.runId); await f.bridge.ready();
     expect((await f.bridge.receipt(id(1)))?.text).toBeUndefined();
     await f.bridge.acknowledgeMessage({ ...caller, runId: receipt.runId }, id(1), { readRequestId: `task-${receipt.runId}`, outcome: "handled", response: "explicit answer" });
-    expect(await f.bridge.receipt(id(1))).toMatchObject({ status: "completed", text: "explicit answer" });
+    expect(await f.bridge.receipt(id(1))).toMatchObject({ status: "completed", text: "explicit answer", mailbox: { phase: "handled" } });
+  });
+
+  it("auto-settles idle parent turn reply as consumed when no explicit acknowledge_message is called", async () => {
+    const f = fixture(); f.state.status = "idle"; f.state.runId = null;
+    const receipt = await f.submit(); await retrieved(f);
+    f.emit("delta", "直接给子任务的最终答复", receipt.runId);
+    f.emit("done", {}, receipt.runId);
+    await f.bridge.ready();
+    const settled = await f.bridge.receipt(id(1)) as { mailbox?: { handledAt?: number; consumedAt?: number } } | null;
+    expect(settled).toMatchObject({ status: "completed", text: "直接给子任务的最终答复", mailbox: { phase: "consumed" } });
+    expect(settled?.mailbox?.handledAt).toBeUndefined();
+    expect(settled?.mailbox?.consumedAt).toBeTypeOf("number");
   });
 
   it.each(["error", "stop"])("marks %s without ACK uncertain", async ending => {

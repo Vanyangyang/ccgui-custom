@@ -30,6 +30,8 @@ export interface TaskSettledRun {
   status: "completed" | "failed" | "cancelled";
   error?: string;
 }
+/** Terminal proof or definitive confirmation that the retired archive has no terminal event. */
+export type TaskRecoveredRun = TaskSettledRun | { status: "unrecoverable" };
 /** Host-owned, exact terminal evidence retained with a stopped conversation. */
 export interface TaskTerminalProof extends TaskSettledRun { runId: string; sessionRef: TaskSessionRef }
 /** Fresh native ownership/liveness observation, independent of an open timeline. */
@@ -96,7 +98,7 @@ export interface HostTaskFacade {
   /** Recover only verified native terminal evidence; unknown or changing owners
    * return null. inputOnly can settle an old input despite a newer native run,
    * but must never be used as proof that the current coordinator is idle. */
-  recoverSettledRun?(runId: string, ref: TaskSessionRef, options?: { inputOnly: true }): Promise<TaskSettledRun | null>;
+  recoverSettledRun?(runId: string, ref: TaskSessionRef, options?: { inputOnly: true }): Promise<TaskRecoveredRun | null>;
   /** Recheck current workspace/run ownership before using retained stop evidence. */
   canProjectTerminalRun?(runId: string, ref: TaskSessionRef): boolean;
   /** True only when real native context/compaction evidence indicates the session should roll over. */
@@ -626,8 +628,8 @@ export function desktopTaskFacade(): Promise<HostTaskFacade> {
           !proof || typeof proof !== "object" || !("status" in proof) ||
           !("runId" in proof) || proof.runId !== runId || !("engine" in proof) || proof.engine !== ref.engine ||
           !("sessionId" in proof) || proof.sessionId !== ref.sessionId ||
-          !["completed", "failed", "cancelled"].includes(proof.status as string)) return null;
-        return { status: proof.status as TaskSettledRun["status"] };
+          !["completed", "failed", "cancelled", "unrecoverable"].includes(proof.status as string)) return null;
+        return { status: proof.status as TaskRecoveredRun["status"] };
       } catch { return null; }
       finally { clearTimeout(timeout); off(); }
     },
@@ -695,10 +697,10 @@ export function desktopTaskFacade(): Promise<HostTaskFacade> {
     listen: (callback) => events.listenEngineEvents(callback),
     async leaderBranches(includeReclaimed = false) {
       childSnapshotReady ??= useLeaderStore.getState().refresh().then(() => {
-        if (useLeaderStore.getState().error) { childSnapshotReady = undefined; throw new Error("Native child snapshot is unavailable"); }
+        if (useLeaderStore.getState().error) { childSnapshotReady = undefined; throw new Error("Native collaboration-session snapshot is unavailable"); }
       });
       await childSnapshotReady;
-      if (useLeaderStore.getState().error) throw new Error("Native child snapshot is unavailable");
+      if (useLeaderStore.getState().error) throw new Error("Native collaboration-session snapshot is unavailable");
       return useLeaderStore.getState().snapshot.branches.filter((b) => includeReclaimed || b.state !== "reclaimed");
     },
     async loadPage(ref, limit, before) {

@@ -1,5 +1,6 @@
 //! Host-owned, low priority extraction. No transcript or credential is returned.
 pub(crate) mod automation;
+mod agy;
 pub(crate) mod gate;
 pub(crate) mod protocol;
 pub(crate) mod review;
@@ -11,7 +12,7 @@ use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use tauri::{State, WebviewWindow};
 
-pub(crate) use gate::{cancel_all, foreground};
+pub(crate) use gate::{cancel_all, foreground, has_active_work, pause_admission};
 fn permission(plugin: &str, source: Option<&SourceKind>) -> Result<(), String> {
     let (enabled, grants) =
         crate::plugins::plugin_enabled_permissions(plugin).map_err(|_| "plugin_unavailable")?;
@@ -200,19 +201,31 @@ pub(crate) async fn plugin_memory_status(
     window: WebviewWindow,
     state: State<'_, crate::AppState>,
     plugin_id: String,
+    channel: Option<ExtractionChannel>,
 ) -> Result<Value, String> {
     require(window.label(), &plugin_id, None)?;
     let delay = gate::GATE.status(
         || state.processes.active_run_count() > 0,
         crate::worker_host::paused(),
     );
-    let configured = tauri::async_runtime::spawn_blocking(memory::configured_fingerprint)
+    let (backend, unavailable) = match channel {
+        Some(ExtractionChannel::Agy) => (automation::Backend::Agy, "agy_unavailable"),
+        None => (automation::Backend::Vertex, "vertex_unavailable"),
+    };
+    let configured = tauri::async_runtime::spawn_blocking(move || match backend {
+        automation::Backend::Agy => crate::engine::side_call::AgyNativeMemoryCall::open()
+            .ok().map(|call| call.fingerprint()),
+        automation::Backend::Vertex => memory::configured_fingerprint(),
+    })
         .await
         .unwrap_or(None);
     let provider_available = configured.is_some();
     let automation_ready = automation::ready(&state.db).is_ok();
     let available = provider_available && automation_ready;
     let mut status = json!({"available":available,"busy":delay>0,"retryAfterMs":if available {delay} else {60_000}});
+    if let Some(channel) = channel {
+        status["channel"] = json!(channel);
+    }
     if automation_ready {
         status["automationVersion"] = 1.into();
         // Receipt reads do not consume model quota. They may proceed while the
@@ -228,11 +241,12 @@ pub(crate) async fn plugin_memory_status(
     if !automation_ready {
         status["reason"] = "automation_storage_unavailable".into();
     } else if !available {
-        status["reason"] = "vertex_unavailable".into();
+        status["reason"] = unavailable.into();
     } else if let Some((can_recover, reason, retry)) = automation::scheduler_wait(
         &state.db,
         configured.as_deref().unwrap_or_default(),
         automation::now(),
+        backend,
     )? {
         status["available"] = can_recover.into();
         status["busy"] = true.into();
@@ -330,50 +344,71 @@ async fn cancellable<T>(
         .await
         .and_then(|result| result)
 }
-/// Both paths share durable counting, reservation and provider health. No retry
+enum ModelInput<'a> {
+    Vertex(Value),
+    Agy(&'a Value),
+}
+
+enum ModelCall {
+    Vertex(memory::Call),
+    Agy(agy::Call),
+}
+
+/// Both paths share durable admission and token reservation. No retry
 /// loop exists here: every outcome belongs to exactly one persisted identity.
 async fn model_call(
     state: &crate::AppState,
     lease: &mut gate::Lease,
     identity: &automation::Identity,
-    body: Value,
+    input: ModelInput<'_>,
     revalidate: impl std::future::Future<Output = Result<(), String>>,
 ) -> Result<Result<String, Value>, String> {
     use automation::Health;
     use memory::CallFailure as F;
-    let call = match memory::Call::new(body) {
+    let call = match input {
+        ModelInput::Vertex(body) => memory::Call::new(body)
+            .map(ModelCall::Vertex).map_err(|_| "vertex_unavailable"),
+        ModelInput::Agy(input) => agy::Call::new(input).map(ModelCall::Agy),
+    };
+    let call = match call {
         Ok(call) => call,
-        Err(_) => {
-            return Ok(Err(disposition(
-                "unavailable",
-                "vertex_unavailable",
-                60_000,
-            )))
-        }
+        Err("request_token_limit") => return Ok(Err(automation::response("request_token_limit", 0))),
+        Err(reason) => return Ok(Err(disposition("unavailable", reason, 60_000))),
+    };
+    let fingerprint = match &call {
+        ModelCall::Vertex(call) => call.config_fingerprint(),
+        ModelCall::Agy(call) => call.config_fingerprint(),
     };
     if let Some(value) = automation::claim_provider(
         &state.db,
         identity,
-        &call.config_fingerprint(),
+        &fingerprint,
         automation::now(),
     )? {
         return Ok(Err(value));
     }
-    let counted = cancellable(lease, &state.processes, call.count()).await;
-    let count = match counted {
-        Ok(Ok(count)) => count,
-        outcome => {
-            let (health, reason) = match outcome {
-                Ok(Err(F::Quota(delay))) => (Health::Quota(delay), "provider_quota"),
-                Ok(Err(F::Unavailable)) => (Health::Repair, "provider_requires_repair"),
-                Err(()) => (Health::Neutral, "preempted"),
-                _ => (Health::Failure, "token_count_failed"),
+    let tokens = match &call {
+        ModelCall::Vertex(call) => {
+            let counted = cancellable(lease, &state.processes, call.count()).await;
+            let count = match counted {
+                Ok(Ok(count)) => count,
+                outcome => {
+                    let (health, reason) = match outcome {
+                        Ok(Err(F::Quota(delay))) => (Health::Quota(delay), "provider_quota"),
+                        Ok(Err(F::Unavailable)) => (Health::Repair, "provider_requires_repair"),
+                        Err(()) => (Health::Neutral, "preempted"),
+                        _ => (Health::Failure, "token_count_failed"),
+                    };
+                    let delay = automation::health(&state.db, identity, health, automation::now())?;
+                    return Ok(Err(automation::response(reason, delay)));
+                }
             };
-            let delay = automation::health(&state.db, identity, health, automation::now())?;
-            return Ok(Err(automation::response(reason, delay)));
+            automation::reservation(count, call.schema_bytes())
         }
+        // The native AGY call has no matching countTokens endpoint.
+        ModelCall::Agy(_) => Some(automation::CALL_TOKENS),
     };
-    let Some(tokens) = automation::reservation(count, call.schema_bytes()) else {
+    let Some(tokens) = tokens else {
         automation::health(&state.db, identity, Health::Neutral, automation::now())?;
         return Ok(Err(automation::response("request_token_limit", 0)));
     };
@@ -407,7 +442,12 @@ async fn model_call(
         return Ok(Err(automation::response("preempted", 30_000)));
     }
     automation::mark_sent(&state.db, identity, automation::now())?;
-    match cancellable(lease, &state.processes, call.generate()).await {
+    let outcome = match call {
+        ModelCall::Vertex(call) => cancellable(lease, &state.processes, call.generate()).await,
+        // Keep the CLI pipe and process future out of the Tauri command frame.
+        ModelCall::Agy(call) => cancellable(lease, &state.processes, Box::pin(call.generate())).await,
+    };
+    match outcome {
         Ok(Ok(reply)) => {
             automation::settle(&state.db, identity, reply.usage)?;
             // Only transport/protocol failures affect the global circuit.
@@ -766,6 +806,13 @@ async fn extract_admitted(
     if !source_matches(&prepared, &request) {
         return Ok(disposition("deferred", "source_changed", 60_000));
     }
+    if prepared.loaded.session.engine == "agy" && request.channel.is_none() {
+        return Ok(disposition("unavailable", "agy_extraction_channel_required", 60_000));
+    }
+    let model = match request.channel {
+        Some(ExtractionChannel::Agy) => AGY_MODEL,
+        None => MODEL,
+    };
     // Empty non-fact pages can advance without a paid call, including hasMore.
     let notes = if prepared.selection.slices.is_empty() {
         Vec::new()
@@ -774,7 +821,10 @@ async fn extract_admitted(
             state,
             lease,
             identity,
-            memory::request_body(&prepared.input),
+            match request.channel {
+                Some(ExtractionChannel::Agy) => ModelInput::Agy(&prepared.input),
+                None => ModelInput::Vertex(memory::request_body(&prepared.input)),
+            },
             async {
                 let db = state.db.clone();
                 let owner = plugin_id.to_owned();
@@ -858,7 +908,7 @@ async fn extract_admitted(
         return Ok(json!({"status":"empty","cursor":prepared.selection.next}));
     }
     Ok(
-        json!({"status":"completed","batch":{"version":request.version(),"projectId":request.project_id,"source":request.source,"sessionRef":prepared.loaded.session,"fromCursor":request.cursor,"nextCursor":prepared.selection.next,"inputDigest":prepared.digest,"partial":prepared.selection.partial,"hasMore":prepared.selection.has_more,"model":MODEL,"notes":notes}}),
+        json!({"status":"completed","batch":{"version":request.version(),"projectId":request.project_id,"source":request.source,"sessionRef":prepared.loaded.session,"fromCursor":request.cursor,"nextCursor":prepared.selection.next,"inputDigest":prepared.digest,"partial":prepared.selection.partial,"hasMore":prepared.selection.has_more,"model":model,"notes":notes}}),
     )
 }
 #[tauri::command]
@@ -883,7 +933,7 @@ mod tests {
     use super::*;
     #[test]
     fn main_owner_enabled_memory_and_exact_source_grants_are_required() {
-        assert!(require("plugin-window-detached", "vesperix-workbench", None).is_err());
+        assert!(require("plugin-window-detached", "fixture-workbench", None).is_err());
         let grants = vec!["host:memory".into(), "host:chat".into()];
         assert!(check_permission(true, &grants, Some(&SourceKind::Conversation)).is_ok());
         assert!(check_permission(true, &grants, Some(&SourceKind::Coordination)).is_err());

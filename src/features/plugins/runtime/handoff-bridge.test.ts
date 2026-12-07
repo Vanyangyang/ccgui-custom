@@ -75,7 +75,13 @@ describe("host handoff compressor", () => {
   it("rejects invalid catalog options before discovery", async () => {
     const f = fixture(), catalog = vi.fn();
     const api = createHostHandoffBridge("catalog-validation", f.backend, { catalog });
-    for (const options of [{ sessionId: "secret" }, { selection: { engine: "agy", model: "unsupported" } }, { selection: { engine: "codex", model: "" } }]) {
+    for (const options of [
+      { sessionId: "secret" },
+      { selection: { engine: "omp", model: "unsupported" } },
+      { selection: { engine: "agy", model: "gemini-4-neon-medium", effort: "high" } },
+      { selection: { engine: "agy", model: "gemini-4-neon-medium", providerId: "vertex" } },
+      { selection: { engine: "codex", model: "" } },
+    ]) {
       await expect(api.catalog!(options as never)).rejects.toThrow("Invalid handoff model catalog options");
     }
     expect(catalog).not.toHaveBeenCalled(); expect(f.backend.set).not.toHaveBeenCalled(); expect(f.backend.bridgeInvoke).not.toHaveBeenCalled(); api.dispose();
@@ -125,7 +131,7 @@ describe("host handoff compressor", () => {
     expect(running).toMatchObject({ status: "running", requestId: request.requestId, revision: 1, selection: { model: "host-model" } });
     f.preferences({ enabled: true, selection: { engine: "claude", model: "changed-model" } });
     expect(f.backend.bridgeInvoke).toHaveBeenCalledExactlyOnceWith("plugin_summarize_handoff", {
-      pluginId: "test", transcriptExcerpt: request.text, title: request.title, childContext: request.childContext,
+      pluginId: "test", requestId: request.requestId, transcriptExcerpt: request.text, title: request.title, childContext: request.childContext,
       compressionSelection: { engine: "cursor", model: "host-model", providerId: "host-provider", effort: "high" },
       fullHistory: true,
     });
@@ -240,5 +246,18 @@ describe("host handoff compressor", () => {
     await vi.waitFor(async () => expect((await second.inspect("topic"))?.status).toBe("completed"));
     expect(oldEvent).toHaveBeenCalledTimes(1); expect(newEvent).toHaveBeenCalledTimes(1);
     second.dispose();
+  });
+
+  it("cancels an in-flight native compression via cancel_session_handoff and marks it discarded", async () => {
+    const f = fixture();
+    f.backend.bridgeInvoke.mockImplementation(async (command: string) =>
+      command === "cancel_session_handoff" ? (true as never) : f.native.promise,
+    );
+    await f.api.summarize(request);
+    await f.api.cancel!(request.handoffId, request.requestId);
+    expect(f.backend.bridgeInvoke).toHaveBeenCalledWith("cancel_session_handoff", { requestId: request.requestId });
+    expect(await f.api.inspect(request.handoffId)).toMatchObject({ status: "discarded" });
+    f.native.resolve(summary);
+    await f.settle("discarded");
   });
 });

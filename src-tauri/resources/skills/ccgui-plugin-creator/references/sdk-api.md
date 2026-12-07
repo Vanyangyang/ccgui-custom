@@ -483,7 +483,7 @@ export type ConversationViewComponent = ComponentType<ConversationViewProps>;
 
 ## 固定协作指令
 
-SDK 0.3.27：先检查 catalog().capabilities.fixedInstructions；tasks 还必须检查目标引擎 supportsFixedInstructions 并显式传 engine。固定规则通过 fixedInstructions metadata 保存并进入 Claude/Codex 原生 system/developer 通道，每次启动与恢复重新载入，不依赖首条用户消息留在压缩历史中。它不授予工具或文件权限；用户配置、原生父子任务和只读边界继续生效。省略保留当前规则；同版内容可 live/steer，变更必须等完整原生轮次，已受理输入保持 queued。请求指纹包括版本和正文，未知结果不重放。旧宿主不声明能力时保留必要提示正文，不能仅凭 SDK 版本删掉规则。
+SDK 0.3.27：先检查 catalog().capabilities.fixedInstructions；tasks 还必须检查目标引擎 supportsFixedInstructions 并显式传 engine。固定规则通过 fixedInstructions metadata 保存并进入 Claude/Codex 原生 system/developer 通道，每次启动与恢复重新载入，不依赖首条用户消息留在压缩历史中。它不授予工具或文件权限；用户配置、原生主协任务和只读边界继续生效。省略保留当前规则；同版内容可 live/steer，变更必须等完整原生轮次，已受理输入保持 queued。请求指纹包括版本和正文，未知结果不重放。旧宿主不声明能力时保留必要提示正文，不能仅凭 SDK 版本删掉规则。
 
 ```ts
 /** Supplementary plugin guidance, separate from user turns. It does not grant
@@ -502,7 +502,7 @@ export interface HostFixedInstructions {
 
 ## 宿主持续协调契约
 
-`ctx.tasks.catalog().capabilities.continuousCoordination` 为真时，可用初始插件自有任务 requestId 绑定协调会话。后续输入使用 sendMessage 的 inputRevision CAS，同一原生 session 的 steer/live 或宿主持久队列；received 仅表示 native 接收，不表示要求已应用，completed 仅表示关联 turn 结束。unknown 不自动重放。真实消息投影仅供展示，不写插件存储。stopConversation 包含待送输入和实际归属 children；子任务控制与历史保留。
+`ctx.tasks.catalog().capabilities.continuousCoordination` 为真时，可用初始插件自有任务 requestId 绑定协调会话。后续输入使用 sendMessage 的 inputRevision CAS，同一原生 session 的 steer/live 或宿主持久队列；received 仅表示 native 接收，不表示要求已应用，completed 仅表示关联 turn 结束。unknown 不自动重放。真实消息投影仅供展示，不写插件存储。stopConversation 包含待送输入和实际归属 children；协作会话控制与历史保留。
 0.3.30：同时检查 capabilities.immediateMessages 与 sendMessageNow 方法后，可优先发送原排队输入，参数 revision 是所选回执的 inputRevision，不是会话投影 revision。保留原 ID/正文；Claude 可请求仅让出当前回复，Codex 只走合法 steer，不停止子任务、不取消重建。sendNowRequested 仍是 queued 意图，不能视为收到；权限、未知结果、停止、暂停与归属检查继续生效。旧宿主禁用此按钮并提示更新，原队列功能照常。
 0.3.51：capabilities.coordinatorMessageQueue 为真时可显式 sendMessage({ deliveryMode: 'queue', ... })，等待主对话本次回复结束；Claude 仅等后台任务的 live 空闲点可继续接收，不必等子任务结束。省略模式仍按既有 steer/live/turn 自动接收；不能把初始 queued 回执当作严格等待的承诺。策略随原请求持久化并参与幂等校验，显式 sendMessageNow 可提升同一回执的优先级。nativeReplyIdle 表示回复空闲点，nativeStatus 仍可能因活进程而为 busy；所有发送仍以 canSend 和审批门禁为准。
 
@@ -544,7 +544,7 @@ export interface HostTaskConversationChild {
   sessionRef: HostTaskSessionRef | null;
   delegation?: { requestId?: string; state: string; result?: string | null };
   /** Native successor/predecessor links for durable operation reconciliation (0.3.37).
-   * handed_off is terminal for this child, not completion of its successor. */
+   * handed_off is terminal for this collaboration session, not completion of its successor. */
   handoffFrom?: { branchId: string; requestId: string; operationId: string };
   handoffTo?: { branchId: string; requestId: string; operationId: string };
 }
@@ -581,7 +581,7 @@ export interface HostTaskRequestCostEstimate {
 /** A bounded, read-only projection of a human cost decision belonging to this
  * coordinator or one of its proven descendants. */
 export interface HostTaskCostApproval {
-  /** Coordinator input, cross-session message, or managed child task. Older hosts may omit the kind. */
+  /** Coordinator input, cross-session message, or managed collaboration task. Older hosts may omit the kind. */
   kind?: "coordinatorInput" | "crossSession" | "leader";
   id: string;
   requestId: string;
@@ -623,7 +623,7 @@ export interface HostTaskConversationSnapshot {
   effectiveSelection?: HostTaskSelection;
   status: "starting" | "running" | "waiting" | "idle" | "stopping" | "cancelled" | "failed" | "unknown";
   /** Actual native coordinator activity (0.3.44), independent of queued inputs
-   * and managed children counted by status. Older hosts may omit this field. */
+   * and managed collaboration sessions counted by status. Older hosts may omit this field. */
   nativeStatus?: "idle" | "busy" | "awaiting_permission";
   /** True at an idle reply boundary, including a live Claude process waiting
    * for background tasks. Does not bypass canSend or delivery approval gates. */
@@ -690,7 +690,7 @@ export interface HostTaskCostHandoffRequest {
  * cost review is eligible. The host displays a native human confirmation and
  * revalidates the full source afterwards; plugin booleans cannot approve it.
  * Persist operationId before calling. Never automatically retry an uncertain
- * result: inspect child handoff links to reconcile the native ledger instead. */
+ * result: inspect collaboration-session handoff links to reconcile the native ledger instead. */
 export interface HostTaskManagedHandoffRequest extends HostTaskCostHandoffRequest {
   /** Exact sourceStamp returned by previewCostHandoff for this source. */
   sourceStamp: string;
@@ -699,14 +699,14 @@ export interface HostTaskManagedHandoffRequest extends HostTaskCostHandoffReques
   /** Nonempty, at most 8000 UTF-16 units, no NUL. Sent exactly as confirmed. */
   summary: string;
   /** Requires managedChildHandoffSelection. Independent successor configuration;
-   * omitted preserves the source child's configuration. The host resolves and
+   * omitted preserves the source collaboration session's configuration. The host resolves and
    * confirms the exact target before submission. Freeze with operationId. */
   targetSelection?: HostTaskSelection;
 }
 export type HostTaskManagedHandoffResult = {
   /** accepted proves a native successor link, not completion of its task.
    * Cancellation leaves the ledger unchanged. Unknown outcomes reject; inspect
-   * children using the persisted operationId, never automatically resubmit. */
+   * collaboration sessions using the persisted operationId, never automatically resubmit. */
   status: "accepted" | "cancelled";
   snapshot: HostTaskConversationSnapshot;
 } | {
@@ -762,7 +762,7 @@ export interface HostTaskConversationsApi {
 `ctx.memoryExtraction`（0.3.25，`host:memory`）仅在桌面主文档可用，来源还需 `host:chat` 或 `host:tasks`。宿主按插件自有来源与明确项目读取原文，独立使用固定 Gemini4/Vertex；不接收任意对话正文，不自动把记忆注入主对话。主对话请求会取消在途提炼，限流后退避且不切换渠道。此能力消耗模型额度，本地取消不能保证上游返还额度。插件负责项目级持久队列、初始游标、幂等原子写入和暂停；只保存来源引用、游标与已验证的派生条目，不复制完整会话，不覆盖用户确认或撤回的记录。
 
 ```ts
-/** Exact plugin-owned source. Imported references and managed child chats are
+/** Exact plugin-owned source. Imported references and managed collaboration sessions are
  * deliberately not extraction sources. No transcript is accepted from a plugin. */
 export interface MemoryExtractionSource {
   kind: "conversation" | "coordination";
@@ -773,6 +773,7 @@ export interface MemoryExtractionSessionRef {
   sessionId: string;
   workspacePath: string;
 }
+export type MemoryExtractionChannel = "agy";
 /** Native sequence and Unicode code-point offset. offset=0 consumes the whole
  * row; a positive offset resumes that row. Persist this opaque cursor unchanged.
  * The digest fences rewritten rows; a session change never resets progress. */
@@ -824,7 +825,7 @@ export interface MemoryExtractionBatch {
   inputDigest: string;
   partial: boolean;
   hasMore: boolean;
-  model: "gemini-4-argon";
+  model: "gemini-4-argon" | "gemini-4-neon-medium";
   notes: MemoryExtractionNote[];
 }
 export interface MemoryExtractionDeferred {
@@ -845,6 +846,8 @@ export interface MemoryExtractionStatus {
   busy: boolean;
   retryAfterMs: number;
   reason?: string;
+  /** Echoes a supported explicit channel. Older hosts omit this field. */
+  channel?: MemoryExtractionChannel;
   /** Native durable request receipts and shared token/failure limits are active.
    * Automatic consumers must require this capability before enabling work. */
   automationVersion?: 1;
@@ -862,6 +865,8 @@ export interface MemoryExtractionRequest extends MemoryExtractionSourceRequest {
   context?: MemoryExtractionContext[];
   formatVersion?: 2;
   expectedSourceDigest?: string;
+  /** Explicit AGY subscription extraction. Requires formatVersion 2. */
+  channel?: MemoryExtractionChannel;
   /** Look up this exact request's durable outcome. Never starts inference,
    * including when the host has no receipt for the supplied requestId. */
   reconcileOnly?: boolean;
@@ -881,8 +886,8 @@ export type MemoryExtractionPreparation = {
   hasMore: boolean;
 } | MemoryExtractionDeferred;
 /** Desktop owner only, host:memory (0.3.25), plus host:chat/host:tasks for the
- * selected source. Fixed tool-less Gemini4/Vertex extraction consumes provider
- * quota. The native host verifies source ownership, project and successful
+ * selected source. Native AGY (explicit channel) and legacy Vertex extraction
+ * consume provider quota. The native host verifies source ownership, project and successful
  * completion; policies, carried references and tool/thinking output are excluded.
  * It waits for foreground idle before dispatch. With automationVersion 1, a
  * bounded request already sent may finish when foreground work starts; explicit
@@ -892,7 +897,7 @@ export type MemoryExtractionPreparation = {
  * Persist source/cursor metadata and validated notes with their evidence only;
  * generated notes never acquire user-confirmed authority automatically. */
 export interface HostMemoryExtractionApi {
-  status(): Promise<MemoryExtractionStatus>;
+  status(channel?: MemoryExtractionChannel): Promise<MemoryExtractionStatus>;
   /** Metadata only. Seed existing sources here to avoid historical backfill. */
   checkpoint(request: MemoryExtractionSourceRequest): Promise<MemoryExtractionCheckpoint>;
   /** 0.3.26: bounded native source selection for local retrieval, no model call.
@@ -915,9 +920,11 @@ import type { Disposer } from "./manifest";
 
 /** Routing from the host's /handoff preferences, independent of plugin chats. */
 export interface HostHandoffSelection {
-  engine: "claude" | "codex" | "pi" | "cursor";
+  engine: "claude" | "codex" | "pi" | "cursor" | "agy";
   model: string;
+  /** AGY compression uses the local official configuration. */
   providerId?: string;
+  /** Omit for model IDs that already carry an AGY reasoning tier. */
   effort?: string;
 }
 export interface HostHandoffPreferences {
@@ -950,7 +957,7 @@ export interface HostHandoffRequest {
   childContext?: string;
   /** Explicit selection for this operation; omitted follows /handoff preferences. */
   selection?: HostHandoffSelection;
-  /** 0.3.39: host resolves the owned pending child and reads all saved visible
+  /** 0.3.39: host resolves the assigned collaboration session and reads all saved visible
    * history. Requires host:tasks as well as host:chat; never accepts a raw session ID. */
   source?: HostHandoffManagedChildSource | HostHandoffCoordinatorSource;
 }
@@ -1010,7 +1017,7 @@ export interface HostHandoffSnapshot {
   readonly error?: string;
 }
 /** Desktop owner only, requires host:chat (0.3.29). Floating views dispatch to
- * their owner. Explicit text never resolves session IDs. An owned managed-child
+ * their owner. Explicit text never resolves session IDs. An assigned collaboration session
  * source additionally requires host:tasks and fullHistoryHandoff (0.3.39).
  * This uses the host /handoff compressor without opening a chat.
  * Input identity is durable before native submission;
@@ -1033,6 +1040,9 @@ export interface HostHandoffApi {
   /** Abandons results only, not the native inference or upstream cost. Late
    * output is ignored; runtime updates stay blocked until native work settles. */
   discard(handoffId: string, requestId: string): Promise<HostHandoffSnapshot | null>;
+  /** Requests best-effort cancellation of an in-flight native compression call.
+   * When requestId is omitted, cancels the active request for handoffId if any. */
+  cancel?(handoffId: string, requestId?: string): Promise<void>;
   onEvent(callback: (snapshot: HostHandoffSnapshot) => void): Disposer;
 }
 ```
@@ -1169,7 +1179,7 @@ export interface PluginDetachedSurfaceDefinition {
 | `network:none` | — |
 | `composer:draft` | `ctx.composer.setDraft` |
 | `host:session` | `ctx.sessions.selectSession`、`ctx.sessions.refresh`、`ctx.sessions.setEffort`、`ctx.sessions.registerSource` |
-| `host:chat` | `ctx.handoff.catalog`、`ctx.handoff.chooseModel`、`ctx.handoff.preferences`、`ctx.handoff.summarize`、`ctx.handoff.inspect`、`ctx.handoff.discard`、`ctx.handoff.onEvent`、`ctx.conversations.catalog`、`ctx.conversations.open`、`ctx.conversations.inspect`、`ctx.conversations.send`、`ctx.conversations.stop`、`ctx.conversations.openFile`、`ctx.conversations.onEvent`、`ctx.images.importImage`、`ctx.images.readPreview`、`ctx.chat.identity`、`ctx.chat.current`、`ctx.chat.inspect`、`ctx.chat.submit`、`ctx.chat.receipt`、`ctx.chat.onEvent` |
+| `host:chat` | `ctx.handoff.catalog`、`ctx.handoff.chooseModel`、`ctx.handoff.preferences`、`ctx.handoff.summarize`、`ctx.handoff.inspect`、`ctx.handoff.discard`、`ctx.handoff.cancel`、`ctx.handoff.onEvent`、`ctx.conversations.catalog`、`ctx.conversations.open`、`ctx.conversations.inspect`、`ctx.conversations.send`、`ctx.conversations.stop`、`ctx.conversations.openFile`、`ctx.conversations.onEvent`、`ctx.images.importImage`、`ctx.images.readPreview`、`ctx.chat.identity`、`ctx.chat.current`、`ctx.chat.inspect`、`ctx.chat.submit`、`ctx.chat.receipt`、`ctx.chat.onEvent` |
 | `host:tasks` | `ctx.ui.registerCenterTab`、`ctx.handoff.summarize`、`ctx.images.importImage`、`ctx.images.readPreview`、`ctx.tasks.conversation`、`ctx.tasks.sendMessage`、`ctx.tasks.messageReceipt`、`ctx.tasks.cancelMessage`、`ctx.tasks.sendMessageNow`、`ctx.tasks.stopConversation`、`ctx.tasks.conversationAction`、`ctx.tasks.previewCostHandoff`、`ctx.tasks.handoffManagedChild`、`ctx.tasks.onConversationEvent`、`ctx.tasks.catalog`、`ctx.tasks.history`、`ctx.tasks.excerpt`、`ctx.tasks.plan`、`ctx.tasks.getPlan`、`ctx.tasks.cancelPlan`、`ctx.tasks.submit`、`ctx.tasks.attachConversation`、`ctx.tasks.receipt`、`ctx.tasks.list`、`ctx.tasks.cancel`、`ctx.tasks.open`、`ctx.tasks.forget`、`ctx.tasks.slots`、`ctx.tasks.onEvent` |
 | `host:memory` | `ctx.memoryExtraction.status`、`ctx.memoryExtraction.checkpoint`、`ctx.memoryExtraction.prepare`、`ctx.memoryExtraction.extract`、`ctx.memoryExtraction.cancel`、`ctx.host.memoryReview.status`、`ctx.host.memoryReview.review` |
 | `host:workspace` | `ctx.workspaces.publishProject`、`ctx.workspaces.add` |

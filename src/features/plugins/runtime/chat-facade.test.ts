@@ -1,4 +1,3 @@
-// @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { EMPTY_SESSION } from "@/features/chat/store/stream";
 import type { ChatStore, SendOptions } from "@/features/chat/store/types";

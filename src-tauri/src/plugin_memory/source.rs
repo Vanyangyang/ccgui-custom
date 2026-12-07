@@ -158,7 +158,7 @@ pub fn conversation_record(raw: &Value, source: &Source) -> Result<(SessionRef, 
     }
     let session: SessionRef =
         serde_json::from_value(s["sessionRef"].clone()).map_err(|_| "invalid_source_session")?;
-    if !matches!(session.engine.as_str(), "claude" | "codex")
+    if !matches!(session.engine.as_str(), "claude" | "codex" | "agy")
         || string(state, "sideSessionId")? != session.session_id
         || string(state, "engine")? != session.engine
         || string(state, "workspacePath")? != session.workspace_path
@@ -365,6 +365,18 @@ fn session_metadata(
         )
         .optional()
         .map_err(|_| "session_metadata_unavailable")?;
+    if session.engine == "agy" && require_history {
+        // CCGUI records the cwd observed on the native launch. The summary
+        // database's workspace_uris also contains additional granted roots.
+        let cwd: Option<String> = conn.query_row(
+            "SELECT value FROM meta WHERE key=?1",
+            [format!("agy_workspace:{}", session.session_id)],
+            |row| row.get(0),
+        ).optional().map_err(|_| "session_metadata_unavailable")?;
+        if !cwd.as_ref().is_some_and(|cwd| same_workspace(cwd, &session.workspace_path)) {
+            return Err("native_header_identity_unproven".into());
+        }
+    }
     drop(conn);
     match meta {
         Some((path, file)) if same_workspace(&path, &session.workspace_path) => {
@@ -378,7 +390,18 @@ fn session_metadata(
                 return Err("archived_source".into());
             }
             if require_history {
-                native_header(std::path::Path::new(&file), session)?;
+                if session.engine == "agy" {
+                    let native = crate::engine::agy::session_db(&session.session_id)
+                        .map_err(|_| "native_header_identity_mismatch")?
+                        .ok_or("native_header_unavailable")?;
+                    if !same_workspace(&file, &native.to_string_lossy())
+                        || !std::fs::symlink_metadata(&native).is_ok_and(|meta| meta.is_file())
+                    {
+                        return Err("native_header_identity_mismatch".into());
+                    }
+                } else {
+                    native_header(std::path::Path::new(&file), session)?;
+                }
             }
             Ok(digest(&serde_json::json!([path, file]).to_string()))
         }
@@ -1148,6 +1171,7 @@ mod tests {
                         path: path.clone(),
                         label: "Member".into(),
                         role: MemberRole::Development,
+                        description: None,
                     }],
                 },
                 Some(("plugin", "project")),
@@ -1202,15 +1226,15 @@ mod tests {
             &json!({"text":"foreign"}),
         )
         .unwrap();
-        assert!(read(&db, "vesperix-workbench", "__host_conversations_v1:a").is_err());
+        assert!(read(&db, "fixture-workbench", "__host_conversations_v1:a").is_err());
         db.plugin_kv_set(
-            "vesperix-workbench",
+            "fixture-workbench",
             "__host_conversations_v1:a",
             &json!({"marker":"owned"}),
         )
         .unwrap();
         assert_eq!(
-            read(&db, "vesperix-workbench", "__host_conversations_v1:a").unwrap()["marker"],
+            read(&db, "fixture-workbench", "__host_conversations_v1:a").unwrap()["marker"],
             "owned"
         );
     }

@@ -54,6 +54,10 @@ describe("associated cross-chat inbox", () => {
     expect(await f.bridge.inboxStatus(caller(root.runId))).toMatchObject({ pending: 1, needsReconciliation: 0 });
     const read = await f.bridge.readMessages(caller(root.runId), { requestId: "read-one" });
     expect(read.messages).toMatchObject([{ message_id: id("1"), message: "补充原文 👩🏽‍💻", read_request_id: "read-one", needs_reconciliation: false }]);
+    // Active retrieved message must not falsely set processing_unconfirmed or needsReconciliation.
+    expect((await f.bridge.receipt(id("1")) as CorrespondenceReceipt | null)?.mailbox?.waitReason).toBeUndefined();
+    expect(await f.bridge.inboxStatus(caller(root.runId))).toMatchObject({ pending: 0, held: 0, needsReconciliation: 0, inProgress: 1 });
+    expect((await f.bridge.inboxStatus(caller(root.runId))).nextAction).toBeUndefined();
     expect(f.host.send).toHaveBeenCalledTimes(1);
     expect((await f.bridge.readMessages(caller(root.runId), { requestId: "read-one" })).messages).toEqual(read.messages);
     expect((await f.bridge.readMessages(caller(root.runId), { requestId: "read-two" })).messages).toEqual([]);
@@ -71,7 +75,8 @@ describe("associated cross-chat inbox", () => {
     const prompt = vi.mocked(f.host.send).mock.calls[0][1];
     expect(prompt).toContain("ORIGINAL REQUEST"); expect(prompt).toContain(id("1")); expect(prompt).toContain(id("2"));
     f.emit(root, "delta", 1, "综合答复"); f.emit(root, "done", 2); f.idle();
-    await vi.waitFor(async () => expect(await f.bridge.receipt(id("2"))).toMatchObject({ status: "completed", mailbox: { phase: "handled" } }));
+    await vi.waitFor(async () => expect(await f.bridge.receipt(id("2"))).toMatchObject({ status: "completed", mailbox: { phase: "consumed" } }));
+    expect((await f.bridge.receipt(id("2")) as CorrespondenceReceipt | null)?.mailbox?.handledAt).toBeUndefined();
     expect(f.host.send).toHaveBeenCalledTimes(1);
   });
 
@@ -147,7 +152,8 @@ describe("associated cross-chat inbox", () => {
     const call = vi.mocked(f.host.send).mock.calls[1];
     expect(call[2]).toBe(update!.runId); expect(call[1]).toContain("补充原文 👩🏽‍💻"); expect(call[1]).not.toContain("ORIGINAL REQUEST");
     f.emit(update!, "delta", 1, "针对补充的答复"); f.emit(update!, "done", 2); f.idle();
-    await vi.waitFor(async () => expect(await f.bridge.receipt(id("1"))).toMatchObject({ status: "completed", mailbox: { phase: "handled" } }));
+    await vi.waitFor(async () => expect(await f.bridge.receipt(id("1"))).toMatchObject({ status: "completed", mailbox: { phase: "consumed" } }));
+    expect((await f.bridge.receipt(id("1")) as CorrespondenceReceipt | null)?.mailbox?.handledAt).toBeUndefined();
     expect(f.host.send).toHaveBeenCalledTimes(2);
   });
 
@@ -171,13 +177,49 @@ describe("associated cross-chat inbox", () => {
     expect(await f.bridge.receipt(id("2"))).toMatchObject({ status: "executing", mailbox: { phase: "retrieved" } });
     f.emit(first, "delta", 1, "final batch response"); f.emit(first, kind, 2, kind === "error" ? "failed later" : {});
     await vi.waitFor(async () => expect(await f.bridge.receipt(id("2"))).toMatchObject({ status: kind === "done" ? "completed" : "unknown",
-      mailbox: { phase: kind === "done" ? "handled" : "uncertain" } }));
+      mailbox: { phase: kind === "done" ? "consumed" : "uncertain" } }));
     expect(await f.bridge.receipt(id("1"))).toMatchObject({ status: "completed", text: "first only" });
     if (kind === "done") expect(await f.bridge.receipt(id("2"))).toMatchObject({ text: "final batch response" });
   });
 
-  it("marks retrieved-but-unacknowledged work uncertain on turn end and never automatically replays it", async () => {
-    const f = fixture(), root = await original(f); await supplement(f);
+  it("auto-settles clean tool-read information as consumed without forging handled", async () => {
+    const f = fixture(), root = await original(f); await supplement(f, "1", "information", "普通参考信息");
+    await f.bridge.readMessages(caller(root.runId), { requestId: "read-info" });
+    f.emit(root, "done"); f.idle();
+    await vi.waitFor(async () => expect(await f.bridge.receipt(id("1"))).toMatchObject({ status: "completed", mailbox: { phase: "consumed" } }));
+    const settledInfo = await f.bridge.receipt(id("1")) as CorrespondenceReceipt | null;
+    expect(settledInfo?.mailbox?.handledAt).toBeUndefined();
+    expect(settledInfo?.mailbox?.consumedAt).toBeTypeOf("number");
+    expect(await f.bridge.inboxStatus(caller("next-turn"))).toMatchObject({ pending: 0, needsReconciliation: 0 });
+  });
+
+  it.each(["tool", "turn"] as const)("marks unacknowledged constraint (%s) as consumed + constraint_unconfirmed, never completed/handled", async mode => {
+    const f = fixture(), root = await original(f);
+    const update = await supplement(f, "1", "constraint", "必须保留旧字段兼容性");
+    if (mode === "tool") {
+      await f.bridge.readMessages(caller(root.runId), { requestId: "read-constraint" });
+      f.emit(root, "done"); f.idle();
+    } else {
+      f.emit(root, "done"); f.idle();
+      await vi.waitFor(() => expect(f.host.send).toHaveBeenCalledTimes(2));
+      f.emit(update, "delta", 1, "已完成回复但未显式 ack"); f.emit(update, "done", 2); f.idle();
+    }
+    await vi.waitFor(async () => expect(await f.bridge.receipt(id("1"))).toMatchObject({
+      status: "unknown",
+      mailbox: { phase: "consumed", waitReason: "constraint_unconfirmed" },
+    }));
+    expect((await f.bridge.receipt(id("1")) as CorrespondenceReceipt | null)?.mailbox?.handledAt).toBeUndefined();
+    expect(await f.bridge.inboxStatus(caller("next-turn"))).toMatchObject({ pending: 0, needsReconciliation: 1 });
+    // Reconcile via explicit read_messages + acknowledgeMessage (allowing omitted readRequestId for non-correction).
+    const review = await f.bridge.readMessages(caller("next-turn"), { requestId: "review-constraint", messageIds: [id("1")] });
+    expect(review.messages[0].needs_reconciliation).toBe(true);
+    await expect(f.bridge.acknowledgeMessage(caller("next-turn"), id("1"), { outcome: "handled", response: "已核对确认遵守约束" }))
+      .resolves.toMatchObject({ status: "completed", mailbox: { phase: "handled" } });
+    expect(await f.bridge.inboxStatus(caller("next-turn"))).toMatchObject({ pending: 0, needsReconciliation: 0 });
+  });
+
+  it("marks retrieved-but-unacknowledged correction uncertain on turn end and requires explicit read_request_id to reconcile", async () => {
+    const f = fixture(), root = await original(f); await supplement(f, "1", "correction", "请修正目标路径");
     await f.bridge.readMessages(caller(root.runId), { requestId: "read-before-end" });
     f.emit(root, "done"); f.idle();
     await vi.waitFor(async () => expect(await f.bridge.receipt(id("1"))).toMatchObject({ status: "unknown", mailbox: { phase: "uncertain" } }));
@@ -187,7 +229,7 @@ describe("associated cross-chat inbox", () => {
     expect(review.messages[0].needs_reconciliation).toBe(true);
     await expect(f.bridge.acknowledgeMessage(caller(root.runId), id("1"), { readRequestId: "read-before-end", outcome: "handled" })).rejects.toThrow("authenticated retrieval");
     f.emit(root, "done", 2);
-    await expect(f.bridge.acknowledgeMessage(caller("next-turn"), id("1"), { readRequestId: "review", outcome: "handled", response: "查证原操作已生效，没有重复执行" })).resolves.toMatchObject({ status: "completed" });
+    await expect(f.bridge.acknowledgeMessage(caller("next-turn"), id("1"), { readRequestId: "review", outcome: "handled", impactReview: "查证原操作已生效，没有重复执行", response: "已完成核对" })).resolves.toMatchObject({ status: "completed", mailbox: { phase: "handled" } });
   });
 
   it("requires impact review for a correction, including completed and still in-flight side effects", async () => {
@@ -287,5 +329,36 @@ describe("associated cross-chat inbox", () => {
     await vi.waitFor(async () => expect(await f.bridge.receipt(id("2"))).toMatchObject({ mailbox: { phase: "received" } }));
     const read = await f.bridge.readMessages(caller("new-existing-turn"), { requestId: "after-busy" });
     expect(read.messages).toHaveLength(2);
+  });
+
+  it("allows human disposition to settle unsettled inbox records without forging model handled", async () => {
+    const f = fixture(), root = await original(f);
+    await supplement(f, "1", "constraint", "必须保留兼容字段");
+    await f.bridge.readMessages(caller(root.runId), { requestId: "read-c" });
+    // Cannot dispose while the claimed run is still actively executing.
+    await expect(f.bridge.disposeInboxEntry(id("1"), "verified")).rejects.toThrow("still executing");
+    f.emit(root, "done"); f.idle();
+    await vi.waitFor(async () => expect(await f.bridge.receipt(id("1"))).toMatchObject({
+      status: "unknown",
+      mailbox: { phase: "consumed", waitReason: "constraint_unconfirmed" },
+    }));
+    expect(await f.bridge.inboxStatus(caller("next-turn"))).toMatchObject({ pending: 0, needsReconciliation: 1 });
+
+    const disposed = await f.bridge.disposeInboxEntry(id("1"), "verified", "人工确认代码已保留兼容");
+    expect(disposed).toMatchObject({
+      status: "unknown",
+      mailbox: {
+        phase: "consumed",
+        waitReason: "constraint_unconfirmed",
+        disposition: { by: "human", action: "verified", note: "人工确认代码已保留兼容" },
+      },
+    });
+    expect(disposed?.mailbox?.handledAt).toBeUndefined();
+    expect(disposed?.text).toBeUndefined();
+    expect(await f.bridge.inboxStatus(caller("next-turn"))).toMatchObject({ pending: 0, needsReconciliation: 0 });
+    await expect(f.bridge.disposeInboxEntry(id("1"), "verified", "人工确认代码已保留兼容")).resolves.toMatchObject({
+      mailbox: { disposition: { action: "verified" } },
+    });
+    await expect(f.bridge.disposeInboxEntry(id("1"), "dropped")).rejects.toThrow("different human disposition");
   });
 });

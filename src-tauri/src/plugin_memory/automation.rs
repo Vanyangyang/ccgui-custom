@@ -13,6 +13,21 @@ pub const CALL_TOKENS: u64 = 16_384;
 pub const OUTPUT_TOKENS: u64 = 8_192;
 const CACHE_SIZE: usize = 64;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Vertex,
+    Agy,
+}
+
+impl Backend {
+    fn minimum_reservation(self) -> u64 {
+        match self {
+            Self::Vertex => OUTPUT_TOKENS + 256,
+            Self::Agy => CALL_TOKENS,
+        }
+    }
+}
+
 pub fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -26,6 +41,7 @@ pub fn response(reason: &str, retry: u64) -> Value {
 pub struct Identity {
     pub key: String,
     fingerprint: String,
+    pub backend: Backend,
 }
 impl Identity {
     pub fn new(plugin: &str, project: &str, kind: &str, id: &str, mut payload: Value) -> Self {
@@ -38,6 +54,11 @@ impl Identity {
                 digest(&json!([plugin, project, kind, id]).to_string())
             ),
             fingerprint: digest(&payload.to_string()),
+            backend: if kind == "extract" && payload["channel"] == "agy" {
+                Backend::Agy
+            } else {
+                Backend::Vertex
+            },
         }
     }
 }
@@ -90,6 +111,7 @@ struct Ledger {
     charges: Vec<Charge>,
     cached: Vec<String>,
     provider: Provider,
+    agy_provider: Provider,
     calls: Vec<u64>,
 }
 fn read<T: serde::de::DeserializeOwned>(
@@ -176,6 +198,7 @@ pub fn scheduler_wait(
     db: &Db,
     config: &str,
     at: u64,
+    backend: Backend,
 ) -> Result<Option<(bool, &'static str, u64)>, String> {
     let mut conn = db.0.lock();
     let tx = conn
@@ -188,7 +211,7 @@ pub fn scheduler_wait(
         .filter(|c| at.saturating_sub(c.at) < DAY_MS)
         .map(|c| (c.at, c.tokens))
         .collect();
-    if !budget_allows(&charges, at, OUTPUT_TOKENS + 256) {
+    if !budget_allows(&charges, at, backend.minimum_reservation()) {
         let due = charges
             .iter()
             .map(|(t, _)| t.saturating_add(DAY_MS))
@@ -200,7 +223,10 @@ pub fn scheduler_wait(
             due.saturating_sub(at).max(1000),
         )));
     }
-    let provider = &ledger.provider;
+    let provider = match backend {
+        Backend::Vertex => &ledger.provider,
+        Backend::Agy => &ledger.agy_provider,
+    };
     if provider.config == config {
         if provider.active.is_some() && at.saturating_sub(provider.active_since) < 180_000 {
             return Ok(Some((
@@ -348,10 +374,13 @@ pub fn claim_provider(
     at: u64,
 ) -> Result<Option<Value>, String> {
     transaction(db, |_, ledger| {
-        if !budget(ledger, at, OUTPUT_TOKENS + 256) {
+        if !budget(ledger, at, identity.backend.minimum_reservation()) {
             return Ok(Some(response("token_budget_exhausted", DAY_MS)));
         }
-        let p = &mut ledger.provider;
+        let p = match identity.backend {
+            Backend::Vertex => &mut ledger.provider,
+            Backend::Agy => &mut ledger.agy_provider,
+        };
         if p.active.is_some() {
             let elapsed = at.saturating_sub(p.active_since);
             if elapsed < 180_000 {
@@ -423,12 +452,16 @@ pub fn mark_sent(db: &Db, identity: &Identity, at: u64) -> Result<(), String> {
         {
             return Err("request_already_started".into());
         }
-        if ledger.provider.active.as_deref() != Some(identity.key.as_str())
-            || at.saturating_sub(ledger.provider.active_since) >= 180_000
+        let provider = match identity.backend {
+            Backend::Vertex => &mut ledger.provider,
+            Backend::Agy => &mut ledger.agy_provider,
+        };
+        if provider.active.as_deref() != Some(identity.key.as_str())
+            || at.saturating_sub(provider.active_since) >= 180_000
         {
             return Err("provider_claim_expired".into());
         }
-        ledger.provider.active_since = at;
+        provider.active_since = at;
         record.sent = true;
         write(tx, &identity.key, &record)
     })
@@ -512,7 +545,10 @@ fn provider_failure(p: &mut Provider, at: u64, jitter: u64) {
 }
 pub fn health(db: &Db, identity: &Identity, health: Health, at: u64) -> Result<u64, String> {
     transaction(db, |_, ledger| {
-        let p = &mut ledger.provider;
+        let p = match identity.backend {
+            Backend::Vertex => &mut ledger.provider,
+            Backend::Agy => &mut ledger.agy_provider,
+        };
         if p.active.as_deref() != Some(identity.key.as_str()) {
             return Ok(p.due.saturating_sub(at));
         }
@@ -562,6 +598,30 @@ mod tests {
     }
     fn charged(db: &Db) -> u64 {
         transaction(db, |_, l| Ok(l.charges.iter().map(|c| c.tokens).sum())).unwrap()
+    }
+    #[test]
+    fn agy_receipts_use_independent_provider_health_and_shared_admission() {
+        let db = fixture();
+        let vertex = id("review", "vertex");
+        let agy = Identity::new("plugin", "project", "extract", "agy", json!({"channel":"agy"}));
+        assert!(claim_provider(&db, &vertex, "vertex-config", 100).unwrap().is_none());
+        health(&db, &vertex, Health::Repair, 100).unwrap();
+        let at = 60_100;
+        assert!(scheduler_wait(&db, "agy-config", at, Backend::Agy).unwrap().is_none());
+        assert!(claim_provider(&db, &agy, "agy-config", at).unwrap().is_none());
+        assert!(begin(&db, &agy).unwrap().is_none());
+        assert!(reserve(&db, &agy, CALL_TOKENS, at).unwrap());
+        mark_sent(&db, &agy, at).unwrap();
+        business_response_received(&db, &agy, at).unwrap();
+        assert_eq!(charged(&db), CALL_TOKENS);
+        assert_eq!(
+            scheduler_wait(&db, "vertex-config", at, Backend::Vertex).unwrap().unwrap().1,
+            "provider_requires_repair"
+        );
+        assert_eq!(
+            scheduler_wait(&db, "agy-config", at, Backend::Agy).unwrap().unwrap().1,
+            "provider_rate_limit"
+        );
     }
     #[test]
     fn only_completed_unsent_receipts_prove_no_dispatch() {
@@ -971,12 +1031,12 @@ mod tests {
         let before = db.plugin_kv_get(NS, "ledger").unwrap();
         for _ in 0..10 {
             assert_eq!(
-                scheduler_wait(&db, "config", 60100).unwrap(),
+                scheduler_wait(&db, "config", 60100, Backend::Vertex).unwrap(),
                 Some((false, "provider_requires_repair", 300000))
             );
         }
         assert_eq!(db.plugin_kv_get(NS, "ledger").unwrap(), before);
-        assert!(scheduler_wait(&db, "changed-config", 60100)
+        assert!(scheduler_wait(&db, "changed-config", 60100, Backend::Vertex)
             .unwrap()
             .is_none());
         assert_eq!(
@@ -998,11 +1058,11 @@ mod tests {
         }
         let before = db.plugin_kv_get(NS, "ledger").unwrap();
         assert_eq!(
-            scheduler_wait(&db, "config", 100).unwrap(),
+            scheduler_wait(&db, "config", 100, Backend::Vertex).unwrap(),
             Some((true, "token_budget_exhausted", DAY_MS))
         );
         assert_eq!(db.plugin_kv_get(NS, "ledger").unwrap(), before);
-        assert!(scheduler_wait(&db, "config", 100 + DAY_MS)
+        assert!(scheduler_wait(&db, "config", 100 + DAY_MS, Backend::Vertex)
             .unwrap()
             .is_none());
     }

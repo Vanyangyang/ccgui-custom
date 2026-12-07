@@ -73,27 +73,60 @@ fn prepare_full_handoff_text(title: Option<&str>, text: &str, children: Option<&
 #[tauri::command]
 pub(crate) async fn plugin_summarize_handoff(
     window: WebviewWindow,
+    state: tauri::State<'_, crate::AppState>,
     plugin_id: String,
+    request_id: Option<String>,
+    workspace_path: Option<String>,
     title: Option<String>,
     transcript_excerpt: String,
     child_context: Option<String>,
     compression_selection: crate::app_cache::HandoffCompressionSelection,
     full_history: Option<bool>,
     progress: crate::app_cache::OptionalHandoffProgress,
+    locale: Option<String>,
 ) -> Result<String, String> {
     require_conversations(&plugin_id)?;
     require_handoff_owner(window.label())?;
-    if full_history == Some(true) {
-        let text = prepare_full_handoff_text(title.as_deref(), &transcript_excerpt, child_context.as_deref())?;
-        return Box::pin(crate::app_cache::summarize_full_handoff_text_with_progress("plugin", &plugin_id, title.as_deref(), &text,
-            child_context.as_deref(), None, Some(&compression_selection),
-            |event| crate::app_cache::send_handoff_progress(progress.as_ref(), event))).await;
+    if let Some(ws) = workspace_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if crate::workspace_engine_access::is_workspace_engine_denied(
+            &state.db,
+            ws,
+            compression_selection.engine(),
+        ) {
+            return Err(format!(
+                "Engine '{}' is disabled for this workspace in workspace access settings",
+                compression_selection.engine()
+            ));
+        }
     }
-    let excerpt = prepare_handoff_excerpt(title.as_deref(), &transcript_excerpt, child_context.as_deref())?;
-    Box::pin(crate::app_cache::summarize_handoff_text(
-        "plugin", &plugin_id, title.as_deref(), &excerpt, child_context.as_deref(),
-        None, Some(&compression_selection),
-    )).await
+    let cancel_guard = crate::app_cache::register_handoff_cancel(request_id.as_deref())?;
+    Box::pin(async move {
+        let work = async {
+            if full_history == Some(true) {
+                let text = prepare_full_handoff_text(title.as_deref(), &transcript_excerpt, child_context.as_deref())?;
+                return Box::pin(crate::app_cache::summarize_full_handoff_text_with_progress_and_locale(
+                    "plugin", &plugin_id, title.as_deref(), &text,
+                    child_context.as_deref(), None, Some(&compression_selection), locale.as_deref(),
+                    |event| crate::app_cache::send_handoff_progress(progress.as_ref(), event),
+                )).await;
+            }
+            let excerpt = prepare_handoff_excerpt(title.as_deref(), &transcript_excerpt, child_context.as_deref())?;
+            Box::pin(crate::app_cache::summarize_handoff_text_with_options(
+                "plugin", &plugin_id, title.as_deref(), &excerpt, child_context.as_deref(),
+                None, Some(&compression_selection), locale.as_deref(),
+                |event| crate::app_cache::send_handoff_progress(progress.as_ref(), event),
+            )).await
+        };
+        if let Some(guard) = cancel_guard.as_ref() {
+            tokio::select! {
+                biased;
+                _ = guard.token.cancelled() => Err("handoff compression cancelled".into()),
+                res = work => res,
+            }
+        } else {
+            work.await
+        }
+    }).await
 }
 
 pub(crate) fn validate_selection(selection: &Selection) -> Result<(), String> {

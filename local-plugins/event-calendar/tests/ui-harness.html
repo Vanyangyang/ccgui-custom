@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>事件日历 · 界面验证</title>
+    <!-- 宿主构建产物里的主题与工具类（含 @layer ccgui-plugins 层序与 .dark token） -->
+    <link rel="stylesheet" href="/host.css" />
+    <!-- 插件 styles.css，按宿主 injectBundleCss 的方式包进 @layer ccgui-plugins -->
+    <link rel="stylesheet" href="/plugin-layered.css" />
+    <script src="/react.js"></script>
+    <script src="/react-dom.js"></script>
+    <style>
+      html, body { height: 100%; margin: 0; }
+      body { background: var(--color-background-primary-default); }
+      #app { height: 100vh; display: flex; flex-direction: column; }
+      #center { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <div id="center"></div>
+      <!-- 与 AppStatusBar 相同的容器类（窄屏下宿主会隐藏状态栏，这里保留以便截图） -->
+      <div class="flex h-7 shrink-0 items-center gap-3 border-t border-separator-border bg-background-primary-default px-3 text-caption-1-medium text-text-tertiary select-none">
+        <div class="ms-auto flex min-w-0 items-center gap-3">
+          <span class="whitespace-nowrap">性能 212 MB</span>
+          <span class="text-text-disabled">·</span>
+          <span id="chip" class="flex min-w-0"></span>
+          <span class="text-text-disabled">·</span>
+          <span class="shrink-0 px-1">v1.0.3</span>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/harness.js"></script>
+  </body>
+</html>

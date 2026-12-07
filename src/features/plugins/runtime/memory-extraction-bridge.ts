@@ -30,7 +30,7 @@ function cursor(v: unknown): asserts v is MemoryExtractionCursor {
     (v.rowDigest !== undefined && (typeof v.rowDigest !== "string" || !HASH.test(v.rowDigest)))) throw new Error("Invalid memory extraction cursor");
 }
 function sourceRequest(v: unknown, mode: "source" | "extract" | "prepare" = "source"): asserts v is MemoryExtractionSourceRequest {
-  fields(v, mode === "extract" ? ["projectId", "source", "requestId", "cursor", "context", "formatVersion", "expectedSourceDigest", "reconcileOnly"] : mode === "prepare" ? ["projectId", "source", "cursor"] : ["projectId", "source"]);
+  fields(v, mode === "extract" ? ["projectId", "source", "requestId", "cursor", "context", "formatVersion", "expectedSourceDigest", "channel", "reconcileOnly"] : mode === "prepare" ? ["projectId", "source", "cursor"] : ["projectId", "source"]);
   fields(v.source, ["kind", "id"]);
   if (!id(v.projectId) || !id(v.source.id) || !["conversation", "coordination"].includes(String(v.source.kind))) throw new Error("Invalid memory extraction source");
 }
@@ -39,6 +39,7 @@ function extractionRequest(v: unknown): asserts v is MemoryExtractionRequest {
   const request = v as MemoryExtractionRequest;
   if (!id(request.requestId)) throw new Error("Invalid memory extraction request ID");
   if (request.reconcileOnly !== undefined && typeof request.reconcileOnly !== "boolean") throw new Error("Invalid memory extraction reconciliation flag");
+  if (request.channel !== undefined && (request.channel !== "agy" || request.formatVersion !== 2)) throw new Error("Invalid memory extraction channel");
   if (request.formatVersion !== undefined && request.formatVersion !== 2 ||
     request.expectedSourceDigest !== undefined && (typeof request.expectedSourceDigest !== "string" || !HASH.test(request.expectedSourceDigest)) ||
     request.formatVersion === 2 && !request.expectedSourceDigest) throw new Error("Invalid memory extraction format or digest");
@@ -95,9 +96,10 @@ function extractionResponse(raw: unknown, request: MemoryExtractionRequest): Mem
     return raw as unknown as MemoryExtractionResult;
   }
   const batch = raw.batch;
+  const model = request.channel === "agy" ? "gemini-4-neon-medium" : "gemini-4-argon";
   if (raw.status !== "completed" || !plain(batch) || batch.version !== (request.formatVersion ?? 1) || batch.projectId !== request.projectId ||
     !plain(batch.source) || batch.source.kind !== request.source.kind || batch.source.id !== request.source.id ||
-    !session(batch.sessionRef) || batch.model !== "gemini-4-argon" || typeof batch.inputDigest !== "string" || !HASH.test(batch.inputDigest) ||
+    !session(batch.sessionRef) || batch.model !== model || typeof batch.inputDigest !== "string" || !HASH.test(batch.inputDigest) ||
     typeof batch.partial !== "boolean" || typeof batch.hasMore !== "boolean" || !Array.isArray(batch.notes) || batch.notes.length > 3) throw new Error("Memory batch identity mismatch");
   cursor(batch.nextCursor);
   if (batch.fromCursor !== null) cursor(batch.fromCursor);
@@ -148,16 +150,18 @@ export function createMemoryExtractionBridge(pluginId: string, deps: MemoryExtra
     return !state.error && (reconcileOnly || state.status === (request.source.kind === "conversation" ? "completed" : "idle"));
   };
   return {
-    async status(): Promise<MemoryExtractionStatus> {
+    async status(channel): Promise<MemoryExtractionStatus> {
       alive();
-      if (deps.paused()) return { available: true, busy: true, retryAfterMs: 30000, reason: "maintenance" };
-      const value = await invoke("plugin_memory_status");
+      if (channel !== undefined && channel !== "agy") throw new Error("Invalid memory extraction channel");
+      if (deps.paused()) return { available: true, busy: true, retryAfterMs: 30000, reason: "maintenance", ...(channel ? { channel } : {}) };
+      const value = await invoke("plugin_memory_status", channel ? { channel } : {});
       alive();
       if (!plain(value) || typeof value.available !== "boolean" || typeof value.busy !== "boolean" ||
         !Number.isSafeInteger(value.retryAfterMs) || Number(value.retryAfterMs) < 0 || Number(value.retryAfterMs) > 86400000 ||
         (value.reason !== undefined && !text(value.reason, 512))) throw new Error("Invalid memory extraction status");
       if (value.automationVersion !== undefined && value.automationVersion !== 1) throw new Error("Invalid memory automation capability");
       if (value.canReconcile !== undefined && typeof value.canReconcile !== "boolean") throw new Error("Invalid memory receipt availability");
+      if (value.channel !== undefined && (value.channel !== "agy" || value.channel !== channel)) throw new Error("Invalid memory extraction channel response");
       return value as unknown as MemoryExtractionStatus;
     },
     async checkpoint(input) {

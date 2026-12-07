@@ -50,6 +50,13 @@ describe("ctx.memoryExtraction capability", () => {
     expect(h.invoke).toHaveBeenCalledTimes(1);
   });
 
+  it("forwards the explicit AGY status request through the plugin context", async () => {
+    const h = setup(["host:memory"]);
+    h.invoke.mockResolvedValueOnce({ available: true, busy: false, retryAfterMs: 0, channel: "agy" } as never);
+    await expect(h.ctx.memoryExtraction.status("agy")).resolves.toMatchObject({ channel: "agy" });
+    expect(h.invoke).toHaveBeenCalledExactlyOnceWith("plugin_memory_status", { pluginId: "memory-owner", channel: "agy" });
+  });
+
   it("does not expose native inference through the web or detached owner", async () => {
     const h = setup(["host:memory", "host:chat"]);
     env.web = true;

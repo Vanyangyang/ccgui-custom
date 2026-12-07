@@ -6,7 +6,7 @@
  * 插件仓用法（包未发布 npm 前的过渡方案）：复制本文件为插件仓的
  * `src/ccgui-plugin.d.ts`，首行版本戳必须与所用宿主 SDK 一致。
  *
- * @ccgui/plugin-sdk v0.3.55
+ * @ccgui/plugin-sdk v0.3.56
  */
 
 /** 宿主实现的 SDK 契约版本。 */
@@ -77,9 +77,11 @@ export interface HostMemoryReviewApi {
 
 /** Routing from the host's /handoff preferences, independent of plugin chats. */
 export interface HostHandoffSelection {
-  engine: "claude" | "codex" | "pi" | "cursor";
+  engine: "claude" | "codex" | "pi" | "cursor" | "agy";
   model: string;
+  /** AGY compression uses the local official configuration. */
   providerId?: string;
+  /** Omit for model IDs that already carry an AGY reasoning tier. */
   effort?: string;
 }
 export interface HostHandoffPreferences {
@@ -110,7 +112,7 @@ export interface HostHandoffRequest {
   title?: string;
   childContext?: string;
   selection?: HostHandoffSelection;
-  /** 0.3.39: owned pending child, requires host:tasks in addition to host:chat. */
+  /** 0.3.39: assigned collaboration session, requires host:tasks in addition to host:chat. */
   source?: HostHandoffManagedChildSource | HostHandoffCoordinatorSource;
 }
 /** Owned coordinator's complete saved history; requires host:tasks and
@@ -164,7 +166,7 @@ export interface HostHandoffSnapshot {
   readonly error?: string;
 }
 /** Desktop owner only, requires host:chat (0.3.29). Floating views dispatch to
- * their owner. Explicit text never resolves session IDs. An owned managed-child
+ * their owner. Explicit text never resolves session IDs. An assigned collaboration session
  * source additionally requires host:tasks and fullHistoryHandoff (0.3.39).
  * This uses the host /handoff compressor without opening a chat.
  * Input identity is durable before native submission;
@@ -185,6 +187,9 @@ export interface HostHandoffApi {
   /** Abandons results only, not the native inference or upstream cost. Late
    * output is ignored; runtime updates stay blocked until native work settles. */
   discard(handoffId: string, requestId: string): Promise<HostHandoffSnapshot | null>;
+  /** Requests best-effort cancellation of an in-flight native compression call.
+   * When requestId is omitted, cancels the active request for handoffId if any. */
+  cancel?(handoffId: string, requestId?: string): Promise<void>;
   onEvent(callback: (snapshot: HostHandoffSnapshot) => void): Disposer;
 }
 
@@ -202,6 +207,7 @@ export interface HostFixedInstructions {
 
 export interface MemoryExtractionSource { kind: "conversation" | "coordination"; id: string }
 export interface MemoryExtractionSessionRef { engine: string; sessionId: string; workspacePath: string }
+export type MemoryExtractionChannel = "agy";
 /** Persist unchanged: native seq, code-point offset (0 means row consumed), digest. */
 export interface MemoryExtractionCursor { sessionId: string; seq: number; offset: number; rowDigest?: string }
 export interface MemoryExtractionContext { id: string; revision: number; kind: string; title: string; text: string; conditions: string[]; authority?: string; updatedAt?: string }
@@ -215,23 +221,23 @@ export interface MemoryExtractionNote {
 export interface MemoryExtractionBatch {
   version: 1 | 2; projectId: string; source: MemoryExtractionSource; sessionRef: MemoryExtractionSessionRef;
   fromCursor: MemoryExtractionCursor | null; nextCursor: MemoryExtractionCursor; inputDigest: string;
-  partial: boolean; hasMore: boolean; model: "gemini-4-argon"; notes: MemoryExtractionNote[];
+  partial: boolean; hasMore: boolean; model: "gemini-4-argon" | "gemini-4-neon-medium"; notes: MemoryExtractionNote[];
 }
 export interface MemoryExtractionDeferred { status: "deferred" | "unavailable" | "invalid_source"; reason: string; retryAfterMs: number }
 export type MemoryExtractionResult = { status: "completed"; batch: MemoryExtractionBatch } | { status: "empty"; cursor: MemoryExtractionCursor | null } | MemoryExtractionDeferred;
 export type MemoryExtractionCheckpoint = { status: "ready"; cursor: MemoryExtractionCursor; sessionRef: MemoryExtractionSessionRef } | MemoryExtractionDeferred;
-export interface MemoryExtractionStatus { available: boolean; busy: boolean; retryAfterMs: number; reason?: string }
+export interface MemoryExtractionStatus { available: boolean; busy: boolean; retryAfterMs: number; reason?: string; channel?: MemoryExtractionChannel; automationVersion?: 1; canReconcile?: boolean }
 export interface MemoryExtractionSourceRequest { projectId: string; source: MemoryExtractionSource }
-export interface MemoryExtractionRequest extends MemoryExtractionSourceRequest { requestId: string; cursor?: MemoryExtractionCursor | null; context?: MemoryExtractionContext[]; formatVersion?: 2; expectedSourceDigest?: string }
+export interface MemoryExtractionRequest extends MemoryExtractionSourceRequest { requestId: string; cursor?: MemoryExtractionCursor | null; context?: MemoryExtractionContext[]; formatVersion?: 2; expectedSourceDigest?: string; channel?: MemoryExtractionChannel; reconcileOnly?: boolean }
 export interface MemoryExtractionPrepareRequest extends MemoryExtractionSourceRequest { cursor?: MemoryExtractionCursor | null }
 export type MemoryExtractionPreparation = { status: "ready"; query: string; sourceDigest: string; fromCursor: MemoryExtractionCursor | null; nextCursor: MemoryExtractionCursor | null; sessionRef: MemoryExtractionSessionRef; partial: boolean; hasMore: boolean } | MemoryExtractionDeferred;
 /** Desktop owner, host:memory plus source host:chat/host:tasks (0.3.25).
- * Fixed tool-less Gemini4/Vertex consumes quota; source is read and verified by
- * the host. Foreground requests cancel background inference. Cancellation does
- * not guarantee upstream quota refunds. Plugins own queues/atomic saves; never
+ * Explicit AGY subscription extraction requires formatVersion 2. The native
+ * host verifies sources and maintains durable admission and receipts.
+ * Cancellation cannot guarantee upstream quota refunds. Plugins own queues and atomic saves and never
  * automatically promote extracted notes to user-confirmed authority. */
 export interface HostMemoryExtractionApi {
-  status(): Promise<MemoryExtractionStatus>;
+  status(channel?: MemoryExtractionChannel): Promise<MemoryExtractionStatus>;
   checkpoint(request: MemoryExtractionSourceRequest): Promise<MemoryExtractionCheckpoint>;
   prepare(request: MemoryExtractionPrepareRequest): Promise<MemoryExtractionPreparation>;
   extract(request: MemoryExtractionRequest): Promise<MemoryExtractionResult>;
@@ -267,6 +273,8 @@ export interface ConversationCatalog {
   workspaces: Array<{ id: string; path: string; name: string }>;
 }
 export interface ConversationViewProps { conversation: unknown; readOnly?: boolean; onAction?: (action: ConversationViewAction) => void }
+/** openFile.path is the original file path or local file: URL. Forward it
+ * unchanged to the host action handler; pre-decoding may corrupt filenames. */
 export type ConversationViewAction = { type: "openFile"; path: string; sourceId?: string; expectedRevision?: number } | HostTaskConversationAction;
 export type ConversationViewComponent = ComponentLike<ConversationViewProps>;
 /** Desktop owner only, host:chat. Persistent read-only discussion branches;
@@ -468,7 +476,7 @@ export interface HostTaskHistoryItem extends HostTaskSessionRef {
   readonly effort: string | null;
   readonly open: boolean;
   readonly status: "idle" | "busy" | "awaiting_permission" | "closed";
-  /** Native child-task parent, when this chat is a host-managed child. */
+  /** Assigning main session, when this chat is a host-managed collaboration session. */
   readonly parent: { readonly engine: string; readonly sessionId: string } | null;
   readonly childCount: number;
   /** This plugin's task requests delivered into this chat. */
@@ -682,7 +690,7 @@ export interface HostTaskConversationChild {
   handoffTo?: { branchId: string; requestId: string; operationId: string };
 }
 export interface HostTaskCostApproval {
-  /** Coordinator input, cross-session message, or managed child task. Older hosts may omit the kind. */
+  /** Coordinator input, cross-session message, or managed collaboration task. Older hosts may omit the kind. */
   kind?: "coordinatorInput" | "crossSession" | "leader";
   id: string;
   requestId: string;
@@ -801,7 +809,8 @@ export type HostTaskManagedHandoffResult = {
 };
 /** Displayed pending identity is mandatory for mutating native actions. sourceId
  * is a renderer routing hint; the owning request and current native record are
- * independently validated by the host. */
+ * independently validated by the host. openFile.path is the original file path
+ * or local file: URL; forward it unchanged without pre-decoding. */
 export type HostTaskConversationAction = {
   sourceId?: string;
   conversationRequestId: string;

@@ -238,6 +238,8 @@ export function createHostTaskBridge(pluginId: string, storage: PluginStorageBac
   }).catch(() => false);
   let predecessorDrain: Promise<void> = Promise.resolve();
   const entries = new Map<string, Entry>();
+  const entriesByRun = new Map<string, Entry>();
+  let ledgerLoaded = false;
   const conversationHolds = new Set<string>();
   const texts = new Map<string, { text: string; truncated: boolean }>();
   const slots = new Map<string, HostTaskSlot>();
@@ -356,8 +358,14 @@ export function createHostTaskBridge(pluginId: string, storage: PluginStorageBac
   /** Durable transition. A failed write fences the bridge and retains the write lock. */
   const change = async (entry: Entry, patch: Partial<Receipt>, extra?: (entry: Entry) => void) => {
     if (disposed) return;
+    const previousRun = entry.receipt.runId;
     entry.receipt = { ...entry.receipt, ...patch, updatedAt: now() };
     extra?.(entry);
+    const runId = entry.receipt.runId;
+    if (runId !== previousRun) {
+      if (previousRun && entriesByRun.get(previousRun) === entry) entriesByRun.delete(previousRun);
+      if (runId && !entriesByRun.has(runId)) entriesByRun.set(runId, entry);
+    }
     const settled = SETTLED.has(entry.receipt.status);
     if (settled) {
       release(entry);
@@ -535,7 +543,9 @@ export function createHostTaskBridge(pluginId: string, storage: PluginStorageBac
         throw new Error("Invalid host task ledger");
       }
       validateEntrySelection(raw);
-      entries.set(r.requestId, structuredClone(raw));
+      const entry = structuredClone(raw);
+      entries.set(r.requestId, entry);
+      if (r.runId && !entriesByRun.has(r.runId)) entriesByRun.set(r.runId, entry);
       if (raw.conversationHolding === true) conversationHolds.add(r.requestId);
     }
     for (const slot of index.slots) {
@@ -680,6 +690,7 @@ export function createHostTaskBridge(pluginId: string, storage: PluginStorageBac
       throw new Error("Invalid host task bridge checkpoint");
     }
     entries.clear();
+    entriesByRun.clear();
     conversationHolds.clear();
     slots.clear();
     plans.clear();
@@ -718,7 +729,11 @@ export function createHostTaskBridge(pluginId: string, storage: PluginStorageBac
           if (!facadeClaims(facade).has(key)) facadeClaims(facade).set(key, saved);
         }
       }
-      const off = await facade.listen((events) => { void serial(async () => { if (!disposed) await onEvents(events); }); });
+      const off = await facade.listen((events) => {
+        if (disposed) return;
+        const relevant = ledgerLoaded ? events.filter(event => entriesByRun.has(event.runId)) : events;
+        if (relevant.length) void serial(async () => { if (!disposed) await onEvents(relevant); });
+      });
       if (disposed) { off(); throw new Error("Host task bridge has been disposed"); }
       disposers.push(off, facade.subscribe(() => kick()));
       if (!restored) {
@@ -742,6 +757,7 @@ export function createHostTaskBridge(pluginId: string, storage: PluginStorageBac
       }
       facadeKickers(facade).add(kick);
       loadedClaimOwners(facade).add(pluginId);
+      ledgerLoaded = true;
       void conversations.ready().then(() => conversations.wake()).catch(() => { fenced = true; });
       disposers.push(() => facadeKickers(facade).delete(kick));
       kick();
@@ -1136,7 +1152,7 @@ export function createHostTaskBridge(pluginId: string, storage: PluginStorageBac
       : { status: "failed" as const, error: "Original GUI turn was interrupted" };
     for (const event of events) {
       if (!event.runId) continue;
-      const entry = [...entries.values()].find((e) => e.receipt.runId === event.runId);
+      const entry = entriesByRun.get(event.runId);
       if (
         !entry ||
         (!HOLDING_LOCKS.has(entry.receipt.status) && !(SETTLED.has(entry.receipt.status) && !entry.receipt.session && event.kind === "session")) ||

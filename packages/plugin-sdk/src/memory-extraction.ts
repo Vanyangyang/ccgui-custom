@@ -1,4 +1,4 @@
-/** Exact plugin-owned source. Imported references and managed child chats are
+/** Exact plugin-owned source. Imported references and managed collaboration sessions are
  * deliberately not extraction sources. No transcript is accepted from a plugin. */
 export interface MemoryExtractionSource {
   kind: "conversation" | "coordination";
@@ -9,6 +9,7 @@ export interface MemoryExtractionSessionRef {
   sessionId: string;
   workspacePath: string;
 }
+export type MemoryExtractionChannel = "agy";
 /** Native sequence and Unicode code-point offset. offset=0 consumes the whole
  * row; a positive offset resumes that row. Persist this opaque cursor unchanged.
  * The digest fences rewritten rows; a session change never resets progress. */
@@ -60,7 +61,7 @@ export interface MemoryExtractionBatch {
   inputDigest: string;
   partial: boolean;
   hasMore: boolean;
-  model: "gemini-4-argon";
+  model: "gemini-4-argon" | "gemini-4-neon-medium";
   notes: MemoryExtractionNote[];
 }
 export interface MemoryExtractionDeferred {
@@ -81,6 +82,8 @@ export interface MemoryExtractionStatus {
   busy: boolean;
   retryAfterMs: number;
   reason?: string;
+  /** Echoes a supported explicit channel. Older hosts omit this field. */
+  channel?: MemoryExtractionChannel;
   /** Native durable request receipts and shared token/failure limits are active.
    * Automatic consumers must require this capability before enabling work. */
   automationVersion?: 1;
@@ -98,6 +101,8 @@ export interface MemoryExtractionRequest extends MemoryExtractionSourceRequest {
   context?: MemoryExtractionContext[];
   formatVersion?: 2;
   expectedSourceDigest?: string;
+  /** Explicit AGY subscription extraction. Requires formatVersion 2. */
+  channel?: MemoryExtractionChannel;
   /** Look up this exact request's durable outcome. Never starts inference,
    * including when the host has no receipt for the supplied requestId. */
   reconcileOnly?: boolean;
@@ -117,8 +122,8 @@ export type MemoryExtractionPreparation = {
   hasMore: boolean;
 } | MemoryExtractionDeferred;
 /** Desktop owner only, host:memory (0.3.25), plus host:chat/host:tasks for the
- * selected source. Fixed tool-less Gemini4/Vertex extraction consumes provider
- * quota. The native host verifies source ownership, project and successful
+ * selected source. Native AGY (explicit channel) and legacy Vertex extraction
+ * consume provider quota. The native host verifies source ownership, project and successful
  * completion; policies, carried references and tool/thinking output are excluded.
  * It waits for foreground idle before dispatch. With automationVersion 1, a
  * bounded request already sent may finish when foreground work starts; explicit
@@ -128,7 +133,7 @@ export type MemoryExtractionPreparation = {
  * Persist source/cursor metadata and validated notes with their evidence only;
  * generated notes never acquire user-confirmed authority automatically. */
 export interface HostMemoryExtractionApi {
-  status(): Promise<MemoryExtractionStatus>;
+  status(channel?: MemoryExtractionChannel): Promise<MemoryExtractionStatus>;
   /** Metadata only. Seed existing sources here to avoid historical backfill. */
   checkpoint(request: MemoryExtractionSourceRequest): Promise<MemoryExtractionCheckpoint>;
   /** 0.3.26: bounded native source selection for local retrieval, no model call.

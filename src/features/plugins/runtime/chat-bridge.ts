@@ -10,11 +10,12 @@ import type { PluginStorageBackend } from "./context";
 import { TaskPreSpawnError } from "./task-facade";
 import {
   INBOX_GUIDANCE, MAX_INBOX_TEXT, MAX_INBOX_RESPONSE_BYTES, MAX_RELATED_MESSAGE_BYTES, acknowledgementCopy, callerCopy, envelopeCopy,
-  readOptionsCopy, renderInboxTurn, sameParticipant, targetParticipant, validCorrespondenceId, validMessageId,
-  type CorrespondenceEnvelope, type CorrespondenceReceipt, type InboxAcknowledgement, type InboxCaller,
-  type InboxClaim, type InboxMessage, type InboxParticipant, type InboxRead, type InboxReadOptions,
+  isInboxEntrySettled, readOptionsCopy, renderInboxTurn, renderPeerInterjectionPrompt, sameParticipant, targetParticipant, validCorrespondenceId, validHumanDisposition, validMessageId,
+  type CorrespondenceEnvelope, type CorrespondenceReceipt, type InboxAcknowledgement, type InboxAcknowledgementInput, type InboxCaller,
+  type InboxClaim, type InboxHumanDispositionAction, type InboxMessage, type InboxParticipant, type InboxRead, type InboxReadOptions,
   type InboxReadResult, type InboxSummary, type InboxWaitReason, type ManagedParentTarget,
 } from "./chat-inbox";
+import type { PeerLiveDeliveryFacade } from "@/features/chat/peer-live-delivery";
 
 /** A request the user chose to send ahead of the target's own queued rows. */
 export interface HostChatDeliveryOptions { priority?: boolean }
@@ -228,20 +229,21 @@ function ledgerEntries(value: unknown, identity?: HostChatIdentity): Entry[] {
       error: entry.receipt.error === undefined ? undefined : clip(entry.receipt.error, 1024) };
     if (entry.envelope) entry.envelope = envelopeCopy(entry.envelope);
     const mailbox = entry.receipt.mailbox;
-    if (mailbox && ((!entry.envelope?.relation && !entry.envelope?.managedParent) || !["received", "retrieved", "handled", "deferred", "uncertain"].includes(mailbox.phase) ||
-      mailbox.relation !== (entry.envelope?.managedParent ? "task" : entry.envelope?.relation?.type) || mailbox.parentRequestId !== (entry.envelope?.managedParent ? entry.envelope.requestId : entry.envelope?.relation?.requestId) || mailbox.kind !== (entry.envelope?.kind ?? "information") ||
-      (mailbox.waitReason !== undefined && !["target_busy", "permission", "cost_approval", "stopped", "parent_pending", "target_unavailable", "processing_unconfirmed"].includes(mailbox.waitReason)) ||
-      [mailbox.retrievedAt, mailbox.handledAt].some(at => at !== undefined && !Number.isFinite(at)) ||
-      (mailbox.impactReview !== undefined && (typeof mailbox.impactReview !== "string" || [...mailbox.impactReview].length > 8000)))) throw new Error("Invalid inbox receipt ledger");
+    if (mailbox && ((!entry.envelope?.relation && !entry.envelope?.managedParent && mailbox.relation !== "interjection") || !["received", "retrieved", "consumed", "handled", "deferred", "uncertain"].includes(mailbox.phase) ||
+      (mailbox.relation !== "interjection" && (mailbox.relation !== (entry.envelope?.managedParent ? "task" : entry.envelope?.relation?.type) || mailbox.parentRequestId !== (entry.envelope?.managedParent ? entry.envelope.requestId : entry.envelope?.relation?.requestId))) || mailbox.kind !== (entry.envelope?.kind ?? "information") ||
+      (mailbox.waitReason !== undefined && !["target_busy", "permission", "cost_approval", "stopped", "parent_pending", "target_unavailable", "processing_unconfirmed", "constraint_unconfirmed"].includes(mailbox.waitReason)) ||
+      [mailbox.retrievedAt, mailbox.consumedAt, mailbox.handledAt].some(at => at !== undefined && !Number.isFinite(at)) ||
+      (mailbox.impactReview !== undefined && (typeof mailbox.impactReview !== "string" || [...mailbox.impactReview].length > 8000)) ||
+      (mailbox.disposition !== undefined && !validHumanDisposition(mailbox.disposition)))) throw new Error("Invalid inbox receipt ledger");
     if ((entry.envelope?.relation || entry.envelope?.managedParent) && !mailbox) throw new Error("Missing inbox receipt ledger");
     if (entry.claim && (typeof entry.claim.runId !== "string" || !entry.claim.runId || !validCorrespondenceId(entry.claim.readRequestId) ||
       !["tool", "turn"].includes(entry.claim.mode) || !Number.isFinite(entry.claim.at) || typeof entry.claim.review !== "boolean" || !mailbox)) throw new Error("Invalid inbox claim ledger");
-    if (mailbox && ["retrieved", "handled", "deferred"].includes(mailbox.phase) && !entry.claim) throw new Error("Inbox receipt has no retrieval proof");
+    if (mailbox && ["retrieved", "consumed", "handled", "deferred"].includes(mailbox.phase) && !entry.claim) throw new Error("Inbox receipt has no retrieval proof");
     if (entry.acknowledgement) {
       const ack = acknowledgementCopy(entry.acknowledgement, entry.acknowledgement.runId);
       if (!entry.claim || ack.runId !== entry.claim.runId || ack.readRequestId !== entry.claim.readRequestId ||
         (mailbox?.kind === "correction" && ack.outcome === "handled" && !ack.impactReview) ||
-        (entry.envelope?.managedParent && ack.outcome === "handled" && !ack.response?.trim())) throw new Error("Invalid inbox acknowledgement ledger");
+        ((entry.envelope?.managedParent || mailbox?.relation === "interjection") && ack.outcome === "handled" && !ack.response?.trim())) throw new Error("Invalid inbox acknowledgement ledger");
     }
     return entry;
   });
@@ -262,6 +264,8 @@ interface CorrespondenceCostOptions { requiresCostApproval?: boolean; costGuard?
 export interface HostChatBridgeDependencies {
   host?: () => Promise<HostChatFacade>;
   managedParent?: () => Promise<ManagedParentDeliveryFacade>;
+  peerLive?: () => Promise<PeerLiveDeliveryFacade>;
+  isPeerMuted?: (sender: InboxParticipant) => boolean;
   listen?: (callback: (events: EngineEventPayload[]) => void) => Promise<Disposer>;
   now?: () => number;
   runId?: () => string;
@@ -284,11 +288,13 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
     approveCost(requestId: string, reviewedModel?: string | null): Promise<HostChatReceipt | null>;
     prioritize(requestId: string): Promise<HostChatReceipt | null>;
     cancel(requestId: string): Promise<HostChatReceipt | null>;
+    disposeInboxEntry(requestId: string, action: InboxHumanDispositionAction, note?: string): Promise<CorrespondenceReceipt | null>;
+    isRunServingPeerOrInterjection(runId: string): boolean;
     submitCorrespondence(request: HostChatSubmission, envelope: CorrespondenceEnvelope, cost?: CorrespondenceCostOptions): Promise<CorrespondenceReceipt>;
     findCorrespondence(caller: InboxCaller, requestId: string): Promise<CorrespondenceReceipt | null>;
     inboxStatus(caller: InboxCaller): Promise<InboxSummary>;
     readMessages(caller: InboxCaller, options: InboxReadOptions): Promise<InboxReadResult>;
-    acknowledgeMessage(caller: InboxCaller, messageId: string, acknowledgement: Omit<InboxAcknowledgement, "runId">): Promise<CorrespondenceReceipt>;
+    acknowledgeMessage(caller: InboxCaller, messageId: string, acknowledgement: InboxAcknowledgementInput): Promise<CorrespondenceReceipt>;
   } {
   const now = deps.now ?? Date.now;
   const checkpoint = deps.checkpoint ?? runtimeCheckpoint;
@@ -296,8 +302,18 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
   const checkpointOwner = Symbol(participantId);
   let predecessorDrain: Promise<void> = Promise.resolve();
   const entries = new Map<string, Entry>();
+  const entriesByRun = new Map<string, Entry>();
+  const claimsByRun = new Map<string, Set<Entry>>();
+  let ledgerLoaded = false;
   const inboxReads = new Map<string, InboxRead>();
   const endedInboxRuns = new Set<string>();
+  const racedInboxClaims = new Set<string>();
+  const managedTurnOutputs = new Map<string, { text: string; truncated: boolean }>();
+  const interjectionToolsByMsg = new Map<string, string[]>();
+  const peerLiveHolds = new Set<string>();
+  const preemptingRuns = new Set<string>();
+  const CONSTRAINT_UNCONFIRMED_ERROR = "Constraint message was delivered in a finished turn without explicit acknowledge_message confirmation; verify whether the target adopted the constraint before proceeding";
+  const CORRECTION_UNCONFIRMED_ERROR = "Correction was delivered but its impact review was not acknowledged; reconcile before continuing";
   const inboxRunKey = (engine: string, sessionId: string, runId: string) => JSON.stringify([engine, sessionId, runId]);
   const inboxRunEnded = (caller: InboxCaller) => endedInboxRuns.has(inboxRunKey(caller.engine, caller.sessionId, caller.runId));
   // Native events may finish before invoke resolves. Do not publish an
@@ -319,6 +335,7 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
   const disposers: Disposer[] = [];
   let host: HostChatFacade;
   let managedParent: ManagedParentDeliveryFacade | undefined;
+  let peerLive: PeerLiveDeliveryFacade | undefined;
   let ledgerKey: string;
   let init: Promise<void> | undefined;
   let chain: Promise<unknown> = Promise.resolve();
@@ -330,6 +347,27 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
   let restoredIdentity: HostChatIdentity | undefined;
   let initializationFailure: unknown;
   let unregisterCheckpoint: Disposer = () => {};
+
+  function setClaim(entry: Entry, claim: InboxClaim | undefined) {
+    if (entry.claim) {
+      const old = claimsByRun.get(entry.claim.runId);
+      old?.delete(entry);
+      if (old?.size === 0) claimsByRun.delete(entry.claim.runId);
+    }
+    entry.claim = claim;
+    if (claim) {
+      const group = claimsByRun.get(claim.runId) ?? new Set<Entry>();
+      group.add(entry);
+      claimsByRun.set(claim.runId, group);
+    }
+  }
+
+  function addEntry(entry: Entry) {
+    entries.set(entry.receipt.requestId, entry);
+    // Preserve the first match for legacy ledgers without a document identity.
+    if (!entriesByRun.has(entry.receipt.runId)) entriesByRun.set(entry.receipt.runId, entry);
+    if (entry.claim) setClaim(entry, entry.claim);
+  }
 
   const assertOwner = () => { if (disposed) throw new Error("Host chat bridge has been disposed"); };
 
@@ -371,7 +409,18 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
     if (check) return (await check()) === true;
     return (await host.requiresCostApproval?.(target)) === true;
   };
-  const ownsNativeRun = (entry: Entry) => !entry.envelope?.managedParent && (!entry.claim || entry.claim.runId === entry.receipt.runId);
+  const ownsNativeRun = (entry: Entry) =>
+    !entry.envelope?.managedParent &&
+    entry.receipt.mailbox?.relation !== "interjection" &&
+    (!entry.claim || entry.claim.runId === entry.receipt.runId);
+  const hasActiveInterjectionOnRun = (runId: string) => {
+    const claims = claimsByRun.get(runId);
+    if (!claims) return false;
+    for (const item of claims) {
+      if (item.receipt.mailbox?.relation === "interjection" && item.receipt.mailbox.phase === "retrieved") return true;
+    }
+    return false;
+  };
   const stopReason = (entry: Entry): boolean => {
     const parent = entry.envelope?.relation && entries.get(entry.envelope.relation.scopedId);
     return host.wasInterrupted(entry.receipt.target) || !!(parent && parent.receipt.status === "failed" && /interrupted|cancelled/i.test(parent.receipt.error ?? ""));
@@ -382,13 +431,27 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
     for (const other of entries.values()) {
       if (other.envelope?.managedParent || other.claim?.mode !== "turn" || other.claim.runId !== entry.receipt.runId || !other.receipt.mailbox ||
         !sameParticipant(targetParticipant(other.receipt.target), targetParticipant(entry.receipt.target)) ||
-        ["handled", "deferred", "uncertain"].includes(other.receipt.mailbox.phase)) continue;
-      const completed = entry.receipt.status === "completed" && other.receipt.mailbox.kind !== "correction";
-      other.receipt = { ...other.receipt, status: completed ? "completed" : "unknown", updatedAt: now(),
-        ...(completed ? { text: entry.receipt.text, truncated: entry.receipt.truncated, error: undefined } : { error: other.receipt.mailbox.kind === "correction" && entry.receipt.status === "completed"
-          ? "Correction was delivered but its impact review was not acknowledged; reconcile before continuing"
-          : "Associated message delivery may have started; reconcile the original identity before any retry" }),
-        mailbox: { ...other.receipt.mailbox, phase: completed ? "handled" : "uncertain", waitReason: completed ? undefined : "processing_unconfirmed", ...(completed ? { handledAt: now() } : {}) } };
+        ["consumed", "handled", "deferred", "uncertain"].includes(other.receipt.mailbox.phase)) continue;
+      const cleanDone = entry.receipt.status === "completed";
+      const kind = other.receipt.mailbox.kind;
+      const at = now();
+      if (cleanDone && kind === "information") {
+        // Host only attests that the turn consumed this message; it never forges model-reported `handled`.
+        other.receipt = { ...other.receipt, status: "completed", updatedAt: at,
+          text: entry.receipt.text, truncated: entry.receipt.truncated, error: undefined,
+          mailbox: { ...other.receipt.mailbox, phase: "consumed", consumedAt: at, waitReason: undefined } };
+      } else if (cleanDone && kind === "constraint") {
+        // A constraint without explicit acknowledge_message must never silently settle as completed/handled.
+        other.receipt = { ...other.receipt, status: "unknown", updatedAt: at,
+          text: undefined, truncated: false, error: CONSTRAINT_UNCONFIRMED_ERROR,
+          mailbox: { ...other.receipt.mailbox, phase: "consumed", consumedAt: at, waitReason: "constraint_unconfirmed" } };
+      } else {
+        other.receipt = { ...other.receipt, status: "unknown", updatedAt: at,
+          error: kind === "correction" && cleanDone
+            ? CORRECTION_UNCONFIRMED_ERROR
+            : "Associated message delivery may have started; reconcile the original identity before any retry",
+          mailbox: { ...other.receipt.mailbox, phase: "uncertain", waitReason: "processing_unconfirmed" } };
+      }
       changed.push(other);
     }
     return changed;
@@ -418,23 +481,29 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
     assertOwner();
     host = await (deps.host ?? desktopChatFacade)();
     managedParent = await deps.managedParent?.();
+    peerLive = await deps.peerLive?.();
     assertOwner();
     if (restoredIdentity && (host.identity.clientInstanceId !== restoredIdentity.clientInstanceId || host.identity.windowId !== restoredIdentity.windowId)) {
       throw new Error("Host chat checkpoint belongs to another desktop document");
     }
     ledgerKey = hostChatLedgerKey(host.identity);
     const off = await (deps.listen ?? listenEngineEvents)((events) => {
+      if (disposed) return;
+      const relevant: EngineEventPayload[] = [];
       // Record closure before queuing ledger work: a read may currently be
       // awaiting initialization, a cost probe, or a durable write on that chain.
-      for (const event of events) if (["done", "error", "turn_complete"].includes(event.kind) && event.sessionId && Number.isInteger(event.seq)) {
-        endedInboxRuns.add(inboxRunKey(event.engine, event.sessionId, event.runId));
-        if (endedInboxRuns.size > 8192) endedInboxRuns.delete(endedInboxRuns.values().next().value!);
+      for (const event of events) {
+        if ((event.kind === "done" || event.kind === "error" || event.kind === "turn_complete") && event.sessionId && Number.isInteger(event.seq)) {
+          endedInboxRuns.add(inboxRunKey(event.engine, event.sessionId, event.runId));
+          if (endedInboxRuns.size > 8192) endedInboxRuns.delete(endedInboxRuns.values().next().value!);
+        }
+        if (!ledgerLoaded || entriesByRun.has(event.runId) || claimsByRun.has(event.runId) || preemptingRuns.has(event.runId)) relevant.push(event);
       }
-      void serial(async () => { await ensure(); if (!disposed) await onEvents(events); });
+      if (relevant.length) void serial(async () => { await ensure(); if (!disposed) await onEvents(relevant); });
     });
     if (disposed) { off(); throw new Error("Host chat bridge has been disposed"); }
     disposers.push(off);
-    disposers.push(host.subscribe(() => { managedHolds.clear(); kick(); }));
+    disposers.push(host.subscribe(() => { managedHolds.clear(); peerLiveHolds.clear(); kick(); }));
     await host.ready?.();
     assertOwner();
     await predecessorDrain;
@@ -449,7 +518,7 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
           entry.receipt = { ...entry.receipt, status: "unknown", updatedAt: now(), error: "Restored nonterminal request has uncertain acceptance or execution; not replayed" };
           if (entry.receipt.mailbox && !entry.acknowledgement) entry.receipt.mailbox = { ...entry.receipt.mailbox, phase: "uncertain", waitReason: "processing_unconfirmed" };
         }
-        entries.set(entry.receipt.requestId, entry);
+        addEntry(entry);
       }
       for (const read of ledgerInboxReads(loaded, entries)) inboxReads.set(JSON.stringify([read.caller, read.requestId]), read);
     }
@@ -464,8 +533,9 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
       }
     }
     if (loaded || restored) await persist();
-    if (!managedParent && [...entries.values()].some(entry => entry.envelope?.managedParent)) throw new Error("Managed parent ledger requires a host capability");
+    if (!managedParent && [...entries.values()].some(entry => entry.envelope?.managedParent)) throw new Error("Main-session ledger requires a host capability");
     assertOwner();
+    ledgerLoaded = true;
     for (const entry of entries.values()) emit(entry.receipt);
     kick();
   })().catch((error: unknown) => { initializationFailure = error; throw error; });
@@ -481,7 +551,14 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
   }
 
   function waitingReason(entry: Entry): InboxWaitReason | undefined {
-    if (!entry.receipt.mailbox || entry.receipt.mailbox.phase !== "received") return entry.receipt.mailbox?.phase === "handled" ? undefined : "processing_unconfirmed";
+    const mailbox = entry.receipt.mailbox;
+    if (!mailbox || mailbox.phase !== "received") {
+      if (isInboxEntrySettled(mailbox)) return undefined;
+      if (mailbox?.phase === "retrieved" && entry.receipt.status === "executing") return undefined;
+      if (mailbox?.phase === "consumed") return mailbox.waitReason;
+      if (mailbox?.phase === "deferred") return mailbox.waitReason;
+      return mailbox?.waitReason ?? "processing_unconfirmed";
+    }
     if (entry.receipt.status === "awaiting_cost_approval") return "cost_approval";
     if ((!entry.priority || entry.envelope?.managedParent) && stopReason(entry)) return "stopped";
     const parent = entry.envelope?.relation && entries.get(entry.envelope.relation.scopedId);
@@ -490,10 +567,11 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
     return !session ? "target_unavailable" : session.status === "awaiting_permission" ? "permission" : session.status === "busy" ? "target_busy" : undefined;
   }
   function inboxSummary(caller: InboxParticipant): InboxSummary {
-    let pending = 0, held = 0, needsReconciliation = 0;
+    let pending = 0, held = 0, needsReconciliation = 0, inProgress = 0;
     for (const entry of entries.values()) {
       const mailbox = entry.receipt.mailbox;
-      if (!mailbox || !sameParticipant(caller, targetParticipant(entry.receipt.target)) || mailbox.phase === "handled" || entry.receipt.status === "failed") continue;
+      if (!mailbox || !sameParticipant(caller, targetParticipant(entry.receipt.target)) || isInboxEntrySettled(mailbox) || entry.receipt.status === "failed") continue;
+      if (mailbox.phase === "retrieved" && entry.receipt.status === "executing") { inProgress++; continue; }
       if (mailbox.phase !== "received") { needsReconciliation++; continue; }
       const reason = waitingReason(entry);
       if (!reason || reason === "target_busy") pending++; else held++;
@@ -505,7 +583,7 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
       ["queued", "received"].includes(entry.receipt.status) && sameParticipant(caller, targetParticipant(entry.receipt.target)) &&
       outgoing.some(sent => sameParticipant(targetParticipant(sent.receipt.target), entry.envelope!.sender)))
       .slice(0, 8).map(entry => ({ messageId: entry.receipt.requestId, sender: { ...entry.envelope!.sender }, requestId: entry.envelope!.requestId }));
-    return { pending, held, needsReconciliation, ...(waitingOnCaller.length ? { waitingOnCaller } : {}),
+    return { pending, held, needsReconciliation, ...(inProgress ? { inProgress } : {}), ...(waitingOnCaller.length ? { waitingOnCaller } : {}),
       ...(pending || needsReconciliation || waitingOnCaller.length ? { nextAction: pending
         ? "Call read_messages with a new stable request_id to retrieve your associated inbox before waiting or finishing. This notice contains no message body and does not acknowledge processing."
         : waitingOnCaller.length ? "The other assistant may be waiting on this chat while this chat waits on it. Do not spin indefinitely: use an explicit reply_to/update_of for related information, or finish the current turn so independent questions can proceed."
@@ -513,19 +591,24 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
   }
   function inboxMessage(entry: Entry, readRequestId: string, review: boolean): InboxMessage {
     const envelope = entry.envelope!;
+    const relationType = entry.receipt.mailbox?.relation === "interjection"
+      ? "interjection"
+      : envelope.managedParent ? "task" : envelope.relation!.type;
+    const relationRequestId = entry.receipt.mailbox?.relation === "interjection" || envelope.managedParent
+      ? envelope.requestId : envelope.relation!.requestId;
     return { message_id: entry.receipt.requestId, request_id: envelope.requestId, sender: { ...envelope.sender },
-      relation: { type: envelope.managedParent ? "task" : envelope.relation!.type, request_id: envelope.managedParent ? envelope.requestId : envelope.relation!.requestId }, message_kind: envelope.kind ?? "information",
+      relation: { type: relationType, request_id: relationRequestId }, message_kind: envelope.kind ?? "information",
       message: entry.prompt, read_request_id: readRequestId, needs_reconciliation: review, processing_state: entry.receipt.mailbox!.phase };
   }
   function claimMessage(entry: Entry, runId: string, readRequestId: string, mode: InboxClaim["mode"], review = false) {
-    entry.claim = { runId, readRequestId, mode, at: now(), review };
+    setClaim(entry, { runId, readRequestId, mode, at: now(), review });
     delete entry.acknowledgement;
     entry.receipt = { ...entry.receipt, status: "executing", updatedAt: now(), error: undefined,
-      mailbox: { ...entry.receipt.mailbox!, phase: "retrieved", retrievedAt: now(), waitReason: "processing_unconfirmed" } };
+      mailbox: { ...entry.receipt.mailbox!, phase: "retrieved", retrievedAt: now(), waitReason: undefined } };
   }
   function turnPrompt(entry: Entry, messages: InboxMessage[]) {
     const base = entry.envelope?.managedParent
-      ? "Answer this managed child's question using the existing parent context. Call acknowledge_message with this message_id and read_request_id, outcome=handled and response containing the final answer to this question. Turn output alone is not an answer receipt."
+      ? "Answer this collaboration session's question using the existing main-session context. If delivered into an idle turn, your normal final assistant reply is automatically returned as the answer; if injected into a busy turn, call acknowledge_message with this message_id, outcome=handled and response containing the final answer."
       : entry.receipt.mailbox ? "Handle the following associated messages in the existing conversation. Continue from established context; do not replay or restart the original request." : entry.prompt;
     return renderInboxTurn(base, entry.envelope, messages);
   }
@@ -555,7 +638,7 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
         if (entry.envelope?.managedParent && (!explicit || entry.receipt.mailbox?.phase === "received")) continue;
         if (entry.envelope?.managedParent && !await managedParent?.validate(entry.receipt.target, entry.envelope.managedParent, entry.envelope.sender)) continue;
         if (selected.length >= options.limit) break;
-        if (entry.receipt.status === "failed" || entry.receipt.mailbox!.phase === "handled") continue;
+        if (entry.receipt.status === "failed" || isInboxEntrySettled(entry.receipt.mailbox)) continue;
         const reason = waitingReason(entry);
         const session = host.inspect(entry.receipt.target);
         if (!session || session.status === "awaiting_permission" || entry.receipt.status === "awaiting_cost_approval" || reason === "permission" || reason === "target_unavailable" ||
@@ -582,35 +665,58 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
       inboxReads.set(key, read);
       try { await persist(); }
       catch { fenced = true; for (const entry of selected) { entry.receipt = { ...entry.receipt, status: "unknown", mailbox: { ...entry.receipt.mailbox!, phase: "uncertain", waitReason: "processing_unconfirmed" }, error: "Inbox retrieval persistence is uncertain; no automatic retry" }; emit(entry.receipt); } throw new Error("Inbox retrieval could not be confirmed; preserve this read request_id and reconcile"); }
+      if (inboxRunEnded(caller)) {
+        for (const entry of selected) {
+          if (!entry.envelope?.managedParent) racedInboxClaims.add(entry.receipt.requestId);
+        }
+      }
       assertOwner();
       for (const entry of selected) emit(entry.receipt);
       return { read_request_id: options.requestId, messages: selected.map(entry => inboxMessage(entry, options.requestId, reviewIds.includes(entry.receipt.requestId))), inbox: inboxSummary(caller), instructions: INBOX_GUIDANCE };
     });
   }
-  async function acknowledgeMessage(rawCaller: InboxCaller, messageId: string, input: Omit<InboxAcknowledgement, "runId">): Promise<CorrespondenceReceipt> {
-    const caller = callerCopy(rawCaller), ack = acknowledgementCopy(input, caller.runId);
+  async function acknowledgeMessage(rawCaller: InboxCaller, messageId: string, input: InboxAcknowledgementInput): Promise<CorrespondenceReceipt> {
+    const caller = callerCopy(rawCaller);
     if (!validMessageId(messageId)) throw new Error("Invalid inbox message identity");
+    if (input?.readRequestId !== undefined && !validCorrespondenceId(input.readRequestId)) throw new Error("Invalid inbox acknowledgement");
     await ensure();
     return serial(async () => {
       assertOwner(); checkpoint.assertAllowed();
       if (fenced) throw new Error("Inbox acknowledgement is fenced after an ambiguous storage failure");
       const entry = entries.get(messageId);
       if (!entry?.receipt.mailbox || !sameParticipant(caller, targetParticipant(entry.receipt.target)) || !entry.claim ||
-        entry.claim.runId !== caller.runId || entry.claim.readRequestId !== ack.readRequestId) throw new Error("Inbox acknowledgement does not match its authenticated retrieval");
+        entry.claim.runId !== caller.runId) throw new Error("Inbox acknowledgement does not match its authenticated retrieval");
+      let resolvedReadRequestId = input.readRequestId;
+      if (resolvedReadRequestId === undefined) {
+        if (entry.receipt.mailbox.kind === "correction" && entry.receipt.mailbox.phase === "uncertain") {
+          throw new Error("Uncertain correction requires the original read_request_id for reconciliation");
+        }
+        resolvedReadRequestId = entry.claim.readRequestId;
+      }
+      if (entry.claim.readRequestId !== resolvedReadRequestId) throw new Error("Inbox acknowledgement does not match its authenticated retrieval");
+      const ack = acknowledgementCopy({ ...input, readRequestId: resolvedReadRequestId }, caller.runId);
       if (entry.acknowledgement) {
         if (JSON.stringify(entry.acknowledgement) !== JSON.stringify(ack)) throw new Error("Inbox acknowledgement already has a different outcome");
         return visible(entry.receipt);
       }
-      if (entry.receipt.mailbox.phase === "handled" || entry.receipt.status === "failed") throw new Error("Inbox message is already settled");
+      if (isInboxEntrySettled(entry.receipt.mailbox) || entry.receipt.status === "failed") throw new Error("Inbox message is already settled");
       if (entry.receipt.mailbox.kind === "correction" && ack.outcome === "handled" && !ack.impactReview) throw new Error("A correction requires impact_review of completed and in-flight actions before acknowledgement");
-      if (entry.envelope?.managedParent && ack.outcome === "handled" && !ack.response?.trim()) throw new Error("A managed parent question requires its final answer in response");
+      if ((entry.envelope?.managedParent || entry.receipt.mailbox.relation === "interjection") && ack.outcome === "handled" && !ack.response?.trim()) throw new Error("A live question requires its final answer in response");
       entry.acknowledgement = ack;
+      managedTurnOutputs.delete(entry.receipt.requestId);
+      interjectionToolsByMsg.delete(entry.receipt.requestId);
+      racedInboxClaims.delete(entry.receipt.requestId);
       const runningOwner = ownsNativeRun(entry) && !terminal.has(entry.receipt.status);
+      const wasInterjection = entry.receipt.mailbox.relation === "interjection";
       await change(entry, { ...(runningOwner ? {} : { status: ack.outcome === "handled" ? "completed" as const : "unknown" as const,
         text: ack.response === undefined ? undefined : clip(ack.response, MAX_TEXT), truncated: (ack.response?.length ?? 0) > MAX_TEXT,
         error: ack.outcome === "handled" ? undefined : "The recipient deferred this message; it will not be automatically replayed" }),
         mailbox: { ...entry.receipt.mailbox, phase: ack.outcome, handledAt: ack.outcome === "handled" ? now() : undefined,
-          waitReason: ack.outcome === "handled" ? undefined : "processing_unconfirmed", impactReview: ack.impactReview } }, false);
+          waitReason: undefined, impactReview: ack.impactReview } }, false);
+      if (wasInterjection) {
+        peerLiveHolds.clear();
+        kick();
+      }
       return visible(entry.receipt);
     });
   }
@@ -629,36 +735,178 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
       await serial(async () => {
         const check = async () => {
           assertOwner();
-          if (checkpoint.isPaused() || fenced || entry.acknowledgement || terminal.has(entry.receipt.status) || stopReason(entry)) throw new TaskPreSpawnError("Managed parent delivery is held");
-          if (await shouldHoldForCost(entry)) throw new TaskPreSpawnError("Managed parent delivery requires cost approval");
-          if (!await facade.validate(target, envelope.managedParent!, envelope.sender)) throw new TaskPreSpawnError("Managed parent relationship changed");
+          if (checkpoint.isPaused() || fenced || entry.acknowledgement || terminal.has(entry.receipt.status) || stopReason(entry)) throw new TaskPreSpawnError("Main-session delivery is held");
+          if (await shouldHoldForCost(entry)) throw new TaskPreSpawnError("Main-session delivery requires cost approval");
+          if (!await facade.validate(target, envelope.managedParent!, envelope.sender)) throw new TaskPreSpawnError("Main-session relationship changed");
           const state = facade.inspect(target);
           if (checkpoint.isPaused() || fenced || stopReason(entry) || !state?.canDeliver || state.status === "awaiting_permission" ||
             (delivery === "turn" ? state.status !== "idle" || actualRunId !== requestRunId : state.runId !== actualRunId) ||
-            (entry.costReviewedModel !== undefined && entry.costReviewedModel !== (host.model?.(target) ?? null))) throw new TaskPreSpawnError("Managed parent target changed");
+            (entry.costReviewedModel !== undefined && entry.costReviewedModel !== (host.model?.(target) ?? null))) throw new TaskPreSpawnError("Main-session target changed");
         };
         await check();
-        if (entry.receipt.mailbox?.phase !== "received") throw new TaskPreSpawnError("Managed parent message was already retrieved");
-        claimMessage(entry, actualRunId, readRequestId, "tool");
+        if (entry.receipt.mailbox?.phase !== "received") throw new TaskPreSpawnError("Main-session message was already retrieved");
+        claimMessage(entry, actualRunId, readRequestId, delivery === "turn" ? "turn" : "tool");
         deliveredClaim = entry.claim;
-        try { await persist(); } catch { fenced = true; throw new Error("Managed parent claim persistence is uncertain"); }
+        try { await persist(); } catch { fenced = true; throw new Error("Main-session claim persistence is uncertain"); }
         await check();
         emit(entry.receipt);
       });
     })).then(result => serial(async () => {
       if (disposed || entry.acknowledgement || terminal.has(entry.receipt.status) || (deliveredClaim && entry.claim !== deliveredClaim)) return;
       if (!deliveredClaim || result.runId !== deliveredClaim.runId) {
-        await change(entry, { status: "unknown", error: "Managed parent delivery identity is uncertain", mailbox: { ...entry.receipt.mailbox!, phase: "uncertain", waitReason: "processing_unconfirmed" } }, false);
+        await change(entry, { status: "unknown", error: "Main-session delivery identity is uncertain", mailbox: { ...entry.receipt.mailbox!, phase: "uncertain", waitReason: "processing_unconfirmed" } }, false);
       }
     }), error => serial(async () => {
       if (disposed || entry.acknowledgement || terminal.has(entry.receipt.status) || (deliveredClaim && entry.claim !== deliveredClaim)) return;
       if (error instanceof TaskPreSpawnError && !fenced) {
         managedHolds.add(entry.receipt.requestId);
-        entry.receipt = previous.receipt; entry.claim = previous.claim; entry.acknowledgement = previous.acknowledgement;
+        entry.receipt = previous.receipt; setClaim(entry, previous.claim); entry.acknowledgement = previous.acknowledgement;
         await change(entry, await shouldHoldForCost(entry) ? { status: "awaiting_cost_approval" } : {}, false);
-      } else await change(entry, { status: "unknown", error: "Managed parent delivery may have started; reconcile before any retry",
+      } else await change(entry, { status: "unknown", error: "Main-session delivery may have started; reconcile before any retry",
         mailbox: { ...entry.receipt.mailbox!, phase: "uncertain", waitReason: "processing_unconfirmed" } }, false);
     })).finally(() => { inFlightStarts.delete(requestRunId); reservations.delete(key); kick(); });
+  }
+
+  function deliverPeerLive(entry: Entry, key: string, targetRunId: string) {
+    const facade = peerLive!, envelope = entry.envelope!, target = entry.receipt.target;
+    const requestRunId = entry.receipt.runId, readRequestId = `steer-${requestRunId}`;
+    const previous = { receipt: copy(entry.receipt), claim: entry.claim, acknowledgement: entry.acknowledgement };
+    let deliveredClaim: InboxClaim | undefined;
+    reservations.add(key);
+    inFlightStarts.add(requestRunId);
+    const previewMsg: InboxMessage = {
+      message_id: entry.receipt.requestId,
+      request_id: envelope.requestId,
+      sender: { ...envelope.sender },
+      relation: { type: "interjection", request_id: envelope.requestId },
+      message_kind: "information",
+      message: entry.prompt,
+      read_request_id: readRequestId,
+      needs_reconciliation: false,
+      processing_state: "retrieved",
+    };
+    const prompt = renderPeerInterjectionPrompt(previewMsg, envelope);
+    void Promise.resolve().then(() => facade.deliver(target, prompt, targetRunId, async (_delivery, actualRunId) => {
+      await serial(async () => {
+        assertOwner();
+        if (checkpoint.isPaused() || fenced || entry.acknowledgement || terminal.has(entry.receipt.status) || stopReason(entry)) {
+          throw new TaskPreSpawnError("Peer live interjection is held");
+        }
+        if (deps.isPeerMuted?.(envelope.sender)) throw new TaskPreSpawnError("Peer sender is muted");
+        if (hasActiveInterjectionOnRun(actualRunId)) throw new TaskPreSpawnError("Target run already has an active peer interjection");
+        if (await shouldHoldForCost(entry)) throw new TaskPreSpawnError("Peer live interjection requires cost approval");
+        const state = facade.inspect(target);
+        if (!state?.canInterject || state.runId !== actualRunId || actualRunId !== targetRunId) {
+          throw new TaskPreSpawnError("Peer live target changed before interjection");
+        }
+        entry.receipt = {
+          ...entry.receipt,
+          status: "executing",
+          updatedAt: now(),
+          error: undefined,
+          mailbox: {
+            phase: "retrieved",
+            relation: "interjection",
+            parentRequestId: envelope.requestId,
+            kind: "information",
+            retrievedAt: now(),
+          },
+        };
+        setClaim(entry, { runId: actualRunId, readRequestId, mode: "tool", at: now(), review: false });
+        delete entry.acknowledgement;
+        deliveredClaim = entry.claim;
+        interjectionToolsByMsg.set(entry.receipt.requestId, []);
+        const upstream = entriesByRun.get(actualRunId);
+        if (upstream && upstream !== entry && !upstream.receipt.interjectedDuringRun) {
+          upstream.receipt = { ...upstream.receipt, interjectedDuringRun: true };
+        }
+        try { await persist(); } catch { fenced = true; throw new Error("Peer live interjection claim persistence is uncertain"); }
+        emit(entry.receipt);
+        if (upstream && upstream !== entry) emit(upstream.receipt);
+      });
+    })).then(result => serial(async () => {
+      if (disposed || entry.acknowledgement || terminal.has(entry.receipt.status) || (deliveredClaim && entry.claim !== deliveredClaim)) return;
+      if (!deliveredClaim || result.runId !== deliveredClaim.runId) {
+        interjectionToolsByMsg.delete(entry.receipt.requestId);
+        await change(entry, { status: "unknown", error: "Peer live interjection identity is uncertain", mailbox: { ...entry.receipt.mailbox!, phase: "uncertain", waitReason: "processing_unconfirmed" } }, false);
+      }
+    }), error => serial(async () => {
+      if (disposed || entry.acknowledgement || terminal.has(entry.receipt.status) || (deliveredClaim && entry.claim !== deliveredClaim)) return;
+      interjectionToolsByMsg.delete(entry.receipt.requestId);
+      if (error instanceof TaskPreSpawnError && !fenced) {
+        peerLiveHolds.add(entry.receipt.requestId);
+        entry.receipt = previous.receipt; setClaim(entry, previous.claim); entry.acknowledgement = previous.acknowledgement;
+        await change(entry, await shouldHoldForCost(entry) ? { status: "awaiting_cost_approval" } : { status: "queued" }, false);
+      } else {
+        await change(entry, { status: "unknown", error: "Peer live interjection may have started; inspect before retrying",
+          mailbox: { ...entry.receipt.mailbox!, phase: "uncertain", waitReason: "processing_unconfirmed" } }, false);
+      }
+    })).finally(() => { inFlightStarts.delete(requestRunId); reservations.delete(key); kick(); });
+  }
+
+  function isRunServingPeerOrInterjection(runId: string): boolean {
+    const claims = claimsByRun.get(runId);
+    if (claims) {
+      for (const item of claims) {
+        if (item.receipt.mailbox?.relation === "interjection" && item.receipt.mailbox.phase === "retrieved") return true;
+      }
+    }
+    const owned = entriesByRun.get(runId);
+    return Boolean(owned && !terminal.has(owned.receipt.status));
+  }
+
+  function isInterjectableEntry(entry: Entry): boolean {
+    if (!entry.envelope || entry.envelope.relation || entry.envelope.managedParent) return false;
+    if (entry.envelope.expectsReply === false) return false;
+    // Proactive quality-safe interjection is ON by default for omitted intent, "question",
+    // and "request"; only explicit "handoff" (large replacement work) and "information" (FYI)
+    // defer to ordinary FIFO queuing.
+    return entry.envelope.intent !== "handoff" && entry.envelope.intent !== "information";
+  }
+
+  function preemptPeerTurn(entry: Entry, key: string, targetRunId: string) {
+    const facade = peerLive!;
+    if (!facade.preempt) return;
+    const target = entry.receipt.target;
+    const requestRunId = entry.receipt.runId;
+    reservations.add(key);
+    inFlightStarts.add(requestRunId);
+    preemptingRuns.add(targetRunId);
+    void Promise.resolve().then(async () => {
+      await serial(async () => {
+        assertOwner();
+        if (checkpoint.isPaused() || fenced || entry.acknowledgement || terminal.has(entry.receipt.status) || stopReason(entry)) {
+          throw new TaskPreSpawnError("Peer preemption is held");
+        }
+        if (entry.envelope && deps.isPeerMuted?.(entry.envelope.sender)) {
+          throw new TaskPreSpawnError("Peer sender is muted");
+        }
+        if (isRunServingPeerOrInterjection(targetRunId)) {
+          throw new TaskPreSpawnError("Target run is already serving a peer turn");
+        }
+        if (await shouldHoldForCost(entry)) {
+          throw new TaskPreSpawnError("Peer preemption requires cost approval");
+        }
+        if (!entry.priority) {
+          entry.priority = true;
+          await change(entry, {}, false);
+        }
+      });
+      await facade.preempt!(target, targetRunId, entry.receipt.requestId);
+    }).catch((error) => serial(async () => {
+      preemptingRuns.delete(targetRunId);
+      if (disposed || entry.acknowledgement || terminal.has(entry.receipt.status)) return;
+      peerLiveHolds.add(entry.receipt.requestId);
+      if (error instanceof TaskPreSpawnError && !fenced) {
+        if (await shouldHoldForCost(entry)) {
+          await change(entry, { status: "awaiting_cost_approval" }, false);
+        }
+      }
+    })).finally(() => {
+      inFlightStarts.delete(requestRunId);
+      reservations.delete(key);
+      kick();
+    });
   }
 
   function kick() {
@@ -670,7 +918,7 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
     // and even finish before the invoke resolves.
     void serial(async () => {
       await ensure();
-      const blockedTargets = new Set<string>();
+      const blockedIdleTargets = new Set<string>();
       // Per target, a request the user sent ahead goes first; the rest keep
       // their acceptance order.
       const ordered = [...entries.values()].sort((x, y) => Number(!!y.envelope?.managedParent) - Number(!!x.envelope?.managedParent) || Number(y.priority === true) - Number(x.priority === true));
@@ -694,8 +942,6 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
           deliverManaged(entry, key);
           continue;
         }
-        if (blockedTargets.has(key)) continue;
-        blockedTargets.add(key);
         const delivery = entry.priority ? { priority: true } : undefined;
         const session = host.inspect(target, delivery);
         if (session && entry.costReviewedModel !== undefined && entry.costReviewedModel !== (host.model?.(target) ?? null)) {
@@ -704,9 +950,49 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
         }
         if (!session) continue;
         if (session.status !== "idle") {
+          if (
+            session.status === "busy" &&
+            peerLive &&
+            isInterjectableEntry(entry) &&
+            !peerLiveHolds.has(entry.receipt.requestId) &&
+            !stopReason(entry) &&
+            !reservations.has(key) &&
+            !deps.isPeerMuted?.(entry.envelope!.sender)
+          ) {
+            const liveState = peerLive.inspect(target);
+            if (liveState?.canInterject && liveState.runId && !hasActiveInterjectionOnRun(liveState.runId)) {
+              if (await shouldHoldForCost(entry)) {
+                if (disposed || fenced || checkpoint.isPaused()) { wakeRequested = true; break; }
+                await change(entry, { status: "awaiting_cost_approval" });
+                continue;
+              }
+              if (disposed || fenced || checkpoint.isPaused()) { wakeRequested = true; break; }
+              deliverPeerLive(entry, key, liveState.runId);
+              continue;
+            }
+            if (
+              liveState?.canPreempt &&
+              peerLive.preempt &&
+              liveState.runId &&
+              !hasActiveInterjectionOnRun(liveState.runId) &&
+              !isRunServingPeerOrInterjection(liveState.runId) &&
+              !preemptingRuns.has(liveState.runId)
+            ) {
+              if (await shouldHoldForCost(entry)) {
+                if (disposed || fenced || checkpoint.isPaused()) { wakeRequested = true; break; }
+                await change(entry, { status: "awaiting_cost_approval" });
+                continue;
+              }
+              if (disposed || fenced || checkpoint.isPaused()) { wakeRequested = true; break; }
+              preemptPeerTurn(entry, key, liveState.runId);
+              continue;
+            }
+          }
           if (entry.receipt.status === "received") await change(entry, { status: "queued" });
           continue;
         }
+        if (blockedIdleTargets.has(key)) continue;
+        blockedIdleTargets.add(key);
         if (reservations.has(key)) continue;
         if (await shouldHoldForCost(entry)) {
           if (disposed || fenced || checkpoint.isPaused()) { wakeRequested = true; break; }
@@ -742,7 +1028,7 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
         if (disposed || fenced || checkpoint.isPaused()) { wakeRequested = checkpoint.isPaused(); break; }
         const beforeClaims = bundled.map(item => ({ item, receipt: copy(item.receipt), claim: item.claim, acknowledgement: item.acknowledgement }));
         const restoreClaims = () => { for (const previous of beforeClaims) {
-          previous.item.receipt = previous.receipt; previous.item.claim = previous.claim; previous.item.acknowledgement = previous.acknowledgement;
+          previous.item.receipt = previous.receipt; setClaim(previous.item, previous.claim); previous.item.acknowledgement = previous.acknowledgement;
         } };
         const initialStatus = entry.receipt.status;
         for (const item of bundled) claimMessage(item, runId, readRequestId, "turn");
@@ -862,16 +1148,108 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
       else pendingTerminals.set(entry.receipt.runId, result);
     };
     for (const event of events) {
-      if (event.kind === "done" || event.kind === "error" || event.kind === "turn_complete") {
-        for (const message of entries.values()) {
-          if (message.claim?.mode !== "tool" || message.claim.runId !== event.runId || message.receipt.mailbox?.phase !== "retrieved" ||
-            event.engine !== message.receipt.target.engine || event.sessionId !== message.receipt.target.nativeSessionId) continue;
-          if (message.envelope?.managedParent && (event.kind === "turn_complete" && (event.data as { interrupted?: boolean } | null)?.interrupted !== true || !Number.isInteger(event.seq))) continue;
-          update(message, { status: "unknown", error: "The receiving turn ended without an explicit processing receipt; do not automatically replay the message",
-            mailbox: { ...message.receipt.mailbox, phase: "uncertain", waitReason: "processing_unconfirmed" } });
+      const claims = claimsByRun.get(event.runId);
+      const eventKindStr = event.kind as string;
+      if (claims && (eventKindStr === "tool_start" || eventKindStr === "tool_use" || eventKindStr === "tool_call" || eventKindStr === "tool")) {
+        const rawTool = typeof event.data === "string"
+          ? event.data
+          : ((event.data as { name?: string; tool?: string; toolName?: string } | null)?.name ??
+             (event.data as { tool?: string } | null)?.tool ??
+             (event.data as { toolName?: string } | null)?.toolName);
+        if (rawTool) {
+          for (const message of claims) {
+            if (message.receipt.mailbox?.relation !== "interjection" || message.receipt.mailbox.phase !== "retrieved") continue;
+            const list = interjectionToolsByMsg.get(message.receipt.requestId);
+            if (list && list.length < 16) list.push(clip(rawTool, 128));
+          }
         }
       }
-      const entry = [...entries.values()].find((e) => e.receipt.runId === event.runId);
+      if (claims && (event.kind === "delta" || event.kind === "message") && Number.isInteger(event.seq)) {
+        const chunk = event.kind === "delta"
+          ? (typeof event.data === "string" ? event.data : undefined)
+          : ((event.data as { role?: string; text?: string } | null)?.role === "assistant" && typeof (event.data as { text?: string } | null)?.text === "string"
+            ? (event.data as { text: string }).text : undefined);
+        if (chunk) {
+          for (const message of claims) {
+            if (!message.envelope?.managedParent || message.claim?.mode !== "turn" || message.claim.runId !== event.runId ||
+              message.receipt.mailbox?.phase !== "retrieved" || event.engine !== message.receipt.target.engine ||
+              event.sessionId !== message.receipt.target.nativeSessionId) continue;
+            const prev = managedTurnOutputs.get(message.receipt.requestId) ?? { text: "", truncated: false };
+            const combined = prev.text + chunk;
+            managedTurnOutputs.set(message.receipt.requestId, {
+              text: prev.truncated ? prev.text : clip(combined, MAX_TEXT),
+              truncated: prev.truncated || combined.length > MAX_TEXT,
+            });
+          }
+        }
+      }
+      if (event.kind === "done" || event.kind === "error" || event.kind === "turn_complete") {
+        preemptingRuns.delete(event.runId);
+      }
+      if (claims && (event.kind === "done" || event.kind === "error" || event.kind === "turn_complete")) {
+        for (const message of claims) {
+          if (!message.claim || message.claim.runId !== event.runId || message.receipt.mailbox?.phase !== "retrieved" ||
+            event.engine !== message.receipt.target.engine || event.sessionId !== message.receipt.target.nativeSessionId) continue;
+          if (message.envelope?.managedParent) {
+            if ((event.kind === "turn_complete" && (event.data as { interrupted?: boolean } | null)?.interrupted !== true) || !Number.isInteger(event.seq)) continue;
+            const captured = managedTurnOutputs.get(message.receipt.requestId);
+            managedTurnOutputs.delete(message.receipt.requestId);
+            const cleanDone = event.kind === "done" && !host.wasInterrupted(message.receipt.target);
+            if (message.claim.mode === "turn" && cleanDone && captured && captured.text.trim()) {
+              const at = now();
+              update(message, { status: "completed", text: captured.text, truncated: captured.truncated, error: undefined,
+                mailbox: { ...message.receipt.mailbox, phase: "consumed", consumedAt: at, waitReason: undefined } });
+            } else {
+              update(message, { status: "unknown", error: "The receiving turn ended without an explicit processing receipt; do not automatically replay the message",
+                mailbox: { ...message.receipt.mailbox, phase: "uncertain", waitReason: "processing_unconfirmed" } });
+            }
+            continue;
+          }
+          if (message.receipt.mailbox.relation === "interjection") {
+            if (event.kind === "turn_complete" && (event.data as { interrupted?: boolean } | null)?.interrupted !== true) continue;
+            const observedTools = interjectionToolsByMsg.get(message.receipt.requestId) ?? [];
+            interjectionToolsByMsg.delete(message.receipt.requestId);
+            const turnEndKind: "done" | "error" | "interrupted" = event.kind === "error"
+              ? "error"
+              : (event.kind === "turn_complete" || host.wasInterrupted(message.receipt.target))
+                ? "interrupted"
+                : "done";
+            const summarySuffix = observedTools.length
+              ? ` Observed tools after injection: ${observedTools.join(", ")}.`
+              : "";
+            update(message, {
+              status: "unknown",
+              error: `Live peer question was delivered into an active turn that ended (${turnEndKind}) without acknowledge_message (delivered_unconfirmed).${summarySuffix}`,
+              mailbox: {
+                ...message.receipt.mailbox,
+                phase: "uncertain",
+                waitReason: "processing_unconfirmed",
+                ...(observedTools.length ? { observedTools } : {}),
+                turnEndKind,
+              },
+            });
+            continue;
+          }
+          if (message.claim.mode !== "tool") continue;
+          const raced = racedInboxClaims.delete(message.receipt.requestId);
+          const cleanDone = event.kind === "done" && !host.wasInterrupted(message.receipt.target) && !raced && !message.claim.review;
+          if (cleanDone && message.receipt.mailbox.kind === "information") {
+            const at = now();
+            update(message, { status: "completed", error: undefined,
+              mailbox: { ...message.receipt.mailbox, phase: "consumed", consumedAt: at, waitReason: undefined } });
+          } else if (cleanDone && message.receipt.mailbox.kind === "constraint") {
+            const at = now();
+            update(message, { status: "unknown", error: CONSTRAINT_UNCONFIRMED_ERROR,
+              mailbox: { ...message.receipt.mailbox, phase: "consumed", consumedAt: at, waitReason: "constraint_unconfirmed" } });
+          } else {
+            update(message, { status: "unknown", error: cleanDone && message.receipt.mailbox.kind === "correction"
+                ? CORRECTION_UNCONFIRMED_ERROR
+                : "The receiving turn ended without an explicit processing receipt; do not automatically replay the message",
+              mailbox: { ...message.receipt.mailbox, phase: "uncertain", waitReason: "processing_unconfirmed" } });
+          }
+        }
+      }
+      const entry = entriesByRun.get(event.runId);
       if (!entry || !ownsNativeRun(entry) || terminal.has(entry.receipt.status) ||
         (entry.receipt.status !== "executing" && entry.receipt.status !== "awaiting_permission") ||
         event.engine !== entry.receipt.target.engine ||
@@ -990,7 +1368,8 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
     }
     // Install synchronously. ensure() must not later replace this cut with a KV
     // ledger load that treats all active receipts as crash uncertainty.
-    entries.clear(); nextEntries.forEach((entry) => entries.set(entry.receipt.requestId, entry));
+    entries.clear(); entriesByRun.clear(); claimsByRun.clear();
+    nextEntries.forEach(addEntry);
     inboxReads.clear(); for (const read of nextInboxReads) inboxReads.set(JSON.stringify([read.caller, read.requestId]), read);
     endedInboxRuns.clear(); for (const key of nextEnded) endedInboxRuns.add(key);
     pendingStarts.clear(); nextStarts.forEach((status, run) => pendingStarts.set(run, status));
@@ -1020,6 +1399,8 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
       if (cache.get(participantId)?.owner === checkpointOwner) cache.delete(participantId);
       wakeRequested = false;
       managedHolds.clear();
+      peerLiveHolds.clear();
+      preemptingRuns.clear();
       kick();
       deps.resumed?.();
     },
@@ -1056,7 +1437,7 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
     const prompt = request.prompt;
     const fingerprint = JSON.stringify([target, prompt]);
     const envelope = rawEnvelope ? envelopeCopy(rawEnvelope) : undefined;
-    if (envelope?.managedParent && !deps.managedParent) throw new Error("Managed parent delivery requires a host capability");
+    if (envelope?.managedParent && !deps.managedParent) throw new Error("Main-session delivery requires a host capability");
     if (envelope && sameParticipant(envelope.sender, targetParticipant(target))) throw new Error("Cannot send correspondence to the sender's own session");
     if ((envelope?.relation || envelope?.managedParent) && (!validMessageId(requestId) || new TextEncoder().encode(JSON.stringify(prompt)).length > MAX_RELATED_MESSAGE_BYTES)) throw new Error("Associated message is too large; split it into smaller updates with the same original request reference");
     await ensure();
@@ -1065,7 +1446,7 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
       if (target.clientInstanceId !== host.identity.clientInstanceId || target.windowId !== host.identity.windowId) throw new Error("Exact host chat target belongs to a different desktop document");
       const previous = entries.get(requestId);
       if (previous) {
-        if (JSON.stringify(previous.envelope?.managedParent) !== JSON.stringify(envelope?.managedParent)) throw new Error("Managed parent identity changed");
+        if (JSON.stringify(previous.envelope?.managedParent) !== JSON.stringify(envelope?.managedParent)) throw new Error("Main-session identity changed");
         if (previous.fingerprint !== fingerprint) throw new Error("Host chat requestId already belongs to a different target or prompt");
         if (envelope && previous.envelope && (!sameParticipant(envelope.sender, previous.envelope.sender) || previous.envelope.requestId !== envelope.requestId ||
           previous.envelope.kind !== envelope.kind || previous.envelope.relation?.type !== envelope.relation?.type || previous.envelope.relation?.requestId !== envelope.relation?.requestId)) throw new Error("Correspondence requestId already belongs to a different relation or sender");
@@ -1077,7 +1458,7 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
       const initialSession = host.inspect(target);
       if (!initialSession) throw new Error("Exact host chat target is unavailable (open, loaded native timeline required)");
       if (entries.size >= MAX_REQUESTS) throw new Error("Host chat request ledger capacity reached");
-      if (envelope?.managedParent && (!sameParticipant(envelope.managedParent, targetParticipant(target)) || !await managedParent?.validate(target, envelope.managedParent, envelope.sender))) throw new Error("Managed parent relationship is unavailable");
+      if (envelope?.managedParent && (!sameParticipant(envelope.managedParent, targetParticipant(target)) || !await managedParent?.validate(target, envelope.managedParent, envelope.sender))) throw new Error("Main-session relationship is unavailable");
       if (envelope?.relation) {
         const relation = envelope.relation;
         const matches = [...entries.values()].filter(candidate => !candidate.envelope?.relation &&
@@ -1117,9 +1498,15 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
       if (turnPrompt(entry, entry.receipt.mailbox ? [inboxMessage(entry, `turn-${entry.receipt.runId}`, false)] : []).length > 131_072) {
         costGuards.delete(requestId); throw new Error("Attributed correspondence exceeds the delivery budget; split the message before sending");
       }
-      entries.set(requestId, entry);
+      addEntry(entry);
       try { await persist(); }
-      catch { entries.delete(requestId); costGuards.delete(requestId); fenced = true; throw new Error("Host chat acceptance could not be persisted; no native send was started"); }
+      catch {
+        entries.delete(requestId);
+        if (entriesByRun.get(entry.receipt.runId) === entry) entriesByRun.delete(entry.receipt.runId);
+        costGuards.delete(requestId);
+        fenced = true;
+        throw new Error("Host chat acceptance could not be persisted; no native send was started");
+      }
       emit(entry.receipt);
       kick();
       return visible(entry.receipt);
@@ -1128,6 +1515,7 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
 
   return {
     ready,
+    isRunServingPeerOrInterjection,
     submitCorrespondence: (request, envelope, cost = {}) => submit(request, cost.requiresCostApproval, cost.costGuard, cost.reviewedModel, cost.checkCost, envelope),
     async findCorrespondence(rawCaller, requestId) {
       const caller = callerCopy(rawCaller); await ensure();
@@ -1193,6 +1581,35 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
       await ensure();
       return pending(requestId, (entry) => change(entry, { status: "failed", error: "Cancelled by the user before delivery" }), true);
     },
+    /** Host-only human reconciliation for unsettled inbox records; preserves model phase/status verbatim without forging `handled`. */
+    async disposeInboxEntry(requestId: string, action: InboxHumanDispositionAction, note?: string): Promise<CorrespondenceReceipt | null> {
+      if (!["verified", "dropped", "superseded"].includes(action)) throw new Error("Invalid human disposition action");
+      const trimmedNote = note?.trim() ? note.trim() : undefined;
+      if (trimmedNote && [...trimmedNote].length > 2000) throw new Error("Human disposition note is too long");
+      await ensure();
+      return serial(async () => {
+        assertOwner(); checkpoint.assertAllowed();
+        if (fenced) throw new Error("Host chat ledger is fenced after an ambiguous storage failure");
+        const entry = entries.get(requestId);
+        if (!entry?.receipt.mailbox) return null;
+        const existing = entry.receipt.mailbox.disposition;
+        if (existing) {
+          if (existing.action === action && existing.note === trimmedNote) return visible(entry.receipt);
+          throw new Error("Inbox entry already has a different human disposition");
+        }
+        if (entry.receipt.status === "failed" || isInboxEntrySettled(entry.receipt.mailbox)) {
+          return visible(entry.receipt);
+        }
+        if (entry.receipt.status === "executing" && entry.receipt.mailbox.phase === "retrieved") {
+          throw new Error("Cannot dispose an inbox message while its turn is still executing");
+        }
+        const disposition = { by: "human" as const, action, at: now(), ...(trimmedNote ? { note: trimmedNote } : {}) };
+        await change(entry, {
+          mailbox: { ...entry.receipt.mailbox, disposition },
+        }, false);
+        return visible(entry.receipt);
+      });
+    },
     async identity() {
       await ensure();
       if (disposed) throw new Error("Host chat bridge has been disposed");
@@ -1219,7 +1636,7 @@ export function createHostChatBridge(pluginId: string, storage: PluginStorageBac
       }
       disposed = true;
       unregisterCheckpoint();
-      listeners.clear(); acknowledgedRuns.clear(); sessionProvenRuns.clear(); pendingTerminals.clear(); pendingStarts.clear(); costGuards.clear();
+      listeners.clear(); acknowledgedRuns.clear(); sessionProvenRuns.clear(); pendingTerminals.clear(); pendingStarts.clear(); costGuards.clear(); interjectionToolsByMsg.clear(); peerLiveHolds.clear(); preemptingRuns.clear();
       for (const off of disposers.splice(0)) off();
     },
   };

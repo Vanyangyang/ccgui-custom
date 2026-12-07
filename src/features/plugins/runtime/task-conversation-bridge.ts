@@ -4,7 +4,7 @@ import type { HandoffProgressCallback } from "@/lib/handoff-progress";
 import type { Message } from "@/lib/ipc";
 import i18n from "@/lib/i18n";
 import type { PluginStorageBackend } from "./context";
-import { TaskPreSpawnError, type HostTaskFacade, type TaskLaunchChoices, type TaskSessionRef, type TaskSettledRun, type TaskTerminalProof, type TaskLifecycleObservation, type HostUserRowIdentity } from "./task-facade";
+import { TaskPreSpawnError, type HostTaskFacade, type TaskLaunchChoices, type TaskSessionRef, type TaskSettledRun, type TaskRecoveredRun, type TaskTerminalProof, type TaskLifecycleObservation, type HostUserRowIdentity } from "./task-facade";
 import { sameTaskPath, taskPathKey } from "./task-paths";
 import { leaderWorkspacePathKey } from "@/features/leader/workspace-path";
 import type { HostFixedInstructions, HostTaskManagedHandoffRequest, HostTaskManagedHandoffResult, HostTaskSelection } from "@ccgui/plugin-sdk";
@@ -215,8 +215,11 @@ export function createTaskConversationBridge(deps: TaskConversationDependencies)
   const cancelledInputs = new Set<string>();
   const stopRequests = new Set<string>();
   const stopErrors = new Map<string, string>();
-  const recoveryQueries = new Map<string, { runId: string; retryAt: number; pending?: Promise<TaskSettledRun | null> }>();
-  const terminalQueries = new Map<string, { timer?: ReturnType<typeof setTimeout> }>();
+  const TERMINAL_RECOVERY_BACKOFF_MS = [5_000, 15_000, 45_000, 135_000, 300_000] as const;
+  const STOP_RECOVERY_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000, 600_000] as const;
+  const MAX_RECOVERY_QUERIES = 512;
+  const recoveryQueries = new Map<string, { runId: string; attempts: number; retryAt: number; unrecoverable?: boolean; exhausted?: boolean; pending?: Promise<TaskRecoveredRun | null> }>();
+  const terminalQueries = new Map<string, { runId: string; attempts: number; retryAt: number; pending: boolean; unrecoverable?: boolean; exhausted?: boolean; timer?: ReturnType<typeof setTimeout> }>();
   let terminalFlights = 0;
   const immediateFlights = new Map<string, { requestId: string; revision: number; promise: Promise<HostTaskMessageReceipt | null> }>();
   const costReviewFlights = new Map<string, Promise<unknown>>();
@@ -320,7 +323,7 @@ export function createTaskConversationBridge(deps: TaskConversationDependencies)
         !TERMINAL.has(r.stopTerminalProof.status))) throw new Error("Invalid conversation terminal proof");
       if (r.ownershipError !== undefined && (typeof r.ownershipError !== "string" || !r.ownershipError || r.ownershipError.length > 512)) throw new Error("Invalid conversation ownership fence");
       if (r.children !== undefined && (!Array.isArray(r.children) || r.children.length > 4096 || new Set(r.children.map(c => c?.id)).size !== r.children.length ||
-        r.children.some(c => !c || !validId(c.id) || typeof c.title !== "string" || typeof c.state !== "string" || !validRef(c.parentRef) || (c.sessionRef !== null && !validRef(c.sessionRef))))) throw new Error("Invalid retained child ownership");
+        r.children.some(c => !c || !validId(c.id) || typeof c.title !== "string" || typeof c.state !== "string" || !validRef(c.parentRef) || (c.sessionRef !== null && !validRef(c.sessionRef))))) throw new Error("Invalid retained collaboration-session ownership");
       const restored = structuredClone(r); for (const input of restored.inputs) input.receipt.preview = preview(input.displayText);
       if (r.prioritizedInput !== undefined && (!validId(r.prioritizedInput) || !r.inputs.some(i => i.receipt.requestId === r.prioritizedInput && i.receipt.status === "queued"))) throw new Error("Invalid prioritized conversation input");
       const stopping = r.stopping || r.stopped === true;
@@ -335,6 +338,9 @@ export function createTaskConversationBridge(deps: TaskConversationDependencies)
       next.set(r.requestId, { ...restored, stopping });
     }
     costContextQueue.clear(); costContextReads = new WeakMap();
+    recoveryQueries.clear();
+    for (const query of terminalQueries.values()) clearTimeout(query.timer);
+    terminalQueries.clear();
     for (const id of lifecycleReads.keys()) discardLifecycle(id);
     for (const pending of timelinePreparations.values()) clearTimeout(pending.timer);
     timelinePreparations.clear();
@@ -384,6 +390,7 @@ export function createTaskConversationBridge(deps: TaskConversationDependencies)
         }
         if (e.kind === "done" || e.kind === "error" || e.kind === "turn_complete") {
           for (const [key, query] of recoveryQueries) if (query.runId === e.runId && !query.pending) recoveryQueries.delete(key);
+          for (const [key, query] of terminalQueries) if (query.runId === e.runId && !query.pending) { clearTimeout(query.timer); terminalQueries.delete(key); }
         }
         const seq = Math.max(sequences.get(e.runId) ?? -1, e.seq);
         sequences.delete(e.runId); sequences.set(e.runId, seq);
@@ -455,7 +462,7 @@ export function createTaskConversationBridge(deps: TaskConversationDependencies)
     for (const prior of remembered) {
       const current = branches.find(b => b.id === prior.id);
       if (current && (!sameRef(prior.parentRef, { engine: current.parentEngine, sessionId: current.parentSessionId, workspacePath: current.parentWorkspacePath ?? current.workspacePath }) ||
-        (prior.sessionRef && current.sessionId && !sameRef(prior.sessionRef, { engine: current.engine, sessionId: current.sessionId, workspacePath: current.workspacePath })))) throw new Error("Native child identity or ownership changed");
+        (prior.sessionRef && current.sessionId && !sameRef(prior.sessionRef, { engine: current.engine, sessionId: current.sessionId, workspacePath: current.workspacePath })))) throw new Error("Native collaboration-session identity or ownership changed");
     }
     // Retained, natively proven child identities preserve descendant reachability
     // when an intermediate branch is absent from a later snapshot.
@@ -470,7 +477,7 @@ export function createTaskConversationBridge(deps: TaskConversationDependencies)
       parents.add(parentKey);
       for (const branch of branches.filter(b => b.parentEngine === parent.engine && b.parentSessionId === parent.sessionId &&
         sameTaskPath(b.parentWorkspacePath ?? b.workspacePath, parent.workspacePath))) {
-        if (!branch.id || seen.has(branch.id)) throw new Error("Invalid native child ownership graph");
+        if (!branch.id || seen.has(branch.id)) throw new Error("Invalid native collaboration-session ownership graph");
         seen.add(branch.id); result.push({ branch, parent });
         if (branch.sessionId && branch.state !== "reclaimed") pending.push({ engine: branch.engine, sessionId: branch.sessionId, workspacePath: branch.workspacePath });
       }
@@ -503,7 +510,7 @@ export function createTaskConversationBridge(deps: TaskConversationDependencies)
   async function children(r: RecordState): Promise<{ rows: HostTaskConversationChild[]; costRefs: TaskSessionRef[] }> {
     const native = await nativeChildren(r.sessionRef, r.children);
     const current: NonNullable<RecordState["children"]> = native.map(({ branch: b, parent }) => {
-      if (!b.id) throw new Error("Native child identity is unavailable");
+      if (!b.id) throw new Error("Native collaboration-session identity is unavailable");
       return { id: b.id, title: b.title ?? b.id, state: b.state as string, parentRef: { ...parent },
         sessionRef: b.sessionId ? { engine: b.engine, sessionId: b.sessionId, workspacePath: b.workspacePath } : null,
         ...(b.delegation ? { delegation: { requestId: b.delegation.requestId, state: b.delegation.state,
@@ -513,7 +520,7 @@ export function createTaskConversationBridge(deps: TaskConversationDependencies)
       };
     });
     for (const previous of r.children ?? []) if (!current.some(child => child.id === previous.id)) current.push({ ...previous, state: CHILD_TERMINAL.has(previous.state) ? previous.state : "unknown" });
-    if (current.length > 4096) throw new Error("Retained child ownership capacity reached");
+    if (current.length > 4096) throw new Error("Retained collaboration-session ownership capacity reached");
     r.children = current;
     return { rows: current.map(({ parentRef: _parent, ...child }) => child), costRefs: provenCostRefs(r.sessionRef, native) };
   }
@@ -627,7 +634,7 @@ export function createTaskConversationBridge(deps: TaskConversationDependencies)
     let childRows: HostTaskConversationChild[] = [], costRefs: TaskSessionRef[] = [];
     try {
       const projection = await children(r); childRows = projection.rows; costRefs = projection.costRefs;
-    } catch { error = "Native child ownership could not be confirmed"; childRows = snapshots.get(r.requestId)?.children ?? (r.children ?? []).map(({ parentRef: _parent, ...child }) => child); }
+    } catch { error = "Native collaboration-session ownership could not be confirmed"; childRows = snapshots.get(r.requestId)?.children ?? (r.children ?? []).map(({ parentRef: _parent, ...child }) => child); }
     const liveState = r.sessionRef && !unavailableTimelines.has(r.requestId) ? facade.conversationState?.(r.sessionRef, r.stopTerminalProof) : null;
     const lifecycle = !liveState ? currentLifecycle(r) : null;
     if (!liveState) prepareQueuedTimeline(r, lifecycle);
@@ -760,57 +767,137 @@ export function createTaskConversationBridge(deps: TaskConversationDependencies)
       if (facade.recoverSettledRun) {
         const inputOnly = runId !== stopRunId;
         const key = JSON.stringify([r.requestId, runId, ref, epoch, inputOnly]);
-        let query = recoveryQueries.get(key);
-        if (!query || (!query.pending && query.retryAt <= Date.now())) {
-          query = { runId, retryAt: Infinity };
-          const current = query;
-          current.pending = (inputOnly ? facade.recoverSettledRun(runId, ref, { inputOnly: true }) : facade.recoverSettledRun(runId, ref)).catch(() => null).finally(() => {
-            current.pending = undefined; current.retryAt = Date.now() + 30000;
-          });
+        const existing = recoveryQueries.get(key);
+        if (!existing || (!existing.pending && !existing.unrecoverable && !existing.exhausted && existing.retryAt <= Date.now())) {
+          const prevAttempts = existing?.attempts ?? 0;
+          const current: { runId: string; attempts: number; retryAt: number; unrecoverable?: boolean; exhausted?: boolean; pending?: Promise<TaskRecoveredRun | null> } = {
+            runId,
+            attempts: prevAttempts,
+            retryAt: Infinity,
+          };
+          let resultKind: "terminal" | "unrecoverable" | "miss" = "miss";
+          current.pending = (inputOnly ? facade.recoverSettledRun(runId, ref, { inputOnly: true }) : facade.recoverSettledRun(runId, ref))
+            .catch(() => null)
+            .then(result => {
+              if (result && TERMINAL.has(result.status)) resultKind = "terminal";
+              else if (result?.status === "unrecoverable") resultKind = "unrecoverable";
+              return result;
+            })
+            .finally(() => {
+              current.pending = undefined;
+              if (resultKind === "unrecoverable") {
+                current.unrecoverable = true;
+                current.retryAt = Infinity;
+              } else if (resultKind === "miss") {
+                current.attempts = prevAttempts + 1;
+                if (current.attempts > STOP_RECOVERY_BACKOFF_MS.length) {
+                  current.exhausted = true;
+                  current.retryAt = Infinity;
+                } else {
+                  current.retryAt = Date.now() + STOP_RECOVERY_BACKOFF_MS[current.attempts - 1];
+                }
+              } else {
+                current.retryAt = Date.now() + STOP_RECOVERY_BACKOFF_MS[0];
+              }
+            });
           // Archive discovery must not hold the conversation queue: stop, inspect
           // and mounting remain available while native recovery is slow.
-          void current.pending.then(result => result ? serial(async () => { await retain(result); }).then(wake) : undefined)
+          void current.pending.then(result => result && TERMINAL.has(result.status) ? serial(async () => { await retain(result as TaskSettledRun); }).then(wake) : undefined)
             .catch(() => { if (!disposed && ownerMap.get(deps.pluginId) === token) wake(); });
           recoveryQueries.delete(key); recoveryQueries.set(key, current);
-          while (recoveryQueries.size > 512) recoveryQueries.delete(recoveryQueries.keys().next().value!);
+          while (recoveryQueries.size > MAX_RECOVERY_QUERIES) recoveryQueries.delete(recoveryQueries.keys().next().value!);
         }
       }
     }
   }
   function recoverFinishedInputs(r: RecordState) {
     if (fault || r.ownershipError || r.stopping || !r.sessionRef || !facade.recoverSettledRun || deps.paused?.()) return;
+    if (terminalFlights >= 4) return;
+    const nowMs = Date.now();
     // Only a dedicated turn can establish that this exact run has ended. A
     // steer/live input shares another turn and remains fenced until explicit stop.
-    const input = r.inputs.find(i => i.receipt.status === "unknown" && !resolvedUnknown(i) && i.receipt.delivery === "turn" && i.receipt.runId && i.receipt.sessionRef);
-    if (!input || terminalFlights >= 4) return;
+    // Skip inputs whose archive is already confirmed unrecoverable, cooling down,
+    // or exhausted so one stuck record never starves later inputs.
+    let input: Input | undefined;
+    let key = "";
+    for (const candidate of r.inputs) {
+      if (candidate.receipt.status !== "unknown" || resolvedUnknown(candidate) || candidate.receipt.delivery !== "turn" || !candidate.receipt.runId || !candidate.receipt.sessionRef) continue;
+      if (facade.liveRun(candidate.receipt.runId)) continue;
+      const candidateKey = JSON.stringify([r.requestId, candidate.receipt.requestId, candidate.receipt.runId, r.sessionRef]);
+      const existing = terminalQueries.get(candidateKey);
+      if (existing && (existing.pending || existing.unrecoverable || existing.exhausted || existing.retryAt > nowMs)) continue;
+      input = candidate;
+      key = candidateKey;
+      break;
+    }
+    if (!input) return;
     const runId = input.receipt.runId!, ref = { ...r.sessionRef }, requestId = input.receipt.requestId;
-    if (facade.liveRun(runId)) return;
-    const key = JSON.stringify([r.requestId, requestId, runId, ref]);
-    if (terminalQueries.has(key)) return;
-    const query: { timer?: ReturnType<typeof setTimeout> } = {};
+    const existing = terminalQueries.get(key);
+    clearTimeout(existing?.timer);
+    const query: { runId: string; attempts: number; retryAt: number; pending: boolean; unrecoverable?: boolean; exhausted?: boolean; timer?: ReturnType<typeof setTimeout> } = {
+      runId,
+      attempts: existing?.attempts ?? 0,
+      retryAt: Infinity,
+      pending: true,
+    };
+    terminalQueries.delete(key);
     terminalQueries.set(key, query);
+    while (terminalQueries.size > MAX_RECOVERY_QUERIES) {
+      const oldestKey = terminalQueries.keys().next().value!;
+      clearTimeout(terminalQueries.get(oldestKey)?.timer);
+      terminalQueries.delete(oldestKey);
+    }
     terminalFlights++;
     const current = () => !disposed && ownerMap.get(deps.pluginId) === token && records.get(r.requestId) === r &&
-      !r.stopping && !r.ownershipError && !fault && !deps.paused?.() && !!r.sessionRef && sameRef(r.sessionRef, ref) && r.inputs.includes(input) &&
-      input.receipt.requestId === requestId && input.receipt.runId === runId && input.receipt.delivery === "turn" &&
-      input.receipt.status === "unknown" && !resolvedUnknown(input) && !facade.liveRun(runId);
+      !r.stopping && !r.ownershipError && !fault && !deps.paused?.() && !!r.sessionRef && sameRef(r.sessionRef, ref) && r.inputs.includes(input!) &&
+      input!.receipt.requestId === requestId && input!.receipt.runId === runId && input!.receipt.delivery === "turn" &&
+      input!.receipt.status === "unknown" && !resolvedUnknown(input!) && !facade.liveRun(runId);
+    let outcome: "terminal" | "unrecoverable" | "miss" = "miss";
     void facade.recoverSettledRun(runId, ref, { inputOnly: true }).catch(() => null).then(proof => {
+      if (proof?.status === "unrecoverable") {
+        outcome = "unrecoverable";
+        return;
+      }
       if (!proof || !TERMINAL.has(proof.status)) return;
+      const terminalProof = proof as TaskSettledRun;
+      outcome = "terminal";
       return serial(async () => {
         if (!current()) return;
         await ownedRecord(r.requestId);
         if (!current()) return;
-        const previous = input.receipt;
-        input.terminalProof = { ...proof, runId, sessionRef: ref };
-        input.receipt = { ...previous, terminalOutcome: proof.status, updatedAt: now() };
+        const previous = input!.receipt;
+        input!.terminalProof = { ...terminalProof, runId, sessionRef: ref };
+        input!.receipt = { ...previous, terminalOutcome: terminalProof.status, updatedAt: now() };
         try { await persist(); }
-        catch (error) { input.receipt = previous; input.terminalProof = undefined; throw error; }
+        catch (error) { input!.receipt = previous; input!.terminalProof = undefined; throw error; }
       });
     }).catch(() => {}).finally(() => {
       terminalFlights--;
       if (terminalQueries.get(key) !== query) return;
-      if (!current()) { terminalQueries.delete(key); if (!disposed) wake(); return; }
-      query.timer = setTimeout(() => { terminalQueries.delete(key); if (!disposed) wake(); }, 5000);
+      query.pending = false;
+      if (!current()) { clearTimeout(query.timer); terminalQueries.delete(key); if (!disposed) wake(); return; }
+      if (outcome === "unrecoverable") {
+        // Retired archive is immutable and contains no terminal event; stop polling
+        // while keeping receipt status="unknown".
+        query.unrecoverable = true;
+        query.retryAt = Infinity;
+        if (!disposed) wake();
+        return;
+      }
+      query.attempts += 1;
+      if (query.attempts > TERMINAL_RECOVERY_BACKOFF_MS.length) {
+        query.exhausted = true;
+        query.retryAt = Infinity;
+        if (!disposed) wake();
+        return;
+      }
+      const delay = TERMINAL_RECOVERY_BACKOFF_MS[query.attempts - 1];
+      query.retryAt = Date.now() + delay;
+      query.timer = setTimeout(() => {
+        if (terminalQueries.get(key) !== query) return;
+        query.timer = undefined;
+        if (!disposed) wake();
+      }, delay);
       if (!disposed) wake();
     });
   }
@@ -880,7 +967,7 @@ export function createTaskConversationBridge(deps: TaskConversationDependencies)
           input.userRow = structuredClone(row); await persist();
           assertOwner();
           if (input.receipt.status === "cancelled" || (r.stopping && input.resumeStopEpoch !== (r.stopEpoch ?? 0)) || deps.paused?.()) throw new TaskPreSpawnError("Conversation delivery paused");
-          if (r.stopping && (await children(r)).rows.some(c => !CHILD_TERMINAL.has(c.state))) throw new TaskPreSpawnError("Owned children have not settled; stop intent retained");
+          if (r.stopping && (await children(r)).rows.some(c => !CHILD_TERMINAL.has(c.state))) throw new TaskPreSpawnError("Owned collaboration sessions have not settled; stop intent retained");
         } : undefined;
         const beforeSpawn = facade.sessionCostReview ? async () => {
           assertOwner();
@@ -906,7 +993,7 @@ export function createTaskConversationBridge(deps: TaskConversationDependencies)
           await deps.verify?.(r.requestId);
           assertOwner(); if (deliveryPaused()) throw new TaskPreSpawnError("Conversation delivery paused");
           if (deps.blocked?.(r.requestId)) throw new TaskPreSpawnError("Conversation scope is held by another native task");
-          if (r.stopping && (await children(r)).rows.some(c => !CHILD_TERMINAL.has(c.state))) throw new TaskPreSpawnError("Owned children have not settled; stop intent retained");
+          if (r.stopping && (await children(r)).rows.some(c => !CHILD_TERMINAL.has(c.state))) throw new TaskPreSpawnError("Owned collaboration sessions have not settled; stop intent retained");
           if (nextInstructions && (!r.sessionRef || !await facade.fixedInstructionsSupported?.(r.sessionRef.engine))) throw new TaskPreSpawnError("Native fixed instructions are unavailable for this engine");
           if (instructionsChanged && delivery !== "turn") throw new TaskPreSpawnError("Updated fixed instructions require a new native turn");
           if (delivery === "turn" && directCost(r, input)) throw new TaskPreSpawnError("Coordinator input requires cost review before a new native turn");
@@ -922,7 +1009,7 @@ export function createTaskConversationBridge(deps: TaskConversationDependencies)
           input.receipt = { ...input.receipt, status: "starting", stopResolved: undefined, delivery, runId, sessionRef: { ...r.sessionRef! }, updatedAt: now() };
           await persist();
           assertOwner(); if (deliveryPaused()) throw new TaskPreSpawnError("Conversation delivery paused");
-          if (r.stopping && (await children(r)).rows.some(c => !CHILD_TERMINAL.has(c.state))) throw new TaskPreSpawnError("Owned children have not settled; stop intent retained");
+          if (r.stopping && (await children(r)).rows.some(c => !CHILD_TERMINAL.has(c.state))) throw new TaskPreSpawnError("Owned collaboration sessions have not settled; stop intent retained");
           if (delivery === "turn" && directCost(r, input)) throw new TaskPreSpawnError("Coordinator cost changed before delivery; input remains queued for review");
           // Persistence and ownership checks can yield; the native store also
           // rechecks idle after this fence before claiming the new turn.
@@ -1180,7 +1267,7 @@ export function createTaskConversationBridge(deps: TaskConversationDependencies)
       };
       check();
       const childContext = view.children.length
-        ? "子任务报告（仅供参考，不代表独立验收；较长报告可能截断）：\n" + JSON.stringify(view.children).slice(0, 5800).replace(/[\uD800-\uDBFF]$/, "")
+        ? "协作会话报告（仅供参考，不代表独立验收；较长报告可能截断）：\n" + JSON.stringify(view.children).slice(0, 5800).replace(/[\uD800-\uDBFF]$/, "")
         : undefined;
       return { ref, version, status: view.status, childContext, check };
     };
@@ -1487,7 +1574,7 @@ export function createTaskConversationBridge(deps: TaskConversationDependencies)
           r.children = r.children?.map(c => c.id === child.id ? { ...c, state: proof.state } : c);
           await persist();
         }
-      } catch { errors.push(`Child stop could not be confirmed: ${child.id}`); }
+      } catch { errors.push(`Collaboration session stop could not be confirmed: ${child.id}`); }
     }
     return errors;
   }

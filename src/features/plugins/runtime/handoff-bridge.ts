@@ -50,9 +50,12 @@ export function createHostHandoffBridge(pluginId: string, backend: PluginContext
           return resolve(input.source, selection, onProgress);
         }
         return withHandoffProgress(progress => backend.bridgeInvoke("plugin_summarize_handoff", {
-          pluginId, title: input.title, transcriptExcerpt: input.text, childContext: input.childContext,
+          pluginId, requestId: input.requestId, title: input.title, transcriptExcerpt: input.text, childContext: input.childContext,
           compressionSelection: selection, fullHistory: true, ...(progress ? { progress } : {}),
         }) as Promise<string>, onProgress);
+      },
+      cancel: async (_handoffId, requestId) => {
+        await Promise.resolve(backend.bridgeInvoke("cancel_session_handoff", { requestId })).catch(() => false);
       },
     });
     if (singleton) controllers.set(pluginId, controller);
@@ -83,6 +86,7 @@ export function createHostHandoffBridge(pluginId: string, backend: PluginContext
     },
     preferences: () => live().preferences(), summarize: input => live().summarize(input), inspect: handoffId => live().inspect(handoffId),
     discard: (handoffId, requestId) => live().discard(handoffId, requestId),
+    cancel: (handoffId, requestId) => live().cancel!(handoffId, requestId),
     onEvent(callback) {
       const off = live().onEvent(callback);
       const dispose = () => { off(); subscriptions.delete(dispose); };
@@ -91,4 +95,3 @@ export function createHostHandoffBridge(pluginId: string, backend: PluginContext
     dispose() { disposed = true; for (const off of subscriptions) off(); subscriptions.clear(); },
   };
 }
-

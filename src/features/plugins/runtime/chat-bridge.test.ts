@@ -84,6 +84,7 @@ function fixture(pluginId = "one", data = new Map<string, unknown>(), identity: 
   const bridge = createHostChatBridge(pluginId, backend, { host: async () => host, listen, checkpoint, now });
   bridges.push(bridge);
   return { bridge, host, backend, data, sessions, checkpoint, listen,
+    deliver: (events: EngineEventPayload[]) => receive(events),
     activate: (target: HostChatTarget) => { active = target; observers.forEach((cb) => cb()); },
     idle: (target: HostChatTarget) => { sessions.set(target.nativeSessionId, { ...target, status: "idle" }); observers.forEach((cb) => cb()); },
     event: (receipt: HostChatReceipt, seq: number, kind: EngineEventPayload["kind"], value: unknown, patch: Partial<EngineEventPayload> = {}) =>
@@ -93,6 +94,21 @@ function fixture(pluginId = "one", data = new Map<string, unknown>(), identity: 
 async function sent(f: ReturnType<typeof fixture>, count = 1) {
   await vi.waitFor(() => expect(f.host.send).toHaveBeenCalledTimes(count));
 }
+
+it("skips unrelated stream payloads while still delivering a matching run", async () => {
+  const f = fixture();
+  const receipt = await f.bridge.submit({ requestId: "own-run", target: a, prompt: "request" });
+  await sent(f);
+  const unrelated = vi.fn(() => "unrelated output");
+  f.deliver([
+    { runId: "another-run", engine: a.engine, sessionId: a.nativeSessionId, seq: 1, kind: "delta", get data() { return unrelated(); } },
+    { runId: receipt.runId, engine: a.engine, sessionId: a.nativeSessionId, seq: 1, kind: "delta", data: "自己的回复😀" },
+  ]);
+  f.event(receipt, 2, "done", null);
+  await f.bridge.ready();
+  expect(unrelated).not.toHaveBeenCalled();
+  expect(await f.bridge.receipt(receipt.requestId)).toMatchObject({ status: "completed", text: "自己的回复😀" });
+});
 
 describe("planned host chat bridge handoff", () => {
   it("waits for acceptance persistence before capturing a transferable queued receipt", async () => {

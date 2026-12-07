@@ -87,7 +87,7 @@ function fakeFacade() {
       { seq: 1, role: "user", text: "old question", ts: null }, { seq: 2, role: "tool", text: "noise", ts: null },
       { seq: 3, role: "assistant", text: "a".repeat(5000), ts: null },
     ], nextBefore: null })),
-    projects: async () => [{ id: "p1", name: "VESPERIX", defaultPath: GAME, sourcePluginId: null,
+    projects: async () => [{ id: "p1", name: "SAMPLE-PROJECT", defaultPath: GAME, sourcePluginId: null,
       members: [{ id: "m1", path: GAME, label: "root", role: "development" as const, status: "available" as const },
         { id: "m2", path: `${GAME}/game`, label: "game", role: "development" as const, status: "available" as const }] }],
     models: async () => [{ id: "opus", name: "Opus", provider: "anthropic" }],
@@ -164,7 +164,7 @@ function bridgeFor(
 }
 
 const submission = (requestId: string, extra: Partial<HostTaskSubmission> = {}): HostTaskSubmission => ({
-  requestId, taskId: "task-1", slotKey: "impl", projectId: "vesperix", workspacePath: GAME, prompt: `do ${requestId}`,
+  requestId, taskId: "task-1", slotKey: "impl", projectId: "sample-project", workspacePath: GAME, prompt: `do ${requestId}`,
   sessionMode: "auto", ...extra,
 });
 const ev = (runId: string, seq: number, kind: string, data: unknown, sessionId: string | null = null, engine = "claude") =>
@@ -269,7 +269,7 @@ describe("existing conversation attachment", () => {
     await expect(f.bridge.attachConversation({ ...request(), session: { ...ref, workspacePath: TOOL } })).rejects.toThrow();
     f.fake.addSession({ ...ref, sessionId: S2 });
     f.facade.leaderBranches = async () => [{ parentEngine: "claude", parentSessionId: S1, engine: "claude", sessionId: S2, workspacePath: GAME, state: "completed" }];
-    await expect(f.bridge.attachConversation({ ...request(), session: { ...ref, sessionId: S2 } })).rejects.toThrow(/child|parent/);
+    await expect(f.bridge.attachConversation({ ...request(), session: { ...ref, sessionId: S2 } })).rejects.toThrow(/collaboration session/i);
     f.facade.observeLifecycle = async () => null;
     await expect(f.bridge.attachConversation(request())).rejects.toThrow(/lifecycle|verified|unavailable/i);
     expect(f.fake.facade.sendExisting).not.toHaveBeenCalled();
@@ -912,7 +912,7 @@ describe("host task bridge delivery", () => {
     fake.addSession(ref); fake.rollover.add(`claude/${S1}`);
     fake.facade.loadPage.mockRejectedValueOnce(new Error("history unavailable"));
     const storage = storageFor();
-    storage.data.set(`wb:${HOST_TASKS_INDEX_KEY}`, { version: 1, entries: [], slots: [{ projectId: "vesperix", slotKey: "impl", session: ref, lastRequestId: "previous", updatedAt: 1 }] });
+    storage.data.set(`wb:${HOST_TASKS_INDEX_KEY}`, { version: 1, entries: [], slots: [{ projectId: "sample-project", slotKey: "impl", session: ref, lastRequestId: "previous", updatedAt: 1 }] });
     const { bridge } = bridgeFor(fake, { storage });
     await bridge.submit(submission("fallback")); await settle(bridge);
     expect(fake.facade.sendNew).toHaveBeenCalledTimes(1);
@@ -945,7 +945,7 @@ describe("host task bridge delivery", () => {
     fake.finish(runId, { engine: "claude", sessionId: S1, workspacePath: GAME });
     await settle(bridge);
     expect((await bridge.receipt("r1"))!.status).toBe("completed");
-    expect(await bridge.slots("vesperix")).toMatchObject([{ slotKey: "impl", session: { sessionId: S1 }, lastRequestId: "r1" }]);
+    expect(await bridge.slots("sample-project")).toMatchObject([{ slotKey: "impl", session: { sessionId: S1 }, lastRequestId: "r1" }]);
     expect(seen.map((r) => r.status)).toContain("starting");
   });
 
@@ -954,7 +954,7 @@ describe("host task bridge delivery", () => {
     const ref = { engine: "claude", sessionId: S1, workspacePath: GAME };
     fake.addSession(ref, "busy");
     const storage = storageFor();
-    storage.data.set(`wb:${HOST_TASKS_INDEX_KEY}`, { version: 1, entries: [], slots: [{ projectId: "vesperix", slotKey: "impl", session: ref, lastRequestId: "old", updatedAt: 1 }] });
+    storage.data.set(`wb:${HOST_TASKS_INDEX_KEY}`, { version: 1, entries: [], slots: [{ projectId: "sample-project", slotKey: "impl", session: ref, lastRequestId: "old", updatedAt: 1 }] });
     const { bridge } = bridgeFor(fake, { storage });
     await bridge.submit(submission("r2"));
     await settle(bridge);
@@ -982,8 +982,8 @@ describe("host task bridge delivery", () => {
     fake.addSession(ref, null);
     const storage = storageFor();
     storage.data.set(`wb:${HOST_TASKS_INDEX_KEY}`, { version: 1, entries: [], slots: [
-      { projectId: "vesperix", slotKey: "impl", session: ref, lastRequestId: "old", updatedAt: 1 },
-      { projectId: "vesperix", slotKey: "gone", session: { ...ref, sessionId: S3 }, lastRequestId: "old", updatedAt: 1 },
+      { projectId: "sample-project", slotKey: "impl", session: ref, lastRequestId: "old", updatedAt: 1 },
+      { projectId: "sample-project", slotKey: "gone", session: { ...ref, sessionId: S3 }, lastRequestId: "old", updatedAt: 1 },
     ] });
     const { bridge } = bridgeFor(fake, { storage });
     await bridge.submit(submission("r1"));
@@ -1150,7 +1150,7 @@ describe("host task bridge delivery", () => {
     storage.data.set(`wb:${HOST_TASKS_INDEX_KEY}`, {
       version: 1,
       entries: [],
-      slots: [{ projectId: "vesperix", slotKey: "impl", session: ref, lastRequestId: "old", updatedAt: 1 }],
+      slots: [{ projectId: "sample-project", slotKey: "impl", session: ref, lastRequestId: "old", updatedAt: 1 }],
     });
     const { bridge } = bridgeFor(fake, { storage });
     await bridge.submit(submission("roll-1", { writePaths: ["game/src"] }));
@@ -1186,8 +1186,8 @@ describe("host task bridge delivery", () => {
     const { bridge, storage } = bridgeFor(fake);
     await expect(bridge.submit(submission("a", { workspacePath: "G:/nowhere" }))).rejects.toThrow(/registered/);
     await expect(bridge.submit(submission("b", { workspacePath: "G:/old" }))).rejects.toThrow(/registered/);
-    await expect(bridge.submit(submission("c", { writePaths: ["../VESPERIX/x"] }))).rejects.toThrow(/escapes/);
-    await expect(bridge.submit(submission("d", { writePaths: ["G:/proj/VESPERIX/x"] }))).rejects.toThrow(/outside/);
+    await expect(bridge.submit(submission("c", { writePaths: ["../SAMPLE-PROJECT/x"] }))).rejects.toThrow(/escapes/);
+    await expect(bridge.submit(submission("d", { writePaths: ["G:/proj/SAMPLE-PROJECT/x"] }))).rejects.toThrow(/outside/);
     await expect(bridge.submit(submission("e", { engine: "nope" }))).rejects.toThrow(/not available/);
     expect(storage.set).not.toHaveBeenCalled();
   });
@@ -1344,7 +1344,7 @@ describe("host task cancellation and failures", () => {
     const ref = { engine: "claude", sessionId: S1, workspacePath: GAME };
     fake.addSession(ref);
     const storage = storageFor();
-    storage.data.set(`wb:${HOST_TASKS_INDEX_KEY}`, { version: 1, entries: [], slots: [{ projectId: "vesperix", slotKey: "impl", session: ref, lastRequestId: "o", updatedAt: 1 }] });
+    storage.data.set(`wb:${HOST_TASKS_INDEX_KEY}`, { version: 1, entries: [], slots: [{ projectId: "sample-project", slotKey: "impl", session: ref, lastRequestId: "o", updatedAt: 1 }] });
     const { bridge } = bridgeFor(fake, { storage });
     await bridge.submit(submission("m"));
     await settle(bridge);
@@ -1798,7 +1798,7 @@ describe("frozen native task selections", () => {
     const fake = fakeFacade(), ref = { engine: "claude", sessionId: S1, workspacePath: GAME };
     fake.addSession(ref); fake.facade.selectionMatches.mockReturnValue(false);
     const storage = storageFor();
-    storage.data.set(`wb:${HOST_TASKS_INDEX_KEY}`, { version: 1, entries: [], slots: [{ projectId: "vesperix", slotKey: "impl", session: ref, lastRequestId: "old", updatedAt: 1 }] });
+    storage.data.set(`wb:${HOST_TASKS_INDEX_KEY}`, { version: 1, entries: [], slots: [{ projectId: "sample-project", slotKey: "impl", session: ref, lastRequestId: "old", updatedAt: 1 }] });
     const { bridge } = bridgeFor(fake, { storage, invoke: async () => effective });
     await bridge.submit(submission("roll", selection)); await settle(bridge);
     expect(fake.facade.sendExisting).not.toHaveBeenCalled();
@@ -1841,7 +1841,7 @@ it("does not ignore explicit legacy model/effort when considering slot reuse", a
   const fake = fakeFacade(), ref = { engine: "claude", sessionId: S1, workspacePath: GAME };
   fake.addSession(ref); fake.facade.selectionMatches.mockReturnValue(false);
   const storage = storageFor();
-  storage.data.set(`wb:${HOST_TASKS_INDEX_KEY}`, { version: 1, entries: [], slots: [{ projectId: "vesperix", slotKey: "impl", session: ref, lastRequestId: "old", updatedAt: 1 }] });
+  storage.data.set(`wb:${HOST_TASKS_INDEX_KEY}`, { version: 1, entries: [], slots: [{ projectId: "sample-project", slotKey: "impl", session: ref, lastRequestId: "old", updatedAt: 1 }] });
   const { bridge } = bridgeFor(fake, { storage });
   await bridge.submit(submission("legacy-selection", { model: "sonnet", effort: "low" })); await settle(bridge);
   expect(fake.facade.selectionMatches).toHaveBeenCalledWith(ref, expect.objectContaining({ model: "sonnet", effort: "low" }));
@@ -1932,7 +1932,7 @@ describe("host task image attachments", () => {
     reuseStorage.data.set(`wb:${HOST_TASKS_INDEX_KEY}`, {
       version: 1,
       entries: [],
-      slots: [{ projectId: "vesperix", slotKey: "impl", session: codexRef, lastRequestId: "prev", updatedAt: 1 }],
+      slots: [{ projectId: "sample-project", slotKey: "impl", session: codexRef, lastRequestId: "prev", updatedAt: 1 }],
     });
     const reuseBridge = bridgeFor(fakeReuse, { storage: reuseStorage, invoke }).bridge;
     await reuseBridge.submit(submission("reuse-unsupported", { images: ["img-1"] }));

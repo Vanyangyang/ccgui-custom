@@ -1,0 +1,15 @@
+{
+  "id": "event-calendar",
+  "name": "事件日历",
+  "version": "0.1.0",
+  "tier": "js",
+  "sdkVersion": "^0.3.18",
+  "description": "记录事件的日期与起止时间，在状态栏显示最近事件倒计时和到期提醒；数据只保存在本插件的隔离存储中。",
+  "permissions": [
+    "storage",
+    "ui:center-tab",
+    "ui:sidebar-entry",
+    "ui:status-bar",
+    "network:none"
+  ]
+}

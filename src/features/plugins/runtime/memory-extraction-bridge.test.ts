@@ -146,6 +146,19 @@ describe("project memory extraction boundary", () => {
     f.invoke.mockResolvedValueOnce(response as never);
     await expect(f.api.extract({ ...v2, context: [{ ...context[0], authority: "user_confirmed" }] })).resolves.toEqual({ status: "deferred", reason: "request_outcome_unknown", retryAfterMs: 30000 });
   });
+  it("pins native AGY status and receipts to the explicit format2 channel", async () => {
+    const f = fixture();
+    f.invoke.mockResolvedValueOnce({ available: true, busy: false, retryAfterMs: 0, channel: "agy" } as never);
+    await expect(f.api.status("agy")).resolves.toMatchObject({ channel: "agy" });
+    expect(f.invoke).toHaveBeenLastCalledWith("plugin_memory_status", { pluginId: "owner", channel: "agy" });
+    await expect(f.api.extract({ ...request, channel: "agy" })).rejects.toThrow(/channel/);
+    const input = { ...request, formatVersion: 2 as const, expectedSourceDigest: hash, channel: "agy" as const };
+    const response = { status: "completed", batch: { ...batch(), version: 2, model: "gemini-4-neon-medium" } };
+    f.invoke.mockResolvedValueOnce(response as never);
+    await expect(f.api.extract(input)).resolves.toEqual(response);
+    f.invoke.mockResolvedValueOnce({ ...response, batch: { ...response.batch, model: "gemini-4-argon" } } as never);
+    await expect(f.api.extract(input)).resolves.toMatchObject({ reason: "request_outcome_unknown" });
+  });
   it("passes exact receipt-only lookup through for an owned source without requiring a new completed turn", async () => {
     const f = fixture(); f.conversation.mockResolvedValue({ status: "running" });
     const input = { ...request, reconcileOnly: true };

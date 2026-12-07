@@ -670,6 +670,17 @@ describe("desktop task facade", () => {
     expect(settledRunOutcomes.size).toBe(0);
   });
 
+  it("propagates definitive unrecoverable archive status only when identity and context match", async () => {
+    desktop.invoke.mockResolvedValue({ status: "unrecoverable", runId: "archived-run", engine: ref.engine, sessionId: ref.sessionId });
+    const facade = await desktopTaskFacade();
+    expect(await facade.recoverSettledRun!("archived-run", ref, { inputOnly: true })).toEqual({ status: "unrecoverable" });
+    desktop.invoke.mockResolvedValue({ status: "unrecoverable", runId: "other-run", engine: ref.engine, sessionId: ref.sessionId });
+    expect(await facade.recoverSettledRun!("archived-run", ref, { inputOnly: true })).toBeNull();
+    runRouting.set("archived-run", key);
+    desktop.invoke.mockResolvedValue({ status: "unrecoverable", runId: "archived-run", engine: ref.engine, sessionId: ref.sessionId });
+    expect(await facade.recoverSettledRun!("archived-run", ref, { inputOnly: true })).toBeNull();
+  });
+
   it("bounds native recovery waiting and ignores a reply arriving after timeout", async () => {
     vi.useFakeTimers();
     try {

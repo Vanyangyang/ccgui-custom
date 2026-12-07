@@ -107,7 +107,7 @@ describe("ctx.handoff capability", () => {
   });
   it("requires host:chat on every entry point", async () => {
     const h = fixture(["host:tasks"]);
-    for (const call of [() => h.ctx.handoff.catalog!(), () => h.ctx.handoff.chooseModel!(), () => h.ctx.handoff.preferences(), () => h.ctx.handoff.summarize(request), () => h.ctx.handoff.inspect("topic"), () => h.ctx.handoff.discard("topic", "summary-1")]) {
+    for (const call of [() => h.ctx.handoff.catalog!(), () => h.ctx.handoff.chooseModel!(), () => h.ctx.handoff.preferences(), () => h.ctx.handoff.summarize(request), () => h.ctx.handoff.inspect("topic"), () => h.ctx.handoff.discard("topic", "summary-1"), () => h.ctx.handoff.cancel!("topic", "summary-1")]) {
       await expect(call()).rejects.toThrow("host:chat");
     }
     expect(() => h.ctx.handoff.onEvent(() => {})).toThrow("host:chat");
@@ -128,6 +128,7 @@ describe("ctx.handoff capability", () => {
       await expect(h.ctx.handoff.preferences()).rejects.toThrow("desktop owner");
       await expect(h.ctx.handoff.inspect("topic")).rejects.toThrow("desktop owner");
       await expect(h.ctx.handoff.discard("topic", "summary-1")).rejects.toThrow("desktop owner");
+      await expect(h.ctx.handoff.cancel!("topic", "summary-1")).rejects.toThrow("desktop owner");
       expect(() => h.ctx.handoff.onEvent(() => {})).toThrow("desktop owner");
     } finally { Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, writable: true, value: previous }); }
     expect(h.invoke).not.toHaveBeenCalled();
@@ -141,7 +142,7 @@ describe("ctx.handoff capability", () => {
     await h.ctx.handoff.summarize(request);
     await vi.waitFor(async () => expect((await h.ctx.handoff.inspect("topic"))?.status).toBe("completed"));
     expect(h.invoke).toHaveBeenCalledExactlyOnceWith("plugin_summarize_handoff", {
-      pluginId: h.manifest.id, title: undefined, transcriptExcerpt: request.text, childContext: undefined,
+      pluginId: h.manifest.id, requestId: request.requestId, title: undefined, transcriptExcerpt: request.text, childContext: undefined,
       compressionSelection: { engine: "codex", model: "host-codex", effort: "high" },
       fullHistory: true,
     });
@@ -159,5 +160,19 @@ describe("ctx.handoff capability", () => {
     await expect(h.ctx.handoff.summarize({ handoffId: "owned", requestId: "one", expectedRevision: 0,
       source: { kind: "managedChild", conversationRequestId: "parent", expectedRevision: 1, approvalId: "leader:child", approvalRequestId: "held", sourceStamp: "a".repeat(64) } })).rejects.toThrow("host:tasks");
     expect(h.invoke).not.toHaveBeenCalled();
+  });
+
+  it("forwards ctx.handoff.cancel to cancel_session_handoff for an in-flight plugin compression", async () => {
+    const h = fixture(["host:chat"]);
+    let release!: (value: string) => void;
+    const pending = new Promise<string>((resolve) => { release = resolve; });
+    h.invoke.mockImplementation(async (command: string) =>
+      command === "cancel_session_handoff" ? (true as never) : pending,
+    );
+    await h.ctx.handoff.summarize(request);
+    await h.ctx.handoff.cancel!(request.handoffId, request.requestId);
+    expect(h.invoke).toHaveBeenCalledWith("cancel_session_handoff", { requestId: request.requestId });
+    expect((await h.ctx.handoff.inspect(request.handoffId))?.status).toBe("discarded");
+    release("late ignored summary");
   });
 });
