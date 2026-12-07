@@ -3,6 +3,7 @@ import { ipc, type AutoTitleModel } from "@/lib/ipc";
 import { listen } from "@/lib/transport";
 import { assistantNotices, isWeb } from "./api";
 import { noticeConfig, noticeConfigError } from "./config";
+import { pruneNoticeDraftEdits, readNoticeDraftEdits, writeNoticeDraftEdits } from "./draft-storage";
 import type { AssistantNoticeDisplay, AssistantNoticesConfig, AssistantNoticesStatus } from "./types";
 
 export const vertexModel: AutoTitleModel = { engine: "agy_vertex", id: "gemini-4-argon", name: "Gemini 4 Argon", provider: "Vertex", resolvedModel: null, supportsEffort: true, effortLevels: ["medium"] };
@@ -17,7 +18,8 @@ export function useNoticeSettings() {
   const [displays, setDisplays] = useState<AssistantNoticeDisplay[]>([]);
   const [catalogError, setCatalogError] = useState(false);
   const [providers, setProviders] = useState<Record<string, string>>({});
-  const edits = useRef<Partial<AssistantNoticesConfig>>({});
+  const edits = useRef<Partial<AssistantNoticesConfig>>(isWeb ? {} : readNoticeDraftEdits());
+  const hydrated = useRef(false);
   const saving = useRef(false);
   const generation = useRef(0);
   const latest = useRef<AssistantNoticesStatus | null>(null);
@@ -100,6 +102,14 @@ export function useNoticeSettings() {
       const accept = (next: AssistantNoticesStatus, reload = false) => {
         if (disposed || turn !== generation.current || (latest.current && next.revision < latest.current.revision)) return;
         latest.current = next; setStatus(next);
+        if (!hydrated.current) {
+          hydrated.current = true;
+          edits.current = pruneNoticeDraftEdits(noticeConfig(next), edits.current);
+          writeNoticeDraftEdits(edits.current);
+          setDraft({ ...noticeConfig(next), ...edits.current });
+          baseRevision.current = next.revision;
+          return;
+        }
         if (!Object.keys(edits.current).length || reload) {
           setDraft({ ...noticeConfig(next), ...edits.current });
           baseRevision.current = next.revision;
@@ -130,7 +140,16 @@ export function useNoticeSettings() {
   function change(patch: Partial<AssistantNoticesConfig>) {
     if (!draft || saving.current) return;
     edits.current = { ...edits.current, ...patch };
+    writeNoticeDraftEdits(edits.current);
     setDraft(current => current ? { ...current, ...patch } : current);
+  }
+  function discard() {
+    if (saving.current || !latest.current) return;
+    edits.current = {};
+    writeNoticeDraftEdits(edits.current);
+    baseRevision.current = latest.current.revision;
+    setDraft(noticeConfig(latest.current));
+    setError("");
   }
   async function save() {
     if (!draft || !status || saving.current) return;
@@ -142,9 +161,10 @@ export function useNoticeSettings() {
         const current = latest.current && latest.current.revision > next.revision ? latest.current : next;
         latest.current = current; setStatus(current); setDraft(noticeConfig(current));
         baseRevision.current = current.revision; edits.current = {};
+        writeNoticeDraftEdits(edits.current);
       }
     } catch (cause) { if (turn === generation.current) setError(noticeConfigError(cause)); throw cause; }
     finally { saving.current = false; if (turn === generation.current) setBusy(false); }
   }
-  return { status, draft, busy, error, models, displays, providers, catalogError, dirty: Object.keys(edits.current).length > 0, change, save, retry: () => saving.current ? Promise.resolve() : retry.current() };
+  return { status, draft, busy, error, models, displays, providers, catalogError, dirty: Object.keys(edits.current).length > 0, change, discard, save, retry: () => saving.current ? Promise.resolve() : retry.current() };
 }

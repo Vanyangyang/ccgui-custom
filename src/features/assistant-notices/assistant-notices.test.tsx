@@ -8,15 +8,20 @@ vi.mock("@/lib/transport", () => mock);
 vi.mock("@/lib/platform", () => ({ isWeb: false, IS_WINDOWS: true }));
 vi.mock("@/lib/ipc", () => ({ ipc: { autoTitleModels: vi.fn(() => { throw new Error("autoTitleModels should not be used for assistant notices"); }), getCliConfig: mock.providers } }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
-import { AssistantNoticesOverlay } from "./AssistantNoticesOverlay";
+import { AssistantNoticesOverlay, NoticeCard } from "./AssistantNoticesOverlay";
 import { AssistantNoticesControl } from "./AssistantNoticesControl";
 import { ReminderPopover } from "./ReminderPopover";
 import { InlineAside } from "./InlineAside";
+import { AssistantNoticeDebateWindow } from "./AssistantNoticeDebateWindow";
 import { builtinSearchEntries } from "@/features/settings/builtin-search";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-const status: AssistantNoticesStatus = { ...defaultNoticeConfig, available: true, observerAvailable: true, voiceAvailable: true, sourceEngines: ["codex", "cursor"], revision: 1, reason: "", model: "gemini-4-argon", effort: "medium", provider: "vertex" };
+const status: AssistantNoticesStatus = { ...defaultNoticeConfig, available: true, observerAvailable: true, adversarialAvailable: true, voiceAvailable: true, sourceEngines: ["codex", "cursor"], revision: 1, reason: "", model: "gemini-4-argon", effort: "medium", provider: "vertex" };
 const notice: AssistantNotice = { id: "notice-exact", kind: "completion", source: { engine: "codex", sessionId: "session", workspacePath: "workspace", label: "Custom title" }, turnId: "turn", createdAtMs: 1, startedAtMs: 0, tease: "A thought", body: "Full body 中文 😀 <script>safe</script>", pinned: false, expiresAtMs: null, read: false };
+const debate: AssistantNotice = { ...notice, kind: "aside", debatePrimarySlot: 1, entries: [
+  { observer: { engine: "codex", model: "astra", effort: "high", persona: "minimalist" }, tease: "First view", body: "First argument 中文 😀" },
+  { observer: { engine: "agy", model: "gemini", effort: "medium", persona: "architect" }, tease: "Second view", body: "Second argument" },
+] };
 const audioSettings: CompletionAudioSettings = { mode: "chimeAndVoice", chimeVolume: 40, voiceVolume: 80, quietHours: true, quietStart: 22, quietEnd: 8, engines: { codex: { chime: 1, voice: "", pitch: 100 }, cursor: { chime: 8, voice: "", pitch: 80 } } };
 const audioView: CompletionAudioView = { settings: audioSettings, revision: 1, defaults: audioSettings, autoVoices: { codex: { zh: "Kangkang", en: "David" }, cursor: { zh: "Kangkang", en: "Mark" } }, chimeCount: 13 };
 /** Completion audio IPC loads after status; answer it like native would. */
@@ -29,6 +34,7 @@ describe("built-in assistant notices", () => {
   let history: AssistantNotice[];
   let callbacks: Record<string, (event: { payload: unknown }) => void>;
   beforeEach(() => {
+    localStorage.clear();
     mock.isWeb = false;
     mock.models.mockReset().mockResolvedValue([]); mock.providers.mockReset().mockResolvedValue({});
     notices = [notice]; history = []; callbacks = {};
@@ -36,8 +42,126 @@ describe("built-in assistant notices", () => {
     mock.listen.mockReset().mockImplementation(async (name: string, callback: (event: { payload: unknown }) => void) => { callbacks[name] = callback; return vi.fn(); });
     container = document.createElement("div"); document.body.appendChild(container); root = createRoot(container);
   });
-  afterEach(async () => { await act(async () => root.unmount()); container.remove(); vi.useRealTimers(); });
+  afterEach(async () => { await act(async () => root.unmount()); container.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
   const button = (text: string) => Array.from(container.querySelectorAll("button")).find(node => node.textContent === text)!;
+  const expandDebate = () => act(async () => button("assistantNotices.expandDebate").click());
+  it("loads only the bound comparison, counts visible summaries, and retains failed choices for retry", async () => {
+    let observer!: IntersectionObserverCallback;
+    const targets: Element[] = [];
+    vi.stubGlobal("IntersectionObserver", class { constructor(cb: IntersectionObserverCallback) { observer = cb; } observe(target: Element) { targets.push(target); } disconnect() {} });
+    const original = mock.invoke.getMockImplementation()!;
+    mock.invoke.mockImplementation((command: string, args: unknown) => command === "assistant_notices_debate_current" ? Promise.resolve({ notice: debate, live: true, status }) : original(command, args));
+    await act(async () => root.render(<AssistantNoticeDebateWindow />));
+    expect(container.textContent).toContain("First argument 中文 😀");
+    expect(container.textContent).toContain("Second argument");
+    const readingPane = container.querySelector(".assistant-notice-debate-scroll")!;
+    expect(readingPane.querySelectorAll(".assistant-notice-stance")).toHaveLength(2);
+    const choices = container.querySelector(".assistant-notice-debate-actions")!;
+    expect(readingPane.contains(choices)).toBe(false);
+    expect(Array.from(choices.querySelectorAll(".assistant-notice-debate-choose"))).toEqual([
+      button("assistantNotices.adoptStanceA"), button("assistantNotices.adoptStanceB"),
+    ]);
+    expect(button("assistantNotices.pin")).toBeUndefined();
+    expect(button("assistantNotices.dismiss")).toBeUndefined();
+    expect(button("assistantNotices.expandDebate")).toBeUndefined();
+    expect(mock.invoke).not.toHaveBeenCalledWith("assistant_notices_list", expect.anything());
+    await act(async () => observer(targets.map(target => ({ target, isIntersecting: true, intersectionRatio: 1 } as IntersectionObserverEntry)), {} as IntersectionObserver));
+    expect(mock.invoke).toHaveBeenCalledWith("assistant_notices_debate_presented", { id: debate.id });
+    mock.invoke.mockRejectedValueOnce(new Error("draft failed"));
+    await act(async () => button("assistantNotices.adoptStanceB").click());
+    expect(container.querySelector('[role="alert"]')).not.toBeNull();
+    expect(mock.invoke).not.toHaveBeenCalledWith("assistant_notices_debate_close");
+    await act(async () => button("assistantNotices.adoptStanceB").click());
+    expect(mock.invoke).toHaveBeenCalledWith("assistant_notices_open", { id: debate.id, action: "draft", entryIndex: 1 });
+    await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+    expect(mock.invoke).toHaveBeenCalledWith("assistant_notices_debate_close", undefined);
+  });
+  it("retries comparison load, reveals read history, and discards a stale binding response", async () => {
+    mock.invoke.mockRejectedValue(new Error("load failed"));
+    await act(async () => root.render(<AssistantNoticeDebateWindow />));
+    expect(container.querySelector('[role="alert"]')).not.toBeNull();
+    mock.invoke.mockResolvedValue({ notice: { ...debate, read: true }, live: false, status });
+    await act(async () => button("assistantNotices.retry").click());
+    expect(container.textContent).toContain("astra · high");
+    expect(mock.invoke.mock.calls.some(([command]) => command === "assistant_notices_debate_presented")).toBe(false);
+    const stale = deferred<unknown>();
+    mock.invoke.mockReturnValueOnce(stale.promise);
+    await act(async () => callbacks["assistant-notices://debate-changed"]({ payload: null }));
+    mock.invoke.mockResolvedValue(null);
+    await act(async () => callbacks["assistant-notices://debate-changed"]({ payload: null }));
+    await act(async () => stale.resolve({ notice: debate, live: true, status }));
+    expect(container.querySelector("article")).toBeNull();
+    expect(container.textContent).toContain("assistantNotices.debateUnavailable");
+  });
+  it("fits the bound comparison to its content and coalesces reflow while resizing", async () => {
+    let resized!: () => void;
+    const frames: FrameRequestCallback[] = [];
+    const advanceFrame = () => { frames.shift()!(0); };
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
+    const cancelFrame = vi.fn();
+    vi.stubGlobal("cancelAnimationFrame", cancelFrame);
+    const disconnect = vi.fn();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: () => void) { resized = callback; }
+      observe() {}
+      disconnect = disconnect;
+    });
+    const first = deferred<void>();
+    const invoke = mock.invoke.getMockImplementation()!;
+    mock.invoke.mockImplementation((command: string, args: unknown) => {
+      if (command === "assistant_notices_debate_current") return Promise.resolve({ notice: debate, live: true, status });
+      if (command === "assistant_notices_debate_size" && (args as { height: number }).height === 310) return first.promise;
+      return invoke(command, args);
+    });
+    let visible = 310;
+    let viewport = 200;
+    let reading = 200;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const height = this.classList.contains("assistant-notice-debate-window") ? visible
+        : this.classList.contains("assistant-notice-debate-scroll") ? viewport
+        : this.classList.contains("assistant-notice-debate-reading") ? reading : 0;
+      return { height } as DOMRect;
+    });
+    await act(async () => root.render(<AssistantNoticeDebateWindow />));
+    const sizes = () => mock.invoke.mock.calls.filter(([command]) => command === "assistant_notices_debate_size").map(([, args]) => args);
+    await act(async () => advanceFrame());
+    await act(async () => {
+      reading = 510;
+      resized();
+      reading = 730;
+      resized();
+      expect(sizes()).toEqual([{ id: debate.id, height: 310 }]);
+      first.resolve();
+    });
+    await act(async () => advanceFrame());
+    expect(sizes()).toEqual([{ id: debate.id, height: 310 }, { id: debate.id, height: 840 }]);
+    await act(async () => {
+      visible = 720;
+      viewport = 610;
+      resized();
+      callbacks["tauri://move"]({ payload: null });
+      expect(frames).toHaveLength(1);
+      advanceFrame();
+    });
+    expect(sizes().slice(2)).toEqual([{ id: debate.id, height: 840 }]);
+    await act(async () => {
+      for (const toggle of container.querySelectorAll<HTMLButtonElement>(".assistant-notice-stance-toggle")) toggle.click();
+    });
+    expect(container.querySelector(".assistant-notice-stance-body")).toBeNull();
+    await act(async () => {
+      visible = 290;
+      viewport = 180;
+      reading = 180;
+      resized();
+      resized();
+      advanceFrame();
+    });
+    expect(sizes().slice(3)).toEqual([{ id: debate.id, height: 290 }]);
+    resized();
+    await act(async () => root.render(null));
+    expect(disconnect).toHaveBeenCalledOnce();
+    expect(cancelFrame).toHaveBeenCalledOnce();
+  });
   it("preserves safe full content and engine identity without auto-read or auto-send", async () => {
     await act(async () => root.render(<AssistantNoticesOverlay />));
     expect(container.querySelector(".assistant-notice-icon")?.getAttribute("title")).toBe("Codex CLI");
@@ -45,6 +169,7 @@ describe("built-in assistant notices", () => {
     expect(container.textContent).not.toContain("Codex CLI");
     expect(container.textContent).toContain(notice.body);
     expect(container.querySelector("script")).toBeNull();
+    expect(button("assistantNotices.expandDebate")).toBeUndefined();
     expect(mock.invoke.mock.calls.some(([command]) => /read|open|send/.test(command))).toBe(false);
     mock.invoke.mockRejectedValueOnce(new Error("focus failed"));
     await act(async () => button("assistantNotices.open").click());
@@ -56,6 +181,7 @@ describe("built-in assistant notices", () => {
     await act(async () => root.render(<AssistantNoticesOverlay />));
     expect(container.querySelector(".assistant-notice-session")?.textContent).toBe("Custom title");
     expect(container.querySelector(".assistant-notice-kind")?.textContent).toBe("Gemini 4 Argon · medium");
+    expect(button("assistantNotices.expandDebate")).toBeUndefined();
     await act(async () => button("assistantNotices.pin").click());
     expect(mock.invoke).toHaveBeenCalledWith("assistant_notices_pin", { id: notice.id, pinned: true });
     await act(async () => button("assistantNotices.dismiss").click());
@@ -210,6 +336,36 @@ describe("built-in assistant notices", () => {
     });
     expect(mock.invoke.mock.calls.some(([cmd]) => /infer|complete|prompt|predict|chat/.test(cmd))).toBe(false);
   });
+  it("selects and saves Orchestrator without an effort field or model inference", async () => {
+    mock.models.mockResolvedValue([{ engine: "agy", id: "gemini-pro-orchestrator", name: "Orchestrator", provider: "Google Channel", supportsEffort: false, effortLevels: [], resolvedModel: "gemini-pro-orchestrator" }]);
+    if (!globalThis.CSS) vi.stubGlobal("CSS", {});
+    if (!CSS.escape) CSS.escape = value => value.replace(/[^a-zA-Z0-9_-]/g, character => `\\${character}`);
+    await act(async () => root.render(<AssistantNoticesControl />));
+    const press = async (element: Element) => act(async () => { for (const type of ["pointerdown", "mousedown", "mouseup", "click"]) element.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true })); });
+    await press(container.querySelector('[data-setting-anchor="observerModel"] button')!);
+    const choice = [...document.querySelectorAll('[role="option"]')].find(element => element.textContent?.includes("Orchestrator"))!;
+    await press(choice);
+    expect(container.querySelector('[data-setting-anchor="observerEffort"]')).toBeNull();
+    mock.invoke.mockResolvedValueOnce({ ...status, observerEngine: "agy", observerModel: "gemini-pro-orchestrator", observerEffort: "", revision: 2 });
+    await act(async () => button("assistantNotices.save").click());
+    expect(mock.invoke).toHaveBeenLastCalledWith("assistant_notices_configure", {
+      config: { ...noticeConfig(status), observerEngine: "agy", observerModel: "gemini-pro-orchestrator", observerEffort: "" },
+      expectedRevision: 1,
+    });
+    expect(mock.invoke.mock.calls.some(([cmd]) => /infer|complete|prompt|predict|chat/.test(cmd))).toBe(false);
+  });
+
+  it("hides a saved Orchestrator effort even when its catalog is unavailable", async () => {
+    mock.invoke.mockImplementation(async (command: string) => command === "assistant_notices_status" ? {
+      ...status, observerEngine: "agy", observerModel: "gemini-pro-orchestrator", observerEffort: "medium",
+    } : []);
+    mock.models.mockResolvedValue([]);
+    await act(async () => root.render(<AssistantNoticesControl />));
+    expect(container.textContent).toContain("gemini-pro-orchestrator");
+    expect(container.querySelector('[data-setting-anchor="observerEffort"]')).toBeNull();
+    expect(mock.invoke.mock.calls.some(([cmd]) => cmd === "assistant_notices_configure")).toBe(false);
+  });
+
   it("retains saved AGY selection when AGY catalog is disabled or removed without silently switching to Vertex", async () => {
     mock.invoke.mockImplementation(async (command: string) => command === "assistant_notices_status" ? {
       ...status,
@@ -453,5 +609,297 @@ describe("built-in assistant notices", () => {
     expect(container.querySelector<HTMLInputElement>('input[aria-label="assistantNotices.paused"]')!.checked).toBe(true);
     expect(container.textContent).toContain("assistantNotices.unavailable");
     expect(container.textContent).not.toContain("internal_sensitive_code");
+  });
+  it("renders persona color styling on single asides and split debate UI on adversarial asides", async () => {
+    notices = [
+      {
+        ...notice,
+        id: "aside-single-persona",
+        kind: "aside",
+        createdAtMs: 10,
+        observer: { engine: "agy_vertex", model: "gemini-4-argon", effort: "medium", persona: "red_team" },
+        tease: "边界条件还没测",
+        body: "超时取消分支尚未覆盖。",
+      },
+      {
+        ...notice,
+        id: "aside-adversarial",
+        kind: "aside",
+        createdAtMs: 20,
+        observer: { engine: "agy_vertex", model: "gemini-4-argon", effort: "medium", persona: "architect" },
+        entries: [
+          {
+            observer: { engine: "agy_vertex", model: "gemini-4-argon", effort: "medium", persona: "architect" },
+            tease: "先拆独立边界再迭代",
+            body: "长远看状态隔离更稳。",
+          },
+          {
+            observer: { engine: "codex", model: "gpt-5.4", effort: "high", persona: "minimalist" },
+            tease: "当前体量直接内聚更简明",
+            body: "过早抽象徒增维护成本。",
+          },
+        ],
+        tease: "先拆独立边界再迭代",
+        body: "fallback",
+      },
+    ];
+    await act(async () => root.render(<AssistantNoticesOverlay />));
+    const cards = Array.from(container.querySelectorAll("article"));
+    expect(cards).toHaveLength(2);
+    const [advCard, singleCard] = cards;
+    expect(advCard.classList.contains("assistant-notice--adversarial")).toBe(true);
+    const disclosure = button("assistantNotices.expandDebate");
+    expect(disclosure.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(advCard.querySelectorAll(".assistant-notice-stance")).toHaveLength(2);
+    expect(button("assistantNotices.adoptStanceA")).toBeDefined();
+    expect(button("assistantNotices.adversarialDraft")).toBeDefined();
+    await expandDebate();
+    expect(mock.invoke).toHaveBeenCalledWith("assistant_notices_open_debate", { id: "aside-adversarial", liveDebate: true });
+    expect(mock.invoke).not.toHaveBeenCalledWith("assistant_notices_open", expect.anything());
+    expect(mock.invoke.mock.calls.some(([command]) => command === "assistant_notices_debate_presented")).toBe(false);
+    expect(advCard.querySelector(".assistant-notice-vs")?.textContent).toBe("VS");
+    const stances = Array.from(advCard.querySelectorAll(".assistant-notice-stance"));
+    expect(stances).toHaveLength(2);
+    expect(stances[0].getAttribute("data-persona")).toBe("architect");
+    expect(stances[1].getAttribute("data-persona")).toBe("minimalist");
+    expect(stances[0].textContent).toContain("Gemini 4 Argon · medium");
+    expect(stances[1].textContent).toContain("gpt-5.4 · high");
+    // Full reasoning belongs to the separate comparison window.
+    expect(stances[0].textContent).not.toContain("长远看状态隔离更稳。");
+    expect(stances[1].textContent).not.toContain("过早抽象徒增维护成本。");
+    expect(advCard.textContent).toContain("assistantNotices.chooseStance");
+    const chooseB = button("assistantNotices.adoptStanceB");
+    expect(stances[1].compareDocumentPosition(chooseB) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await act(async () => chooseB.click());
+    expect(mock.invoke).toHaveBeenCalledWith("assistant_notices_open", { id: "aside-adversarial", action: "draft", entryIndex: 1, liveDebate: true });
+    const draftBoth = Array.from(advCard.querySelectorAll("button")).find(node => node.textContent === "assistantNotices.adversarialDraft")!;
+    await act(async () => draftBoth.click());
+    expect(mock.invoke).toHaveBeenCalledWith("assistant_notices_open", { id: "aside-adversarial", action: "draft", liveDebate: true });
+    // Single aside keeps persona badge and model label distinct and omits degraded notice when healthy.
+    expect(singleCard.classList.contains("assistant-notice--persona")).toBe(true);
+    expect(singleCard.getAttribute("data-persona")).toBe("red_team");
+    expect(singleCard.querySelector(".assistant-notice-persona")?.getAttribute("data-persona")).toBe("red_team");
+    expect(singleCard.querySelector(".assistant-notice-kind")?.textContent).toBe("Gemini 4 Argon · medium");
+    expect(singleCard.querySelector(".assistant-notice-degraded")).toBeNull();
+  });
+  it("keeps new desktop debates anonymous while revealing identities in history without counting history", async () => {
+    await act(async () => root.render(<NoticeCard notice={debate} reload={() => {}} liveDebate />));
+    await expandDebate();
+    expect(container.textContent).toContain("assistantNotices.stanceA");
+    expect(container.textContent).toContain("assistantNotices.stanceB");
+    expect(container.textContent).toContain("assistantNotices.chooseBlindStance");
+    expect(container.textContent).not.toContain("First argument 中文 😀");
+    expect(container.textContent).not.toContain("Second argument");
+    expect(container.querySelector("[data-persona]")).toBeNull();
+    expect(container.querySelector(".assistant-notice-stance-model")).toBeNull();
+    expect(container.querySelectorAll(".assistant-notice-stance-tease")[0].textContent).toBe("First view");
+    await act(async () => root.render(<NoticeCard notice={debate} reload={() => {}} archived />));
+    expect(container.querySelector(".assistant-notice-stance-model")).toBeNull();
+    await act(async () => root.render(<NoticeCard notice={{ ...debate, read: true }} reload={() => {}} archived />));
+    await expandDebate();
+    expect(mock.invoke).toHaveBeenCalledWith("assistant_notices_open_debate", { id: debate.id });
+    expect(container.textContent).toContain("astra · high");
+    expect(container.querySelector('[data-persona="architect"]')).not.toBeNull();
+    await act(async () => button("assistantNotices.adoptStanceA").click());
+    await act(async () => button("assistantNotices.adversarialDraft").click());
+    expect(mock.invoke).toHaveBeenCalledWith("assistant_notices_open", { id: debate.id, action: "draft", entryIndex: 0 });
+    expect(mock.invoke).toHaveBeenCalledWith("assistant_notices_open", { id: debate.id, action: "draft" });
+    expect(mock.invoke.mock.calls.some(([command]) => command === "assistant_notices_debate_presented")).toBe(false);
+  });
+  it("counts only when both desktop summaries have appeared in a visible document, once across feed refreshes", async () => {
+    let callback: IntersectionObserverCallback = () => {};
+    const observe = vi.fn(); const disconnect = vi.fn();
+    vi.stubGlobal("IntersectionObserver", class { constructor(cb: IntersectionObserverCallback) { callback = cb; } observe = observe; disconnect = disconnect; });
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    notices = [debate];
+    await act(async () => root.render(<AssistantNoticesOverlay />));
+    expect(observe).toHaveBeenCalledTimes(2);
+    await expandDebate();
+    const targets = observe.mock.calls.map(([target]) => target);
+    expect(targets).toHaveLength(2);
+    const emit = async (target: Element) => act(async () => callback([{ target, isIntersecting: true, intersectionRatio: 1 } as IntersectionObserverEntry], {} as IntersectionObserver));
+    await emit(targets[0]); await emit(targets[1]);
+    const presented = () => mock.invoke.mock.calls.filter(([command]) => command === "assistant_notices_debate_presented");
+    expect(presented()).toHaveLength(0);
+    visibility.mockReturnValue("visible");
+    await act(async () => document.dispatchEvent(new Event("visibilitychange")));
+    expect(presented()).toEqual([["assistant_notices_debate_presented", { id: debate.id }]]);
+    await act(async () => callbacks["assistant-notices://changed"]({ payload: null }));
+    await emit(targets[1]);
+    expect(presented()).toHaveLength(1);
+    await act(async () => root.render(null));
+    expect(disconnect).toHaveBeenCalledOnce();
+    expect(container.querySelector(".assistant-notice-stance")).toBeNull();
+    expect(button("assistantNotices.adoptStanceA")).toBeUndefined();
+  });
+  it("waits for the second view and bounds retries while native overlay is hidden", async () => {
+    vi.useFakeTimers();
+    let callback: IntersectionObserverCallback = () => {};
+    const targets: Element[] = [];
+    vi.stubGlobal("IntersectionObserver", class { constructor(cb: IntersectionObserverCallback) { callback = cb; } observe(target: Element) { targets.push(target); } disconnect() {} });
+    const original = mock.invoke.getMockImplementation()!;
+    mock.invoke.mockImplementation((command: string, args: unknown) => command === "assistant_notices_debate_presented" ? Promise.resolve(false) : original(command, args));
+    notices = [debate];
+    await act(async () => root.render(<AssistantNoticesOverlay />));
+    await expandDebate();
+    const emit = async (target: Element) => act(async () => callback([{ target, isIntersecting: true, intersectionRatio: 1 } as IntersectionObserverEntry], {} as IntersectionObserver));
+    const presented = () => mock.invoke.mock.calls.filter(([command]) => command === "assistant_notices_debate_presented");
+    await emit(targets[0]);
+    expect(presented()).toHaveLength(0);
+    await act(async () => callback([{ target: targets[0], isIntersecting: false, intersectionRatio: 0 } as IntersectionObserverEntry], {} as IntersectionObserver));
+    await emit(targets[1]);
+    await act(async () => vi.advanceTimersByTimeAsync(10_000));
+    expect(presented()).toHaveLength(3);
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(presented()).toHaveLength(3);
+  });
+  it("keeps inline debates blind and waits for the pending presentation acknowledgement before drafting", async () => {
+    const presented = deferred<boolean>();
+    let callback: IntersectionObserverCallback = () => {};
+    const targets: Element[] = [];
+    vi.stubGlobal("IntersectionObserver", class { constructor(cb: IntersectionObserverCallback) { callback = cb; } observe(target: Element) { targets.push(target); } disconnect() {} });
+    const original = mock.invoke.getMockImplementation()!;
+    mock.invoke.mockImplementation((command: string, args: unknown) => command === "assistant_notices_debate_presented" ? presented.promise : original(command, args));
+    notices = [debate];
+    await act(async () => root.render(<InlineAside source={notice.source} />));
+    await expandDebate();
+    expect(container.textContent).toContain("assistantNotices.stanceA");
+    expect(container.querySelector("[data-persona]")).toBeNull();
+    await act(async () => callback(targets.map(target => ({ target, isIntersecting: true, intersectionRatio: 1 } as IntersectionObserverEntry)), {} as IntersectionObserver));
+    await act(async () => button("assistantNotices.adoptStanceA").click());
+    expect(mock.invoke.mock.calls.some(([command]) => command === "assistant_notices_open")).toBe(false);
+    await act(async () => presented.resolve(true));
+    expect(mock.invoke).toHaveBeenCalledWith("assistant_notices_open", { id: debate.id, action: "draft", entryIndex: 0, liveDebate: true });
+    expect(mock.invoke.mock.calls.filter(([command]) => command === "assistant_notices_debate_presented")).toHaveLength(1);
+  });
+  it("does not let a hung presentation request block drafting beyond 350ms", async () => {
+    vi.useFakeTimers();
+    let callback: IntersectionObserverCallback = () => {};
+    const targets: Element[] = [];
+    vi.stubGlobal("IntersectionObserver", class { constructor(cb: IntersectionObserverCallback) { callback = cb; } observe(target: Element) { targets.push(target); } disconnect() {} });
+    mock.invoke.mockImplementation((command: string) => command === "assistant_notices_debate_presented" ? new Promise(() => {}) : Promise.resolve(true));
+    await act(async () => root.render(<NoticeCard notice={debate} reload={() => {}} liveDebate />));
+    await expandDebate();
+    await act(async () => callback(targets.map(target => ({ target, isIntersecting: true, intersectionRatio: 1 } as IntersectionObserverEntry)), {} as IntersectionObserver));
+    await act(async () => button("assistantNotices.adoptStanceA").click());
+    await act(async () => vi.advanceTimersByTimeAsync(349));
+    expect(mock.invoke.mock.calls.some(([command]) => command === "assistant_notices_open")).toBe(false);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(mock.invoke).toHaveBeenCalledWith("assistant_notices_open", { id: debate.id, action: "draft", entryIndex: 0, liveDebate: true });
+  });
+  it("falls back to real geometry without IntersectionObserver and excludes zero-sized views", async () => {
+    vi.stubGlobal("IntersectionObserver", undefined);
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({ x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON() {} });
+    await act(async () => root.render(<NoticeCard notice={debate} reload={() => {}} liveDebate />));
+    await expandDebate();
+    expect(mock.invoke.mock.calls.some(([command]) => command === "assistant_notices_debate_presented")).toBe(false);
+    rect.mockReturnValue({ x: 10, y: 10, left: 10, top: 10, right: 100, bottom: 30, width: 90, height: 20, toJSON() {} });
+    await act(async () => window.dispatchEvent(new Event("resize")));
+    expect(mock.invoke).toHaveBeenCalledWith("assistant_notices_debate_presented", { id: debate.id });
+  });
+  it("still drafts a chosen view without claiming exposure when its counterpart has not appeared", async () => {
+    vi.stubGlobal("IntersectionObserver", class { observe() {} disconnect() {} });
+    await act(async () => root.render(<NoticeCard notice={debate} reload={() => {}} liveDebate />));
+    await expandDebate();
+    await act(async () => button("assistantNotices.adoptStanceA").click());
+    expect(mock.invoke).toHaveBeenCalledWith("assistant_notices_open", { id: debate.id, action: "draft", entryIndex: 0, liveDebate: true });
+    expect(mock.invoke.mock.calls.some(([command]) => command === "assistant_notices_debate_presented")).toBe(false);
+  });
+  it.each(["single", "degraded", "inactive", "history"])("does not count %s as a live debate", async surface => {
+    const row = surface === "single" ? { ...debate, entries: undefined } : surface === "degraded" ? { ...debate, degraded: { stage: "primary" as const, engine: "agy", model: "gemini", effort: "high", reason: "observer_timeout" } } : debate;
+    const observe = vi.fn();
+    vi.stubGlobal("IntersectionObserver", class { observe = observe; disconnect() {} });
+    await act(async () => root.render(<NoticeCard notice={row} reload={() => {}} liveDebate={surface !== "inactive"} archived={surface === "history"} />));
+    if (surface !== "single") await expandDebate();
+    expect(observe).not.toHaveBeenCalled();
+    expect(mock.invoke.mock.calls.some(([command]) => command === "assistant_notices_debate_presented")).toBe(false);
+  });
+  it("shows explicit degraded reason on single-card adversarial fallback and surfaces invalid request in settings", async () => {
+    notices = [{
+      ...notice,
+      id: "aside-degraded",
+      kind: "aside",
+      createdAtMs: 30,
+      observer: { engine: "claude", model: "opus", effort: "xhigh", persona: "minimalist" },
+      degraded: { stage: "primary", engine: "agy", model: "gemini-4-neon-xhigh", effort: "xhigh", reason: "observer_timeout" },
+      tease: "极简单视角",
+      body: "主来源超时后补位。",
+    }];
+    await act(async () => root.render(<AssistantNoticesOverlay />));
+    const degraded = container.querySelector<HTMLElement>(".assistant-notice-degraded")!;
+    expect(degraded).not.toBeNull();
+    expect(degraded.getAttribute("data-degraded-stage")).toBe("primary");
+    expect(degraded.getAttribute("data-degraded-reason")).toBe("observer_timeout");
+    expect(degraded.textContent).toContain("assistantNotices.degradedBanner");
+    expect(button("assistantNotices.expandDebate")).toBeUndefined();
+    mock.invoke.mockImplementation(async (command: string) => command === "assistant_notices_status" ? { ...status, reason: "observer_invalid_request" } : []);
+    await act(async () => root.render(<AssistantNoticesControl />));
+    expect(container.textContent).toContain("assistantNotices.observerInvalidRequest");
+  });
+  it("enables adversarial mode, configures a second generator model, and reports secondary unavailability", async () => {
+    mock.models.mockResolvedValue([{ engine: "codex", id: "astra", name: "Astra", provider: "Selected provider", supportsEffort: true, effortLevels: ["medium", "high"], resolvedModel: null }]);
+    mock.providers.mockResolvedValue({ codex: { current: "custom", providers: { custom: { name: "Selected provider" } } } });
+    if (!globalThis.CSS) vi.stubGlobal("CSS", {});
+    if (!CSS.escape) CSS.escape = value => value.replace(/[^a-zA-Z0-9_-]/g, character => `\\${character}`);
+    await act(async () => root.render(<AssistantNoticesControl />));
+    const advModelButton = () => container.querySelector('[data-setting-anchor="adversarialModel"] button')!;
+    expect(advModelButton().hasAttribute("disabled")).toBe(true);
+    const advSwitch = container.querySelector<HTMLInputElement>('input[aria-label="assistantNotices.adversarialEnabled"]')!;
+    await act(async () => advSwitch.click());
+    expect(advModelButton().hasAttribute("disabled")).toBe(false);
+    const press = async (element: Element) => act(async () => { for (const type of ["pointerdown", "mousedown", "mouseup", "click"]) element.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true })); });
+    await press(advModelButton());
+    const option = [...document.querySelectorAll('[role="option"]')].find(element => element.textContent?.includes("Astra"))!;
+    expect(option).toBeDefined();
+    await press(option);
+    const saved = { ...status, adversarialEnabled: true, adversarialEngine: "codex", adversarialModel: "astra", adversarialEffort: "medium", adversarialAvailable: false, revision: 2 };
+    mock.invoke.mockResolvedValueOnce(saved);
+    await act(async () => button("assistantNotices.save").click());
+    expect(mock.invoke).toHaveBeenLastCalledWith("assistant_notices_configure", {
+      config: { ...noticeConfig(status), adversarialEnabled: true, adversarialEngine: "codex", adversarialModel: "astra", adversarialEffort: "medium" },
+      expectedRevision: 1,
+    });
+    expect(container.textContent).toContain("assistantNotices.adversarialUnavailable");
+  });
+  it("shows sticky unsaved-changes bar on edit and discards draft edits without invoking save", async () => {
+    await act(async () => root.render(<AssistantNoticesControl />));
+    const saveBar = () => container.querySelector<HTMLElement>(".assistant-notices-save-bar")!;
+    expect(saveBar().getAttribute("data-dirty")).toBe("false");
+    expect(button("assistantNotices.discardChanges")).toBeUndefined();
+    const advSwitch = container.querySelector<HTMLInputElement>('input[aria-label="assistantNotices.adversarialEnabled"]')!;
+    await act(async () => advSwitch.click());
+    expect(advSwitch.checked).toBe(true);
+    expect(saveBar().getAttribute("data-dirty")).toBe("true");
+    expect(saveBar().textContent).toContain("assistantNotices.unsavedChanges");
+    await act(async () => button("assistantNotices.discardChanges").click());
+    expect(advSwitch.checked).toBe(false);
+    expect(saveBar().getAttribute("data-dirty")).toBe("false");
+    expect(mock.invoke.mock.calls.some(([command]) => command === "assistant_notices_configure")).toBe(false);
+  });
+  it("persists unsaved notice and audio edits across unmount/remount and clears them on save", async () => {
+    await act(async () => root.render(<AssistantNoticesControl />));
+    await act(async () => container.querySelector<HTMLInputElement>('input[aria-label="assistantNotices.adversarialEnabled"]')!.click());
+    await act(async () => container.querySelector<HTMLInputElement>('input[aria-label="assistantNotices.quietHours"]')!.click());
+    // Simulate switching settings sections or restarting the desktop shell without clicking Save.
+    await act(async () => root.render(null));
+    expect(mock.invoke.mock.calls.some(([command]) => command === "assistant_notices_configure" || command === "assistant_notices_audio_configure")).toBe(false);
+    await act(async () => root.render(<AssistantNoticesControl />));
+    expect(container.querySelector<HTMLInputElement>('input[aria-label="assistantNotices.adversarialEnabled"]')!.checked).toBe(true);
+    expect(container.querySelector<HTMLInputElement>('input[aria-label="assistantNotices.quietHours"]')!.checked).toBe(false);
+    expect(container.querySelector<HTMLElement>(".assistant-notices-save-bar")?.getAttribute("data-dirty")).toBe("true");
+    mock.invoke.mockImplementation(async (command: string) => {
+      if (command === "assistant_notices_configure") return { ...status, adversarialEnabled: true, revision: 2 };
+      if (command === "assistant_notices_audio_configure") return { ...audioView, settings: { ...audioSettings, quietHours: false }, revision: 2 };
+      return audioResponse(command) ?? (command === "assistant_notices_status" ? { ...status, adversarialEnabled: true, revision: 2 } : []);
+    });
+    await act(async () => button("assistantNotices.save").click());
+    expect(container.querySelector<HTMLElement>(".assistant-notices-save-bar")?.getAttribute("data-dirty")).toBe("false");
+    expect(localStorage.getItem("ccgui-next.assistantNoticesDraft:v1")).toBeNull();
+    expect(localStorage.getItem("ccgui-next.completionAudioDraft:v1")).toBeNull();
+    // Corrupt stored draft entries must be ignored safely without breaking the page.
+    localStorage.setItem("ccgui-next.assistantNoticesDraft:v1", "{bad-json");
+    await act(async () => root.render(null));
+    await act(async () => root.render(<AssistantNoticesControl />));
+    expect(container.querySelector<HTMLElement>(".assistant-notices-save-bar")?.getAttribute("data-dirty")).toBe("false");
   });
 });

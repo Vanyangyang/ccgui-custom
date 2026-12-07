@@ -7,7 +7,17 @@ use uuid::Uuid;
 const SOURCE_LIMIT: usize = 64;
 const HISTORY_LIMIT: usize = 64;
 const IDLE_MS: u64 = 30 * 60 * 1000;
-const COOLDOWN_MS: u64 = 120 * 1000;
+/// Minimum interval between consecutive model attempts on the same source,
+/// even when the prior evaluation returned silence or failed.
+pub(super) const ATTEMPT_MIN_INTERVAL_MS: u64 = 15 * 1000;
+/// Cooldown after an aside was actually recorded and shown for in-progress evaluations.
+pub(super) const SHOWN_COOLDOWN_MS: u64 = 45 * 1000;
+/// Shorter post-shown cooldown for terminal turn completions so final responses are not missed.
+pub(super) const COMPLETION_SHOWN_COOLDOWN_MS: u64 = 20 * 1000;
+/// Global cap on concurrent pending evaluations plus active unpinned asides.
+pub(super) const ACTIVE_LIMIT: usize = 3;
+pub(super) const RECENT_ASIDES_LIMIT: usize = 4;
+const RECENT_ASIDE_CHARS: usize = 260;
 pub(super) const TICKET_MS: u64 = 180 * 1000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +27,8 @@ pub struct Snapshot {
     pub goal: String,
     pub change: String,
     pub facts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_asides: Vec<String>,
 }
 
 impl Snapshot {
@@ -31,6 +43,9 @@ impl Snapshot {
         if self.facts.len() > 4 {
             return Err("too many facts".into());
         }
+        if self.recent_asides.len() > RECENT_ASIDES_LIMIT {
+            return Err("too many recent asides".into());
+        }
         Ok(Self {
             checkpoint_id: field(self.checkpoint_id, "checkpoint_id", 160, false)?,
             project: field(self.project, "project", 200, true)?,
@@ -41,12 +56,17 @@ impl Snapshot {
                 .into_iter()
                 .map(|v| field(v, "fact", 500, true))
                 .collect::<Result<_, _>>()?,
+            recent_asides: self
+                .recent_asides
+                .into_iter()
+                .map(|v| field(v, "recent_aside", RECENT_ASIDE_CHARS, true))
+                .collect::<Result<_, _>>()?,
         })
     }
 
     fn fingerprint(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
-        // Length framing avoids ambiguous concatenations; checkpoint IDs are independent.
+        // Length framing avoids ambiguous concatenations; checkpoint IDs and recent_asides are independent.
         for value in [&self.project, &self.goal, &self.change]
             .into_iter()
             .chain(self.facts.iter())
@@ -77,6 +97,7 @@ struct Source {
     epoch: u64,
     touched_at_ms: u64,
     last_attempt_ms: Option<u64>,
+    last_shown_ms: Option<u64>,
     pending: Option<Ticket>,
     history: VecDeque<([u8; 32], String)>,
 }
@@ -164,6 +185,7 @@ impl Policy {
                 epoch: self.epoch,
                 touched_at_ms: now,
                 last_attempt_ms: None,
+                last_shown_ms: None,
                 pending: None,
                 history: VecDeque::new(),
             },
@@ -190,6 +212,27 @@ impl Policy {
         active_count: usize,
         now: u64,
     ) -> Result<Option<Ticket>, String> {
+        self.prepare_with_kind(
+            source_key,
+            turn_id,
+            started_at_ms,
+            snapshot,
+            active_count,
+            false,
+            now,
+        )
+    }
+
+    pub fn prepare_with_kind(
+        &mut self,
+        source_key: &str,
+        turn_id: &str,
+        started_at_ms: u64,
+        snapshot: Snapshot,
+        active_count: usize,
+        is_completion: bool,
+        now: u64,
+    ) -> Result<Option<Ticket>, String> {
         // Validation precedes even pruning and turn changes: invalid input is inert.
         let snapshot = snapshot.normalized()?;
         if source_key.trim().is_empty() || turn_id.trim().is_empty() {
@@ -198,17 +241,29 @@ impl Policy {
         if !self.begin(source_key, turn_id, started_at_ms, now) || !self.allowed {
             return Ok(None);
         }
-        if active_count.saturating_add(self.pending_count(now)) >= 2 {
+        if active_count.saturating_add(self.pending_count(now)) >= ACTIVE_LIMIT {
             return Ok(None);
         }
         let source = self
             .sources
             .get_mut(source_key)
             .expect("begin established source");
-        if source.pending.is_some()
+        if source.pending.is_some() {
+            return Ok(None);
+        }
+        if is_completion {
+            if source
+                .last_shown_ms
+                .is_some_and(|last| now.saturating_sub(last) < COMPLETION_SHOWN_COOLDOWN_MS)
+            {
+                return Ok(None);
+            }
+        } else if source
+            .last_attempt_ms
+            .is_some_and(|last| now.saturating_sub(last) < ATTEMPT_MIN_INTERVAL_MS)
             || source
-                .last_attempt_ms
-                .is_some_and(|last| now.saturating_sub(last) < COOLDOWN_MS)
+                .last_shown_ms
+                .is_some_and(|last| now.saturating_sub(last) < SHOWN_COOLDOWN_MS)
         {
             return Ok(None);
         }
@@ -254,6 +309,11 @@ impl Policy {
     }
 
     pub fn finish(&mut self, ticket: &Ticket, now: u64) -> bool {
+        self.finish_with_outcome(ticket, false, now)
+    }
+
+
+    pub fn finish_with_outcome(&mut self, ticket: &Ticket, shown: bool, now: u64) -> bool {
         if !self.current(ticket, now) {
             return false;
         }
@@ -263,6 +323,9 @@ impl Policy {
             .expect("current source");
         source.pending = None;
         source.touched_at_ms = source.touched_at_ms.max(now);
+        if shown {
+            source.last_shown_ms = Some(now);
+        }
         true
     }
 

@@ -64,7 +64,7 @@ fn assistant_notices_fixture_state(
         .as_ref()
         .ok_or("storage_unavailable")?
         .history(512)?;
-    let windows: Vec<_> = [MAIN, overlay::LABEL].into_iter().map(|label| {
+    let windows: Vec<_> = [MAIN, overlay::LABEL, debate_window::LABEL].into_iter().map(|label| {
         let info = service.app.get_webview_window(label).map(|window| json!({
             "position":window.outer_position().ok(),"size":window.outer_size().ok(),
             "visible":window.is_visible().ok(),"focused":window.is_focused().ok(),"scale":window.scale_factor().ok()
@@ -104,6 +104,50 @@ async fn assistant_notices_fixture_seed(
             started_at_ms: at, completed_at_ms: at, generation: 1, cancel: false, started: false,
         }, source)?,
         "aside" => store.add_aside(&id, source, &id, &format!("合成旁白 💡 {}", &id[id.len()-8..]), "这条内容仅用于原生窗口验收。展开后带入原会话草稿，验证真实 focus-request / acknowledgement 和 insertSideAnswer。不会发送消息或调用模型。", at, 36_000)?,
+        "debate" | "debate-long" => {
+            let evidence = |text: &str| {
+                if kind == "debate-long" {
+                    format!("{text} 先验证两种方案在高频编辑时的表现，再决定如何调整。\n\n").repeat(24)
+                } else {
+                    text.into()
+                }
+            };
+            let entries = vec![
+                NoticeEntry {
+                    observer: NoticeObserver {
+                        engine: "claude".into(),
+                        model: "fixture-primary".into(),
+                        effort: "high".into(),
+                        persona: Some("architect".into()),
+                    },
+                    tease: "收口状态边界".into(),
+                    body: evidence("集中管理状态可以避免跨模块耦合。"),
+                },
+                NoticeEntry {
+                    observer: NoticeObserver {
+                        engine: "agy".into(),
+                        model: "fixture-secondary".into(),
+                        effort: "medium".into(),
+                        persona: Some("minimalist".into()),
+                    },
+                    tease: "保留现有调用结构".into(),
+                    body: evidence("当前规模下可以减少读代码时的跳转。"),
+                },
+            ];
+            let observer = entries[0].observer.clone();
+            store.add_aside_full(
+                &id,
+                source,
+                Some(&observer),
+                entries,
+                None,
+                &id,
+                &format!("合成对抗 {}", &id[id.len() - 8..]),
+                "仅用于原生对抗卡片验收",
+                at,
+                36_000,
+            )?
+        }
         _ => return Err("invalid_fixture_kind".into()),
     };
     paths.log(
@@ -129,6 +173,18 @@ async fn assistant_notices_fixture_control(
             }
             service.refresh(true);
         }
+        "scrollDebate" | "collapseDebate" => {
+            let debate = service
+                .app
+                .get_webview_window(debate_window::LABEL)
+                .ok_or("window_unavailable")?;
+            let script = if action == "scrollDebate" {
+                "document.querySelector('.assistant-notice-debate-scroll')?.scrollBy(0, 480);"
+            } else {
+                "document.querySelectorAll('.assistant-notice-stance-toggle[aria-expanded=true]').forEach(button => button.click());"
+            };
+            debate.eval(script).map_err(|_| "window_unavailable")?;
+        }
         "close" => {
             paths.log("close_requested", json!({}));
             service.app.exit(0);
@@ -137,7 +193,7 @@ async fn assistant_notices_fixture_control(
             let store = service.store.as_ref().ok_or("storage_unavailable")?;
             let mut inner = service.inner.lock();
             for notice in store.history(512)? {
-                store.mark_read(&notice.id)?;
+                store.mark_read(&notice.id, now())?;
             }
             inner.holds.clear();
             drop(inner);
@@ -157,6 +213,7 @@ fn install_service(app: &tauri::AppHandle) -> Result<Arc<Service>, String> {
         store: Some(Store::open(home.join("assistant-notices.sqlite"))?),
         outbox: Some(Outbox::open(home.join("fixture-completion-outbox.sqlite"))?),
         observer_probe: |_| false,
+        adversarial_probe: |_| false,
         audio: {
             let audio = completion_audio::AudioService::new(now());
             audio.load(home.join("completion-audio.json"));
@@ -179,9 +236,11 @@ fn install_service(app: &tauri::AppHandle) -> Result<Arc<Service>, String> {
             storage_error: None,
             window_error: false,
             observer_available: false,
+            adversarial_available: false,
             observer_storage_error: false,
             observer_error: None,
             observer_route: None,
+            adversarial_route: None,
             source_engines: crate::config::ENGINES
                 .iter()
                 .map(|engine| engine.to_string())
@@ -196,11 +255,13 @@ fn install_service(app: &tauri::AppHandle) -> Result<Arc<Service>, String> {
             focus: HashMap::new(),
             jobs: HashMap::new(),
             holds: HashMap::new(),
+            debate_review: None,
             dragging: false,
             last_reap: 0,
             desktop_ids: Vec::new(),
         }),
         presentation: Mutex::new(()),
+        debate_window_gate: tokio::sync::Mutex::new(()),
         emitted_status: Mutex::new(None),
         loop_handle: Mutex::new(None),
     });
@@ -354,6 +415,11 @@ pub fn run() -> Result<(), String> {
             assistant_notices_attach,
             assistant_notices_sync,
             assistant_notices_list,
+            debate_window::assistant_notices_open_debate,
+            debate_window::assistant_notices_debate_current,
+            debate_window::assistant_notices_debate_close,
+            debate_window::assistant_notices_debate_size,
+            assistant_notices_debate_presented,
             assistant_notices_history,
             assistant_notices_read,
             assistant_notices_pin,

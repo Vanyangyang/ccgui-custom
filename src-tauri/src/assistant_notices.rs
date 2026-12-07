@@ -3,11 +3,13 @@
 mod completion_audio;
 pub(crate) mod completion_outbox;
 mod config;
+pub(crate) mod debate_window;
 mod legacy_preferences;
 #[cfg(feature = "test-harness")]
 pub(crate) mod native_fixture;
 mod observer;
 mod overlay;
+pub(crate) mod persona;
 mod policy;
 pub(crate) mod store;
 
@@ -25,7 +27,10 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use store::{CommitStatus, Notice, NoticeKind, NoticeObserver, NoticeSource, Store};
+use store::{
+    CommitStatus, DebateChoice, Notice, NoticeEntry, NoticeKind, NoticeObserver,
+    NoticeSource, Store,
+};
 use tauri::{Emitter, Manager};
 use tokio::sync::oneshot;
 
@@ -34,9 +39,11 @@ const CHANGED: &str = "assistant-notices://changed";
 const STATUS: &str = "assistant-notices://status";
 const FOCUS: &str = "assistant-notices://focus-request";
 const HOLD_MS: u64 = 15_000;
+const ASIDE_LINGER_MS: u64 = 24_000;
 // This is an admission-protocol epoch, not the optional observer's settings revision.
 // Already-admitted rows remain deliverable regardless of their stored epoch.
 const ADMISSION_GENERATION: u64 = 1;
+
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -60,6 +67,7 @@ pub struct Status {
     config: Config,
     available: bool,
     observer_available: bool,
+    adversarial_available: bool,
     reason: String,
     model: String,
     effort: String,
@@ -80,12 +88,14 @@ struct FocusWait {
     generation: u64,
     notice_id: String,
     source_key: String,
+    debate_choice: Option<DebateChoice>,
     expires: u64,
     result: oneshot::Sender<Result<(), String>>,
 }
 struct Job {
     ticket: Ticket,
     abort: tokio::task::AbortHandle,
+    is_progress: bool,
 }
 struct Observation {
     source: NoticeSource,
@@ -120,9 +130,11 @@ struct Inner {
     storage_error: Option<String>,
     window_error: bool,
     observer_available: bool,
+    adversarial_available: bool,
     observer_storage_error: bool,
     observer_error: Option<String>,
     observer_route: Option<[u8; 32]>,
+    adversarial_route: Option<[u8; 32]>,
     source_engines: Vec<String>,
     stopped: bool,
     policy: Policy,
@@ -134,15 +146,21 @@ struct Inner {
     focus: HashMap<String, FocusWait>,
     jobs: HashMap<String, Job>,
     holds: HashMap<String, Hold>,
+    debate_review: Option<debate_window::Review>,
     dragging: bool,
     last_reap: u64,
     desktop_ids: Vec<String>,
 }
 impl Inner {
+    fn observer_routes_ready(&self) -> bool {
+        self.observer_available
+            && (!self.config.adversarial_enabled || self.adversarial_available)
+    }
+
     fn observer_ready(&self, at: u64) -> bool {
         self.config.enabled
             && self.config.observer_enabled
-            && self.observer_available
+            && self.observer_routes_ready()
             && !self.observer_storage_error
             && !self.config.paused
             && !(self.config.focus_mode && self.foreground_source(at).is_some())
@@ -151,10 +169,24 @@ impl Inner {
             && self.configuration_error.is_none()
             && self.storage_error.is_none()
     }
+    fn observation_current(
+        &self,
+        candidate: &Observation,
+        ticket: &Ticket,
+        primary: &observer::Selection,
+        secondary: Option<&observer::Selection>,
+        at: u64,
+    ) -> bool {
+        self.policy.current(ticket, at)
+            && self.observer_route == Some(primary.fingerprint)
+            && secondary.is_none_or(|route| self.adversarial_route == Some(route.fingerprint))
+            && self.source_engines.contains(&candidate.source.engine)
+    }
     fn set_observer_available(&mut self, available: bool, at: u64) {
         self.observer_available = available;
         self.reconfigure(at);
     }
+    #[cfg(test)]
     fn set_environment(
         &mut self,
         available: bool,
@@ -162,7 +194,23 @@ impl Inner {
         sources: Vec<String>,
         at: u64,
     ) {
-        if self.observer_route != route || self.source_engines != sources {
+        self.set_environment_full(available, route, false, None, sources, at);
+    }
+    fn set_environment_full(
+        &mut self,
+        available: bool,
+        route: Option<[u8; 32]>,
+        adversarial_available: bool,
+        adversarial_route: Option<[u8; 32]>,
+        sources: Vec<String>,
+        at: u64,
+    ) {
+        let adversarial_changed = self.config.adversarial_enabled
+            && (self.adversarial_available != adversarial_available
+                || self.adversarial_route != adversarial_route);
+        self.adversarial_available = adversarial_available;
+        self.adversarial_route = adversarial_route;
+        if self.observer_route != route || adversarial_changed || self.source_engines != sources {
             self.observer_route = route;
             self.source_engines = sources;
             self.observer_error = None;
@@ -228,12 +276,43 @@ impl Inner {
         notices
             .into_iter()
             .filter(|notice| {
-                notice.kind != NoticeKind::Aside || foreground != Some(notice.source.key().as_str())
+                self.live_notice_matches_mode(notice)
+                    && (notice.kind != NoticeKind::Aside
+                        || foreground != Some(notice.source.key().as_str()))
             })
             .collect()
     }
-    fn clear_disabled_asides(&mut self, store: &Store, at: u64) -> Result<bool, String> {
-        if self.config.enabled && self.config.observer_enabled && !self.config.paused {
+    fn allows_aside(&self, entries: &[NoticeEntry]) -> bool {
+        !self.config.adversarial_enabled || entries.len() == 2
+    }
+    fn live_notice_matches_mode(&self, notice: &Notice) -> bool {
+        notice.kind != NoticeKind::Aside || self.allows_aside(&notice.entries)
+    }
+    fn active_debate(&self, notice: &Notice, at: u64) -> bool {
+        self.config.enabled
+            && self.config.observer_enabled
+            && !self.config.paused
+            && !self.stopped
+            && notice.kind == NoticeKind::Aside
+            && notice.entries.len() == 2
+            && !notice.read
+            && (notice.pinned || notice.expires_at_ms.is_none_or(|expiry| expiry > at))
+    }
+    fn can_present_debate(&self, notice: &Notice, at: u64, in_overlay: bool) -> bool {
+        let source_is_active = self.foreground_source(at) == Some(notice.source.key().as_str());
+        self.active_debate(notice, at) && source_is_active != in_overlay
+    }
+    fn debate_review_for(&self, id: &str) -> Option<&debate_window::Review> {
+        self.debate_review
+            .as_ref()
+            .filter(|review| review.notice_id == id)
+    }
+    fn live_debate_review(&self, id: &str) -> bool {
+        self.debate_review_for(id).is_some_and(|review| review.live)
+    }
+    fn clear_inactive_asides(&mut self, store: &Store, at: u64) -> Result<bool, String> {
+        let disabled = !self.config.enabled || !self.config.observer_enabled || self.config.paused;
+        if !disabled && !self.config.adversarial_enabled {
             return Ok(false);
         }
         let mut changed = false;
@@ -242,9 +321,16 @@ impl Inner {
             .into_iter()
             .filter(|n| n.kind == NoticeKind::Aside)
         {
-            changed |= store.mark_read(&notice.id)?;
+            // Hidden pins remain available when returning to ordinary mode. Retire
+            // transient single cards so they cannot occupy the live comparison budget.
+            if disabled || (!notice.pinned && !self.live_notice_matches_mode(&notice)) {
+                changed |= store.mark_read(&notice.id, at)?;
+                self.holds.remove(&notice.id);
+            }
         }
-        self.holds.clear();
+        if disabled {
+            self.holds.clear();
+        }
         Ok(changed)
     }
     fn attach(&mut self) -> String {
@@ -277,13 +363,12 @@ impl Inner {
         let result = if !success || !focused {
             Err("focus_failed".into())
         } else {
-            match store.get(&pending.notice_id)? {
-                // A preceding explicit attention sync may already have read this exact notice.
-                Some(item) if item.source.key() == pending.source_key => {
-                    store.mark_read(&pending.notice_id).map(|_| ())
-                }
-                _ => Err("notice_unavailable".into()),
-            }
+            store.complete_focus_action(
+                &pending.notice_id,
+                &pending.source_key,
+                pending.debate_choice,
+                at,
+            )
         };
         let changed = result.is_ok();
         if let Some(pending) = self.focus.remove(request) {
@@ -316,6 +401,7 @@ impl Inner {
                 && self.storage_error.is_none()
                 && !self.window_error,
             observer_available: self.observer_available && !self.observer_storage_error,
+            adversarial_available: self.adversarial_available && !self.observer_storage_error,
             reason: reason.into(),
             model: self.config.observer_model.clone(),
             effort: self.config.observer_effort.clone(),
@@ -352,7 +438,7 @@ impl Inner {
             self.policy_epoch,
             self.config.enabled
                 && self.config.observer_enabled
-                && self.observer_available
+                && self.observer_routes_ready()
                 && !self.observer_storage_error
                 && !self.stopped
                 && self.fatal.is_none()
@@ -395,9 +481,11 @@ pub struct Service {
     store: Option<Arc<Store>>,
     outbox: Option<Arc<Outbox>>,
     observer_probe: fn(&Config) -> bool,
+    adversarial_probe: fn(&Config) -> bool,
     audio: completion_audio::AudioService,
     inner: Mutex<Inner>,
     presentation: Mutex<()>,
+    debate_window_gate: tokio::sync::Mutex<()>,
     emitted_status: Mutex<Option<Status>>,
     loop_handle: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
 }
@@ -412,9 +500,19 @@ impl Service {
         } else {
             None
         };
-        inner.set_environment(
+        let adv_available = (self.adversarial_probe)(&inner.config);
+        let adv_route = if adv_available {
+            observer::adversarial_selection(&inner.config)
+                .ok()
+                .map(|route| route.fingerprint)
+        } else {
+            None
+        };
+        inner.set_environment_full(
             available && route.is_some(),
             route,
+            adv_available && adv_route.is_some(),
+            adv_route,
             observer::source_engines(),
             at,
         );
@@ -424,6 +522,7 @@ impl Service {
     }
     fn emit<T: Serialize + Clone>(&self, name: &str, payload: T) {
         let _ = self.app.emit_to(MAIN, name, payload.clone());
+        let _ = self.app.emit_to(debate_window::LABEL, name, payload.clone());
         let _ = self.app.emit_to(overlay::LABEL, name, payload);
     }
     fn status(&self) -> Status {
@@ -491,6 +590,9 @@ impl Service {
     }
     fn hold(store: &Store, inner: &mut Inner, id: &str, held: bool, at: u64) -> Result<(), String> {
         if !held {
+            if inner.live_debate_review(id) {
+                return Ok(());
+            }
             return Self::release_hold(store, inner, id, at);
         }
         let item = store
@@ -504,7 +606,7 @@ impl Service {
             hold.until = at + HOLD_MS;
             return Ok(());
         }
-        if inner.holds.len() >= 2 {
+        if inner.holds.len() >= 2 && !inner.live_debate_review(id) {
             return Err("hold_capacity".into());
         }
         let expires = item.expires_at_ms.unwrap_or(at + 18_000);
@@ -540,7 +642,7 @@ impl Service {
         let elapsed: Vec<_> = inner
             .holds
             .iter()
-            .filter(|(_, hold)| at >= hold.until)
+            .filter(|(id, hold)| at >= hold.until && !inner.live_debate_review(id))
             .map(|(id, _)| id.clone())
             .collect();
         for id in elapsed {
@@ -583,6 +685,7 @@ impl Service {
                 "This is a finished response, not confirmation that the project is accepted."
                     .into(),
             ],
+            recent_asides: Vec::new(),
         };
         (!value.goal.is_empty() && !value.change.is_empty()).then_some(value)
     }
@@ -605,6 +708,7 @@ impl Service {
             goal: clip(&checkpoint.prompt, 500),
             change: clip(&checkpoint.summary, 1500),
             facts: vec!["任务仍在进行；不是已完成/已验证结果。The task is still in progress; this is not a completed or verified result.".into()],
+            recent_asides: Vec::new(),
         };
         (source.validate().is_ok() && !snapshot.goal.is_empty() && !snapshot.change.is_empty())
             .then_some(Observation {
@@ -615,6 +719,70 @@ impl Service {
                 policy_generation: checkpoint.observer_generation,
                 checkpoint: Some(checkpoint),
             })
+    }
+    fn recent_aside_context(
+        store: &Store,
+        source_key: &str,
+        locale: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        let Ok(rows) = store.recent_source_asides(source_key, policy::RECENT_ASIDES_LIMIT) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut summaries = Vec::new();
+        let mut personas = Vec::new();
+        for notice in rows {
+            if notice.entries.len() == 2 {
+                for entry in &notice.entries {
+                    if let Some(id) = &entry.observer.persona {
+                        personas.push(id.clone());
+                    }
+                }
+                let left_label = persona::label_for(
+                    notice.entries[0].observer.persona.as_deref(),
+                    locale,
+                )
+                .unwrap_or("A");
+                let right_label = persona::label_for(
+                    notice.entries[1].observer.persona.as_deref(),
+                    locale,
+                )
+                .unwrap_or("B");
+                let summary = clip(
+                    &format!(
+                        "[{} vs {}] {} / {}",
+                        left_label,
+                        right_label,
+                        notice.entries[0].tease.trim(),
+                        notice.entries[1].tease.trim(),
+                    ),
+                    240,
+                );
+                if !summary.is_empty() {
+                    summaries.push(summary);
+                }
+            } else {
+                if let Some(id) = notice
+                    .observer
+                    .as_ref()
+                    .and_then(|obs| obs.persona.as_ref())
+                {
+                    personas.push(id.clone());
+                }
+                let tag = notice
+                    .observer
+                    .as_ref()
+                    .and_then(|obs| persona::label_for(obs.persona.as_deref(), locale));
+                let summary = if let Some(label) = tag {
+                    clip(&format!("[{label}] {}", notice.tease.trim()), 240)
+                } else {
+                    clip(&notice.tease, 240)
+                };
+                if !summary.is_empty() {
+                    summaries.push(summary);
+                }
+            }
+        }
+        (summaries, personas)
     }
     fn drain_progress(inner: &Inner, outbox: &Outbox, at: u64) -> Result<Vec<Observation>, String> {
         let mut candidates = Vec::new();
@@ -686,7 +854,7 @@ impl Service {
                 changed |= self.maintenance(&mut inner, at, dragging)?;
                 let outbox = self.outbox.as_ref().ok_or("outbox_unavailable")?;
                 let store = self.store.as_ref().ok_or("storage_unavailable")?;
-                changed |= inner.clear_disabled_asides(store, at)?;
+                changed |= inner.clear_inactive_asides(store, at)?;
                 if at.saturating_sub(inner.last_reap) >= 10_000 {
                     self.update_environment(&mut inner, at);
                     outbox.reap_dead_owners()?;
@@ -766,12 +934,13 @@ impl Service {
             if commit.status == CommitStatus::Recorded
                 && inner.policy.begin(&key, &turn, item.started_at_ms, at)
             {
-                // A terminal can replace its queued start before the GUI polls it. Fence
-                // the prior turn here too, even when cooldown denies a new observation.
+                // A terminal can replace its queued start before the GUI polls it.
+                // It also invalidates this turn's progress checkpoint. Release its
+                // ticket before trying to admit the completion observation.
                 if inner
                     .jobs
                     .get(&key)
-                    .is_some_and(|job| job.ticket.turn_id != turn)
+                    .is_some_and(|job| job.ticket.turn_id != turn || job.is_progress)
                 {
                     inner.cancel_job(&key, at);
                 }
@@ -822,18 +991,24 @@ impl Service {
             return Ok(None);
         }
         let items = store.unread(at).map_err(ObservationError::Store)?;
-        let active = items.iter().filter(|n| n.kind == NoticeKind::Aside).count();
+        // Pinned asides have their own bounded cap and must not starve new observations.
+        let active = items
+            .iter()
+            .filter(|n| n.kind == NoticeKind::Aside && !n.pinned)
+            .count();
         let key = candidate.source.key();
         let turn = format!("{}-{}", key, candidate.started_at_ms);
+        let is_completion = candidate.checkpoint.is_none();
         let prepare = || {
             inner
                 .policy
-                .prepare(
+                .prepare_with_kind(
                     &key,
                     &turn,
                     candidate.started_at_ms,
                     candidate.snapshot.clone(),
                     active,
+                    is_completion,
                     at,
                 )
                 .map_err(ObservationError::Store)
@@ -849,6 +1024,7 @@ impl Service {
             prepare()
         }
     }
+    #[cfg(test)]
     fn commit_observation(
         inner: &mut Inner,
         store: &Store,
@@ -859,16 +1035,26 @@ impl Service {
         body: &str,
         at: u64,
     ) -> Result<bool, ObservationError> {
-        Self::commit_observation_with_observer(
-            inner, store, outbox, candidate, None, ticket, tease, body, at,
+        Self::commit_observation_full(
+            inner,
+            store,
+            outbox,
+            candidate,
+            None,
+            Vec::new(),
+            ticket,
+            tease,
+            body,
+            at,
         )
     }
-    fn commit_observation_with_observer(
+    fn commit_observation_full(
         inner: &mut Inner,
         store: &Store,
         outbox: Option<&Outbox>,
         candidate: &Observation,
         observer: Option<&NoticeObserver>,
+        entries: Vec<NoticeEntry>,
         ticket: &Ticket,
         tease: &str,
         body: &str,
@@ -878,20 +1064,23 @@ impl Service {
         if !inner.policy.current(ticket, at)
             || !candidate.fresh(at)
             || !inner.source_engines.contains(&candidate.source.engine)
+            || !inner.allows_aside(&entries)
         {
             return Ok(false);
         }
         let commit = || {
             store
-                .add_aside_with_observer(
+                .add_aside_full(
                     &ticket.id,
                     &candidate.source,
                     observer,
+                    entries.clone(),
+                    None,
                     &ticket.turn_id,
                     tease,
                     body,
                     at,
-                    18_000,
+                    ASIDE_LINGER_MS,
                 )
                 .map_err(ObservationError::Store)
         };
@@ -908,13 +1097,19 @@ impl Service {
         };
         Ok(result.is_some_and(|commit| commit.status == CommitStatus::Recorded))
     }
-    fn observe_candidate(self: &Arc<Self>, candidate: Observation) {
+    fn observe_candidate(self: &Arc<Self>, mut candidate: Observation) {
         let mut inner = self.inner.lock();
         let at = now();
         self.update_environment(&mut inner, at);
         let Some(store) = self.store.as_ref() else {
             return;
         };
+        let key = candidate.source.key();
+        let (recent_asides, recent_personas) =
+            Self::recent_aside_context(store, &key, &inner.locale);
+        if candidate.snapshot.recent_asides.is_empty() {
+            candidate.snapshot.recent_asides = recent_asides;
+        }
         let ticket = match Self::prepare_observation(
             &mut inner,
             store,
@@ -938,24 +1133,123 @@ impl Service {
                 return;
             }
         };
-        let key = candidate.source.key();
         if let Some(old) = inner.jobs.remove(&key) {
             old.abort.abort();
         }
         let service = Arc::clone(self);
         let captured = ticket.clone();
-        let selection = match observer::selection(&inner.config) {
-            Ok(selection) => selection,
+        let routes = observer::selection(&inner.config).and_then(|primary| {
+            let secondary = inner
+                .config
+                .adversarial_enabled
+                .then(|| observer::adversarial_selection(&inner.config))
+                .transpose()?;
+            Ok((primary, secondary))
+        });
+        let (primary, mut secondary) = match routes {
+            Ok(routes) => routes,
             Err(error) => {
                 inner.observer_error = Some(observer::failure_code(error).into());
-                inner.policy.finish(&captured, at);
+                inner.policy.finish_with_outcome(&captured, false, at);
                 drop(inner);
                 self.refresh(false);
                 return;
             }
         };
+        if let Some(state) = self.app.try_state::<crate::AppState>() {
+            if crate::workspace_engine_access::is_session_engine_denied(
+                &state.db,
+                &candidate.source.engine,
+                &candidate.source.session_id,
+                &candidate.source.workspace_path,
+                &primary.engine,
+            ) {
+                inner.policy.finish_with_outcome(&captured, false, at);
+                drop(inner);
+                return;
+            }
+            if let Some(sec) = &secondary {
+                if crate::workspace_engine_access::is_session_engine_denied(
+                    &state.db,
+                    &candidate.source.engine,
+                    &candidate.source.session_id,
+                    &candidate.source.workspace_path,
+                    &sec.engine,
+                ) {
+                    secondary = None;
+                }
+            }
+        }
+        let recent_refs: Vec<&str> = recent_personas.iter().map(String::as_str).collect();
+        let (persona_a, persona_b) = if secondary.is_some() {
+            let (a, b) = persona::pick_adversarial_pair(&recent_refs);
+            (a, Some(b))
+        } else {
+            (persona::pick_single(&recent_refs), None)
+        };
+        let is_progress = candidate.checkpoint.is_some();
         let job = tokio::spawn(async move {
-            let result = observer::generate(&selection, &captured.locale, &captured.snapshot).await;
+            let obs_a = NoticeObserver {
+                engine: primary.engine.clone(),
+                model: primary.model.clone(),
+                effort: primary.effort.clone(),
+                persona: Some(persona_a.id().into()),
+            };
+            let to_entry = |res: observer::Decision, observer: NoticeObserver| {
+                res.ok().flatten().map(|thought| NoticeEntry {
+                    observer,
+                    tease: thought.tease,
+                    body: thought.body,
+                })
+            };
+            let log_err = |stage: &str, sel: &observer::Selection, res: &observer::Decision| {
+                if let Err(err) = res {
+                    eprintln!(
+                        "[assistant-notices] observer {stage} failed: {} ({}/{}/{})",
+                        observer::failure_code(*err),
+                        sel.engine,
+                        sel.model,
+                        sel.effort
+                    );
+                }
+            };
+            let first = observer::generate(
+                &primary,
+                &captured.locale,
+                &captured.snapshot,
+                Some(persona_a.id()),
+                None,
+            )
+            .await;
+            log_err("primary", &primary, &first);
+            let (entry_b, secondary_error) = if let (Some(sec), Some(p_b)) = (&secondary, persona_b) {
+                let second = observer::counterpoint_after(
+                    &first,
+                    || service.can_start_counterpoint(&candidate, &captured, &primary, sec),
+                    async |thought| {
+                        observer::generate(
+                            sec,
+                            &captured.locale,
+                            &captured.snapshot,
+                            Some(p_b.id()),
+                            Some(thought),
+                        )
+                        .await
+                    },
+                )
+                .await;
+                log_err("adversarial", sec, &second);
+                let error = second.as_ref().err().copied();
+                let observer = NoticeObserver {
+                    engine: sec.engine.clone(),
+                    model: sec.model.clone(),
+                    effort: sec.effort.clone(),
+                    persona: Some(p_b.id().into()),
+                };
+                (to_entry(second, observer), error)
+            } else {
+                (None, None)
+            };
             let focused = service.focused();
             let changed = {
                 let mut inner = service.inner.lock();
@@ -965,43 +1259,54 @@ impl Service {
                 // even if the periodic configuration probe has not run yet.
                 service.update_environment(&mut inner, at);
                 inner.reconfigure(at);
-                let valid = inner.policy.current(&captured, at)
-                    && inner.observer_route == Some(selection.fingerprint)
-                    && inner.source_engines.contains(&candidate.source.engine);
                 let mut changed = false;
-                if valid {
-                    inner.observer_error = result
+                if inner.observation_current(&candidate, &captured, &primary, secondary.as_ref(), at) {
+                    inner.observer_error = first
                         .as_ref()
                         .err()
-                        .map(|error| observer::failure_code(*error).into());
-                    if let (Ok(Some(thought)), Some(store)) = (result, service.store.as_ref()) {
-                        if let Some(tease) =
-                            thought.get("tease").and_then(serde_json::Value::as_str)
-                        {
-                            let body = thought
-                                .get("body")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("");
-                            let observer_meta = NoticeObserver {
-                                engine: selection.engine.clone(),
-                                model: selection.model.clone(),
-                                effort: selection.effort.clone(),
-                            };
-                            match Self::commit_observation_with_observer(
+                        .copied()
+                        .or(secondary_error)
+                        .map(|error| observer::failure_code(error).into());
+                    let entry_a = to_entry(first, obs_a);
+                    if let Some(store) = service.store.as_ref() {
+                        let commit_payload = match (entry_a, entry_b) {
+                            (Some(a), Some(b)) => {
+                                let fallback_body = clip(
+                                    &format!(
+                                        "{}\n{}\n\nVS\n\n{}\n{}",
+                                        a.tease, a.body, b.tease, b.body
+                                    ),
+                                    2000,
+                                );
+                                Some((
+                                    a.observer.clone(),
+                                    a.tease.clone(),
+                                    fallback_body,
+                                    vec![a, b],
+                                ))
+                            }
+                            (Some(only), None) if secondary.is_none() => {
+                                Some((only.observer, only.tease, only.body, Vec::new()))
+                            }
+                            _ => None,
+                        };
+                        if let Some((observer_meta, tease, body, entries)) = commit_payload {
+                            match Self::commit_observation_full(
                                 &mut inner,
                                 store,
                                 service.outbox.as_deref(),
                                 &candidate,
                                 Some(&observer_meta),
+                                entries,
                                 &captured,
-                                tease,
-                                body,
+                                &tease,
+                                &body,
                                 at,
                             ) {
                                 Ok(recorded) => changed = recorded,
                                 Err(ObservationError::Store(reason))
-                                    if reason == "aside_capacity" || reason == "inbox_capacity" => {
-                                }
+                                    if reason == "aside_capacity"
+                                        || reason == "inbox_capacity" => {}
                                 Err(ObservationError::Store(reason)) => {
                                     inner.storage_error = Some(reason)
                                 }
@@ -1015,7 +1320,7 @@ impl Service {
                             }
                         }
                     }
-                    inner.policy.finish(&captured, at);
+                    inner.policy.finish_with_outcome(&captured, changed, at);
                 }
                 if inner
                     .jobs
@@ -1033,14 +1338,51 @@ impl Service {
             Job {
                 ticket,
                 abort: job.abort_handle(),
+                is_progress,
             },
         );
+    }
+    fn can_start_counterpoint(
+        &self,
+        candidate: &Observation,
+        ticket: &Ticket,
+        primary: &observer::Selection,
+        secondary: &observer::Selection,
+    ) -> bool {
+        let focused = self.focused();
+        let mut inner = self.inner.lock();
+        let at = now();
+        inner.actually_focused = focused;
+        self.update_environment(&mut inner, at);
+        if !candidate.fresh(at)
+            || !inner.observation_current(candidate, ticket, primary, Some(secondary), at)
+        {
+            return false;
+        }
+        let Some(checkpoint) = &candidate.checkpoint else {
+            return true;
+        };
+        let Some(outbox) = &self.outbox else {
+            inner.observer_storage_error = true;
+            inner.reconfigure(at);
+            return false;
+        };
+        match outbox.with_current_checkpoint(checkpoint, at, || ()) {
+            Ok(current) => current.is_some(),
+            Err(_) => {
+                inner.observer_storage_error = true;
+                inner.reconfigure(at);
+                Self::revoke_progress(&mut inner, outbox, at);
+                false
+            }
+        }
     }
     pub fn stop(&self) {
         self.audio.stop();
         {
             let mut inner = self.inner.lock();
             inner.stopped = true;
+            inner.debate_review = None;
             inner.reconfigure(now());
             inner.fail_focus("stopped");
             if let Some(outbox) = &self.outbox {
@@ -1058,6 +1400,9 @@ impl Service {
             task.abort();
         }
         overlay::shutdown(&self.app);
+        if let Some(window) = self.app.get_webview_window(debate_window::LABEL) {
+            let _ = window.destroy();
+        }
     }
 }
 
@@ -1074,6 +1419,7 @@ pub fn init(app: &tauri::AppHandle) -> Arc<Service> {
     let mut store = None;
     let mut outbox = None;
     let mut observer_available = false;
+    let mut adversarial_available = false;
     let mut observer_storage_error = false;
     if crate::paths::is_dev_profile() || cfg!(test) {
         fatal = Some("unsupported_profile".into());
@@ -1087,6 +1433,7 @@ pub fn init(app: &tauri::AppHandle) -> Arc<Service> {
                 Err(reason) => configuration_error = Some(reason),
             }
             observer_available = observer::configured(&config);
+            adversarial_available = observer::adversarial_configured(&config);
             std::fs::create_dir_all(crate::paths::app_home()).map_err(|_| "storage_unavailable")?;
             store = Some(Store::open(
                 crate::paths::app_home().join("assistant-notices.sqlite"),
@@ -1136,6 +1483,9 @@ pub fn init(app: &tauri::AppHandle) -> Arc<Service> {
     let observer_route = observer::selection(&config)
         .ok()
         .map(|selection| selection.fingerprint);
+    let adversarial_route = observer::adversarial_selection(&config)
+        .ok()
+        .map(|selection| selection.fingerprint);
     let display_target = config.display_target.clone();
     let service = Arc::new(Service {
         app: app.clone(),
@@ -1143,6 +1493,7 @@ pub fn init(app: &tauri::AppHandle) -> Arc<Service> {
         store,
         outbox,
         observer_probe: observer::configured,
+        adversarial_probe: observer::adversarial_configured,
         audio,
         inner: Mutex::new(Inner {
             config,
@@ -1158,9 +1509,11 @@ pub fn init(app: &tauri::AppHandle) -> Arc<Service> {
             storage_error: None,
             window_error: false,
             observer_available,
+            adversarial_available,
             observer_storage_error,
             observer_error: None,
             observer_route,
+            adversarial_route,
             source_engines: observer::source_engines(),
             stopped: false,
             policy: Policy::default(),
@@ -1172,11 +1525,13 @@ pub fn init(app: &tauri::AppHandle) -> Arc<Service> {
             focus: HashMap::new(),
             jobs: HashMap::new(),
             holds: HashMap::new(),
+            debate_review: None,
             dragging: false,
             last_reap: 0,
             desktop_ids: Vec::new(),
         }),
         presentation: Mutex::new(()),
+        debate_window_gate: tokio::sync::Mutex::new(()),
         emitted_status: Mutex::new(None),
         loop_handle: Mutex::new(None),
     });
@@ -1258,7 +1613,7 @@ pub async fn assistant_notices_configure(
             inner.actually_focused = focused;
             state.update_environment(&mut inner, now());
             inner.reconfigure(now());
-            if let Err(reason) = inner.clear_disabled_asides(store, now()) {
+            if let Err(reason) = inner.clear_inactive_asides(store, now()) {
                 inner.storage_error = Some(reason);
             }
             state.audio.configure(
@@ -1409,7 +1764,41 @@ pub fn assistant_notices_list(
         inner.desktop_notices(items, at)
     } else {
         items
+            .into_iter()
+            .filter(|notice| inner.live_notice_matches_mode(notice))
+            .collect()
     })
+}
+#[tauri::command]
+pub fn assistant_notices_debate_presented(
+    window: tauri::Window,
+    state: tauri::State<'_, Arc<Service>>,
+    id: String,
+) -> Result<bool, String> {
+    let in_review = window.label() == debate_window::LABEL;
+    if in_review {
+        debate_window::review_gate(&window)?;
+    } else {
+        gate(&window, false)?;
+    }
+    if !window.is_visible().unwrap_or(false) {
+        return Ok(false);
+    }
+    let inner = state.inner.lock();
+    let store = state.usable(&inner)?;
+    let at = now();
+    let in_overlay = window.label() == overlay::LABEL;
+    let Some(item) = store.get(&id)?.filter(|item| {
+        if in_review {
+            inner.live_debate_review(&id) && inner.active_debate(item, at)
+        } else {
+            inner.can_present_debate(item, at, in_overlay)
+        }
+    }) else {
+        return Ok(false);
+    };
+    store.present_debate(&item, at)?;
+    Ok(true)
 }
 fn recent_history(store: &Store, limit: Option<usize>, at: u64) -> Result<Vec<Notice>, String> {
     let limit = limit.unwrap_or(10);
@@ -1452,13 +1841,21 @@ pub async fn assistant_notices_read(
     id: String,
 ) -> Result<bool, String> {
     gate(&window, false)?;
-    let changed = {
+    let (changed, review_token) = {
         let mut inner = state.inner.lock();
-        let changed = state.usable(&inner)?.mark_read(&id)?;
+        let review_token = inner.debate_review_for(&id)
+            .map(|review| review.window_token);
+        if review_token.is_some() && inner.focus.values().any(|pending| pending.notice_id == id) {
+            return Err("focus_busy".into());
+        }
+        let changed = state.usable(&inner)?.mark_read(&id, now())?;
         inner.holds.remove(&id);
-        changed
+        (changed, review_token)
     };
     state.refresh(changed);
+    if let Some(token) = review_token {
+        debate_window::close_if_reviewing(&state, token, &id).await;
+    }
     Ok(changed)
 }
 #[tauri::command]
@@ -1492,33 +1889,154 @@ struct FocusRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<String>,
 }
+fn observer_display_name(observer: &NoticeObserver) -> String {
+    let model = if observer.engine == config::VERTEX_ENGINE || observer.model == config::VERTEX_MODEL
+    {
+        "Gemini 4 Argon"
+    } else if !observer.model.is_empty() {
+        observer.model.as_str()
+    } else {
+        observer.engine.as_str()
+    };
+    if observer.effort.is_empty() {
+        model.to_string()
+    } else {
+        format!("{model} · {}", observer.effort)
+    }
+}
+
+fn draft_text_for_notice(
+    item: &Notice,
+    locale: &str,
+    entry_index: Option<usize>,
+) -> Result<String, String> {
+    let zh = locale == "zh-CN";
+    if let Some(index) = entry_index {
+        let entry = item
+            .entries
+            .get(index)
+            .ok_or_else(|| "invalid_action".to_string())?;
+        let persona_tag = persona::label_for(entry.observer.persona.as_deref(), locale);
+        let prefix = match (zh, persona_tag) {
+            (true, Some(label)) => format!("请结合当前任务考虑这条「{label}」旁白观点：\n\n"),
+            (true, None) => "请结合当前任务考虑这条想法：\n\n".to_string(),
+            (false, Some(label)) => {
+                format!("Please consider this {label} aside perspective in the current task:\n\n")
+            }
+            (false, None) => "Please consider this thought in the current task:\n\n".to_string(),
+        };
+        return Ok(clip(
+            &format!("{}{}\n\n{}", prefix, entry.tease, entry.body),
+            6000,
+        ));
+    }
+    if item.entries.len() == 2 {
+        let format_entry = |slot: &str, entry: &NoticeEntry| {
+            let persona_tag = persona::label_for(entry.observer.persona.as_deref(), locale)
+                .unwrap_or(slot);
+            let model_tag = observer_display_name(&entry.observer);
+            if zh {
+                format!(
+                    "【{} · {}（{}）】\n{}\n{}",
+                    slot, persona_tag, model_tag, entry.tease, entry.body
+                )
+            } else {
+                format!(
+                    "[{} · {} ({})]\n{}\n{}",
+                    slot, persona_tag, model_tag, entry.tease, entry.body
+                )
+            }
+        };
+        let header = if zh {
+            "请结合当前任务权衡以下两种对抗旁白视角：\n\n"
+        } else {
+            "Please weigh these two opposing aside perspectives in the current task:\n\n"
+        };
+        let a = format_entry(if zh { "视角 A" } else { "View A" }, &item.entries[0]);
+        let b = format_entry(if zh { "视角 B" } else { "View B" }, &item.entries[1]);
+        return Ok(clip(&format!("{header}{a}\n\n{b}"), 6000));
+    }
+    let persona_tag = item
+        .observer
+        .as_ref()
+        .and_then(|obs| persona::label_for(obs.persona.as_deref(), locale));
+    let prefix = match (zh, persona_tag) {
+        (true, Some(label)) => format!("请结合当前任务考虑这条「{label}」旁白观点：\n\n"),
+        (true, None) => "请结合当前任务考虑这条想法：\n\n".to_string(),
+        (false, Some(label)) => {
+            format!("Please consider this {label} aside perspective in the current task:\n\n")
+        }
+        (false, None) => "Please consider this thought in the current task:\n\n".to_string(),
+    };
+    Ok(clip(
+        &format!("{}{}\n\n{}", prefix, item.tease, item.body),
+        6000,
+    ))
+}
+
 #[tauri::command]
 pub async fn assistant_notices_open(
     window: tauri::Window,
     state: tauri::State<'_, Arc<Service>>,
     id: String,
     action: String,
+    entry_index: Option<usize>,
+    live_debate: Option<bool>,
 ) -> Result<(), String> {
-    gate(&window, false)?;
-    if !matches!(action.as_str(), "open" | "draft") {
+    let in_review = window.label() == debate_window::LABEL;
+    if in_review {
+        debate_window::review_gate(&window)?;
+    } else {
+        gate(&window, false)?;
+    }
+    if !matches!(action.as_str(), "open" | "draft") || (in_review && action != "draft") {
         return Err("invalid_action".into());
     }
-    let (request, receiver) = {
+    if action != "draft" && entry_index.is_some() {
+        return Err("invalid_action".into());
+    }
+    let in_overlay = window.label() == overlay::LABEL;
+    let visible = action == "draft" && window.is_visible().unwrap_or(false);
+    let (request, receiver, review_token) = {
         let mut inner = state.inner.lock();
         let store = state.usable(&inner)?;
+        let review = if in_review {
+            Some(
+                inner.debate_review_for(&id)
+                    .ok_or("notice_unavailable")?,
+            )
+        } else {
+            None
+        };
+        let review_token = inner.debate_review_for(&id)
+            .filter(|_| action == "draft")
+            .map(|review| review.window_token);
+        let live_draft = action == "draft"
+            && review.map_or(in_overlay || live_debate == Some(true), |review| review.live);
         // The total switch controls automatic reminders, not a user's explicit history action.
         let item = inner.open_notice(store, &id)?;
+        if action == "draft" && item.entries.len() == 2
+            && inner.focus.values().any(|pending| pending.notice_id == id)
+        {
+            return Err("focus_busy".into());
+        }
         let request_id = uuid::Uuid::new_v4().to_string();
         let text = if action == "draft" {
-            let prefix = if inner.locale == "zh-CN" {
-                "请结合当前任务考虑这条想法：\n\n"
-            } else {
-                "Please consider this thought in the current task:\n\n"
-            };
-            Some(clip(
-                &format!("{}{}\n\n{}", prefix, item.tease, item.body),
-                6000,
-            ))
+            Some(draft_text_for_notice(&item, &inner.locale, entry_index)?)
+        } else {
+            None
+        };
+        let at = now();
+        let debate_choice = if live_draft && item.entries.len() == 2 {
+            if item.read {
+                return Err("notice_unavailable".into());
+            }
+            // Only a comparison that reported both views visible gets a recorded choice.
+            visible.then_some(match entry_index {
+                Some(0) => DebateChoice::First,
+                Some(_) => DebateChoice::Second,
+                None => DebateChoice::Both,
+            })
         } else {
             None
         };
@@ -1538,11 +2056,12 @@ pub async fn assistant_notices_open(
             generation: inner.generation,
             notice_id: id,
             source_key: item.source.key(),
-            expires: now() + 6500,
+            debate_choice,
+            expires: at + 6500,
             result: sender,
         };
         inner.focus.insert(request_id, pending);
-        (request, receiver)
+        (request, receiver, review_token)
     };
     if overlay::focus_main(&state.app).is_err()
         || state.app.emit_to(MAIN, FOCUS, request.clone()).is_err()
@@ -1553,7 +2072,13 @@ pub async fn assistant_notices_open(
     let result = tokio::time::timeout(Duration::from_secs(7), receiver).await;
     state.inner.lock().focus.remove(&request.id);
     match result {
-        Ok(Ok(result)) => result,
+        Ok(Ok(Ok(()))) => {
+            if let Some(token) = review_token {
+                debate_window::close_if_reviewing(&state, token, &request.notice_id).await;
+            }
+            Ok(())
+        }
+        Ok(Ok(Err(error))) => Err(error),
         _ => Err("focus_timeout".into()),
     }
 }

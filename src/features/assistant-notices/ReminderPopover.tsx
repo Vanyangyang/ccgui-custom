@@ -3,14 +3,16 @@ import { useTranslation } from "react-i18next";
 import { Button, Dialog, DialogTrigger, Popover } from "react-aria-components";
 import Bell from "lucide-react/dist/esm/icons/bell";
 import { menuPopoverSurface } from "@/components/base/dropdown/menu-styles";
+import { useBrowserOcclusion } from "@/features/browser/occlusion";
 import { assistantNotices, isWeb, useAssistantNoticeFeed } from "./api";
 import { CompletionList, NoticeCard, NoticeFeedFeedback } from "./AssistantNoticesOverlay";
 import { noticeConfig, noticeConfigError, noticeTextStyle } from "./config";
 
-/** Mount in the main chat toolbar. Native history is bounded, and never marks entries read. */
+/** Mount in the main chat status bar. Native history is bounded, and never marks entries read. */
 export function ReminderPopover() {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
+  useBrowserOcclusion(open);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
   const alive = useRef(true);
@@ -35,7 +37,7 @@ export function ReminderPopover() {
       <Bell size={16} aria-hidden />
       {status?.enabled && completions.length > 0 && <span className="assistant-notices-count" aria-hidden>{completions.length > 99 ? "99+" : completions.length}</span>}
     </Button>
-    <Popover placement="bottom end" className={menuPopoverSurface({ width: "w-96", origin: "origin-top-right", padding: "p-3" })}>
+    <Popover placement="top start" className={menuPopoverSurface({ width: "w-96", origin: "origin-bottom-left", padding: "p-3" })}>
       <Dialog aria-label={t("assistantNotices.title")} className="assistant-notices-inbox outline-none" style={noticeTextStyle(status)} aria-busy={loading}>
         <h2 className="text-body-medium text-text-primary">{t("assistantNotices.title")}</h2>
         {status?.enabled === false && <div className="assistant-notices-disabled">

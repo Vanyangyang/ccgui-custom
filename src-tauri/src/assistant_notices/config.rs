@@ -82,6 +82,14 @@ pub struct Config {
     pub observer_model: String,
     #[serde(default = "observer_effort")]
     pub observer_effort: String,
+    #[serde(default)]
+    pub adversarial_enabled: bool,
+    #[serde(default = "observer_engine")]
+    pub adversarial_engine: String,
+    #[serde(default = "observer_model")]
+    pub adversarial_model: String,
+    #[serde(default = "observer_effort")]
+    pub adversarial_effort: String,
 }
 
 impl Default for Config {
@@ -99,6 +107,10 @@ impl Default for Config {
             observer_engine: observer_engine(),
             observer_model: observer_model(),
             observer_effort: observer_effort(),
+            adversarial_enabled: false,
+            adversarial_engine: observer_engine(),
+            adversarial_model: observer_model(),
+            adversarial_effort: observer_effort(),
         }
     }
 }
@@ -109,6 +121,38 @@ pub(super) fn valid_model(model: &str) -> bool {
         && !model.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+pub(super) fn validate_observer_route(engine: &str, model: &str, effort: &str) -> bool {
+    if !valid_model(model) {
+        return false;
+    }
+    match engine {
+        VERTEX_ENGINE => model == VERTEX_MODEL && effort == "medium",
+        "claude" => matches!(effort, "low" | "medium" | "high" | "xhigh" | "max" | "ultra"),
+        "codex" => matches!(
+            effort,
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+        ),
+        "pi" => matches!(
+            effort,
+            "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+        ),
+        "agy" => {
+            !model.is_empty()
+                && if crate::engine::agy::model_has_no_effort(model) {
+                    matches!(effort, "" | "low" | "medium" | "high")
+                } else if crate::engine::agy::model_encodes_effort(model) {
+                    model
+                        .rsplit('-')
+                        .next()
+                        .is_some_and(|level| level.eq_ignore_ascii_case(effort))
+                } else {
+                    matches!(effort, "low" | "medium" | "high")
+                }
+        }
+        _ => false,
+    }
+}
+
 impl Config {
     pub(super) fn validate(&self) -> Result<(), String> {
         let valid_percent = |value, max| (80..=max).contains(&value) && value % 10 == 0;
@@ -116,6 +160,7 @@ impl Config {
             || !valid_percent(self.title_text_percent, 200)
             || !valid_percent(self.interface_text_percent, 200)
             || !valid_model(&self.observer_model)
+            || !valid_model(&self.adversarial_model)
         {
             return Err("invalid_config".into());
         }
@@ -129,28 +174,15 @@ impl Config {
                 return Err("invalid_config".into());
             }
         }
-        let valid_observer = match self.observer_engine.as_str() {
-            VERTEX_ENGINE => {
-                self.observer_model == VERTEX_MODEL && self.observer_effort == "medium"
-            }
-            "claude" => matches!(
-                self.observer_effort.as_str(),
-                "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
-            ),
-            "codex" => matches!(
-                self.observer_effort.as_str(),
-                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
-            ),
-            "pi" => matches!(
-                self.observer_effort.as_str(),
-                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-            ),
-            "agy" => !self.observer_model.is_empty() && matches!(self.observer_effort.as_str(), "low" | "medium" | "high")
-                && (!crate::engine::agy::model_encodes_effort(&self.observer_model)
-                    || self.observer_model.rsplit('-').next().is_some_and(|level| level.eq_ignore_ascii_case(&self.observer_effort))),
-            _ => false,
-        };
-        if !valid_observer {
+        if !validate_observer_route(
+            &self.observer_engine,
+            &self.observer_model,
+            &self.observer_effort,
+        ) || !validate_observer_route(
+            &self.adversarial_engine,
+            &self.adversarial_model,
+            &self.adversarial_effort,
+        ) {
             return Err("invalid_observer_config".into());
         }
         Ok(())
@@ -285,14 +317,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn agy_orchestrator_accepts_empty_and_legacy_effort_only() {
+        for effort in ["", "low", "medium", "high"] {
+            let config = Config { observer_engine: "agy".into(), observer_model: "gemini-pro-orchestrator".into(), observer_effort: effort.into(), ..Default::default() };
+            config.validate().unwrap();
+        }
+        for (model, effort) in [("gemini-pro-orchestrator", "xhigh"), ("gemini-custom", ""), ("gemini-pro-orchestrator-preview", "")] {
+            assert!(Config { observer_engine: "agy".into(), observer_model: model.into(), observer_effort: effort.into(), ..Default::default() }.validate().is_err());
+        }
+    }
+
+    #[test]
     fn agy_preferences_preserve_exact_model_and_encoded_effort() {
-        for (model, effort) in [("gemini-3.8-flash-high", "high"), ("gemini-4-argon-medium", "medium"), ("gemini-custom", "low")] {
+        for (model, effort) in [("gemini-4-hydrogen-xhigh", "xhigh"), ("gemini-3.8-flash-high", "high"), ("gemini-4-argon-medium", "medium"), ("gemini-custom", "low")] {
             let config = Config { observer_engine:"agy".into(), observer_model:model.into(), observer_effort:effort.into(), ..Default::default() };
             config.validate().unwrap();
             let value = serde_json::to_string(&Persisted::new(config.clone(), 12)).unwrap();
             assert_eq!(serde_json::from_str::<Persisted>(&value).unwrap().config(), config);
         }
-        for (model, effort) in [("gemini-3.8-flash-high", "medium"), ("gemini-custom", "xhigh"), ("", "medium")] {
+        for (model, effort) in [("gemini-4-hydrogen-xhigh", "high"), ("gemini-3.8-flash-high", "medium"), ("gemini-custom", "xhigh"), ("", "medium")] {
             assert!(Config { observer_engine:"agy".into(), observer_model:model.into(), observer_effort:effort.into(), ..Default::default() }.validate().is_err());
         }
     }
@@ -321,6 +364,15 @@ mod tests {
             ),
             (VERTEX_ENGINE, VERTEX_MODEL, "medium")
         );
+        assert!(!config.adversarial_enabled);
+        assert_eq!(
+            (
+                &*config.adversarial_engine,
+                &*config.adversarial_model,
+                &*config.adversarial_effort
+            ),
+            (VERTEX_ENGINE, VERTEX_MODEL, "medium")
+        );
         assert_eq!(stored.generation, 7);
     }
 
@@ -338,6 +390,10 @@ mod tests {
             observer_engine: "pi".into(),
             observer_model: String::new(),
             observer_effort: "high".into(),
+            adversarial_enabled: true,
+            adversarial_engine: "claude".into(),
+            adversarial_model: "claude-sonnet".into(),
+            adversarial_effort: "medium".into(),
             ..Config::default()
         };
         let encoded = serde_json::to_string(&Persisted::new(config.clone(), 13)).unwrap();
@@ -358,6 +414,10 @@ mod tests {
             ("observerEngine", serde_json::json!("cursor")),
             ("observerModel", serde_json::json!("other-vertex-model")),
             ("observerEffort", serde_json::json!("high")),
+            ("adversarialEnabled", serde_json::json!("yes")),
+            ("adversarialEngine", serde_json::json!("cursor")),
+            ("adversarialModel", serde_json::json!("other-vertex-model")),
+            ("adversarialEffort", serde_json::json!("high")),
             (
                 "displayTarget",
                 serde_json::json!({"mode":"fixed","id":"","label":"x"}),
@@ -376,10 +436,16 @@ mod tests {
         for model in ["bad model".into(), "x".repeat(257), "--inject".into()] {
             let config = Config {
                 observer_engine: "claude".into(),
-                observer_model: model,
+                observer_model: model.clone(),
                 ..Config::default()
             };
             assert!(config.validate().is_err());
+            let adv = Config {
+                adversarial_engine: "claude".into(),
+                adversarial_model: model,
+                ..Config::default()
+            };
+            assert!(adv.validate().is_err());
         }
     }
 

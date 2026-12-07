@@ -86,9 +86,11 @@ function Fixture() {
     <p className="mb-3 font-semibold" data-testid="active-source">当前来源：{activeSource?.label}</p>
     <p className="mb-3 text-xs" data-testid="native-focus-trace">焦点诊断：{JSON.stringify({ domFocus: document.hasFocus(), visibility: document.visibilityState, hash: location.hash, mainForeground: state.mainForeground, native: state.windows, runtime: runtimeTrace })}</p>
     <div className="mb-3 flex flex-wrap gap-2">
-      {(["a", "b"] as const).flatMap(source => (["completion", "aside"] as const).map(kind => <button className="rounded border p-2" key={source + kind} onClick={() => void action("assistant_notices_fixture_seed", { source, kind })}>种入 {source.toUpperCase()} {kind === "completion" ? "完成" : "旁白"}</button>))}
+      {(["a", "b"] as const).flatMap(source => Object.entries({ completion: "完成", aside: "旁白", debate: "对抗", "debate-long": "长对抗" }).map(([kind, label]) => <button className="rounded border p-2" key={source + kind} onClick={() => void action("assistant_notices_fixture_seed", { source, kind })}>种入 {source.toUpperCase()} {label}</button>))}
       <button className="rounded border p-2" onClick={() => void action("assistant_notices_fixture_control", { action: "clear" })}>测试记录全部已读</button>
       <button className="rounded border p-2" onClick={() => void action("assistant_notices_fixture_control", { action: "recreateOverlay" })}>重建提醒浮层</button>
+      <button className="rounded border p-2" onClick={() => void action("assistant_notices_fixture_control", { action: "scrollDebate" })}>测试滚动对比依据</button>
+      <button className="rounded border p-2" onClick={() => void action("assistant_notices_fixture_control", { action: "collapseDebate" })}>测试收起两条依据</button>
       <button className="rounded border p-2" onClick={() => void action("assistant_notices_fixture_control", { action: "close" })}>结束本测试窗口</button>
     </div>
     <button type="button" data-testid="click-through" onClick={() => setClicks(count => count + 1)} style={{ width: "100%", minHeight: 180, border: "3px dashed #3b82f6", background: "#3b82f61a", borderRadius: 12, fontSize: 22, marginBottom: 12 }}>

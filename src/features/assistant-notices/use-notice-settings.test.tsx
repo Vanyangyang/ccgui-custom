@@ -19,7 +19,8 @@ let container: HTMLDivElement;
 const model: AutoTitleModel = { engine: "codex", id: "astra", name: "Astra", provider: "Provider A", supportsEffort: true, effortLevels: ["medium", "high"], resolvedModel: null };
 function Harness() { current = useNoticeSettings(); return null; }
 beforeEach(() => {
-  status = { ...defaultNoticeConfig, available: true, observerAvailable: true, voiceAvailable: true, sourceEngines: ["codex", "cursor"], revision: 1, reason: "", model: "gemini-4-argon", effort: "medium", provider: "vertex" };
+  localStorage.clear();
+  status = { ...defaultNoticeConfig, available: true, observerAvailable: true, adversarialAvailable: true, voiceAvailable: true, sourceEngines: ["codex", "cursor"], revision: 1, reason: "", model: "gemini-4-argon", effort: "medium", provider: "vertex" };
   callbacks = {}; stops = [];
   mock.listen.mockReset().mockImplementation(async (event: string, callback: typeof callbacks[string]) => { callbacks[event] = callback; const stop = vi.fn(); stops.push(stop); return stop; });
   mock.models.mockReset().mockResolvedValue([model]);

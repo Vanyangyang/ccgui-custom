@@ -3,9 +3,9 @@ use super::*;
 use std::collections::VecDeque;
 
 const CHECKPOINT_TTL_MS: u64 = 180_000;
-const ATTEMPT_INTERVAL_MS: u64 = 30_000;
+const ATTEMPT_INTERVAL_MS: u64 = 15_000;
 const CHECKPOINT_CHARS: usize = 1_500;
-const MIN_CHECKPOINT_CHARS: usize = 80;
+const MIN_CHECKPOINT_CHARS: usize = 40;
 const FINGERPRINT_CAP: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

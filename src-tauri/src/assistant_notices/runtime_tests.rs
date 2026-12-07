@@ -11,9 +11,11 @@ fn inner() -> Inner {
         storage_error: None,
         window_error: false,
         observer_available: true,
+        adversarial_available: true,
         observer_storage_error: false,
         observer_error: None,
         observer_route: Some([1; 32]),
+        adversarial_route: Some([2; 32]),
         source_engines: crate::config::ENGINES
             .iter()
             .map(|engine| engine.to_string())
@@ -28,6 +30,7 @@ fn inner() -> Inner {
         focus: HashMap::new(),
         jobs: HashMap::new(),
         holds: HashMap::new(),
+        debate_review: None,
         dragging: false,
         last_reap: 0,
         desktop_ids: Vec::new(),
@@ -68,6 +71,7 @@ fn focus(inner: &mut Inner, notice: &str, expires: u64) -> oneshot::Receiver<Res
             generation: inner.generation,
             notice_id: notice.into(),
             source_key: source().key(),
+            debate_choice: None,
             expires,
             result: tx,
         },
@@ -120,6 +124,7 @@ async fn conflicting_or_failed_settings_keep_the_live_policy_and_success_cancels
         Job {
             ticket: ticket.clone(),
             abort: running.abort_handle(),
+            is_progress: false,
         },
     );
     let original = state.config.clone();
@@ -340,6 +345,31 @@ fn reattachment_fails_waiter_and_old_document_cannot_read() {
         Err("stale_document".into())
     );
     assert!(!store.get("notice").unwrap().unwrap().read);
+}
+
+#[test]
+fn open_review_keeps_its_notice_alive_after_the_reminder_releases_hover() {
+    let store = inbox();
+    let source = source();
+    store.add_aside("reviewed", &source, "turn", "Read this debate", "Context", 1_000, ASIDE_LINGER_MS).unwrap();
+    let mut state = inner();
+    state.debate_review = Some(debate_window::Review {
+        notice_id: "reviewed".into(),
+        live: true,
+        window_token: uuid::Uuid::new_v4(),
+        first_content_fit: true,
+    });
+    assert!(!state.live_debate_review("another-notice"));
+    Service::hold(&store, &mut state, "reviewed", true, 2_000).unwrap();
+    Service::hold(&store, &mut state, "reviewed", false, 3_000).unwrap();
+    store.add_aside("another-notice", &source, "next-turn", "New view", "New context", 4_000, ASIDE_LINGER_MS).unwrap();
+    assert_eq!(store.get("reviewed").unwrap().unwrap().expires_at_ms, None);
+    assert!(store.expire(50_000).unwrap());
+    assert!(!store.get("reviewed").unwrap().unwrap().read);
+    assert!(store.get("another-notice").unwrap().unwrap().read);
+    state.debate_review = None;
+    Service::release_hold(&store, &mut state, "reviewed", 50_000).unwrap();
+    assert_eq!(store.get("reviewed").unwrap().unwrap().expires_at_ms, Some(73_000));
 }
 
 #[test]
@@ -719,7 +749,7 @@ fn bounded_drain_does_not_starve_old_generations_and_duplicate_commit_does_not_r
     state.generation = 100;
     let source = Service::source(&state, &first);
     store.record_completion(&first, &source).unwrap();
-    store.mark_read(&first.id).unwrap();
+    store.mark_read(&first.id, 10_000).unwrap();
     let mut changed = false;
     let first_batch = Service::drain(
         &mut state,
@@ -815,7 +845,7 @@ fn switching_observer_off_clears_active_asides_but_preserves_pins_in_history_and
         let mut state = inner();
         state.config = config;
         Service::hold(&store, &mut state, "unpinned", true, 104).unwrap();
-        assert!(state.clear_disabled_asides(&store, 105).unwrap());
+        assert!(state.clear_inactive_asides(&store, 105).unwrap());
         assert!(state.holds.is_empty());
         assert_eq!(
             store
@@ -887,12 +917,12 @@ fn history_returns_recent_asides_including_expired_and_read_plus_unread_completi
     for index in 0..12 {
         let at = 100 + index * 20_000;
         aside(&store, &format!("aside-{index}"), &source(), at);
-        store.mark_read(&format!("aside-{index}")).unwrap();
+        store.mark_read(&format!("aside-{index}"), 10_000).unwrap();
     }
     store
         .record_completion(&completion("read-completion", 250_000), &source())
         .unwrap();
-    store.mark_read("read-completion").unwrap();
+    store.mark_read("read-completion", 10_000).unwrap();
     let mut other_source = source();
     other_source.session_id = "other-session".into();
     let mut pending = completion("unread-completion", 260_000);
@@ -1199,7 +1229,7 @@ fn progress_is_bounded_once_only_and_never_creates_or_reads_a_completion() {
     )
     .unwrap());
     assert!(state.policy.finish(&ticket, at + 2));
-    store.mark_read(&ticket.id).unwrap();
+    store.mark_read(&ticket.id, 10_000).unwrap();
     assert!(
         Service::prepare_observation(&mut state, &store, Some(&outbox), &candidate, at + 120_001)
             .unwrap()
@@ -1235,6 +1265,7 @@ fn progress_and_terminal_share_pending_capacity_and_source_cooldown() {
     let same = terminal("native-session");
     let other = terminal("other-session");
     let third = terminal("third-session");
+    let fourth = terminal("fourth-session");
     assert!(
         Service::prepare_observation(&mut state, &store, Some(&outbox), &same, at + 1)
             .unwrap()
@@ -1248,15 +1279,315 @@ fn progress_and_terminal_share_pending_capacity_and_source_cooldown() {
     assert!(
         Service::prepare_observation(&mut state, &store, Some(&outbox), &third, at + 1)
             .unwrap()
+            .is_some()
+    );
+    assert!(
+        Service::prepare_observation(&mut state, &store, Some(&outbox), &fourth, at + 1)
+            .unwrap()
             .is_none()
     );
-    assert_eq!(state.policy.pending_count(at + 1), 2);
-    assert!(state.policy.finish(&ticket, at + 2));
+    assert_eq!(state.policy.pending_count(at + 1), policy::ACTIVE_LIMIT);
+    // Showing an aside enters the post-shown cooldown, blocking immediate terminal re-evaluation.
+    assert!(state.policy.finish_with_outcome(&ticket, true, at + 2));
     assert!(
         Service::prepare_observation(&mut state, &store, Some(&outbox), &same, at + 3)
             .unwrap()
             .is_none()
     );
+    // After COMPLETION_SHOWN_COOLDOWN_MS, the terminal completion is admitted even before SHOWN_COOLDOWN_MS.
+    let completion_ticket = Service::prepare_observation(
+        &mut state,
+        &store,
+        Some(&outbox),
+        &same,
+        at + 2 + policy::COMPLETION_SHOWN_COOLDOWN_MS,
+    )
+    .unwrap();
+    assert!(completion_ticket.is_some());
+}
+
+#[tokio::test]
+async fn completion_cancels_unfinished_progress_and_gets_an_observation() {
+    let (outbox, recorder, mut state, store, _) = progress_setup();
+    emit_progress(&recorder, "run", "native-session");
+    let at = now() + 1;
+    let progress = take_progress(&mut state, &store, &outbox, at);
+    let progress_ticket =
+        Service::prepare_observation(&mut state, &store, Some(&outbox), &progress, at)
+            .unwrap()
+            .unwrap();
+    let running = tokio::spawn(std::future::pending::<()>());
+    state.jobs.insert(
+        progress.source.key(),
+        Job {
+            ticket: progress_ticket.clone(),
+            abort: running.abort_handle(),
+            is_progress: true,
+        },
+    );
+
+    for (seq, kind, data) in [
+        (
+            2,
+            "message",
+            serde_json::json!({
+                "role":"assistant", "text":"The final replay confirmed two different cache ratios."
+            }),
+        ),
+        (3, "turn_complete", serde_json::json!({})),
+    ] {
+        recorder
+            .observe_event(&serde_json::json!({
+                "runId":"run", "engine":"codex", "sessionId":"native-session",
+                "seq":seq, "kind":kind, "data":data
+            }))
+            .unwrap();
+    }
+
+    let at = now().max(at) + 1;
+    let completions =
+        Service::drain(&mut state, &store, &outbox, at, &mut false, |_| Ok(false)).unwrap();
+    let [(source, pending, policy_generation)] = completions.as_slice() else {
+        panic!("expected one newly recorded completion");
+    };
+    assert_eq!(pending.started_at_ms, progress.started_at_ms);
+    assert!(!Service::commit_observation(
+        &mut state,
+        &store,
+        Some(&outbox),
+        &progress,
+        &progress_ticket,
+        "Late progress result",
+        "",
+        at,
+    )
+    .unwrap());
+
+    let terminal = Observation {
+        source: source.clone(),
+        snapshot: Service::snapshot(source, pending).unwrap(),
+        started_at_ms: pending.started_at_ms,
+        captured_at_ms: pending.completed_at_ms,
+        policy_generation: *policy_generation,
+        checkpoint: None,
+    };
+    let terminal_ticket =
+        Service::prepare_observation(&mut state, &store, Some(&outbox), &terminal, at)
+            .unwrap()
+            .expect("completion should get an evaluation after progress became unpublishable");
+    assert!(!state.policy.current(&progress_ticket, at));
+    assert!(running.await.unwrap_err().is_cancelled());
+    assert!(Service::commit_observation(
+        &mut state,
+        &store,
+        Some(&outbox),
+        &terminal,
+        &terminal_ticket,
+        "A finding from the completed response",
+        "",
+        at,
+    )
+    .unwrap());
+}
+
+#[test]
+fn recent_aside_context_pinned_budget_and_adversarial_draft_work_end_to_end() {
+    let store = inbox();
+    let src = source();
+    let obs_a = NoticeObserver {
+        engine: "agy_vertex".into(),
+        model: "gemini-4-argon".into(),
+        effort: "medium".into(),
+        persona: Some("architect".into()),
+    };
+    let obs_b = NoticeObserver {
+        engine: "codex".into(),
+        model: "gpt-5.4".into(),
+        effort: "high".into(),
+        persona: Some("minimalist".into()),
+    };
+    let entries = vec![
+        NoticeEntry {
+            observer: obs_a.clone(),
+            tease: "建议把状态边界收口".into(),
+            body: "避免后续跨模块污染。".into(),
+        },
+        NoticeEntry {
+            observer: obs_b.clone(),
+            tease: "现状改动足够简单".into(),
+            body: "额外抽象会增加阅读成本。".into(),
+        },
+    ];
+    let committed = store
+        .add_aside_full(
+            "adv-1",
+            &src,
+            Some(&obs_a),
+            entries,
+            None,
+            "turn-1",
+            "建议把状态边界收口",
+            "fallback",
+            1_000,
+            ASIDE_LINGER_MS,
+        )
+        .unwrap()
+        .notice
+        .unwrap();
+    let (summaries, personas) = Service::recent_aside_context(&store, &src.key(), "zh-CN");
+    assert_eq!(summaries.len(), 1);
+    let primary_slot = committed.debate_primary_slot.unwrap() as usize;
+    let secondary_slot = 1 - primary_slot;
+    assert!(summaries[0].contains("全局推演") && summaries[0].contains("极简拆解"));
+    assert_eq!(personas[primary_slot], "architect");
+    assert_eq!(personas[secondary_slot], "minimalist");
+
+    let full_draft = draft_text_for_notice(&committed, "zh-CN", None).unwrap();
+    assert!(full_draft.contains("对抗旁白视角"));
+    let labels = ["视角 A", "视角 B"];
+    assert!(full_draft.contains(&format!("{} · 全局推演（Gemini 4 Argon · medium）", labels[primary_slot])));
+    assert!(full_draft.contains(&format!("{} · 极简拆解（gpt-5.4 · high）", labels[secondary_slot])));
+    let right_draft = draft_text_for_notice(&committed, "zh-CN", Some(secondary_slot)).unwrap();
+    assert!(right_draft.contains("「极简拆解」"));
+    assert!(right_draft.contains("现状改动足够简单"));
+    assert!(!right_draft.contains("建议把状态边界收口"));
+    assert_eq!(
+        draft_text_for_notice(&committed, "zh-CN", Some(2)).unwrap_err(),
+        "invalid_action"
+    );
+
+    let mut state = inner();
+    state.config.observer_enabled = true;
+    assert!(state.can_present_debate(&committed, 1_001, true));
+    assert!(!state.can_present_debate(&committed, 1_001, false));
+    assert!(!state.can_present_debate(&committed, 1_000 + ASIDE_LINGER_MS, true));
+    state.config.paused = true;
+    assert!(!state.can_present_debate(&committed, 1_001, true));
+
+    // Pinning 3 asides must not prevent preparing a fresh observation.
+    store.set_pinned("adv-1", true, 1_001).unwrap();
+    for i in 2..=3 {
+        let id = format!("pin-{i}");
+        store
+            .add_aside(&id, &src, "turn-1", &format!("Pinned {i}"), "body", 1_000 + i, ASIDE_LINGER_MS)
+            .unwrap();
+        store.set_pinned(&id, true, 1_010 + i).unwrap();
+    }
+    let mut state = inner();
+    state.config.observer_enabled = true;
+    state.reconfigure(2_000);
+    let pending = completion("comp-after-pins", 2_000);
+    let candidate = Observation {
+        source: src.clone(),
+        snapshot: Service::snapshot(&src, &pending).unwrap(),
+        started_at_ms: pending.started_at_ms,
+        captured_at_ms: pending.completed_at_ms,
+        policy_generation: state.policy_epoch,
+        checkpoint: None,
+    };
+    assert!(
+        Service::prepare_observation(&mut state, &store, None, &candidate, 2_000)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn adversarial_observation_requires_both_routes_and_both_viewpoints() {
+    let store = inbox();
+    let mut state = inner();
+    state.config.observer_enabled = true;
+    state.config.adversarial_enabled = true;
+    state.adversarial_available = false;
+    state.reconfigure(100);
+    let src = source();
+    let pending = completion("terminal", 100);
+    let mut candidate = Observation {
+        snapshot: Service::snapshot(&src, &pending).unwrap(),
+        source: src,
+        started_at_ms: pending.started_at_ms,
+        captured_at_ms: pending.completed_at_ms,
+        policy_generation: state.policy_epoch,
+        checkpoint: None,
+    };
+    assert!(!state.observer_ready(100));
+    assert!(
+        Service::prepare_observation(&mut state, &store, None, &candidate, 100)
+            .unwrap()
+            .is_none()
+    );
+    state.adversarial_available = true;
+    state.reconfigure(101);
+    candidate.policy_generation = state.policy_epoch;
+    let ticket = Service::prepare_observation(&mut state, &store, None, &candidate, 101)
+        .unwrap()
+        .unwrap();
+    let pair = ["architect", "minimalist"].map(|persona| NoticeEntry {
+        observer: NoticeObserver {
+            engine: "agy".into(),
+            model: "gemini-4-neon-high".into(),
+            effort: "high".into(),
+            persona: Some(persona.into()),
+        },
+        tease: format!("A finding from {persona}"),
+        body: format!("Supporting detail from {persona}"),
+    });
+    for only in &pair {
+        assert!(!Service::commit_observation_full(
+            &mut state, &store, None, &candidate, Some(&only.observer),
+            Vec::new(), &ticket, &only.tease, &only.body, 102,
+        ).unwrap());
+    }
+    assert!(store.get(&ticket.id).unwrap().is_none());
+    assert!(Service::commit_observation_full(
+        &mut state,
+        &store,
+        None,
+        &candidate,
+        Some(&pair[0].observer),
+        pair.to_vec(),
+        &ticket,
+        &pair[0].tease,
+        &pair[0].body,
+        103,
+    ).unwrap());
+    let notice = store.get(&ticket.id).unwrap().unwrap();
+    assert_eq!(notice.entries.len(), 2);
+    assert!(notice.degraded.is_none());
+}
+
+#[test]
+fn switching_to_adversarial_hides_live_ordinary_cards_without_losing_history() {
+    let store = inbox();
+    let src = source();
+    store.record_completion(&completion("completion", 100), &src).unwrap();
+    aside(&store, "ordinary", &src, 101);
+    aside(&store, "pinned-ordinary", &src, 102);
+    store.set_pinned("pinned-ordinary", true, 103).unwrap();
+    let mut state = inner();
+    state.config.observer_enabled = true;
+    assert_eq!(state.desktop_notices(store.unread(104).unwrap(), 104).len(), 3);
+    Service::hold(&store, &mut state, "ordinary", true, 104).unwrap();
+
+    state.config.adversarial_enabled = true;
+    assert_eq!(
+        store.unread(105).unwrap().iter()
+            .filter(|notice| state.live_notice_matches_mode(notice))
+            .map(|notice| notice.id.as_str())
+            .collect::<Vec<_>>(),
+        ["completion"]
+    );
+    let desktop = state.desktop_notices(store.unread(105).unwrap(), 105);
+    assert_eq!(desktop.len(), 1);
+    assert_eq!(desktop[0].id, "completion");
+    assert!(state.clear_inactive_asides(&store, 105).unwrap());
+    assert!(state.holds.is_empty());
+    assert!(store.get("ordinary").unwrap().unwrap().read);
+    let pin = store.get("pinned-ordinary").unwrap().unwrap();
+    assert!(pin.pinned && !pin.read);
+    assert_eq!(recent_history(&store, None, 105).unwrap().len(), 3);
+    state.config.adversarial_enabled = false;
+    assert_eq!(state.desktop_notices(store.unread(106).unwrap(), 106).len(), 2);
 }
 
 #[test]

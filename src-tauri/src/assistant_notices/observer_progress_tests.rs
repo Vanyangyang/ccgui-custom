@@ -154,26 +154,26 @@ fn tool_args_results_and_assistant_patches_do_not_trigger_capture() {
 }
 
 #[test]
-fn attempts_are_throttled_at_thirty_seconds_and_old_ack_cannot_erase_replacement() {
+fn attempts_are_throttled_at_fifteen_seconds_and_old_ack_cannot_erase_replacement() {
     let (_scratch, outbox, recorder, clock) = progress_fixture();
     register(&recorder, "run");
     snapshot(&recorder, 1, &summary("first"));
     let old = checkpoint(&outbox, 1_000);
-    clock.store(30_999, Ordering::SeqCst);
+    clock.store(15_999, Ordering::SeqCst);
     snapshot(&recorder, 2, &summary("second"));
-    assert_eq!(checkpoint(&outbox, 30_999).id, old.id);
-    clock.store(31_000, Ordering::SeqCst);
+    assert_eq!(checkpoint(&outbox, 15_999).id, old.id);
+    clock.store(16_000, Ordering::SeqCst);
     snapshot(&recorder, 3, &summary("second"));
-    let replacement = checkpoint(&outbox, 31_000);
+    let replacement = checkpoint(&outbox, 16_000);
     assert_ne!(replacement.id, old.id);
     outbox.finish_checkpoint(&old.id).unwrap();
-    assert_eq!(checkpoint(&outbox, 31_000), replacement);
+    assert_eq!(checkpoint(&outbox, 16_000), replacement);
     // Progress ACK leaves the original completion start available.
     outbox.finish_checkpoint(&replacement.id).unwrap();
     assert_eq!(outbox.pending(10).unwrap().len(), 1);
     assert_eq!(
         outbox
-            .with_current_checkpoint(&replacement, 31_000, || true)
+            .with_current_checkpoint(&replacement, 16_000, || true)
             .unwrap(),
         Some(true)
     );
@@ -227,17 +227,17 @@ fn readiness_pause_old_policy_future_time_and_ttl_reject_copied_checkpoints() {
 fn unknown_readiness_still_throttles_attempts_and_short_unicode_text_is_ignored() {
     let (_scratch, outbox, recorder, clock) = fixture();
     register(&recorder, "run");
-    snapshot(&recorder, 1, &"🙂".repeat(79));
+    snapshot(&recorder, 1, &"🙂".repeat(39));
     assert_eq!(stored_count(&outbox), 0);
-    snapshot(&recorder, 2, &"🙂".repeat(80));
+    snapshot(&recorder, 2, &"🙂".repeat(40));
     assert_eq!(stored_count(&outbox), 0);
     outbox.set_observer_ready(11, 1_000_000).unwrap();
-    clock.store(30_999, Ordering::SeqCst);
-    snapshot(&recorder, 3, &"🙂".repeat(80));
+    clock.store(15_999, Ordering::SeqCst);
+    snapshot(&recorder, 3, &"🙂".repeat(40));
     assert_eq!(stored_count(&outbox), 0);
-    clock.store(31_000, Ordering::SeqCst);
+    clock.store(16_000, Ordering::SeqCst);
     snapshot(&recorder, 4, &format!(" {} ", "🙂".repeat(2_000)));
-    let captured = checkpoint(&outbox, 31_000);
+    let captured = checkpoint(&outbox, 16_000);
     assert_eq!(captured.summary.chars().count(), 1_500);
     assert!(captured.summary.chars().all(|character| character == '🙂'));
 }
@@ -335,13 +335,13 @@ fn progress_failure_is_throttled_and_cannot_poison_completion() {
         .lock()
         .execute_batch("DROP TRIGGER fail_progress;")
         .unwrap();
-    clock.store(30_999, Ordering::SeqCst);
+    clock.store(15_999, Ordering::SeqCst);
     snapshot(&recorder, 2, &summary("first"));
     assert_eq!(stored_count(&outbox), 0);
-    clock.store(31_000, Ordering::SeqCst);
+    clock.store(16_000, Ordering::SeqCst);
     snapshot(&recorder, 3, &summary("first"));
     assert_eq!(stored_count(&outbox), 1);
-    let copied = checkpoint(&outbox, 31_000);
+    let copied = checkpoint(&outbox, 16_000);
     outbox.connection.lock().execute_batch("CREATE TRIGGER fail_progress_delete BEFORE DELETE ON observer_checkpoints BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
     emit(&recorder, "run", 4, "done", json!({}));
     let done = outbox.pending(10).unwrap().pop().unwrap();
@@ -349,7 +349,7 @@ fn progress_failure_is_throttled_and_cannot_poison_completion() {
     assert_eq!(done.summary, summary("first"));
     assert_eq!(
         outbox
-            .with_current_checkpoint(&copied, 31_000, || panic!(
+            .with_current_checkpoint(&copied, 16_000, || panic!(
                 "terminal metadata must fence stale copies"
             ))
             .unwrap(),

@@ -6,6 +6,7 @@ export const defaultNoticeConfig: AssistantNoticesConfig = {
   voiceEnabled: true, displayTarget: { mode: "active" },
   bodyTextPercent: 100, titleTextPercent: 100, interfaceTextPercent: 100,
   observerEngine: "agy_vertex", observerModel: "gemini-4-argon", observerEffort: "medium",
+  adversarialEnabled: false, adversarialEngine: "agy_vertex", adversarialModel: "gemini-4-argon", adversarialEffort: "medium",
 };
 
 /** Placeholder shown disabled until native settings load; native owns the real defaults. */
@@ -16,9 +17,11 @@ export const defaultCompletionAudio: CompletionAudioSettings = {
 /** Explicitly exclude status metadata from writes. */
 export function noticeConfig(value: AssistantNoticesConfig): AssistantNoticesConfig {
   const { enabled, observerEnabled, paused, focusMode, voiceEnabled, displayTarget,
-    bodyTextPercent, titleTextPercent, interfaceTextPercent, observerEngine, observerModel, observerEffort } = value;
+    bodyTextPercent, titleTextPercent, interfaceTextPercent, observerEngine, observerModel, observerEffort,
+    adversarialEnabled = false, adversarialEngine = "agy_vertex", adversarialModel = "gemini-4-argon", adversarialEffort = "medium" } = value;
   return { enabled, observerEnabled, paused, focusMode, voiceEnabled, displayTarget,
-    bodyTextPercent, titleTextPercent, interfaceTextPercent, observerEngine, observerModel, observerEffort };
+    bodyTextPercent, titleTextPercent, interfaceTextPercent, observerEngine, observerModel, observerEffort,
+    adversarialEnabled, adversarialEngine, adversarialModel, adversarialEffort };
 }
 
 type NoticeStyle = CSSProperties & Record<"--notice-body-scale" | "--notice-title-scale" | "--notice-interface-scale", number>;

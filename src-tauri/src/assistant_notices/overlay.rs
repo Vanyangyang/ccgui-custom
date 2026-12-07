@@ -9,7 +9,7 @@ use std::sync::{
 use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, WebviewWindow};
 
 pub const LABEL: &str = "assistant-notices";
-const WIDTH: f64 = 360.0;
+const WIDTH: f64 = 388.0;
 const MAX_HEIGHT: f64 = 680.0;
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Position {

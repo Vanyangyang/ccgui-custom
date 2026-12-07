@@ -54,7 +54,7 @@ fn completion_replay_preserves_read_and_rejects_mutated_payload() {
         db.record_completion(&p, &s).unwrap().status,
         CommitStatus::Recorded
     );
-    assert!(db.mark_read(&p.id).unwrap());
+    assert!(db.mark_read(&p.id, 100).unwrap());
     let mut renamed = s.clone();
     renamed.label = "Renamed".into();
     let replay = db.record_completion(&p, &renamed).unwrap();
@@ -81,7 +81,7 @@ fn latest_order_and_old_id_dismissal() {
         .unwrap();
     db.record_completion(&pending("new", &s, 20, 30), &s)
         .unwrap();
-    assert!(!db.mark_read("old").unwrap());
+    assert!(!db.mark_read("old", 100).unwrap());
     assert_eq!(
         db.record_completion(&pending("late", &s, 15, 200), &s)
             .unwrap()
@@ -172,7 +172,7 @@ fn bounds_and_capacity_never_evict_unread() {
         "inbox_capacity"
     );
     assert_eq!(db.history(1000).unwrap().len(), 512);
-    db.mark_read("e0").unwrap();
+    db.mark_read("e0", 100).unwrap();
     db.add_aside("a", &s, "t", "hello", "body", 100_000, 8000)
         .unwrap();
     assert!(db.get("e0").unwrap().is_none());
@@ -206,15 +206,22 @@ fn asides_expire_pin_deduplicate_and_limit_active() {
         CommitStatus::Duplicate
     );
     assert!(db.set_pinned("a", true, 100_001).unwrap());
+    // Pinning moves "a" out of the unpinned slot budget, so 3 fresh unpinned asides still fit.
     db.add_aside("b", &s, "t", "second", "body", 100_002, 8000)
         .unwrap();
+    db.add_aside("c", &s, "t", "third", "body", 100_003, 8000)
+        .unwrap();
+    db.add_aside("d", &s, "t", "fourth", "body", 100_004, 8000)
+        .unwrap();
     assert_eq!(
-        db.add_aside("c", &s, "t", "third", "body", 100_003, 8000)
+        db.add_aside("e", &s, "t", "fifth", "body", 100_005, 8000)
             .unwrap_err(),
         "aside_capacity"
     );
-    assert!(db.expire(108_002).unwrap());
+    assert!(db.expire(108_004).unwrap());
     assert!(db.get("b").unwrap().unwrap().read);
+    assert!(db.get("c").unwrap().unwrap().read);
+    assert!(db.get("d").unwrap().unwrap().read);
     assert!(!db.get("a").unwrap().unwrap().read);
     assert_eq!(
         db.add_aside("a", &s, "t", "  Hello\n WORLD ", "body", 100_000, 8000)
@@ -228,9 +235,9 @@ fn asides_expire_pin_deduplicate_and_limit_active() {
     assert_eq!(db.get("a").unwrap().unwrap().expires_at_ms, Some(128_000));
     db.set_expiry("a", None).unwrap();
     assert!(!db.expire(200_000).unwrap());
-    db.mark_read("a").unwrap();
+    db.mark_read("a", 100).unwrap();
     assert_eq!(
-        db.add_aside("new", &s, "t", "hello world", "body", 190_000, 8000)
+        db.add_aside("new", &s, "t", "hello world", "body", 160_000, 8000)
             .unwrap()
             .status,
         CommitStatus::Recorded
@@ -263,7 +270,7 @@ fn read_source_slots_can_be_reclaimed_without_blocking_new_sources() {
         db.record_completion(&pending(&format!("event{i}"), &s, 1, 2), &s)
             .unwrap();
     }
-    db.mark_read("event0").unwrap();
+    db.mark_read("event0", 100).unwrap();
     let s = source("fresh");
     assert_eq!(
         db.record_completion(&pending("fresh-event", &s, 3, 4), &s)
@@ -276,7 +283,7 @@ fn read_source_slots_can_be_reclaimed_without_blocking_new_sources() {
 }
 
 #[test]
-fn dedup_includes_epoch_zero_and_exact_ninety_second_boundary() {
+fn dedup_includes_epoch_zero_and_exact_sixty_second_boundary() {
     let db = memory();
     let s = source("one");
     db.add_aside("zero", &s, "t", "HELLO", "body", 0, 8000)
@@ -288,7 +295,7 @@ fn dedup_includes_epoch_zero_and_exact_ninety_second_boundary() {
         CommitStatus::Duplicate
     );
     assert_eq!(
-        db.add_aside("boundary", &s, "t", "hello", "body", 90_000, 8000)
+        db.add_aside("boundary", &s, "t", "hello", "body", 60_000, 8000)
             .unwrap()
             .status,
         CommitStatus::Recorded
@@ -296,27 +303,294 @@ fn dedup_includes_epoch_zero_and_exact_ninety_second_boundary() {
 }
 
 #[test]
-fn aside_persists_observer_model_and_effort_metadata() {
+fn aside_persists_observer_persona_entries_and_source_scoped_history() {
     let db = memory();
     let s = source("one");
-    let observer = NoticeObserver {
+    let other = source("two");
+    let observer_a = NoticeObserver {
         engine: "agy_vertex".into(),
         model: "gemini-4-argon".into(),
         effort: "medium".into(),
+        persona: Some("architect".into()),
     };
+    let observer_b = NoticeObserver {
+        engine: "agy".into(),
+        model: "gemini-pro-orchestrator".into(),
+        effort: String::new(),
+        persona: Some("minimalist".into()),
+    };
+    let entries = vec![
+        NoticeEntry {
+            observer: observer_a.clone(),
+            tease: "先把边界收口".into(),
+            body: "避免跨模块耦合。".into(),
+        },
+        NoticeEntry {
+            observer: observer_b.clone(),
+            tease: "直接做最薄改动".into(),
+            body: "过度分层反而难维护。".into(),
+        },
+    ];
     let commit = db
-        .add_aside_with_observer(
-            "aside-obs",
+        .add_aside_full(
+            "aside-adv",
             &s,
-            Some(&observer),
+            Some(&observer_a),
+            entries.clone(),
+            None,
             "turn-1",
-            "Tease",
-            "Body",
+            "先把边界收口",
+            "摘要",
             1000,
-            18_000,
+            24_000,
         )
         .unwrap();
     assert_eq!(commit.status, CommitStatus::Recorded);
-    let stored = db.get("aside-obs").unwrap().unwrap();
-    assert_eq!(stored.observer, Some(observer));
+    let stored = db.get("aside-adv").unwrap().unwrap();
+    assert_eq!(stored.observer, Some(observer_a.clone()));
+    let primary_slot = stored.debate_primary_slot.unwrap() as usize;
+    assert_eq!(stored.entries[primary_slot], entries[0]);
+    assert_eq!(stored.entries[1 - primary_slot], entries[1]);
+    assert_eq!(stored.degraded, None);
+    // Reject single-entry adversarial payload.
+    assert_eq!(
+        db.add_aside_full(
+            "aside-bad",
+            &s,
+            None,
+            vec![entries[0].clone()],
+            None,
+            "turn-1",
+            "only one",
+            "body",
+            1001,
+            24_000,
+        )
+        .unwrap_err(),
+        "invalid_aside"
+    );
+    let degraded = NoticeDegraded {
+        stage: "primary".into(),
+        engine: "agy".into(),
+        model: "gemini-4-neon-xhigh".into(),
+        effort: "xhigh".into(),
+        reason: "observer_timeout".into(),
+    };
+    // Reject degraded flag attached to a full 2-entry debate card.
+    assert_eq!(
+        db.add_aside_full(
+            "aside-bad-degraded-pair",
+            &s,
+            Some(&observer_a),
+            entries.clone(),
+            Some(degraded.clone()),
+            "turn-1",
+            "both and degraded",
+            "body",
+            1001,
+            24_000,
+        )
+        .unwrap_err(),
+        "invalid_aside"
+    );
+    // Reject degraded metadata with invalid stage.
+    assert_eq!(
+        db.add_aside_full(
+            "aside-bad-degraded-stage",
+            &s,
+            Some(&observer_b),
+            Vec::new(),
+            Some(NoticeDegraded {
+                stage: "unknown".into(),
+                ..degraded.clone()
+            }),
+            "turn-1",
+            "invalid stage",
+            "body",
+            1001,
+            24_000,
+        )
+        .unwrap_err(),
+        "invalid_aside"
+    );
+    // Persist single-card adversarial fallback reason cleanly.
+    let fallback = db
+        .add_aside_full(
+            "aside-fallback",
+            &s,
+            Some(&observer_b),
+            Vec::new(),
+            Some(degraded.clone()),
+            "turn-1",
+            "容灾单视角",
+            "主来源超时后由对抗来源补位。",
+            1002,
+            24_000,
+        )
+        .unwrap();
+    assert_eq!(fallback.status, CommitStatus::Recorded);
+    let stored_fallback = db.get("aside-fallback").unwrap().unwrap();
+    assert_eq!(stored_fallback.degraded, Some(degraded.clone()));
+
+    assert_eq!(stored_fallback.debate_primary_slot, None);
+    assert_eq!(
+        db.present_debate(&stored_fallback, 1_003).unwrap_err(),
+        "invalid_aside"
+    );
+
+    db.add_aside(
+        "aside-other",
+        &other,
+        "turn-2",
+        "other source",
+        "body",
+        1_003,
+        24_000,
+    )
+    .unwrap();
+    let recent = db.recent_source_asides(&s.key(), 4).unwrap();
+    assert_eq!(
+        recent
+            .iter()
+            .map(|notice| notice.id.as_str())
+            .collect::<Vec<_>>(),
+        ["aside-fallback", "aside-adv"]
+    );
+}
+
+#[test]
+fn debate_exposures_and_final_choices_are_idempotent_and_durable() {
+    let path = std::env::temp_dir().join(format!("ccgui-debate-{}.sqlite", uuid::Uuid::new_v4()));
+    let s = source("one");
+    let primary = NoticeObserver {
+        engine: "claude".into(),
+        model: "opus".into(),
+        effort: "high".into(),
+        persona: Some("architect".into()),
+    };
+    let secondary = NoticeObserver {
+        engine: "agy".into(),
+        model: "neon".into(),
+        effort: "high".into(),
+        persona: Some("minimalist".into()),
+    };
+    let add_comparison = |db: &Store, id: &str, at: u64| {
+        let entries = [&primary, &secondary]
+            .into_iter()
+            .map(|observer| NoticeEntry {
+                observer: observer.clone(),
+                tease: format!("{} perspective", observer.model),
+                body: "Private opinion".into(),
+            })
+            .collect();
+        db.add_aside_full(
+            id,
+            &s,
+            Some(&primary),
+            entries,
+            None,
+            "turn",
+            id,
+            "Private comparison",
+            at,
+            24_000,
+        )
+        .unwrap()
+        .notice
+        .unwrap()
+    };
+    let (slot, second_slot) = {
+        let db = Store::open(&path).unwrap();
+        let chosen = add_comparison(&db, "chosen", 1_000);
+        let slot = chosen.debate_primary_slot.unwrap();
+        assert_eq!(add_comparison(&db, "chosen", 1_000), chosen);
+        db.present_debate(&chosen, 1_001).unwrap();
+        db.present_debate(&chosen, 1_002).unwrap();
+        assert!(db
+            .complete_focus_action("chosen", "wrong-source", Some(DebateChoice::Both), 1_003)
+            .is_err());
+        let choice = if slot == 0 {
+            DebateChoice::First
+        } else {
+            DebateChoice::Second
+        };
+        db.complete_focus_action("chosen", &s.key(), Some(choice), 1_004)
+            .unwrap();
+        db.complete_focus_action("chosen", &s.key(), Some(DebateChoice::Both), 1_005)
+            .unwrap();
+
+        let both = add_comparison(&db, "both-1", 2_000);
+        db.present_debate(&both, 2_001).unwrap();
+        db.complete_focus_action(&both.id, &s.key(), Some(DebateChoice::Both), 2_002)
+            .unwrap();
+
+        let unselected = add_comparison(&db, "unselected", 3_000);
+        db.present_debate(&unselected, 3_001).unwrap();
+        let never_shown = add_comparison(&db, "not-shown", 4_000);
+        db.mark_read(&never_shown.id, 4_001).unwrap();
+        db.expire(30_000).unwrap();
+        (slot, both.debate_primary_slot.unwrap())
+    };
+    let db = Store::open(&path).unwrap();
+    let c = db.connection.lock();
+    let totals: (i64, i64, i64, i64) = c.query_row(
+        "SELECT COUNT(*), COUNT(CASE WHEN choice IN (0,1) THEN 1 END), COUNT(CASE WHEN choice=2 THEN 1 END),
+                COUNT(CASE WHEN closed_at IS NOT NULL AND choice IS NULL THEN 1 END) FROM debate_exposures",
+        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).unwrap();
+    assert_eq!(totals, (3, 1, 1, 1));
+    let selected: (u8, u8, i64, String) = c.query_row(
+        "SELECT primary_slot,choice,shown_at,first_observer || second_observer FROM debate_exposures WHERE comparison_id='chosen'",
+        [], |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?,r.get(3)?)),
+    ).unwrap();
+    assert_eq!((selected.0, selected.1, selected.2), (slot, slot, 1_001));
+    assert!(!selected.3.contains("Private"));
+    let primary_totals: (i64, i64, i64, i64) = c
+        .query_row(
+            "SELECT SUM(exposures),SUM(selections),SUM(both_selections),SUM(unselected)
+         FROM debate_selection_rates WHERE model='opus' AND is_primary=1 AND blind=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(primary_totals, (3, 1, 1, 1));
+    assert_ne!(
+        slot, second_slot,
+        "fixture IDs exercise both randomized positions"
+    );
+    drop(c);
+    drop(db);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn legacy_progressive_asides_load_as_single_cards_with_normal_expiry() {
+    let path = std::env::temp_dir().join(format!(
+        "ccgui-legacy-debate-{}.sqlite",
+        uuid::Uuid::new_v4()
+    ));
+    {
+        let db = Store::open(&path).unwrap();
+        db.add_aside(
+            "legacy",
+            &source("one"),
+            "turn",
+            "Earlier single perspective",
+            "Still readable",
+            10_000,
+            24_000,
+        )
+        .unwrap();
+        db.connection.lock().execute(
+            "UPDATE notices SET expires=105000, data=json_set(data,'$.expiresAtMs',105000,'$.pending',json('{}')) WHERE id='legacy'",
+            [],
+        ).unwrap();
+    }
+    let db = Store::open(&path).unwrap();
+    let notice = db.get("legacy").unwrap().unwrap();
+    assert_eq!(notice.body, "Still readable");
+    assert!(notice.entries.is_empty() && notice.debate_primary_slot.is_none());
+    assert_eq!(notice.expires_at_ms, Some(34_000));
+    drop(db);
+    std::fs::remove_file(path).unwrap();
 }

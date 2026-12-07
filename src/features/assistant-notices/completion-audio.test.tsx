@@ -14,7 +14,7 @@ import { useCompletionAudio } from "./use-completion-audio";
 import { AssistantNoticesControl } from "./AssistantNoticesControl";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-const status: AssistantNoticesStatus = { ...defaultNoticeConfig, available: true, observerAvailable: true, voiceAvailable: true, sourceEngines: ["codex", "cursor"], revision: 1, reason: "", model: "gemini-4-argon", effort: "medium", provider: "vertex" };
+const status: AssistantNoticesStatus = { ...defaultNoticeConfig, available: true, observerAvailable: true, adversarialAvailable: true, voiceAvailable: true, sourceEngines: ["codex", "cursor"], revision: 1, reason: "", model: "gemini-4-argon", effort: "medium", provider: "vertex" };
 const defaults: CompletionAudioSettings = {
   mode: "chimeAndVoice", chimeVolume: 40, voiceVolume: 80, quietHours: true, quietStart: 22, quietEnd: 8,
   engines: { codex: { chime: 1, voice: "", pitch: 100 }, cursor: { chime: 8, voice: "", pitch: 80 } },
@@ -29,6 +29,7 @@ const calls = (command: string) => mock.invoke.mock.calls.filter(([name]) => nam
 let container: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
+  localStorage.clear();
   native = { settings: structuredClone(defaults), revision: 1 };
   voices = [{ name: "Microsoft Huihui", language: "zh-CN", gender: "female" }];
   mock.models.mockReset().mockResolvedValue([]); mock.providers.mockReset().mockResolvedValue({});

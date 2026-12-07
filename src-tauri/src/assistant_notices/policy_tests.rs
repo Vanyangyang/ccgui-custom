@@ -13,6 +13,7 @@ fn snapshot(id: &str) -> Snapshot {
         goal: "goal".into(),
         change: id.into(),
         facts: vec!["fact".into()],
+        recent_asides: vec![],
     }
 }
 
@@ -36,16 +37,16 @@ fn new_turn_invalidates_and_old_start_cannot_replace_it() {
     assert!(p.begin("source", "two", 2, 2));
     assert!(!p.current(&old, 2));
     assert!(!p.begin("source", "one", 1, 3));
-    assert!(prepare(&mut p, "source", "two", 2, "b", 120000).is_none());
-    let new = prepare(&mut p, "source", "two", 2, "b", 120001).unwrap();
-    assert!(!p.finish(&old, 120002));
-    assert!(p.current(&new, 120002));
-    assert!(p.finish(&new, 120002));
-    assert!(!p.finish(&new, 120002));
+    assert!(prepare(&mut p, "source", "two", 2, "b", ATTEMPT_MIN_INTERVAL_MS).is_none());
+    let new = prepare(&mut p, "source", "two", 2, "b", ATTEMPT_MIN_INTERVAL_MS + 1).unwrap();
+    assert!(!p.finish(&old, ATTEMPT_MIN_INTERVAL_MS + 2));
+    assert!(p.current(&new, ATTEMPT_MIN_INTERVAL_MS + 2));
+    assert!(p.finish(&new, ATTEMPT_MIN_INTERVAL_MS + 2));
+    assert!(!p.finish(&new, ATTEMPT_MIN_INTERVAL_MS + 2));
 }
 
 #[test]
-fn cancellation_preserves_cooldown_and_exact_ticket_identity() {
+fn cancellation_preserves_attempt_interval_and_exact_ticket_identity() {
     let mut p = policy();
     let ticket = prepare(&mut p, "s", "t", 0, "a", 0).unwrap();
     let mut altered = ticket.clone();
@@ -53,8 +54,36 @@ fn cancellation_preserves_cooldown_and_exact_ticket_identity() {
     assert!(!p.finish(&altered, 0));
     p.cancel("s", 1);
     assert!(!p.finish(&ticket, 1));
-    assert!(prepare(&mut p, "s", "t", 0, "b", 119999).is_none());
-    assert!(prepare(&mut p, "s", "t", 0, "b", 120000).is_some());
+    assert!(prepare(&mut p, "s", "t", 0, "b", ATTEMPT_MIN_INTERVAL_MS - 1).is_none());
+    assert!(prepare(&mut p, "s", "t", 0, "b", ATTEMPT_MIN_INTERVAL_MS).is_some());
+}
+
+#[test]
+fn silence_uses_attempt_interval_while_shown_uses_longer_cooldown_and_completion_shortcuts() {
+    let mut p = policy();
+    // Silence only consumes ATTEMPT_MIN_INTERVAL_MS (15s) for progress checkpoints.
+    let silent = prepare(&mut p, "s", "t", 0, "a", 1_000).unwrap();
+    assert!(p.finish_with_outcome(&silent, false, 1_500));
+    assert!(prepare(&mut p, "s", "t", 0, "b", 15_999).is_none());
+    // A terminal completion is not blocked by an earlier silent attempt.
+    let completion_after_silence = p
+        .prepare_with_kind("s", "t", 0, snapshot("done-1"), 0, true, 5_000)
+        .unwrap()
+        .unwrap();
+    assert!(p.finish_with_outcome(&completion_after_silence, true, 6_000));
+    // After showing an aside at t=6_000, in-progress needs SHOWN_COOLDOWN_MS (45s),
+    // while a completion needs COMPLETION_SHOWN_COOLDOWN_MS (20s).
+    assert!(prepare(&mut p, "s", "t", 0, "c", 50_999).is_none());
+    assert!(p
+        .prepare_with_kind("s", "t", 0, snapshot("done-early"), 0, true, 25_999)
+        .unwrap()
+        .is_none());
+    let completion_ready = p
+        .prepare_with_kind("s", "t", 0, snapshot("done-2"), 0, true, 26_000)
+        .unwrap()
+        .unwrap();
+    assert!(p.finish_with_outcome(&completion_ready, false, 26_500));
+    assert!(prepare(&mut p, "s", "t", 0, "c", 51_000).is_some());
 }
 
 #[test]
@@ -104,14 +133,18 @@ fn normalization_context_and_checkpoint_deduplication() {
     let mut same = snapshot("new-id");
     same.change = " a \n".into();
     same.project = " 项目🙂 ".into();
-    assert!(p.prepare("s", "t", 0, same, 0, 120000).unwrap().is_none());
+    same.recent_asides = vec!["different prior summary does not defeat content dedup".into()];
+    assert!(p
+        .prepare("s", "t", 0, same, 0, ATTEMPT_MIN_INTERVAL_MS)
+        .unwrap()
+        .is_none());
     let mut same_id = snapshot("a");
     same_id.change = "entirely different".into();
     assert!(p
-        .prepare("s", "t", 0, same_id, 0, 120000)
+        .prepare("s", "t", 0, same_id, 0, ATTEMPT_MIN_INTERVAL_MS)
         .unwrap()
         .is_none());
-    assert!(prepare(&mut p, "s", "t", 0, "b", 120000).is_some());
+    assert!(prepare(&mut p, "s", "t", 0, "b", ATTEMPT_MIN_INTERVAL_MS).is_some());
 }
 
 #[test]
@@ -125,26 +158,31 @@ fn capacity_idle_pruning_and_active_limit() {
     assert!(p.begin("fresh", "t", 0, IDLE_MS));
     assert_eq!(p.source_count(), 1);
     let a = p
-        .prepare("a", "t", 0, snapshot("a"), 1, IDLE_MS)
+        .prepare("a", "t", 0, snapshot("a"), 2, IDLE_MS)
         .unwrap()
         .unwrap();
     assert!(p
-        .prepare("b", "t", 0, snapshot("b"), 1, IDLE_MS)
+        .prepare("b", "t", 0, snapshot("b"), 2, IDLE_MS)
         .unwrap()
         .is_none());
     let b = p
         .prepare("b", "t", 0, snapshot("b"), 0, IDLE_MS)
         .unwrap()
         .unwrap();
-    assert_eq!(p.pending_count(IDLE_MS), 2);
-    assert!(p
+    let c = p
         .prepare("c", "t", 0, snapshot("c"), 0, IDLE_MS)
+        .unwrap()
+        .unwrap();
+    assert_eq!(p.pending_count(IDLE_MS), ACTIVE_LIMIT);
+    assert!(p
+        .prepare("d", "t", 0, snapshot("d"), 0, IDLE_MS)
         .unwrap()
         .is_none());
     assert!(p.finish(&a, IDLE_MS));
     assert!(p.finish(&b, IDLE_MS));
+    assert!(p.finish(&c, IDLE_MS));
     assert!(p
-        .prepare("c", "t", 0, snapshot("c"), usize::MAX, IDLE_MS)
+        .prepare("d", "t", 0, snapshot("d"), usize::MAX, IDLE_MS)
         .unwrap()
         .is_none());
 }
@@ -163,18 +201,21 @@ fn invalid_input_is_inert_and_limits_count_unicode_characters() {
     valid.goal = "字".repeat(500);
     valid.change = "字".repeat(1500);
     valid.facts = vec!["字".repeat(500); 4];
+    valid.recent_asides = vec!["字".repeat(RECENT_ASIDE_CHARS); RECENT_ASIDES_LIMIT];
     valid.checkpoint_id = "字".repeat(160);
     assert!(valid.clone().normalized().is_ok());
     valid.project.push('字');
     assert!(valid.normalized().is_err());
-    for kind in 0..5 {
+    for kind in 0..7 {
         let mut invalid = snapshot("x");
         match kind {
             0 => invalid.checkpoint_id = "x".repeat(161),
             1 => invalid.goal = "x".repeat(501),
             2 => invalid.change = "x".repeat(1501),
             3 => invalid.facts = vec!["x".into(); 5],
-            _ => invalid.facts = vec![" ".into()],
+            4 => invalid.facts = vec![" ".into()],
+            5 => invalid.recent_asides = vec!["x".into(); RECENT_ASIDES_LIMIT + 1],
+            _ => invalid.recent_asides = vec!["x".repeat(RECENT_ASIDE_CHARS + 1)],
         }
         assert!(invalid.normalized().is_err());
     }

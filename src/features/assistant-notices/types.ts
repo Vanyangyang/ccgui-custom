@@ -9,6 +9,21 @@ export interface AssistantNoticeObserver {
   engine: string;
   model: string;
   effort: string;
+  persona?: string;
+}
+
+export interface AssistantNoticeEntry {
+  observer: AssistantNoticeObserver;
+  tease: string;
+  body: string;
+}
+
+export interface AssistantNoticeDegraded {
+  stage: "primary" | "adversarial";
+  engine: string;
+  model: string;
+  effort: string;
+  reason: string;
 }
 
 export interface AssistantNotice {
@@ -16,6 +31,9 @@ export interface AssistantNotice {
   kind: "completion" | "aside";
   source: AssistantNoticeSource;
   observer?: AssistantNoticeObserver;
+  entries?: AssistantNoticeEntry[];
+  debatePrimarySlot?: 0 | 1;
+  degraded?: AssistantNoticeDegraded | null;
   turnId: string;
   createdAtMs: number;
   startedAtMs: number;
@@ -39,6 +57,10 @@ export interface AssistantNoticesConfig {
   observerEngine: string;
   observerModel: string;
   observerEffort: string;
+  adversarialEnabled: boolean;
+  adversarialEngine: string;
+  adversarialModel: string;
+  adversarialEffort: string;
 }
 
 export interface AssistantNoticeDisplay { id: string; label: string; width: number; height: number; primary: boolean }
@@ -46,6 +68,7 @@ export interface AssistantNoticeDisplay { id: string; label: string; width: numb
 export interface AssistantNoticesStatus extends AssistantNoticesConfig {
   available: boolean;
   observerAvailable: boolean;
+  adversarialAvailable: boolean;
   reason: string;
   model: string;
   effort: string;
@@ -83,3 +106,8 @@ export interface CompletionAudioView {
 }
 
 export interface CompletionAudioVoice { name: string; language: string; gender: "male" | "female" | "unknown" }
+export interface AssistantNoticeDebate {
+  notice: AssistantNotice;
+  live: boolean;
+  status: AssistantNoticesStatus;
+}
