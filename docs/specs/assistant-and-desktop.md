@@ -1,7 +1,6 @@
 # 助手旁白、桌面宠物、功能引导、设置与远程 Web 契约
 > 覆盖范围：`src/features/{assistant-notices,onboarding,settings,pet}/**`、`src/components/application/settings/**`、`src/components/application/ai-chat/session-search-palette*`、`src-tauri/src/{assistant_notices,pet_overlay,pets,fonts,history/search,relay,web,cli_lifecycle,engine/side_call/agy}*`
 > 总纲：[docs/ui-ux-spec.zh-CN.md](../ui-ux-spec.zh-CN.md)
-> 冻结原文：[docs/archive/ui-ux-spec-2026-12/assistant-and-desktop.md](../archive/ui-ux-spec-2026-12/assistant-and-desktop.md)
 
 ## 内置助手提醒、独立旁白与对抗盲选
 

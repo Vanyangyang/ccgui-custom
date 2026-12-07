@@ -136,7 +136,6 @@ impl SessionCreateArgs {
 /// Authenticated relay origin of a `session_create` or `send_message` call.
 #[derive(Debug, Clone)]
 pub(crate) struct Caller {
-    pub run_id: String,
     pub engine: String,
     pub session_id: String,
     pub workspace_path: String,
@@ -233,8 +232,7 @@ fn grant(mode: &'static str, request_id: &str, row: RequestRow) -> Grant {
         workspace_path: row.workspace_path, session_id: row.session_id, state: row.state, error: row.error, provider_id: None }
 }
 
-/// Admit a `session_create` call. A replay of an existing request id returns
-/// its stored status without re-checking admission.
+#[cfg(test)]
 pub(crate) fn admit_with(
     conn: &Connection,
     caller: &Caller,
@@ -246,6 +244,8 @@ pub(crate) fn admit_with(
     admit_with_provider(conn, caller, args, enabled, now, run_is_live, || Ok(None))
 }
 
+/// Admit a `session_create` call. A replay of an existing request id returns
+/// its stored status without re-checking admission.
 pub(crate) fn admit_with_provider(
     conn: &Connection,
     caller: &Caller,
@@ -512,8 +512,7 @@ mod tests {
     }
 
     fn caller(session: &str) -> Caller {
-        Caller { run_id: "creator-run".into(), engine: "agy".into(), session_id: session.into(),
-            workspace_path: "G:/human".into() }
+        Caller { engine: "agy".into(), session_id: session.into(), workspace_path: "G:/human".into() }
     }
 
     fn args(id: &str) -> SessionCreateArgs {

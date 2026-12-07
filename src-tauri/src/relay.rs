@@ -1038,6 +1038,7 @@ fn queue_heartbeat(
     }
 }
 
+#[cfg(test)]
 async fn serve(
     socket: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -1307,7 +1308,7 @@ fn spawn_http(
     });
 }
 
-/// Dial the bridge's socket route and pipe payloads both ways.
+#[cfg(test)]
 fn spawn_socket(
     id: u64,
     path: String,
@@ -1317,6 +1318,7 @@ fn spawn_socket(
 ) -> LiveSocket {
     spawn_socket_with_origin(id, path, headers, port, out, None)
 }
+/// Dial the bridge's socket route and pipe payloads both ways.
 fn spawn_socket_with_origin(id: u64, path: String, headers: HashMap<String, String>, port: u16, out: mpsc::Sender<OutFrame>, public_origin: Option<String>) -> LiveSocket {
     let (frames_tx, mut frames_rx) = mpsc::channel::<(Vec<u8>, bool)>(256);
     let handle = tokio::spawn(async move {

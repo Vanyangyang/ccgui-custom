@@ -468,7 +468,7 @@ mod tests {
 
     #[test]
     fn runtime_snapshot_is_workspace_scoped_and_marks_session_end() {
-        runtime::register_run("run-mcp-test", "/tmp/ws-mcp-test");
+        runtime::register_run_for_engine("run-mcp-test", "claude", "/tmp/ws-mcp-test");
         runtime::record_from_run(
             "run-mcp-test",
             Some("session-1"),

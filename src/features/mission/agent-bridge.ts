@@ -93,8 +93,6 @@ export async function startMissionAgentRun(
   }
 }
 
-export type MissionAgentEventListener = AgentEventListener;
-
 /**
  * 收集一次 agent 轮次的文本输出直到 done/error。
  * 只累积原文，不做任何字符动画/截断；解析由调用方在结束时进行。

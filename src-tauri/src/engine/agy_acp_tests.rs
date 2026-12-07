@@ -2615,8 +2615,6 @@ async fn background_tracker_preserves_daemon_metadata_and_tracks_schedule_subage
     assert_eq!(state.tasks[2].status, "failed");
     assert!(tracker.has_pending_wakeup());
     assert!(!tracker.has_running_non_ambient());
-    tracker.mark_running_stopped(&core, &mut state);
-    assert_eq!(state.tasks[0].status, "stopped");
     drop(file);
     std::fs::remove_dir_all(root).unwrap();
 }

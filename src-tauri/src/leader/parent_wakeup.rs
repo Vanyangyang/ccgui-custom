@@ -432,11 +432,13 @@ impl LeaderManager {
         Ok(result)
     }
 
+    #[cfg(test)]
     pub(super) fn claim_parent_wakeup(&self, id: &str, run_id: &str) -> Result<bool, String> {
         let claimed = self.claim_parent_wakeups_batch(&[id.to_string()], run_id)?;
         Ok(claimed.iter().any(|c| c == id))
     }
 
+    #[cfg(test)]
     pub(super) fn claim_parent_wakeups_batch(
         &self,
         ids: &[String],

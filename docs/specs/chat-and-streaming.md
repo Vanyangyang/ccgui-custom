@@ -1,7 +1,6 @@
 # 对话、流式输出、旁聊、交接与吞吐
 > 覆盖范围：`src/features/chat/**`、`src/features/sidechat/**`、`src/components/application/ai-chat/**`、`src/lib/stream*`、`src-tauri/src/engine/{claude*,codex*,agy*,reader*}.rs`
 > 总纲：[docs/ui-ux-spec.zh-CN.md](../ui-ux-spec.zh-CN.md)
-> 冻结原文：[docs/archive/ui-ux-spec-2026-12/chat-and-streaming.md](../archive/ui-ux-spec-2026-12/chat-and-streaming.md)
 
 ## 流式、输入、分屏与边轨
 

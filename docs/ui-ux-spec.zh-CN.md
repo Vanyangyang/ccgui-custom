@@ -18,8 +18,6 @@
 | [助手与桌面远程](specs/assistant-and-desktop.md) | 助手提醒与对抗旁白、桌宠穿透、操作引导、设置搜索/字体栈、⌘L 计时与远程 Web 同步 |
 | [自更新与生命周期](specs/updates-and-lifecycle.md) | 运行中自更新与安全时机、状态栏核对、更新说明、单实例/快捷方式、防火墙代理与任务关机 |
 
-> **冻结归档**：2026-12 拆分前原文见 [docs/archive/ui-ux-spec-2026-12/README.md](archive/ui-ux-spec-2026-12/README.md)（冻结只读、仅排障追源，不作现行依据）。
-
 ## 1. 设计基础
 
 ### 1.1 Token 优先

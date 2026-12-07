@@ -132,7 +132,6 @@ export function requiresCrossSessionCostApproval(review: CrossSessionCostReview)
 }
 
 export const MIN_SESSION_SEND_COST_APPROVAL_TOKENS = 50_000;
-export const LARGE_UNKNOWN_CACHE_CONTEXT_TOKENS = MIN_SESSION_SEND_COST_APPROVAL_TOKENS;
 export const LARGE_UNKNOWN_CACHE_IDLE_MS = 60 * 60 * 1000;
 
 /** Daily composer send cost guard: only intercepts when measured context is at

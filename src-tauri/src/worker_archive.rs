@@ -303,8 +303,7 @@ fn sync_inventory(workers: &Path, inv: &mut ProfileInventory) -> Result<(), Stri
     Ok(())
 }
 
-/// Old journals do not persist workspace identity. The caller must independently
-/// verify session ownership; this result attests only the identities it returns.
+#[cfg(test)]
 pub(crate) fn terminal_outcome(
     profile: &Path,
     run_id: &str,
@@ -318,6 +317,8 @@ pub(crate) fn terminal_outcome(
     }
 }
 
+/// Old journals do not persist workspace identity. The caller must independently
+/// verify session ownership; this result attests only the identities it returns.
 pub(crate) fn lookup_terminal_outcome(
     profile: &Path,
     run_id: &str,

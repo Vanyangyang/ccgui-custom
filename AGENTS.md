@@ -10,7 +10,7 @@
 
 ## 规范按需查阅与代码生成
 
-- 跨组件视觉/交互基线见 `docs/ui-ux-spec.zh-CN.md`；业务域硬不变量见 `docs/specs/<domain>.md`（仅改对应模块时打开；新增/改变不变量只写这里，单条一行并注明守卫测试）。`docs/archive/**` 为冻结历史，仅排障追源时检索，不作现行依据、不得编辑。
+- 跨组件视觉/交互基线见 `docs/ui-ux-spec.zh-CN.md`；业务域硬不变量见 `docs/specs/<domain>.md`（仅改对应模块时打开；新增/改变不变量只写这里，单条一行并注明守卫测试）。历史只留在 git：不在仓库内保留旧规范副本、已完成的计划、调研报告或一次性探针；需要追源用 `git log`/`git show`。
 - 改动插件 SDK、扩展点或权限目录后，同提交运行 `pnpm plugin-skill:docs` 重新生成 `src-tauri/resources/skills/ccgui-plugin-creator/references/sdk-api.md`（由 `creator-skill-docs.test.ts` 门禁校验）。
 
 ## 对话完整性与性能

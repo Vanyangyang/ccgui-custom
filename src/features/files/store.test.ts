@@ -5,8 +5,6 @@ const mocks = vi.hoisted(() => ({
   listDir: vi.fn(),
   readFile: vi.fn(async (_path: string) => ({ kind: "text", text: "", dataUrl: null, truncated: false })),
   gitTreeStatus: vi.fn(),
-  gitRepositorySummaries: vi.fn(),
-  gitFileColors: vi.fn(),
 }));
 const browserMock = vi.hoisted(() => ({ deactivate: vi.fn() }));
 vi.mock("@/lib/ipc", () => ({ ipc: mocks }));
@@ -34,8 +32,6 @@ describe("file tree Git refresh", () => {
     vi.resetAllMocks();
     mocks.listDir.mockResolvedValue([entry("file.txt")]);
     mocks.gitTreeStatus.mockResolvedValue(emptyStatus());
-    mocks.gitRepositorySummaries.mockResolvedValue([]);
-    mocks.gitFileColors.mockResolvedValue({});
     useFilesStore.setState({ root: "/repo", roots: [], children: { "/repo": [], "/repo/sub": [] }, expanded: {}, loadingDirs: {}, dirErrors: {}, repositories: {}, fileColors: {}, refreshing: false });
   });
 
@@ -68,8 +64,6 @@ describe("file tree Git refresh", () => {
       { path: "/repo", files: ["file.txt"], directories: [] },
       { path: "/repo/sub", files: ["file.txt"], directories: [] },
     ]);
-    expect(mocks.gitFileColors).not.toHaveBeenCalled();
-    expect(mocks.gitRepositorySummaries).not.toHaveBeenCalled();
   });
 
   it("keeps refreshing true until Git settles and rejects duplicate refreshes", async () => {
@@ -77,7 +71,6 @@ describe("file tree Git refresh", () => {
     let finish!: (value: ReturnType<typeof emptyStatus>) => void;
     const pending = new Promise<ReturnType<typeof emptyStatus>>((resolve) => { finish = resolve; });
     mocks.gitTreeStatus.mockReturnValue(pending);
-    mocks.gitFileColors.mockReturnValue(pending);
     const refresh = useFilesStore.getState().refreshTree();
     await vi.advanceTimersByTimeAsync(600);
     expect(useFilesStore.getState().refreshing).toBe(true);

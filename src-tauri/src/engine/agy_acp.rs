@@ -35,9 +35,9 @@ pub(crate) mod service;
 mod tests;
 
 pub(super) use driver::run_acp_turn;
-pub(crate) use support::{
-    answer_frame, is_internal_wakeup_prompt, send_run_frame, AGY_BG_TASK_WAKEUP_PROMPT,
-};
+pub(crate) use support::{answer_frame, is_internal_wakeup_prompt, send_run_frame};
+#[cfg(test)]
+pub(crate) use support::AGY_BG_TASK_WAKEUP_PROMPT;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};

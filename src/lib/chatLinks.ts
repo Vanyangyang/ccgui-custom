@@ -1,16 +1,6 @@
 import type { SessionMeta } from "@/lib/ipc";
 import { workspaceCatalogPathKey } from "@/lib/workspace-path";
 
-/**
- * Internal CC GUI conversation links (`ccgui://chat/<engine>/<session_id>`).
- *
- * Canonical form: `ccgui://chat/<engine>/<session_id>` (with optional
- * `?workspace=<encoded_path>` when disambiguation is needed). Because CC GUI
- * keys saved sessions by `(engine, session_id)`, omitting `workspace` keeps
- * links short and readable inside Markdown tables and prose.
- */
-
-export const CHAT_LINK_SCHEME = "ccgui:";
 const CHAT_LINK_URL_RE = /^ccgui:/i;
 const CHAT_LINK_MATCH_RE = /^ccgui:\/\/(chat|session)\/([^?#]+)(?:\?([^#]*))?(?:#.*)?$/i;
 const ENGINE_SEGMENT_RE = /^[a-z0-9._-]+$/;

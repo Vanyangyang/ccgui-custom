@@ -223,10 +223,10 @@ fn migrate_targets(
     }
     Ok(())
 }
-/// Native config files of `engine` (the 官方配置 editor's pane list). Empty for
-/// engines whose official state lives in auth stores (pi/omp/dsh).
-#[tauri::command]
-pub fn provider_file_paths(engine: String) -> Vec<String> {
+/// Native config files of `engine`. Empty for engines whose official state
+/// lives in auth stores (pi/omp/dsh).
+#[cfg(test)]
+pub(crate) fn provider_file_paths(engine: String) -> Vec<String> {
     targets(&engine)
         .iter()
         .map(|t| t.path.display().to_string())

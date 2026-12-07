@@ -106,6 +106,7 @@ fn filter_stored_for_denied(
     })
 }
 
+#[cfg(test)]
 fn snapshots(conn: &Connection) -> Result<Vec<ProjectSnapshot>, String> {
     snapshots_for_denied(conn, &crate::workspace_engine_access::DeniedSet::default())
 }
@@ -143,6 +144,7 @@ fn workspace_metadata(workspaces: Vec<crate::history::reader::Workspace>) -> Vec
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Receipt { version: u32, fingerprint: String, project_id: String }
 
+#[cfg(test)]
 fn save(conn: &mut Connection, scope: &str, args: SaveArgs) -> Result<ProjectSnapshot, String> {
     save_with_denied(conn, scope, args, &crate::workspace_engine_access::DeniedSet::default())
 }

@@ -105,7 +105,10 @@ pub(super) fn stage(
         return Err("Codex planning staging root must not be a symlink".into());
     }
     let directory = staging_root.join(uuid::Uuid::new_v4().simple().to_string());
+    #[cfg(unix)]
     let mut builder = std::fs::DirBuilder::new();
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;

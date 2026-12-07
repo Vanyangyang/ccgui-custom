@@ -1,7 +1,6 @@
 # 工作区组织、Git / Worktree、终端与能力扩展契约
 > 覆盖范围：`src/features/{projects,files,git,worktree,terminal,skills,mcp,cli-plugins,cli-hooks}/**`、`src/features/settings/WorkspaceEngineAccessCard.tsx`、`src-tauri/src/{workspace_*,session_sidebar*,git*,terminal*,mcp,skills_hub,cli_*}/**`
 > 总纲：[docs/ui-ux-spec.zh-CN.md](../ui-ux-spec.zh-CN.md)
-> 冻结原文：[docs/archive/ui-ux-spec-2026-12/workspace-git-and-tools.md](../archive/ui-ux-spec-2026-12/workspace-git-and-tools.md)
 
 ## 项目组织、会话归属与访问隔离
 

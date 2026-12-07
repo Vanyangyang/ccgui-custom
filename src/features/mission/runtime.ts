@@ -355,14 +355,6 @@ export function applyInboxAction(inboxId: string, action: MissionInboxAction): I
   return { ok: false, error: result.error };
 }
 
-/** 取消运行：未完成实例不再推进（晚到的执行结果会被忽略）。 */
-export function cancelMissionRun(runId: string): boolean {
-  const run = useMissionStore.getState().runs[runId];
-  if (!run) return false;
-  getScheduler().cancel(run);
-  return true;
-}
-
 /** 演示用：向当前运行注入一次失败（走与真实失败相同的恢复路径）。 */
 export function injectDemoFailure(runId: string): boolean {
   const run = useMissionStore.getState().runs[runId];
@@ -494,16 +486,6 @@ export function latestRunOf(
 ): MissionRun | null {
   const latest = flow.runIds.at(-1);
   return (latest && runs[latest]) || null;
-}
-
-/** 当前选中的运行（无选中回退到最近一次运行）。 */
-export function selectedRunOf(state = useMissionStore.getState()): MissionRun | null {
-  const flow = state.flows.find((item) => item.id === state.selectedFlowId) ?? null;
-  if (!flow) return null;
-  if (state.selectedRunId && state.runs[state.selectedRunId]) {
-    return state.runs[state.selectedRunId];
-  }
-  return latestRunOf(flow, state.runs);
 }
 
 /** 测试辅助：清空运行层单例与持久化订阅。 */

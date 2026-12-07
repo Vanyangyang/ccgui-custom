@@ -1,4 +1,4 @@
-//! 任务工作台原生入口（docs/plans/mission-workbench-plan.md §4.5）。
+//! 任务工作台原生入口。
 //!
 //! agent 节点直接复用宿主引擎管线（与 plugin-sdk `ctx.agent.start` 同一条
 //! spawn/reader/registry 链路），但事件走独立的 `mission-agent://event`

@@ -26,8 +26,6 @@ vi.mock("@/features/plugins/runtime/loader", () => ({
   unloadPlugin: vi.fn(),
 }));
 vi.mock("@/features/plugins/builtin", () => ({ BUILTIN_PLUGINS: [] }));
-vi.mock("@/features/open-app/HeaderOpenActions", () => ({ HeaderOpenActions: () => null }));
-vi.mock("@/features/launch-script/LaunchScriptActions", () => ({ LaunchScriptActions: () => null }));
 vi.mock("@/features/files/FilesPanel", () => ({ FilesPanel: () => null }));
 vi.mock("@/features/git/ChangesPanel", () => ({ ChangesPanel: () => null }));
 

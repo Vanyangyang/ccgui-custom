@@ -7,13 +7,13 @@ mod client;
 mod protocol;
 mod storage;
 pub(crate) use client::{launch_with_context, process_identity, read_manifest, validate_manifest, worker_process_exited};
-pub use client::{discover, launch, WorkerClient};
+pub use client::{discover, WorkerClient};
 pub use protocol::{
     Command, Outcome, Request, Response, StartArgs, WorkerConfig, WorkerError, WorkerManifest,
     PROTOCOL,
 };
 pub(crate) use storage::{private_directory, private_file, EngineCursor};
-pub use storage::{EventChunk, EventFragment, EventsPage};
+pub use storage::EventsPage;
 
 pub(crate) const WORKER_EXIT_ERROR: &str =
     "NATIVE_WORKER_EXITED: Native worker exited before reporting the run outcome.";

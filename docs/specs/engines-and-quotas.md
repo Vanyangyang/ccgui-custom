@@ -1,7 +1,6 @@
 # 引擎接入、模型目录、上下文窗口与订阅额度
 > 覆盖范围：`src/features/chat/components/*Quota*`、`src/features/settings/{*Quota*,AgyByok*,ClaudeProfiles*}`、`src-tauri/src/engine/**`、`src-tauri/src/{*_quota,usage,codex_context_window,claude_profiles}.rs`
 > 总纲：[docs/ui-ux-spec.zh-CN.md](../ui-ux-spec.zh-CN.md)
-> 冻结原文：[docs/archive/ui-ux-spec-2026-12/engines-and-quotas.md](../archive/ui-ux-spec-2026-12/engines-and-quotas.md)
 
 ## AGY 运行时、上下文与目录
 

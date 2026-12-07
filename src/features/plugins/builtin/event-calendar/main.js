@@ -1862,26 +1862,3 @@ export default function activate(ctx) {
   return () => store.dispose();
 }
 
-/** 供目录内验证脚本使用的纯函数与仓库工厂（非函数导出，不会被宿主当作独立窗口渲染器）。 */
-export const __testing = Object.freeze({
-  STORAGE_KEY,
-  DRAFT_KEY,
-  MISSED_GRACE_MS,
-  CLAIM_RETRY_MS,
-  coordinationName,
-  zonedWallToUtc,
-  wallParts,
-  parseDateInput,
-  parseTimeInput,
-  validateForm,
-  sanitizeState,
-  serializeState,
-  mergeStates,
-  computeAgenda,
-  formatDuration,
-  msUntilLabelChange,
-  reminderKey,
-  buildMonthCells,
-  eventsBetween,
-  createCalendarStore,
-});

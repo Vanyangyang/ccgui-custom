@@ -1,6 +1,7 @@
 use super::*;
 
 impl LeaderManager {
+    #[cfg(test)]
     pub(super) fn reserve_workspace_assignment(
         &self,
         caller: Option<&Caller>,

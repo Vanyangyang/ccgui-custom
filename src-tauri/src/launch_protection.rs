@@ -19,6 +19,7 @@ mod firewall_install;
 const APPROVED_PROXY: &str = crate::proxy::APPROVED_LAUNCH_PROXY;
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
 const FAILURE_CODES: [&str; 12] = [
     "proxy_not_approved",
     "claude_bin_not_approved",
@@ -490,6 +491,7 @@ async fn ensure_ready_async(program: &Path, args: &[OsString], failure: &'static
     }
 }
 
+#[cfg(all(test, windows))]
 fn run_ready_check_with_timeout(
     program: &Path,
     args: &[OsString],

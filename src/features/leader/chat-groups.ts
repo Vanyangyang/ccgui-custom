@@ -161,20 +161,6 @@ export function groupHasActiveDelegation(
   });
 }
 
-export function isAnyGroupMember(
-  chatGroups: ChatGroupSnapshot,
-  leaderSnapshot: LeaderSnapshot,
-  identity: LeaderIdentity,
-): boolean {
-  if (findExplicitGroupWithLeaderTree(chatGroups, leaderSnapshot, identity)) return true;
-  return leaderSnapshot.branches.some(
-    (b) => b.state !== "reclaimed" && (
-      (b.parentEngine === identity.engine && b.parentSessionId === identity.sessionId)
-      || (b.sessionId !== null && b.engine === identity.engine && b.sessionId === identity.sessionId)
-    ),
-  );
-}
-
 interface ChatGroupStore {
   snapshot: ChatGroupSnapshot;
   busy: boolean;

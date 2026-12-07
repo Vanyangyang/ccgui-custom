@@ -11,17 +11,17 @@ pub(super) struct PiPlugin {
     pub id: String,
     pub scope: String,
     pub enabled: Option<bool>,
-    pub resources: PiResourceFilters,
 }
 
-/// None means the package's allowed resources; Some([]) means none of that type.
-/// Preserve !glob, +path and -path verbatim; never evaluate filters here.
-#[derive(Default, Deserialize, Debug, PartialEq)]
-pub(super) struct PiResourceFilters {
-    pub extensions: Option<Vec<String>>,
-    pub skills: Option<Vec<String>>,
-    pub prompts: Option<Vec<String>>,
-    pub themes: Option<Vec<String>>,
+/// Resource filters are shape-checked so a malformed declaration fails its
+/// scope; inventory neither retains nor evaluates them.
+#[derive(Deserialize)]
+#[expect(dead_code, reason = "deserialized only to validate package declarations")]
+struct PiResourceFilters {
+    extensions: Option<Vec<String>>,
+    skills: Option<Vec<String>>,
+    prompts: Option<Vec<String>>,
+    themes: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -38,6 +38,7 @@ enum Package {
     Filtered {
         source: String,
         #[serde(flatten)]
+        #[expect(dead_code, reason = "deserialized only to validate package declarations")]
         resources: PiResourceFilters,
     },
 }
@@ -80,9 +81,8 @@ fn read_scope(path: &Path, scope: &str) -> Result<Vec<PiPlugin>, String> {
         .into_iter()
         .enumerate()
         .map(|(index, package)| {
-            let (id, resources) = match package {
-                Package::Source(source) => (source, PiResourceFilters::default()),
-                Package::Filtered { source, resources } => (source, resources),
+            let id = match package {
+                Package::Source(source) | Package::Filtered { source, .. } => source,
             };
             if id.trim().is_empty() {
                 return Err(format!(
@@ -95,7 +95,6 @@ fn read_scope(path: &Path, scope: &str) -> Result<Vec<PiPlugin>, String> {
                 // A declaration, even with empty filters, does not establish runtime
                 // state (trust, autoload, other resources and CLI flags also apply).
                 enabled: None,
-                resources,
             })
         })
         .collect()
@@ -154,30 +153,14 @@ mod tests {
             ]
         );
         assert!(rows.iter().all(|r| r.enabled.is_none()));
-        assert_eq!(rows[0].resources, PiResourceFilters::default());
     }
 
     #[test]
-    fn preserves_object_resource_filters_exactly() {
+    fn accepts_object_declarations_with_resource_filters() {
         let f = Fixture::new();
         fs::write(f.user(), r#"{"packages":[{"source":"../tools","extensions":["extensions/*.ts","!extensions/legacy.ts","+one.ts","-two.ts"],"skills":[],"prompts":["prompts/review.md"]}]}"#).unwrap();
         let rows = read_plugins(&f.user(), None).unwrap();
         assert_eq!(rows[0].id, "../tools");
-        assert_eq!(
-            rows[0].resources.extensions.as_ref().unwrap(),
-            &vec![
-                "extensions/*.ts",
-                "!extensions/legacy.ts",
-                "+one.ts",
-                "-two.ts"
-            ]
-        );
-        assert_eq!(rows[0].resources.skills, Some(vec![]));
-        assert_eq!(
-            rows[0].resources.prompts,
-            Some(vec!["prompts/review.md".into()])
-        );
-        assert_eq!(rows[0].resources.themes, None);
         assert_eq!(rows[0].enabled, None);
     }
 

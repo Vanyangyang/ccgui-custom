@@ -731,6 +731,7 @@ pub(crate) async fn plugin_exec_run(
     let mut child = command
         .spawn()
         .map_err(|error| format!("{plugin_id}: failed to start {bin}: {error}"))?;
+    #[cfg(unix)]
     let child_pid = child.id();
     // Kill-on-close job (Windows): sweeps grandchildren whenever this guard
     // drops — including the timeout path, where kill_on_drop only reaches

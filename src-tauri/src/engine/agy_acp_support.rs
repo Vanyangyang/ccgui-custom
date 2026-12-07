@@ -1295,22 +1295,6 @@ impl AgyAcpTaskTracker {
         self.poll(core, state)
     }
 
-    pub(super) fn mark_running_stopped(&mut self, core: &TurnCore, state: &mut TurnState) {
-        let now_ms = crate::engine::events::now_epoch_ms();
-        for task in &mut self.tasks {
-            if matches!(task.status.as_str(), "running" | "paused") {
-                task.status = "stopped".to_string();
-                if let Some(ref mut mon) = task.subagent {
-                    mon.mark_stopped();
-                }
-                task.last_progress_at = now_ms.max(task.last_progress_at);
-            }
-        }
-        self.pending_wakeup = false;
-        self.wakeup_since = None;
-        self.emit_if_changed(core, state);
-    }
-
     /// Re-evaluate running subagents right after a parent native continuation
     /// turn finishes (when `self.native.active` is now `false`), settling any
     /// subagent tree whose work is complete before checking `has_running_non_ambient`.

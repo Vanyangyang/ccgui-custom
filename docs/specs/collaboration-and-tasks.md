@@ -2,7 +2,6 @@
 
 > 总纲：[docs/ui-ux-spec.zh-CN.md](../ui-ux-spec.zh-CN.md)
 > 覆盖范围：`src/features/{leader,host-confirmation}/**`、`src/features/chat/{cross-session,peer-*,managed-parent,session-create}*`、`src-tauri/src/{leader,host_chat,collaboration_policy,host_confirmation,peer_reply_outbox,session_spawn,worker_host}*`
-> 冻结原文：[docs/archive/ui-ux-spec-2026-12/collaboration-and-tasks.md](../archive/ui-ux-spec-2026-12/collaboration-and-tasks.md)
 
 ## 任务生命周期与异常恢复
 

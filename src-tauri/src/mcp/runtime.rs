@@ -65,11 +65,6 @@ pub(crate) fn register_run_for_engine(run_id: &str, engine: &str, workspace: &st
         .insert(run_id.to_string(), (engine.to_string(), workspace.to_string()));
 }
 
-/// 兼容既有调用：默认按 `claude` 引擎注册 run → workspace。
-pub(crate) fn register_run(run_id: &str, workspace: &str) {
-    register_run_for_engine(run_id, "claude", workspace);
-}
-
 /// 查询已注册 run 对应的执行工作区（仅在引擎匹配且路径非空时返回）。
 pub(crate) fn run_workspace(run_id: &str, engine: &str) -> Option<String> {
     if run_id.is_empty() || engine.is_empty() {

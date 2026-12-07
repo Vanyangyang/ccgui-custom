@@ -35,10 +35,8 @@ pub(super) struct CursorPlugin {
     pub version: Option<String>,
     /// User scope, discovered through Cursor's user-local loading source.
     pub scope: &'static str,
-    pub source_kind: &'static str,
     pub project_path: Option<String>,
     pub source_path: String,
-    pub manifest_path: String,
     /// None: policy, marketplace precedence and runtime state are unobserved.
     pub enabled: Option<bool>,
     pub mcp_servers: Vec<CursorMcpServer>,
@@ -48,7 +46,6 @@ pub(super) struct CursorPlugin {
 
 pub(super) struct CursorMcpServer {
     pub name: String,
-    pub source_path: String,
     pub config: Value,
 }
 
@@ -162,7 +159,7 @@ fn confined(root: &Path, relative: &str) -> Result<PathBuf, &'static str> {
     Ok(canonical)
 }
 
-fn json_file(root: &Path, relative: &str) -> Result<(Value, PathBuf), &'static str> {
+fn json_file(root: &Path, relative: &str) -> Result<Value, &'static str> {
     let path = confined(root, relative)?;
     let file = fs::File::open(&path).map_err(|_| "cannot open plugin metadata")?;
     let metadata = file
@@ -179,8 +176,7 @@ fn json_file(root: &Path, relative: &str) -> Result<(Value, PathBuf), &'static s
         return Err("plugin metadata size limit exceeded");
     }
     // Never include serde errors or raw document text: either can contain secrets.
-    let value = serde_json::from_slice(&bytes).map_err(|_| "invalid plugin JSON")?;
-    Ok((value, path))
+    serde_json::from_slice(&bytes).map_err(|_| "invalid plugin JSON")
 }
 
 fn valid_name(name: &str) -> bool {
@@ -209,7 +205,7 @@ fn read_bundle(
         }
         // A higher-priority malformed manifest must not silently activate a
         // different format; report uncertainty rather than guessing fallback.
-        let (value, path) = json_file(root, relative)?;
+        let value = json_file(root, relative)?;
         let name = value
             .get("name")
             .and_then(Value::as_str)
@@ -218,10 +214,10 @@ fn read_bundle(
         if !value.is_object() {
             return Err("manifest must be an object".into());
         }
-        manifest = Some((name.to_string(), value, path));
+        manifest = Some((name.to_string(), value));
         break;
     }
-    let (name, manifest, manifest_path) = manifest.ok_or("no recognized plugin manifest")?;
+    let (name, manifest) = manifest.ok_or("no recognized plugin manifest")?;
     let version = match manifest.get("version") {
         None => None,
         Some(Value::String(value)) => Some(value.clone()),
@@ -230,13 +226,13 @@ fn read_bundle(
     let mut defaults: Vec<CursorMcpServer> = Vec::new();
     // Agent 2026.10.22's Ot loader merges both defaults (first name wins),
     // then applies manifest overrides. This is more specific than the public
-    // docs' shorthand "overrides default discovery"; keep provenance per name.
+    // docs' shorthand "overrides default discovery".
     for relative in [".mcp.json", "mcp.json"] {
         match fs::symlink_metadata(root.join(relative)) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             _ => (),
         }
-        match json_file(root, relative).and_then(|(v, p)| parse_servers(&v, &p)) {
+        match json_file(root, relative).and_then(|v| parse_servers(&v)) {
             Ok(items) => {
                 for item in items {
                     if !defaults.iter().any(|server| server.name == item.name) {
@@ -256,9 +252,9 @@ fn read_bundle(
         for value in refs {
             let loaded = match value {
                 Value::String(reference) => {
-                    json_file(root, reference).and_then(|(v, p)| parse_servers(&v, &p))
+                    json_file(root, reference).and_then(|v| parse_servers(&v))
                 }
-                Value::Object(_) => parse_servers(value, &manifest_path),
+                Value::Object(_) => parse_servers(value),
                 _ => Err("invalid mcpServers declaration"),
             };
             match loaded {
@@ -291,10 +287,8 @@ fn read_bundle(
             name,
             version,
             scope: "user",
-            source_kind: "user-local",
             project_path: None,
             source_path: source.to_string_lossy().into_owned(),
-            manifest_path: manifest_path.to_string_lossy().into_owned(),
             enabled: None,
             mcp_servers: servers,
             mcp_servers_known: warnings.is_empty(),
@@ -303,7 +297,7 @@ fn read_bundle(
     ))
 }
 
-fn parse_servers(value: &Value, path: &Path) -> Result<Vec<CursorMcpServer>, &'static str> {
+fn parse_servers(value: &Value) -> Result<Vec<CursorMcpServer>, &'static str> {
     let object = value
         .as_object()
         .ok_or("MCP configuration must be an object")?;
@@ -326,7 +320,6 @@ fn parse_servers(value: &Value, path: &Path) -> Result<Vec<CursorMcpServer>, &'s
         }
         result.push(CursorMcpServer {
             name: name.clone(),
-            source_path: path.to_string_lossy().into_owned(),
             config: config.clone(),
         });
     }
@@ -387,14 +380,13 @@ mod tests {
         let p = &result.plugins[0];
         assert_eq!(p.enabled, None);
         assert_eq!(p.scope, "user");
-        assert_eq!(p.source_kind, "user-local");
         assert!(p.project_path.is_none());
         assert!(p.mcp_servers_known);
         assert_eq!(p.mcp_servers[0].config["env"]["TOKEN"], "private-value");
         assert!(!result.warnings.join(" ").contains("private-value"));
     }
     #[test]
-    fn explicit_array_overrides_default_and_records_each_source() {
+    fn explicit_array_overrides_default_declarations() {
         let f = Fixture::new();
         f.bundle(r#"{"name":"demo","mcpServers":["config/a.json",{"b":{"url":"https://example.invalid"}}]}"#);
         f.write(
@@ -414,10 +406,8 @@ mod tests {
         assert!(p.mcp_servers_known);
         assert_eq!(p.mcp_servers.len(), 4);
         let a = p.mcp_servers.iter().find(|s| s.name == "a").unwrap();
-        assert!(a.source_path.ends_with("a.json"));
         assert_eq!(a.config["command"], "never-run");
-        let b = p.mcp_servers.iter().find(|s| s.name == "b").unwrap();
-        assert_eq!(b.source_path, p.manifest_path);
+        assert!(p.mcp_servers.iter().any(|s| s.name == "b"));
         let c = p.mcp_servers.iter().find(|s| s.name == "c").unwrap();
         assert_eq!(c.config["command"], "first-default");
     }

@@ -203,6 +203,7 @@ impl Policy {
         }
     }
 
+    #[cfg(test)]
     pub fn prepare(
         &mut self,
         source_key: &str,
@@ -308,6 +309,7 @@ impl Policy {
             })
     }
 
+    #[cfg(test)]
     pub fn finish(&mut self, ticket: &Ticket, now: u64) -> bool {
         self.finish_with_outcome(ticket, false, now)
     }
@@ -341,6 +343,7 @@ impl Policy {
             .count()
     }
 
+    #[cfg(test)]
     pub fn source_count(&self) -> usize {
         self.sources.len()
     }

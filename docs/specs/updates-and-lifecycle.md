@@ -1,7 +1,6 @@
 # 自更新、代理与防火墙保护、单实例与任务后关机规格
 > 覆盖范围：`src/features/{update,task-shutdown}/**`、`src/features/settings/{UpdateSection,LiveUpdateSection,ProxySection}.tsx`、`src-tauri/src/{live_update*,frontend_assets,launch_protection*,proxy,single_instance,windows_shortcuts,task_shutdown*}.rs`
 > 总纲：[docs/ui-ux-spec.zh-CN.md](../ui-ux-spec.zh-CN.md)
-> 冻结原文：[docs/archive/ui-ux-spec-2026-12/updates-and-lifecycle.md](../archive/ui-ux-spec-2026-12/updates-and-lifecycle.md)
 
 ## 更新说明页签、首启宣布与跨契约升级
 

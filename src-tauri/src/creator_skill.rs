@@ -170,11 +170,12 @@ fn write_tree(skill_dir: &Path, files: &[(PathBuf, Vec<u8>)], hash: &str, skill_
     Ok(())
 }
 
-/// 把 `source` 同步到 `skill_dir`。判定规则见模块头注释。
+#[cfg(test)]
 pub(crate) fn install_skill_into(skill_dir: &Path, source: &Path) -> Result<SkillAction, String> {
     install_named_skill_into(skill_dir, source, SKILL_ID)
 }
 
+/// 把 `source` 同步到 `skill_dir`。判定规则见模块头注释。
 fn install_named_skill_into(skill_dir: &Path, source: &Path, skill_id: &str) -> Result<SkillAction, String> {
     let files = collect_tree(source)?;
     if files.is_empty() {
@@ -217,11 +218,12 @@ fn install_named_skill_into(skill_dir: &Path, source: &Path, skill_id: &str) -> 
     Ok(SkillAction::Written)
 }
 
-/// 随包 skill 的源目录：resource dir 优先，开发/测试回落到 CARGO_MANIFEST_DIR。
+#[cfg(test)]
 pub(crate) fn skill_source_root(resource_dir: Option<&Path>) -> Option<PathBuf> {
     named_skill_source_root(resource_dir, SKILL_ID)
 }
 
+/// 随包 skill 的源目录：resource dir 优先，开发/测试回落到 CARGO_MANIFEST_DIR。
 fn named_skill_source_root(resource_dir: Option<&Path>, skill_id: &str) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(root) = resource_dir {

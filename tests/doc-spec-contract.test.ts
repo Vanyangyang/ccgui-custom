@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -10,7 +9,8 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const AGENTS_REL = "AGENTS.md";
 const MASTER_SPEC_REL = "docs/ui-ux-spec.zh-CN.md";
 const SPECS_REL_DIR = "docs/specs";
-const ARCHIVE_REL_DIR = "docs/archive/ui-ux-spec-2026-12";
+// History lives in git only; in-tree copies of superseded docs are what AI sessions mistake for current rules.
+const FORBIDDEN_HISTORY_DIRS = ["docs/archive", "docs/plans", "docs/research"] as const;
 
 const AGENTS_MAX_BYTES = 5_120; // 5 KB
 const MASTER_SPEC_MAX_BYTES = 15_360; // 15 KB
@@ -82,12 +82,6 @@ interface GuardExtraction {
   unbacktickedPaths: Array<{ lineNumber: number; rawPath: string }>;
   missingGuardBullets: Array<{ lineNumber: number; preview: string }>;
   emptyOrInvalidClauses: Array<{ lineNumber: number; preview: string }>;
-}
-
-interface ArchiveManifest {
-  version?: unknown;
-  frozenAt?: unknown;
-  files?: Record<string, { sha256?: unknown; bytes?: unknown }>;
 }
 
 const toPosix = (p: string) => p.replace(/\\/g, "/");
@@ -730,14 +724,11 @@ test("AGENTS.md and docs/ui-ux-spec.zh-CN.md satisfy size, hygiene, and layer-in
     if (!agentsText.includes("docs/specs/")) {
       violations.push(`${AGENTS_REL} 必须引用活跃域契约目录 docs/specs/`);
     }
-    if (!agentsText.includes("docs/archive/")) {
-      violations.push(`${AGENTS_REL} 必须引用历史归档目录 docs/archive/`);
-    } else {
-      const paragraphs = agentsText.split(/\r?\n\r?\n/);
-      const hasArchiveFreezeNote = paragraphs.some((p) => p.includes("docs/archive/") && p.includes("冻结"));
-      if (!hasArchiveFreezeNote) {
-        violations.push(`${AGENTS_REL} 中 docs/archive/ 所在段落必须包含「冻结」只读说明`);
-      }
+  }
+
+  for (const rel of FORBIDDEN_HISTORY_DIRS) {
+    if (existsSync(path.join(root, rel))) {
+      violations.push(`${rel}/ 不应存在：旧规范、已完成计划与调研只留在 git 历史`);
     }
   }
 
@@ -934,97 +925,13 @@ test("all guard test pointers after 守卫： in docs/specs/*.md are unique, val
   assert.deepEqual(violations, [], `守卫测试指针校验失败:\n- ${violations.join("\n- ")}`);
 });
 
-test("frozen archive docs/archive/ui-ux-spec-2026-12 matches SHA256SUMS.json and carries freeze headers", () => {
-  const archiveDirAbs = path.join(root, ARCHIVE_REL_DIR);
-  const readmeRel = `${ARCHIVE_REL_DIR}/README.md`;
-  const sumsRel = `${ARCHIVE_REL_DIR}/SHA256SUMS.json`;
-
-  const violations: string[] = [];
-  if (!existsSync(path.join(root, readmeRel))) {
-    violations.push(`缺少冻结归档说明文件 ${readmeRel}`);
-  }
-  if (!existsSync(path.join(root, sumsRel))) {
-    violations.push(`缺少冻结归档校验清单 ${sumsRel}`);
-    assert.deepEqual(violations, [], `冻结归档锁门禁失败:\n- ${violations.join("\n- ")}`);
-  }
-
-  let manifest: ArchiveManifest;
-  try {
-    manifest = JSON.parse(readUtf8(sumsRel)) as ArchiveManifest;
-  } catch (err) {
-    assert.fail(`${sumsRel} 不是合法 JSON: ${err instanceof Error ? err.message : String(err)}`);
-  }
-
-  assert.ok(
-    manifest && typeof manifest.files === "object" && manifest.files !== null && !Array.isArray(manifest.files),
-    `${sumsRel} 缺少有效的 files 对象字段`,
-  );
-
-  const manifestFiles = Object.keys(manifest.files).sort();
-  const actualArchiveMdFiles = listMarkdownFiles(archiveDirAbs).filter((name) => name !== "README.md");
-
-  if (manifestFiles.length === 0) {
-    violations.push(`${sumsRel} 的 files 列表不能为空`);
-  }
-
-  const manifestSet = new Set(manifestFiles);
-  const actualSet = new Set(actualArchiveMdFiles);
-  const missingOnDisk = manifestFiles.filter((f) => !actualSet.has(f));
-  const unlistedOnDisk = actualArchiveMdFiles.filter((f) => !manifestSet.has(f));
-
-  if (missingOnDisk.length > 0) {
-    violations.push(`${ARCHIVE_REL_DIR}/ 缺少 SHA256SUMS.json 登记的归档文件: ${missingOnDisk.join(", ")}`);
-  }
-  if (unlistedOnDisk.length > 0) {
-    violations.push(`${ARCHIVE_REL_DIR}/ 存在未登记于 SHA256SUMS.json 的 .md 文件: ${unlistedOnDisk.join(", ")}`);
-  }
-
-  for (const name of manifestFiles) {
-    const rel = `${ARCHIVE_REL_DIR}/${name}`;
-    const abs = path.join(root, rel);
-    if (!existsSync(abs)) continue;
-
-    const entry = manifest.files[name];
-    const expectedSha = typeof entry?.sha256 === "string" ? entry.sha256 : "";
-    const expectedBytes = typeof entry?.bytes === "number" ? entry.bytes : Number.NaN;
-
-    if (!/^[a-f0-9]{64}$/.test(expectedSha)) {
-      violations.push(`${sumsRel} 中 ${name}.sha256 必须为 64 位小写十六进制字符串`);
-    }
-    if (!Number.isInteger(expectedBytes) || expectedBytes < 0) {
-      violations.push(`${sumsRel} 中 ${name}.bytes 必须为非负整数`);
-    }
-
-    const buf = readBuf(rel);
-    const actualBytes = buf.byteLength;
-    const actualSha = createHash("sha256").update(buf).digest("hex");
-
-    if (actualBytes !== expectedBytes) {
-      violations.push(`${rel} 字节数不匹配: 实测 ${actualBytes} B != 锁值 ${expectedBytes} B（冻结归档不可修改）`);
-    }
-    if (actualSha !== expectedSha) {
-      violations.push(`${rel} SHA-256 不匹配: 实测 ${actualSha} != 锁值 ${expectedSha}（冻结归档不可修改）`);
-    }
-
-    const first5Lines = buf.toString("utf8").split(/\r?\n/).slice(0, 5).join("\n");
-    if (!first5Lines.includes("冻结归档")) {
-      violations.push(`${rel} 前 5 行内缺少「冻结归档」只读声明`);
-    }
-  }
-
-  assert.deepEqual(violations, [], `冻结归档锁门禁失败:\n- ${violations.join("\n- ")}`);
-});
-
-test("all relative Markdown links and GFM anchors resolve across AGENTS.md, master spec, specs, and archive", () => {
+test("all relative Markdown links and GFM anchors resolve across AGENTS.md, master spec and specs", () => {
   const filesToScan: string[] = [];
   for (const rel of [AGENTS_REL, MASTER_SPEC_REL]) {
     if (existsSync(path.join(root, rel))) filesToScan.push(rel);
   }
   for (const name of listMarkdownFiles(path.join(root, SPECS_REL_DIR))) {
     filesToScan.push(`${SPECS_REL_DIR}/${name}`);
-  }
-  for (const name of listMarkdownFiles(path.join(root, ARCHIVE_REL_DIR))) {
-    filesToScan.push(`${ARCHIVE_REL_DIR}/${name}`);
   }
 
   const slugCache = new Map<string, Set<string>>();

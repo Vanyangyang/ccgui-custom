@@ -458,6 +458,7 @@ impl Store {
         tx.commit().map_err(storage)?;
         Ok(id.is_some())
     }
+    #[cfg(any(test, feature = "test-harness"))]
     pub fn add_aside(
         &self,
         id: &str,
@@ -468,23 +469,10 @@ impl Store {
         now: u64,
         linger_ms: u64,
     ) -> Result<Commit, String> {
-        self.add_aside_with_observer(id, source, None, turn_id, tease, body, now, linger_ms)
-    }
-    pub fn add_aside_with_observer(
-        &self,
-        id: &str,
-        source: &NoticeSource,
-        observer: Option<&NoticeObserver>,
-        turn_id: &str,
-        tease: &str,
-        body: &str,
-        now: u64,
-        linger_ms: u64,
-    ) -> Result<Commit, String> {
         self.add_aside_full(
             id,
             source,
-            observer,
+            None,
             Vec::new(),
             None,
             turn_id,

@@ -1,7 +1,6 @@
 # 主壳层、多预设主题、命令面板与窗口导航规格
 > 覆盖范围：`src/styles/{theme,black-red,globals}.css`、`src/features/settings/{theme,backdrop,black-red-row-art,titlebar}.ts`、`src/features/chat/{components/ConversationBackdrop,components/SessionTabStrip,focus-composer,center-surfaces}.*`、`src/features/commands/CommandPalette.tsx`、`src/components/application/{window-controls,app-status-bar/*}.tsx`、`src-tauri/src/backdrop.rs`
 > 总纲：[docs/ui-ux-spec.zh-CN.md](../ui-ux-spec.zh-CN.md)
-> 冻结原文：[docs/archive/ui-ux-spec-2026-12/app-shell-and-themes.md](../archive/ui-ux-spec-2026-12/app-shell-and-themes.md)
 
 ## 多预设主题与 `black-red` 黑红剪贴
 

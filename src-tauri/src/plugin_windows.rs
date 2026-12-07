@@ -1464,11 +1464,6 @@ pub fn blocking_reasons() -> Vec<String> {
         vec!["plugin-window-without-checkpoint".into()]
     }
 }
-pub fn is_plugin_window(label: &str) -> bool {
-    label
-        .strip_prefix(PREFIX)
-        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
-}
 
 pub(crate) fn authorize_plugin_window_caller(
     window: &WebviewWindow,

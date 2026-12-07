@@ -372,6 +372,7 @@ pub fn select_after(
     }
     Ok(result)
 }
+#[cfg(test)]
 pub fn validate_output(
     raw: &str,
     slices: &[Slice],

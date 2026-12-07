@@ -2,7 +2,6 @@
 
 > 总纲：[docs/ui-ux-spec.zh-CN.md](../ui-ux-spec.zh-CN.md)
 > 覆盖范围：`src/features/plugins/**`、`packages/plugin-{sdk,ui}/**`、`src-tauri/src/{plugins,plugin_*,handoff}*`、`src-tauri/src/app_cache/*handoff*`、`src-tauri/src/engine/plugin_instructions.rs`
-> 冻结原文：[docs/archive/ui-ux-spec-2026-12/plugins-and-workbench.md](../archive/ui-ux-spec-2026-12/plugins-and-workbench.md)
 
 ## 插件市场、详情页与素材链
 

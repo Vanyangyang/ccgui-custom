@@ -926,11 +926,6 @@ export interface FileOpResult {
   isDir: boolean;
 }
 
-export interface SearchHit {
-  path: string;
-  line: number;
-  text: string;
-}
 /** One render-safe snippet segment (`search_messages`): `marked` spans are
  *  the query match, everything else is plain message text. */
 export interface SnippetPart {
@@ -1616,10 +1611,6 @@ export const ipc = {
     invoke<void>("delete_provider", { engine, id }),
   setCurrentProvider: (engine: string, id: string) =>
     invoke<void>("set_current_provider", { engine, id }),
-  /** Native config files of this engine (官方配置 editor). Empty for
-   *  engines whose official state lives in auth stores. */
-  providerFilePaths: (engine: string) =>
-    invoke<string[]>("provider_file_paths", { engine }),
   /** Editable files of the engine's 官方配置 (pane order); empty for
    *  pi/omp/dsh, whose official state lives in auth stores. */
   officialConfigRead: (engine: string) =>
@@ -1910,27 +1901,6 @@ export const ipc = {
   }) => invoke<void>("record_session_handoff_lineage", args),
   getSessionHandoffLineage: (sessionId: string) =>
     invoke<SessionHandoffLineage>("get_session_handoff_lineage", { sessionId }),
-  taskResolveHandoffSelection: (args: {
-    selection: { engine: string; model: string; providerId?: string; effort?: string };
-    claudeUltracode?: boolean | null;
-  }) => invoke<{ engine: string; model: string; providerId?: string; effort?: string }>(
-    "task_resolve_handoff_selection",
-    args,
-  ),
-  taskHandoffChild: (args: {
-    parentEngine: string;
-    parentSessionId: string;
-    workspacePath: string;
-    branchId: string;
-    requestId: string;
-    sourceSessionId: string;
-    reviewedModel: string | null;
-    operationId: string;
-    summary: string;
-    targetSelection?: { engine: string; model: string; providerId?: string; effort?: string };
-    codexServiceTier?: CodexServiceTier;
-    claudeUltracode?: boolean | null;
-  }) => invoke<LeaderSnapshot>("task_handoff_child", args),
   summarizeSessionHandoff: (args: {
     requestId?: string | null;
     engine: string;
@@ -1981,15 +1951,6 @@ export const ipc = {
   listWorkspaces: () => invoke<Workspace[]>("list_workspaces"),
   addWorkspace: (path: string, meta?: Record<string, unknown>) =>
     invoke<Workspace>("add_workspace", { path, meta: meta ?? null }),
-  /** Register a git worktree as a child workspace of `parentId`. The Rust
-   *  side validates the parent row exists. */
-  addWorktreeWorkspace: (path: string, parentId: string, meta?: Record<string, unknown>) =>
-    invoke<Workspace>("add_workspace", {
-      path,
-      meta: meta ?? null,
-      kind: "worktree",
-      parentId,
-    }),
   /** Plugin-scoped workspace registration: the Rust side re-checks the
    *  plugin's manifest grants (host:workspace; meta.wsl additionally needs
    *  host:workspace:remote) — the server-side counterpart of the JS gate in
@@ -2014,9 +1975,6 @@ export const ipc = {
   // rejection becomes a one-click grant prompt + retry (see lib/grant.ts).
   listDir: (path: string) => withGrantRetry(() => invoke<DirEntry[]>("list_dir", { path })),
   readFile: (path: string) => withGrantRetry(() => invoke<FileContent>("read_file", { path })),
-  /** Desktop only: raw bytes of a confined local raster image (up to 64MB),
-   *  without read_file's base64 data URL and 5MB preview cap. */
-  readImageBytes: (path: string) => withGrantRetry(() => invoke<ArrayBuffer>("read_image_bytes", { path })),
   writeFile: (path: string, content: string) =>
     withGrantRetry(() => invoke<void>("write_file", { path, content })),
   createDir: (path: string) => withGrantRetry(() => invoke<void>("create_dir", { path })),
@@ -2029,8 +1987,6 @@ export const ipc = {
     withGrantRetry(() => invoke<FileOpResult>("duplicate_item", { path })),
   pasteItem: (source: string, targetDir: string) =>
     withGrantRetry(() => invoke<FileOpResult>("paste_item", { source, targetDir })),
-  searchText: (path: string, query: string) =>
-    withGrantRetry(() => invoke<SearchHit[]>("search_text", { path, query })),
   /** Whole-tree file index for the composer @-mention picker (relative
    * paths; backend caps at 20k entries). */
   listFileIndex: (path: string, includeIgnored = false) =>
@@ -2134,10 +2090,6 @@ export const ipc = {
   revokeGrantedRoot: (path: string) => invoke<void>("revoke_granted_root", { path }),
   // git
   gitStatus: (path: string) => invoke<GitStatus>("git_status", { path }),
-  gitRepositorySummaries: (paths: string[]) =>
-    invoke<RepositorySummary[]>("git_repository_summaries", { paths }),
-  gitFileColors: (path: string, files: string[]) =>
-    invoke<Record<string, FileTreeColor>>("git_file_colors", { path, files }),
   gitTreeStatus: (levels: GitTreeLevel[]) =>
     invoke<GitTreeStatus>("git_tree_status", { levels }),
   gitDiff: (path: string, file: string, staged: boolean) =>
@@ -2196,12 +2148,6 @@ export const ipc = {
   // open-app
   openWorkspaceIn: (path: string, options: { appName: string; args?: string[] }) =>
     invoke<void>("open_workspace_in", { path, app: options.appName, args: options.args ?? [] }),
-  /** Launch a user-picked custom program with the workspace path as argument. */
-  openCustomProgram: (executablePath: string, path: string) =>
-    invoke<void>("open_custom_program", { executablePath, path }),
-  /** OS icon for a program executable as a PNG data URL (null when none). */
-  getProgramIcon: (executablePath: string) =>
-    invoke<string | null>("get_program_icon", { executablePath }),
   revealInFileManager: (path: string) =>
     invoke<void>("reveal_in_file_manager", { path }),
   openLocalVideo: (path: string, chooseApp: boolean) =>
@@ -2224,7 +2170,6 @@ export const ipc = {
     invoke<void>("plugin_uninstall", { id, deleteData }),
   pluginSetEnabled: (id: string, enabled: boolean) =>
     invoke<PluginInfo>("plugin_set_enabled", { id, enabled }),
-  pluginReload: (id: string) => invoke<PluginInfo>("plugin_reload", { id }),
   pluginQuarantine: (id: string, error: string) =>
     invoke<PluginInfo>("plugin_quarantine", { id, error }),
   pluginReadFile: (id: string, name: string) =>

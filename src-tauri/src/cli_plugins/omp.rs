@@ -5,8 +5,7 @@
 //! - packages/coding-agent/src/cli/plugin-cli.ts: handleList
 //! - src/extensibility/plugins/{types,manager}.ts: InstalledPlugin, list, resolvePlugin
 //! - src/extensibility/plugins/marketplace/{types,manager}.ts: InstalledPluginSummary
-//! - src/discovery/{omp-plugins,claude-plugins}.ts: loadMCPServers
-//! (The last three paths are relative to packages/coding-agent.)
+//! (The last two paths are relative to packages/coding-agent.)
 //! See also docs/{marketplace,plugin-manager-installer-plumbing}.md.
 //!
 //! npm includes npm/git/link installs from the user plugin root, with project
@@ -29,8 +28,6 @@ pub(crate) struct OmpPlugin {
     pub project_path: Option<String>,
     /// Reported configured enablement, not runtime activation or MCP health.
     pub enabled: Option<bool>,
-    /// CLI reports an installed record; disk existence has NOT been checked.
-    pub installed: bool,
     pub shadowed_by: Option<String>,
     /// Always false: list JSON cannot enumerate dynamic extension MCP servers.
     pub mcp_servers_known: bool,
@@ -108,7 +105,6 @@ pub(crate) fn parse_list(
             install_path: optional_string(row, "path")?,
             project_path: None,
             enabled: if same_context { enabled } else { None },
-            installed: true,
             shadowed_by: None,
             mcp_servers_known: false,
         });
@@ -156,7 +152,6 @@ pub(crate) fn parse_list(
                 // OMP runtime treats absent legacy enabled as enabled. Inventory
                 // conservatively preserves absence/null instead of claiming state.
                 enabled: optional_bool(entry, "enabled")?,
-                installed: true,
                 shadowed_by: if same_context {
                     shadowed_by.clone()
                 } else {
@@ -167,54 +162,6 @@ pub(crate) fn parse_list(
         }
     }
     Ok(plugins)
-}
-
-/// Caller-selected, verified static source. This parser neither discovers nor
-/// reads paths. In particular, package.json omp/pi manifests are NOT MCP maps.
-pub(crate) enum StaticMcpFormat {
-    /// OMP extension root .mcp.json or mcp.json: {mcpServers:{name:config}}.
-    OmpExtensionFile,
-    /// Marketplace .mcp.json / manifest-referenced file: nested or flat map.
-    MarketplaceFile,
-    /// The mcpServers object of .omp-plugin/plugin.json (preferred) or
-    /// .claude-plugin/plugin.json. Pass only that field, not the whole manifest.
-    MarketplaceInline,
-}
-
-/// Returns declared names only; discards command/args/env/url/headers/auth and
-/// does not expand placeholders or evaluate !command values. Caller must apply
-/// source precedence and root confinement before supplying file contents.
-/// Marketplace runtime may namespace these names with the plugin name. These
-/// are declaration names, not proof of runtime registration or completeness.
-pub(crate) fn parse_static_mcp_names(
-    raw: &str,
-    format: StaticMcpFormat,
-) -> Result<Vec<String>, String> {
-    const ERROR: &str = "Invalid OMP static MCP JSON";
-    let value: Value = serde_json::from_str(raw).map_err(|_| ERROR.to_owned())?;
-    let root = value.as_object().ok_or(ERROR)?;
-    let servers = match format {
-        StaticMcpFormat::MarketplaceInline => root,
-        StaticMcpFormat::OmpExtensionFile => match root.get("mcpServers") {
-            None => return Ok(Vec::new()),
-            Some(value) => value.as_object().ok_or(ERROR)?,
-        },
-        StaticMcpFormat::MarketplaceFile => match root.get("mcpServers") {
-            None => root,
-            Some(value) => value.as_object().ok_or(ERROR)?,
-        },
-    };
-    let mut names: Vec<_> = servers
-        .iter()
-        .filter_map(|(name, config)| {
-            let config = config.as_object()?;
-            (config.get("command").is_some_and(Value::is_string)
-                || config.get("url").is_some_and(Value::is_string))
-            .then(|| name.clone())
-        })
-        .collect();
-    names.sort();
-    Ok(names)
 }
 
 #[cfg(test)]
@@ -271,7 +218,7 @@ mod tests {
         );
         assert_eq!(rows[2].enabled, None);
         assert_eq!(rows[2].shadowed_by.as_deref(), Some("project"));
-        assert!(rows.iter().all(|r| r.installed && !r.mcp_servers_known));
+        assert!(rows.iter().all(|r| !r.mcp_servers_known));
     }
     #[test]
     fn filters_foreign_project_and_discards_foreign_effective_state() {
@@ -312,32 +259,6 @@ mod tests {
         ] {
             assert_eq!(parse_list(raw, None, None).err().as_deref(), Some(INVALID));
         }
-    }
-    #[test]
-    fn static_mcp_only_returns_names_and_respects_format() {
-        let nested = r#"{"mcpServers":{"ok":{"command":"!do-not-run","env":{"TOKEN":"SENSITIVE"}},"http":{"url":"https://SENSITIVE"},"invalid":{"args":[]},"bad":false}}"#;
-        assert_eq!(
-            parse_static_mcp_names(nested, StaticMcpFormat::OmpExtensionFile).unwrap(),
-            vec!["http", "ok"]
-        );
-        let flat = r#"{"only":{"command":"do-not-run"}}"#;
-        assert!(
-            parse_static_mcp_names(flat, StaticMcpFormat::OmpExtensionFile)
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            parse_static_mcp_names(flat, StaticMcpFormat::MarketplaceFile).unwrap(),
-            vec!["only"]
-        );
-        assert_eq!(
-            parse_static_mcp_names(flat, StaticMcpFormat::MarketplaceInline).unwrap(),
-            vec!["only"]
-        );
-        assert!(
-            parse_static_mcp_names(r#"{"mcpServers":null}"#, StaticMcpFormat::MarketplaceFile)
-                .is_err()
-        );
     }
     #[test]
     fn paths_are_not_inferred_from_cache_or_relative_context() {

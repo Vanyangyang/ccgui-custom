@@ -4,7 +4,6 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import "@/lib/i18n";
 import { Button } from "../buttons/button";
-import { CloseButton } from "../buttons/close-button";
 import { IconButton } from "../buttons/icon-button";
 import { Checkbox } from "../checkbox/checkbox";
 import { CenteredSpinner, EmptyState } from "../empty-state";
@@ -71,7 +70,6 @@ describe("Input password reveal", () => {
     const inputRef = createRef<HTMLInputElement>();
     const textareaRef = createRef<HTMLTextAreaElement>();
     const buttonRef = createRef<HTMLButtonElement>();
-    const closeBtnRef = createRef<HTMLButtonElement>();
     const iconBtnRef = createRef<HTMLButtonElement>();
     const checkboxRef = createRef<HTMLLabelElement>();
     const switchRef = createRef<HTMLLabelElement>();
@@ -89,7 +87,6 @@ describe("Input password reveal", () => {
             <Input ref={inputRef} label="name" value="" onChange={() => {}} />
             <TextArea ref={textareaRef} label="notes" value="" onChange={() => {}} />
             <Button ref={buttonRef}>Save</Button>
-            <CloseButton ref={closeBtnRef} aria-label="Close" />
             <IconButton ref={iconBtnRef} icon={Check} aria-label="Confirm" />
             <Checkbox ref={checkboxRef}>Accept</Checkbox>
             <Switch ref={switchRef}>Enable</Switch>
@@ -110,7 +107,6 @@ describe("Input password reveal", () => {
       expect(inputRef.current).toBeInstanceOf(HTMLInputElement);
       expect(textareaRef.current).toBeInstanceOf(HTMLTextAreaElement);
       expect(buttonRef.current).toBeInstanceOf(HTMLButtonElement);
-      expect(closeBtnRef.current).toBeInstanceOf(HTMLButtonElement);
       expect(iconBtnRef.current).toBeInstanceOf(HTMLButtonElement);
       expect(checkboxRef.current).toBeInstanceOf(HTMLLabelElement);
       expect(switchRef.current).toBeInstanceOf(HTMLLabelElement);

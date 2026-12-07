@@ -434,6 +434,7 @@ impl UpdateStore {
         Ok(self.root.join("releases").join(&identity.manifest_sha256))
     }
 
+    #[cfg(test)]
     pub fn stage(
         &self,
         source: &Path,
@@ -570,6 +571,7 @@ impl UpdateStore {
     }
 
     /// Seed a known, staged baseline once. Existing active state is never replaced.
+    #[cfg(test)]
     pub fn initialize_active(&self, identity: ReleaseIdentity) -> Result<(), String> {
         let _guard = WRITES.lock().map_err(|_| "update write lock poisoned")?;
         let _process_guard = state_lock(&self.root)?;

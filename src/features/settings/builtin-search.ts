@@ -393,6 +393,7 @@ const workspaceEntries: SettingsSearchEntry[] = [
     labelKey: "settings.workspaceGroups",
   },
   { page: "workspaces", anchor: "projects", labelKey: "settings.projects" },
+  { page: "workspaces", anchor: "workspaceEngineAccess", labelKey: "settings.workspaceEngineAccess" },
   { page: "workspaces", anchor: "grantedRoots", labelKey: "settings.grantedRoots" },
 ];
 

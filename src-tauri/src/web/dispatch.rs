@@ -844,12 +844,6 @@ struct PasteItemArgs {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SearchTextArgs {
-    path: String,
-    query: String,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct SearchMessagesArgs {
     query: String,
     limit: Option<u32>,
@@ -897,17 +891,6 @@ struct OpenWorkspaceArgs {
     app: Option<String>,
     #[serde(default)]
     args: Vec<String>,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct OpenCustomProgramArgs {
-    executable_path: String,
-    path: String,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GetProgramIconArgs {
-    executable_path: String,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -969,12 +952,6 @@ pub(super) async fn dispatch(
                 a.engine,
                 a.id,
             ))
-        }
-        "provider_file_paths" => {
-            let a: EngineArgs = parse_args(&raw)?;
-            ser(Ok::<_, String>(crate::provider_files::provider_file_paths(
-                a.engine,
-            )))
         }
         "official_config_read" => {
             let a: EngineArgs = parse_args(&raw)?;
@@ -1635,10 +1612,6 @@ pub(super) async fn dispatch(
                 a.target_dir,
             ))
         }
-        "search_text" => {
-            let a: SearchTextArgs = parse_args(&raw)?;
-            ser(crate::files::search_text(app.state(), a.path, a.query).await)
-        }
         "search_messages" => {
             let a: SearchMessagesArgs = parse_args(&raw)?;
             ser(
@@ -1832,14 +1805,6 @@ pub(super) async fn dispatch(
             let a: PathArgs = parse_args(&raw)?;
             ser(crate::git::git_status(a.path).await)
         }
-        "git_repository_summaries" => {
-            let a: PathsArgs = parse_args(&raw)?;
-            ser(Ok(crate::git::git_repository_summaries(a.paths).await))
-        }
-        "git_file_colors" => {
-            let a: GitFilesArgs = parse_args(&raw)?;
-            ser(crate::git::git_file_colors(a.path, a.files).await)
-        }
         "git_tree_status" => {
             let a: GitTreeArgs = parse_args(&raw)?;
             ser(crate::git::git_tree_status(a.levels).await)
@@ -1890,14 +1855,6 @@ pub(super) async fn dispatch(
         "open_workspace_in" => {
             let a: OpenWorkspaceArgs = parse_args(&raw)?;
             ser(crate::open_app::open_workspace_in(a.path, a.app, a.args).await)
-        }
-        "open_custom_program" => {
-            let a: OpenCustomProgramArgs = parse_args(&raw)?;
-            ser(crate::open_app::open_custom_program(a.executable_path, a.path).await)
-        }
-        "get_program_icon" => {
-            let a: GetProgramIconArgs = parse_args(&raw)?;
-            ser(crate::open_app::get_program_icon(a.executable_path).await)
         }
         "reveal_in_file_manager" => {
             let a: PathArgs = parse_args(&raw)?;

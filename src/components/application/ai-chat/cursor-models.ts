@@ -241,14 +241,6 @@ export function cursorContextTokens(model: CursorModel | undefined, saved: Curso
   return Number.isFinite(tokens) && tokens > 0 ? tokens : undefined;
 }
 
-export function cursorModelSummary(model: CursorModel, saved: CursorParamValues | undefined): string {
-  const values = effectiveCursorParams(model, saved);
-  const effort = effortParameter(model);
-  const effortName = effort?.options.find((option) => option.value === values[effort.id])?.name;
-  const fast = values.fast === "true";
-  return [model.name, effortName, fast ? "Fast" : ""].filter(Boolean).join(" ");
-}
-
 export function encodeCursorLaunchModel(modelId: string, params: CursorParamValues): string {
   const entries = Object.entries(params).filter(([, value]) => value);
   // 【cursor模型】没有参数也要带上分隔符，否则 CLI 会继续用上一个模型的上下文和 Fast。

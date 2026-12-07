@@ -715,7 +715,6 @@ pub fn run() {
             config::upsert_provider,
             config::delete_provider,
             config::set_current_provider,
-            provider_files::provider_file_paths,
             provider_files::official_config_read,
             provider_files::official_config_write,
             config::reorder_providers,
@@ -881,7 +880,6 @@ pub fn run() {
             // files
             files::list_dir,
             files::read_file,
-            files::read_image_bytes,
             image_preview::read_preview_image_bytes,
             image_preview::read_preview_image,
             image_preview::image_preview_scope,
@@ -905,7 +903,6 @@ pub fn run() {
             files::duplicate_item,
             files::paste_item,
             files::create_file,
-            files::search_text,
             files::list_file_index,
             // composer `/` slash-command picker
             slash_commands::list_slash_commands,
@@ -939,8 +936,6 @@ pub fn run() {
             files::revoke_granted_root,
             // git
             git::git_status,
-            git::git_repository_summaries,
-            git::git_file_colors,
             git::git_tree_status,
             git::git_diff,
             git::git_stage,
@@ -961,8 +956,6 @@ pub fn run() {
             git_worktree::git_resolve_pr,
             // open-app
             open_app::open_workspace_in,
-            open_app::open_custom_program,
-            open_app::get_program_icon,
             open_app::reveal_in_file_manager,
             open_app::open_local_video,
             // terminal

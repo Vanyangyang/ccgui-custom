@@ -138,6 +138,7 @@ impl HandoffRun {
         Self::new(engine, phase, Some(crate::paths::app_home().join("logs/handoff-timings.jsonl")))
     }
 
+    #[cfg(test)]
     pub(super) fn silent(phase: HandoffPhase) -> Self { Self::new("test", phase, None) }
 
     fn new(engine: &str, phase: HandoffPhase, path: Option<PathBuf>) -> Self {

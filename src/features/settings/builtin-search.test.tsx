@@ -35,6 +35,8 @@ vi.mock("@/lib/ipc", () => ({
         prop in target ? Reflect.get(target, prop) : async () => null,
     },
   ),
+  // Pure helper used by WorkspaceEngineAccessCard; the workspaces in this test carry no worktree metadata.
+  worktreeMetaOf: () => null,
 }));
 
 // The app is a desktop client; jsdom looks like the web bridge (no Tauri

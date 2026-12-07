@@ -972,9 +972,7 @@ pub async fn summarize_session_handoff(
     }).await
 }
 
-/// Compress all supplied visible text without the legacy excerpt cap.
-/// The caller owns provenance; this never substitutes a recent-history excerpt.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn summarize_full_handoff_text(
     engine: &str,
     session_id: &str,
@@ -988,7 +986,7 @@ pub(crate) async fn summarize_full_handoff_text(
         compression_model, compression_selection, |_| {}).await
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn summarize_full_handoff_text_with_progress(
     engine: &str,
     session_id: &str,
@@ -1004,6 +1002,8 @@ pub(crate) async fn summarize_full_handoff_text_with_progress(
     ).await
 }
 
+/// Compress all supplied visible text without the legacy excerpt cap.
+/// The caller owns provenance; this never substitutes a recent-history excerpt.
 pub(crate) async fn summarize_full_handoff_text_with_progress_and_locale(
     engine: &str,
     session_id: &str,

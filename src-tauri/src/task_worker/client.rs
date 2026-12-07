@@ -159,10 +159,6 @@ pub fn discover(profile: &Path) -> Result<Vec<WorkerManifest>, WorkerError> {
 /// Start only an already verified/activated executable. Download signatures and
 /// activation ownership are the host's responsibility. The worker is not joined
 /// to a kill-on-close job and has no kill_on_drop relationship with this client.
-pub async fn launch(executable: &Path, run_id: &str) -> Result<WorkerManifest, WorkerError> {
-    launch_with_context(executable, run_id, None).await
-}
-
 pub(crate) async fn launch_with_context(
     executable: &Path,
     run_id: &str,

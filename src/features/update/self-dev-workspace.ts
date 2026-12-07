@@ -166,17 +166,6 @@ export function resolveSelfDevWorkspace(
   };
 }
 
-export function isSelfDevWorkspace(
-  workspace: Workspace | undefined,
-  workspaces: Workspace[],
-  channel?: LiveUpdateChannel | null,
-  storedPath?: string | null,
-): boolean {
-  if (!workspace) return false;
-  const resolved = resolveSelfDevWorkspace(workspaces, channel, storedPath);
-  return resolved.workspace?.id === workspace.id;
-}
-
 export function useStoredSelfDevWorkspacePath(): string | null {
   return useSyncExternalStore(
     subscribeStoredSelfDevWorkspacePath,

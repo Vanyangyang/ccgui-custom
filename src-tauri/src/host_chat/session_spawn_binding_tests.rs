@@ -12,8 +12,7 @@ fn worker_without_local_relay_leaves_binding_to_parent_host() {
 fn reservation(conn: &Connection, request_id: &str) -> session_spawn::Grant {
     session_spawn::ensure_schema(conn).unwrap();
     session_spawn::admit_with(conn, &Caller {
-        run_id: "creator-run".into(), engine: "claude".into(),
-        session_id: "creator-session".into(), workspace_path: "G:/creator".into(),
+        engine: "claude".into(), session_id: "creator-session".into(), workspace_path: "G:/creator".into(),
     }, &SessionCreateArgs {
         workspace_path: "G:/target".into(), engine: "codex".into(),
         message: "task".into(), request_id: request_id.into(),
@@ -68,8 +67,7 @@ async fn origin_insert_failure_keeps_restrictive_claim_and_revokes_only_its_rela
     }).unwrap();
     assert!(relay.inner.lock().tokens.contains_key(&resumed));
     assert!(session_spawn::check_send_message_with(&conn, "codex", "created").is_err());
-    let caller = Caller { run_id:"resumed-created".into(), engine:"codex".into(),
-        session_id:"created".into(), workspace_path:"G:/target".into() };
+    let caller = Caller { engine:"codex".into(), session_id:"created".into(), workspace_path:"G:/target".into() };
     let args = SessionCreateArgs { workspace_path:"G:/target".into(), engine:"claude".into(),
         message:"must not fan out".into(), request_id:"another".into(), model:None, effort:None, title:None };
     assert!(session_spawn::admit_with(&conn, &caller, &args, true, 1_300, &|_|false).is_err());

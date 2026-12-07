@@ -2,12 +2,10 @@ import type { PluginManifest } from "@ccgui/plugin-sdk";
 import type { PluginInfo } from "@/lib/ipc";
 import type { LoadablePlugin } from "../../runtime/loader";
 // 单一来源：核心逻辑（main.js）、manifest 与样式都只有本目录这一份。放在 src/ 下是因为宿主自更新构建
-// 只把 src/ 等清单内目录复制进源码快照，仓库根下的 local-plugins/ 不在其中（那里只留说明与测试）。
+// 只把 src/ 等清单内目录复制进源码快照。
 import activateEventCalendar from "./main.js";
 import eventCalendarManifest from "./manifest.json";
 import eventCalendarCss from "./styles.css?raw";
-
-export const EVENT_CALENDAR_ID = "event-calendar";
 
 /**
  * 内置插件不经安装目录，加载器不会像目录插件那样注入 bundle 的 styles.css，

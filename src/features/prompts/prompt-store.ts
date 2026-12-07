@@ -119,17 +119,6 @@ export const usePromptStore = create<PromptStore>()((set, get) => {
   };
 });
 
-/** Drop one workspace root's cache when its workspace is removed; the
- *  per-root map would otherwise accumulate every root ever opened. */
-export function prunePrompts(root: string): void {
-  usePromptStore.setState((s) => {
-    if (!(root in s.byRoot)) return {};
-    const byRoot = { ...s.byRoot };
-    delete byRoot[root];
-    return { byRoot };
-  });
-}
-
 export interface PromptInput {
   name: string;
   description?: string;

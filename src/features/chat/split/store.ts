@@ -332,11 +332,6 @@ export function reconcileLayout(
   return { root, focusedPaneId, lastActiveKey: activeKey };
 }
 
-/** 会话所在的格子 id；未分屏或不在分屏里时为 null。 */
-export function paneIdForSession(session: ActiveSession | null): string | null {
-  return paneHolding(useSplitStore.getState().root, session);
-}
-
 /** 侧栏行 id（`engine/sessionId`，或 pending 页签的 `new:engine:path`）
  *  → 可拖拽/可落位的会话；查不到时返回 null（不提供拖拽入口）。 */
 export function sessionFromThreadId(threadId: string | undefined): ActiveSession | null {

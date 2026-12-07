@@ -564,7 +564,7 @@ impl Relay {
         let session_id = run.sender.session_id.clone()
             .ok_or("The originating chat has no saved session id yet; no request was dispatched")?;
         Ok(crate::session_spawn::Caller {
-            run_id: run.sender.run_id.clone(), engine: run.sender.engine.clone(), session_id,
+            engine: run.sender.engine.clone(), session_id,
             workspace_path: run.sender.workspace_path.clone(),
         })
     }
@@ -599,6 +599,7 @@ impl Relay {
         forward()
     }
 
+    #[cfg(test)]
     fn with_workspace_request<T>(&self, request_id: &str, method: &str,
         operation: impl FnOnce(&str, &Value) -> Result<T, String>) -> Result<T, String> {
         self.with_workspace_request_with_engine(request_id, method, |_, scope, args| operation(scope, args))
@@ -1929,6 +1930,7 @@ pub(crate) fn main_only(label: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn with_workspace_request<T>(label: &str, request_id: &str, method: &str,
     operation: impl FnOnce(&str, &Value) -> Result<T, String>) -> Result<T, String> {
     main_only(label)?;
@@ -3080,6 +3082,7 @@ mod mcp {
             router
         }
 
+        #[cfg(test)]
         pub(super) fn visible_tools(&self) -> &rmcp::handler::server::router::tool::ToolRouter<Self> {
             &self.router
         }

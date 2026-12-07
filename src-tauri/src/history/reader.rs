@@ -1210,7 +1210,7 @@ fn delete_opencode_session_disk(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Sync body of `delete_session` (disk + db work off the main thread).
+#[cfg(test)]
 pub(crate) fn delete_session_blocking(
     db: &crate::db::Db,
     engine: &str,
@@ -1227,6 +1227,7 @@ pub(crate) fn delete_leader_session_blocking(
     delete_session_blocking_owned(db, engine, session_id, true).map(|_| ())
 }
 
+/// Sync body of `delete_session` (disk + db work off the main thread).
 fn delete_session_blocking_owned(
     db: &crate::db::Db,
     engine: &str,

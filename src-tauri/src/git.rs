@@ -58,8 +58,9 @@ fn open_exact_repo(path: &std::path::Path) -> Option<Repository> {
     (actual == expected).then_some(repo)
 }
 
+#[cfg(test)]
 fn exact_repository_summary(path: &std::path::Path) -> Option<RepositorySummary> {
-    repository_summary_cached(path, &mut TreeSnapshots::new(true))
+    repository_summary_cached(path, &mut TreeSnapshots::new())
 }
 
 fn repository_summary_cached(
@@ -92,21 +93,11 @@ fn repository_summary_cached(
     })
 }
 
-/// Sync body of `git_repository_summaries`: one batch answers one loaded
-/// tree level, so a status walk per candidate stays off the IPC thread.
-fn repository_summaries_blocking(paths: Vec<String>) -> Vec<RepositorySummary> {
-    paths
-        .iter()
-        .filter_map(|path| exact_repository_summary(std::path::Path::new(path)))
-        .collect()
+#[cfg(test)]
+fn file_tree_colors(path: &str, files: &[String]) -> HashMap<String, &'static str> {
+    file_tree_colors_cached(path, files, &mut TreeSnapshots::new())
 }
 
-#[tauri::command]
-pub async fn git_repository_summaries(paths: Vec<String>) -> Vec<RepositorySummary> {
-    tauri::async_runtime::spawn_blocking(move || repository_summaries_blocking(paths))
-        .await
-        .unwrap_or_default()
-}
 /// Bulk colors for one loaded tree level. Two sources, merged:
 /// 1. The repo *containing* the listed directory (any depth — the workspace
 ///    root itself, an ancestor, or none). Status paths are repo-relative, so
@@ -116,10 +107,6 @@ pub async fn git_repository_summaries(paths: Vec<String>) -> Vec<RepositorySumma
 ///    status decides its color, because the enclosing repo usually only sees
 ///    the whole subtree as one entry (or nothing at all when the workspace
 ///    root is not a repository).
-pub fn file_tree_colors(path: &str, files: &[String]) -> HashMap<String, &'static str> {
-    file_tree_colors_cached(path, files, &mut TreeSnapshots::new(false))
-}
-
 fn file_tree_colors_cached(
     path: &str,
     files: &[String],
@@ -209,33 +196,16 @@ fn file_tree_colors_cached(
     out
 }
 
-#[tauri::command]
-pub async fn git_file_colors(
-    path: String,
-    files: Vec<String>,
-) -> Result<HashMap<String, String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        file_tree_colors(&path, &files)
-            .into_iter()
-            .map(|(file, color)| (file, color.to_string()))
-            .collect()
-    })
-    .await
-    .map_err(|error| error.to_string())
-}
-
 struct TreeSnapshots {
     statuses: HashMap<std::path::PathBuf, Option<Vec<(String, git2::Status)>>>,
-    recurse_untracked_dirs: bool,
     #[cfg(test)]
     scans: usize,
 }
 
 impl TreeSnapshots {
-    fn new(recurse_untracked_dirs: bool) -> Self {
+    fn new() -> Self {
         Self {
             statuses: HashMap::new(),
-            recurse_untracked_dirs,
             #[cfg(test)]
             scans: 0,
         }
@@ -251,15 +221,11 @@ impl TreeSnapshots {
                     self.scans += 1;
                 }
                 let mut opts = StatusOptions::new();
-                opts.include_untracked(true)
-                    .recurse_untracked_dirs(self.recurse_untracked_dirs);
+                opts.include_untracked(true).recurse_untracked_dirs(true);
                 // Sparse checkouts hide unmaterialized paths from the tree:
                 // same skip-worktree filter as `git_status`.
                 let index = repo.index().ok();
                 let statuses = repo.statuses(Some(&mut opts)).or_else(|_| {
-                    if !self.recurse_untracked_dirs {
-                        return Err(git2::Error::from_str("status failed"));
-                    }
                     let mut fallback = StatusOptions::new();
                     fallback.include_untracked(true).recurse_untracked_dirs(false);
                     repo.statuses(Some(&mut fallback))
@@ -328,7 +294,7 @@ fn tree_status_blocking(levels: Vec<GitTreeLevel>, snapshots: &mut TreeSnapshots
 #[tauri::command]
 pub async fn git_tree_status(levels: Vec<GitTreeLevel>) -> Result<GitTreeStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        tree_status_blocking(levels, &mut TreeSnapshots::new(true))
+        tree_status_blocking(levels, &mut TreeSnapshots::new())
     })
     .await
     .map_err(|error| error.to_string())
@@ -859,7 +825,10 @@ fn remote_callbacks(config: git2::Config) -> git2::RemoteCallbacks<'static> {
 /// discovery matches the git CLI; without it HTTPS push/pull on a stock
 /// macOS machine finds no helper and fails authentication.
 fn remote_config(repo: &Repository) -> Result<git2::Config, String> {
+    #[cfg(target_os = "macos")]
     let mut config = repo.config().map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "macos"))]
+    let config = repo.config().map_err(|e| e.to_string())?;
     #[cfg(target_os = "macos")]
     {
         const APPLE_SYSTEM_CONFIG: &str =
@@ -1408,38 +1377,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_colors_keep_untracked_directories_collapsed() {
-        let scratch = Scratch::new();
-        let repo = Repository::init(&scratch.0).unwrap();
-        commit_file(&repo, "tracked.txt", "clean\n");
-        let untracked = scratch.0.join("untracked");
-        std::fs::create_dir(&untracked).unwrap();
-        std::fs::write(untracked.join("new.txt"), "new\n").unwrap();
-
-        let root_colors = file_tree_colors(scratch.0.to_str().unwrap(), &["untracked".to_string()]);
-        assert_eq!(root_colors.get("untracked"), Some(&"untracked"));
-        let child_colors = file_tree_colors(untracked.to_str().unwrap(), &["new.txt".to_string()]);
-        assert!(
-            child_colors.is_empty(),
-            "legacy scan must not expand untracked directories"
-        );
-    }
-
-    #[test]
-    fn legacy_color_command_returns_the_lightweight_result_asynchronously() {
-        let scratch = Scratch::new();
-        let nested = scratch.0.join("nested");
-        Repository::init(&nested).unwrap();
-        let colors = tauri::async_runtime::block_on(git_file_colors(
-            scratch.0.to_string_lossy().into_owned(),
-            vec!["nested".to_string(), "plain.txt".to_string()],
-        ))
-        .unwrap();
-        assert_eq!(colors.get("nested").map(String::as_str), Some("repository"));
-        assert!(!colors.contains_key("plain.txt"));
-    }
-
-    #[test]
     fn tree_batch_scans_each_repository_once_and_refreshes_without_ttl() {
         let scratch = Scratch::new();
         let repo = Repository::init(&scratch.0).unwrap();
@@ -1454,7 +1391,7 @@ mod tests {
                 tree_level(&scratch.0.join("sub/deep"), &["new.txt"], &[]),
             ]
         };
-        let mut snapshots = TreeSnapshots::new(true);
+        let mut snapshots = TreeSnapshots::new();
         let result = tree_status_blocking(levels(), &mut snapshots);
         assert_eq!(snapshots.scans, 1);
         assert_eq!(result.repositories.len(), 1);
@@ -1472,7 +1409,7 @@ mod tests {
 
         std::fs::write(scratch.0.join("sub/tracked.txt"), "clean\n").unwrap();
         std::fs::remove_file(scratch.0.join("sub/deep/new.txt")).unwrap();
-        let mut snapshots = TreeSnapshots::new(true);
+        let mut snapshots = TreeSnapshots::new();
         let refreshed = tree_status_blocking(levels(), &mut snapshots);
         assert_eq!(snapshots.scans, 1);
         assert_eq!(refreshed.repositories[0].changed, 0);
@@ -1492,7 +1429,7 @@ mod tests {
         let nested = Repository::init(&inner).unwrap();
         commit_file(&nested, "nested.txt", "clean\n");
         std::fs::write(inner.join("nested.txt"), "dirty\n").unwrap();
-        let mut snapshots = TreeSnapshots::new(true);
+        let mut snapshots = TreeSnapshots::new();
         let result = tree_status_blocking(
             vec![
                 tree_level(&scratch.0, &["outer", "plain"], &["outer", "plain"]),
@@ -1743,26 +1680,6 @@ mod tests {
     }
 
     #[test]
-    fn batch_keeps_only_exact_roots_and_clean_status() {
-        let scratch = Scratch::new();
-        let repo_root = scratch.0.join("repo");
-        let repo = Repository::init(&repo_root).unwrap();
-        commit_file(&repo, "tracked.txt", "clean\n");
-        let plain = scratch.0.join("plain");
-        std::fs::create_dir(&plain).unwrap();
-
-        let summaries = repository_summaries_blocking(vec![
-            plain.to_string_lossy().into_owned(),
-            repo_root.to_string_lossy().into_owned(),
-        ]);
-
-        assert_eq!(summaries.len(), 1);
-        assert_eq!(summaries[0].path, repo_root.to_string_lossy().into_owned());
-        assert_eq!(summaries[0].changed, 0);
-        assert_eq!(summaries[0].untracked, 0);
-    }
-
-    #[test]
     fn file_colors_distinguish_untracked_from_modified() {
         let scratch = Scratch::new();
         let repo_root = scratch.0.join("repo");
@@ -1868,7 +1785,7 @@ mod tests {
             Some(&"modified"),
             "colors={colors:?}"
         );
-        // An untracked directory lights up green (collapsed `newdir/` entry).
+        // An untracked directory lights up green through its untracked file.
         assert_eq!(
             colors.get("newdir"),
             Some(&"untracked"),

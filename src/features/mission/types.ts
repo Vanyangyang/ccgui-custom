@@ -1,7 +1,7 @@
 /**
  * 任务工作台数据模型（M0）。
  *
- * 三个核心对象（见 docs/plans/mission-workbench-plan.md §3）：
+ * 三个核心对象：
  *  - FlowDefinition：这类工作应该怎么做（draft + 版本快照）
  *  - Run：这次具体做什么、做到哪了（绑定启动时的规则快照）
  *  - InboxItem：现在需要我做什么（关联具体 run + 任务实例）

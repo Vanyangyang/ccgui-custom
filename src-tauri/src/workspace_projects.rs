@@ -494,6 +494,7 @@ pub(crate) fn routing_instructions_for_engine(
     routing_instructions_inner_with_denied(&conn, current_workspace, &settings.archived_workspaces, &denied)
 }
 
+#[cfg(test)]
 pub(crate) fn routing_instructions_inner(
     conn: &Connection,
     current_workspace: &str,

@@ -19,7 +19,6 @@ struct State {
     quiet_since: Option<Instant>,
     calls: VecDeque<Instant>,
     backoff: Option<Instant>,
-    failures: u32,
     stopped: bool,
     admission_pauses: usize,
     active: Option<(u64, String, String, watch::Sender<bool>)>,
@@ -65,7 +64,6 @@ impl Gate {
             quiet_since: None,
             calls: VecDeque::new(),
             backoff: None,
-            failures: 0,
             stopped: false,
             admission_pauses: 0,
             active: None,
@@ -231,22 +229,8 @@ impl Gate {
             sent: AtomicBool::new(false),
         })
     }
-    pub fn failure(&self, retry_after: Option<u64>) -> u64 {
-        let mut s = self.0.lock();
-        s.failures = (s.failures + 1).min(6);
-        let jitter = (uuid::Uuid::new_v4().as_u128() % 10_001) as u64;
-        let delay = retry_after
-            .unwrap_or(30_000u64 << s.failures)
-            .clamp(60_000, 3_600_000)
-            .saturating_add(jitter)
-            .min(3_600_000);
-        s.backoff = Some(Instant::now() + Duration::from_millis(delay));
-        delay
-    }
     pub fn success(&self) {
-        let mut s = self.0.lock();
-        s.failures = 0;
-        s.backoff = None;
+        self.0.lock().backoff = None;
     }
     pub fn pause_admission(self: &Arc<Self>) -> AdmissionPause {
         self.0.lock().admission_pauses += 1;
@@ -380,7 +364,7 @@ mod tests {
         assert!(!g.valid(g.epoch()));
     }
     #[test]
-    fn singleton_cooldown_hourly_and_retry_limits() {
+    fn singleton_cooldown_and_hourly_limits() {
         let g = ready();
         let a = g.admit("p", "a", || false, false).unwrap();
         assert!(g.admit("p", "b", || false, false).is_err());
@@ -393,8 +377,6 @@ mod tests {
                 .collect();
         }
         assert!(g.status(|| false, false) > 3_000_000);
-        assert!((60_000..=70_000).contains(&g.failure(Some(100))));
-        assert_eq!(g.failure(Some(u64::MAX)), 3_600_000);
     }
     #[tokio::test]
     async fn foreground_drops_only_work_before_generation_is_committed() {
@@ -450,7 +432,7 @@ mod tests {
     #[test]
     fn prepare_read_epochs_do_not_consume_quota_or_reset_backoff_and_quiet() {
         let g = ready();
-        g.failure(Some(120_000));
+        g.0.lock().backoff = Some(Instant::now() + Duration::from_secs(120));
         let before = g.0.lock().backoff;
         let quiet = g.0.lock().quiet_since;
         for _ in 0..20 {

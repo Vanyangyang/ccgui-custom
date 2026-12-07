@@ -494,13 +494,14 @@ impl UpdateStore {
         self.coordinate_update_with_active(owner, request, active.as_ref())
     }
 
-    /// The desktop owns its request independently of every authenticated chat.
-    /// Inspecting the queue and requesting its bounded scope share the same OS
-    /// lock as MCP coordination, so a competing request cannot be overwritten.
+    #[cfg(test)]
     pub fn request_update_from_main_window(&self, request_id: String) -> Result<Reply, String> {
         self.request_update_from_main_window_with_source(request_id, None)
     }
 
+    /// The desktop owns its request independently of every authenticated chat.
+    /// Inspecting the queue and requesting its bounded scope share the same OS
+    /// lock as MCP coordination, so a competing request cannot be overwritten.
     pub fn request_update_from_main_window_with_source(
         &self,
         request_id: String,
@@ -510,6 +511,7 @@ impl UpdateStore {
         self.request_update_from_main_window_with_active_and_source(request_id, fallback_source_root, active.as_ref())
     }
 
+    #[cfg(test)]
     fn request_update_from_main_window_with_active(
         &self,
         request_id: String,

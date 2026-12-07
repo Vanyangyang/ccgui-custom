@@ -1254,6 +1254,7 @@ fn write_request(conn: &rusqlite::Connection, request: &Request) -> Result<(), S
 }
 
 impl LeaderManager {
+    #[cfg(test)]
     fn spawn_workspace(&self, parent: &LeaderIdentity, target: Option<&str>) -> Result<String, String> {
         self.spawn_workspace_for_engine(parent, target, "")
     }
@@ -1705,6 +1706,7 @@ impl LeaderManager {
         ))
     }
 
+    #[cfg(test)]
     fn reserve_spawn(
         &self,
         caller: &Caller,
@@ -1727,6 +1729,7 @@ impl LeaderManager {
         )
     }
 
+    #[cfg(test)]
     fn reserve_authorized_spawn(
         &self, caller: Option<&Caller>, parent: &LeaderIdentity, permission: &str,
         args: &SpawnArgs, arguments: Value, model: Option<String>, effort: Option<String>,
