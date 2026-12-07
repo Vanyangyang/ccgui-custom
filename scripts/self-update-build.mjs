@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { packageLocal, publishLocalDirectory } from './live-update-package.mjs';
+import { pruneSelfUpdateArtifacts } from './self-update-retention.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -282,8 +283,21 @@ export async function buildSelfUpdate(options, hooks = {}) {
     plain(logs, true); fs.mkdirSync(logs, { recursive: true });
     const logFile = path.join(logs, `${randomUUID()}.log`);
     fs.writeFileSync(logFile, '', { flag: 'wx' });
-    try { return await buildLocked({ ...options, sourceRoot: root }, { ...hooks, logFile, started }); }
+    // The lock is held, so expired entries cannot be in use by another build.
+    const pruned = pruneSelfUpdateArtifacts(root);
+    fs.appendFileSync(logFile, `[retention] removed ${pruned.removed.length}: ${pruned.removed.join(', ')}\n${pruned.failed.length ? `[retention] kept after failure: ${pruned.failed.join(', ')}\n` : ''}`);
+    const retention = { removed: pruned.removed.length, failed: pruned.failed.length };
+    // Frozen batch, resource copy and unpublished staging are read only by this build.
+    const scratch = [];
+    try { return await buildLocked({ ...options, sourceRoot: root }, { ...hooks, logFile, started, retention, scratch }); }
     catch (error) { fs.appendFileSync(logFile, `\nBuild rejected: ${error.message}\n`); throw error; }
+    finally {
+      for (const filename of scratch) {
+        // Published staging was renamed away; anything left is retried by the next prune.
+        try { fs.rmSync(filename, { recursive: true, force: true }); }
+        catch (error) { fs.appendFileSync(logFile, `[cleanup] kept ${path.basename(filename)}: ${error.code ?? error.message}\n`); }
+      }
+    }
   } finally { fs.closeSync(fd); fs.unlinkSync(lock); }
 }
 async function buildLocked(options, hooks) {
@@ -351,7 +365,9 @@ async function buildLocked(options, hooks) {
   const compileCommand = (exe, args, commandEnv = env) => run(exe, args, { cwd: checkSource, env: commandEnv, logFile: hooks.logFile, capture: args.includes('--version') || args.includes('-vV') || args.includes('--task-worker-probe') });
   const fingerprint = () => digest(JSON.stringify({ ...metadata, ...externalInputs(), files: inputInventory(checkSource) }));
   const key = digest(JSON.stringify({ ...metadata, ...externalInputs(), files: inputs }));
+  const scratch = hooks.scratch;
   const frozenBatchFile = path.join(cacheRoot, `.batch-${randomUUID()}.json`);
+  scratch.push(frozenBatchFile);
   fs.copyFileSync(batchFile, frozenBatchFile, fs.constants.COPYFILE_EXCL);
   if (batchSnapshot(frozenBatchFile, root) !== frozenBatch) throw new Error('Frozen batch changed while capturing build snapshot');
   const nativeInputs = inputs.filter(file => (file.path.startsWith('src-tauri/') && !file.path.startsWith('src-tauri/resources/'))
@@ -379,9 +395,13 @@ async function buildLocked(options, hooks) {
     const destination = path.join(cacheRoot, `${kind}-${cacheKey}`);
     if (!options.force && fs.existsSync(destination)) {
       verifyArtifact(destination, cacheKey);
+      // Retention ages artifacts by last use, not by when they were built.
+      const touched = new Date();
+      fs.utimesSync(destination, touched, touched);
       return { directory: destination, hit: true };
     }
     const staging = path.join(cacheRoot, `.building-${kind}-${randomUUID()}`);
+    scratch.push(staging);
     fs.mkdirSync(staging);
     const payload = path.join(staging, 'payload');
     fs.mkdirSync(payload);
@@ -425,6 +445,7 @@ async function buildLocked(options, hooks) {
   verifyArtifact(native.directory, nativeFingerprint);
   verifyArtifact(frontend.directory, frontendFingerprint);
   const resources = path.join(cacheRoot, `.resources-${randomUUID()}`);
+  scratch.push(resources);
   fs.mkdirSync(resources);
   copyTree(path.join(checkSource, 'src-tauri/resources'), resources);
   const result = await stage('package', () => packageLocal({
@@ -439,7 +460,7 @@ async function buildLocked(options, hooks) {
   // Nothing is reusable until the whole candidate and frozen-batch package pass.
   for (const item of pending) publishLocalDirectory(item.staging, item.destination);
   timings.cacheValidation = Math.round(timings.cacheValidation);
-  const report = { packageRoot: output, version, profile, cacheHit: native.hit && frontend.hit, nativeCacheHit: native.hit, frontendCacheHit: frontend.hit, inputFingerprint: key, nativeFingerprint, frontendFingerprint, exeSha256: digest(fs.readFileSync(path.join(output, 'ccgui-next.exe'))), logFile: hooks.logFile, totalMs: Math.round(performance.now() - hooks.started), timings, package: result, ...(snapshotDir ? { snapshotDir } : {}) };
+  const report = { packageRoot: output, version, profile, retention: hooks.retention, cacheHit: native.hit && frontend.hit, nativeCacheHit: native.hit, frontendCacheHit: frontend.hit, inputFingerprint: key, nativeFingerprint, frontendFingerprint, exeSha256: digest(fs.readFileSync(path.join(output, 'ccgui-next.exe'))), logFile: hooks.logFile, totalMs: Math.round(performance.now() - hooks.started), timings, package: result, ...(snapshotDir ? { snapshotDir } : {}) };
   writeJson(path.join(path.dirname(output), `${path.basename(output)}.build-report.json`), report);
   return report;
 }

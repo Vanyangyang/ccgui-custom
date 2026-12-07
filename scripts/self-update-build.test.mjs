@@ -6,6 +6,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { activeSchemaHash, assertSchemaCompatible, buildEnvironment, buildSelfUpdate, createSourceSnapshot, defaultCargoJobs, inputInventory, main, pathIdentity, NATIVE_EMBEDDED_INPUTS } from './self-update-build.mjs';
+import { pruneSelfUpdateArtifacts } from './self-update-retention.mjs';
 
 test('build tools use the configured environment without a sibling project dependency', () => {
   const env = buildEnvironment({ Path: 'C:/tools/bin', PERL: 'C:/tools/perl.exe', SPELLCAST_STATE_FILE: 'private.sqlite' });
@@ -463,4 +464,90 @@ test('an incompatible schema is reported after the probe and before anything is 
   assert.equal(fs.existsSync(f.options().output), false);
   const compatible = await buildSelfUpdate({ ...f.options(), activeProfile: runtimeProfile(t, 'a'.repeat(64)) }, f.hooks);
   assert.ok(compatible.packageRoot);
+});
+
+test('retention keeps the newest and the recent of each kind and removes every other leftover', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'self-update-retention-'));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'self-update-retention-outside-'));
+  t.after(() => { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(outside, { recursive: true, force: true }); });
+  const now = Date.now();
+  const day = 24 * 60 * 60 * 1000;
+  const cache = path.join(root, '.artifacts/self-update-cache');
+  const packages = path.join(root, '.artifacts/self-update-packages');
+  const make = (filename, ageDays, directory = false) => {
+    fs.mkdirSync(path.dirname(filename), { recursive: true });
+    if (directory) { fs.mkdirSync(filename); fs.writeFileSync(path.join(filename, 'record.json'), '{}'); }
+    else fs.writeFileSync(filename, 'x');
+    const time = new Date(now - ageDays * day);
+    fs.utimesSync(filename, time, time);
+    return filename;
+  };
+  const key = index => index.toString(16).padStart(64, '0');
+  const frontend = [30, 20, 10, 9, 1].map((age, index) => make(path.join(cache, `frontend-${key(index)}`), age, true));
+  const forced = make(path.join(cache, `native-${key(9)}-${randomUUID()}`), 40, true);
+  const natives = [2, 3, 4].map((age, index) => make(path.join(cache, `native-${key(10 + index)}`), age, true));
+  // An expired artifact holding a link must lose only the link, never its target.
+  fs.writeFileSync(path.join(outside, 'keep.txt'), 'outside');
+  fs.symlinkSync(outside, path.join(frontend[0], 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+  const expired = new Date(now - 30 * day);
+  fs.utimesSync(frontend[0], expired, expired); // adding the link touched the directory
+  const scratch = [
+    make(path.join(cache, `.batch-${randomUUID()}.json`), 0),
+    make(path.join(cache, `.resources-${randomUUID()}`), 0, true),
+    make(path.join(cache, `.building-native-${randomUUID()}`), 0, true),
+    make(path.join(cache, `.snapshot-${randomUUID()}`), 50, true),
+    make(path.join(cache, `.pruning-${randomUUID()}`), 0, true),
+    make(path.join(packages, `.pruning-${randomUUID()}`), 0, true),
+  ];
+  const untouched = [
+    make(path.join(cache, 'source-snapshot'), 60, true), make(path.join(cache, 'tsc.tsbuildinfo'), 60),
+    make(path.join(cache, 'tauri-self-update.json'), 60), make(path.join(cache, 'notes.txt'), 60),
+    make(path.join(packages, 'manual-package'), 60, true),
+  ];
+  const logs = Array.from({ length: 25 }, (_, index) => make(path.join(cache, 'logs', `${randomUUID()}.log`), 8 + index));
+  // Batch file, package and build report share one id and expire as one group.
+  const batches = [1, 10, 11, 12, 13, 14, 15].map(age => {
+    const id = randomUUID();
+    return [make(path.join(cache, `batch-${id}.json`), age), make(path.join(packages, `pkg-${id}`), age, true), make(path.join(packages, `pkg-${id}.build-report.json`), age)];
+  });
+
+  const result = pruneSelfUpdateArtifacts(root, { now });
+  const exists = filename => fs.existsSync(filename);
+  assert.deepEqual(result.failed, []);
+  assert.deepEqual(frontend.map(exists), [false, false, true, true, true], 'newest 3 stay even past the age limit');
+  assert.equal(exists(forced), false);
+  assert.ok(natives.every(exists), 'recent artifacts stay');
+  assert.ok(scratch.every(filename => !exists(filename)), 'scratch never outlives its build');
+  assert.ok(untouched.every(exists), 'unknown names are never pruned');
+  assert.equal(fs.readFileSync(path.join(outside, 'keep.txt'), 'utf8'), 'outside');
+  assert.deepEqual(logs.map(exists), logs.map((_, index) => index < 20));
+  assert.deepEqual(batches.map(group => group.map(exists)), batches.map((_, index) => Array(3).fill(index < 5)));
+  assert.equal(result.removed.length, 2 + 1 + scratch.length + 5 + 2 * 3);
+  assert.ok(!fs.readdirSync(cache).some(name => name.startsWith('.pruning-')));
+  assert.deepEqual(pruneSelfUpdateArtifacts(root, { now }).removed, [], 'a second pass finds nothing');
+});
+
+test('builds remove their own scratch, refresh reused artifacts and report retention', async t => {
+  const f = fixture(t);
+  const cache = path.join(f.root, '.artifacts/self-update-cache');
+  const leftovers = () => fs.readdirSync(cache).filter(name => /^\.(batch|resources|building|pruning)-/.test(name));
+  const first = await buildSelfUpdate(f.options(), f.hooks);
+  assert.deepEqual(leftovers(), []);
+  assert.deepEqual(first.retention, { removed: 0, failed: 0 });
+  const artifact = path.join(cache, `frontend-${first.frontendFingerprint}`);
+  const old = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(artifact, old, old);
+  const stale = path.join(cache, `.resources-${randomUUID()}`);
+  fs.mkdirSync(stale);
+  const second = await buildSelfUpdate(f.options(), f.hooks);
+  assert.equal(second.frontendCacheHit, true);
+  assert.ok(Date.now() - fs.statSync(artifact).mtimeMs < 60_000, 'a cache hit counts as use');
+  assert.deepEqual(second.retention, { removed: 1, failed: 0 });
+  assert.equal(fs.existsSync(stale), false);
+  assert.deepEqual(leftovers(), []);
+  const original = f.hooks.run;
+  f.hooks.run = async (command, args, options) => { if (args.includes('--no-bundle')) throw new Error('fixture failure'); return original(command, args, options); };
+  f.put('src-tauri/src/main.rs', 'native change that fails');
+  await assert.rejects(buildSelfUpdate(f.options(), f.hooks), /fixture failure/);
+  assert.deepEqual(leftovers(), [], 'a failed build leaves no staging or frozen batch');
 });
