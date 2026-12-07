@@ -19,6 +19,17 @@ struct Fixture {
     changes: Arc<CountChanges>,
     transcript: std::path::PathBuf,
     lines: Vec<String>,
+    // Fields drop in declaration order: keep this last so `db` has closed
+    // app.db before the directory is removed (Windows refuses to delete an
+    // open SQLite file).
+    _scratch: RemoveOnDrop,
+}
+
+struct RemoveOnDrop(std::path::PathBuf);
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 const WS: &str = "/ws/maple";
@@ -38,6 +49,7 @@ impl Fixture {
             )
             .unwrap();
         let mut fixture = Self {
+            _scratch: RemoveOnDrop(dir.clone()),
             dir,
             db,
             sink,
@@ -136,12 +148,6 @@ impl Fixture {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap()
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
