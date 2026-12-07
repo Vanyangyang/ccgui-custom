@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "frozenAt": "2026-12-07",
+  "files": {
+    "app-shell-and-themes.md": {
+      "sha256": "76fa5ea7905262156ba64aa4f3f12c5dbe12ef0bd27909faa292af0b0135d8b7",
+      "bytes": 12794
+    },
+    "assistant-and-desktop.md": {
+      "sha256": "7dbc41af67fe0e16e891202991e8439f488a3d19130c7a16345aca94b320acf5",
+      "bytes": 35382
+    },
+    "chat-and-streaming.md": {
+      "sha256": "169adfdec9e3156d60f7943ecab1fb6bac846e9b9d5aefbe8cb6ddd531f3dd89",
+      "bytes": 104280
+    },
+    "collaboration-and-tasks.md": {
+      "sha256": "3b228538020bf672408be2dcb40cac63dc7a02c1efc90aaeb2b2d48030e347c4",
+      "bytes": 61641
+    },
+    "engines-and-quotas.md": {
+      "sha256": "2b5613778f50e60e5d5cec59852bb714b8b0e6885b4dd3fff65c30d1835638f6",
+      "bytes": 57787
+    },
+    "plugins-and-workbench.md": {
+      "sha256": "c79c23aa1c6812ae261b616f8a983973f222b6f7537518f26afd226788c42fda",
+      "bytes": 103397
+    },
+    "updates-and-lifecycle.md": {
+      "sha256": "bf1c9ee67cb92f7e2c406cad3dd74c071dfb11ef6c94fce393c5c8e3a9283ace",
+      "bytes": 23297
+    },
+    "workspace-git-and-tools.md": {
+      "sha256": "c2a692c4d48edb27d0aa71df4829b39a9890f442ceab67bd357124ab6fc3ad7f",
+      "bytes": 27817
+    }
+  }
+}
