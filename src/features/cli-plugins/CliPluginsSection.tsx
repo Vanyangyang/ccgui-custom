@@ -140,7 +140,9 @@ function InventoryPanel({ engine, workspace }: { engine: EngineId; workspace: st
         </Button>
       </div>
       {loading && <p role="status">{t("cliPlugins.loading")}</p>}
-      {error && <p role="alert" className="text-notification-error-foreground">{t("cliPlugins.error", { message: error })}</p>}
+      {error && <p role="alert" className="text-notification-error-foreground">{t("cliPlugins.error", {
+        message: error === "agy_plugins_disabled_by_org" ? t("cliPlugins.agyDisabledByOrg") : error,
+      })}</p>}
       {liveError && <p role="status" className="text-text-secondary">{t("cliPlugins.liveUpdatesUnavailable")}</p>}
       {success && <p role="status">{t("cliPlugins.success")}</p>}
       {pending && <p role="status">{t("cliPlugins.operating")}</p>}

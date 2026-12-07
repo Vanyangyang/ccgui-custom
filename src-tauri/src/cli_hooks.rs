@@ -290,11 +290,18 @@ fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, ()> {
     Ok(Some(bytes))
 }
 
+const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
+
+fn parse_json(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+    // Keep the original bytes for version hashes and concurrent-write checks.
+    serde_json::from_slice(bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes))
+}
+
 fn read_json(path: &Path) -> Result<Option<Value>, ()> {
     let Some(bytes) = read_bytes(path)? else {
         return Ok(None);
     };
-    serde_json::from_slice(&bytes).map(Some).map_err(|_| ())
+    parse_json(&bytes).map(Some).map_err(|_| ())
 }
 
 fn source(engine: &str, scope: &str, path: &Path) -> Source {
@@ -341,7 +348,7 @@ fn add_json(
 ) {
     match read_bytes(&path) {
         Ok(Some(bytes)) => {
-            let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+            let Ok(value) = parse_json(&bytes) else {
                 warnings.push("config_unreadable");
                 return;
             };
@@ -904,8 +911,7 @@ fn set_named_enabled(
     if format!("{:x}", Sha256::digest(&bytes)) != version {
         return Err("Hook configuration changed; refresh and retry".into());
     }
-    let mut value: Value =
-        serde_json::from_slice(&bytes).map_err(|_| "Invalid hook configuration")?;
+    let mut value = parse_json(&bytes).map_err(|_| "Invalid hook configuration")?;
     let group = value
         .as_object_mut()
         .and_then(|root| root.get_mut(name))
@@ -921,8 +927,13 @@ fn set_named_enabled(
         return Err("Hook cannot be safely changed".into());
     }
     group.insert("enabled".into(), Value::Bool(enabled));
-    let mut output =
-        serde_json::to_vec_pretty(&value).map_err(|_| "Cannot encode hook configuration")?;
+    let mut output = if bytes.starts_with(UTF8_BOM) {
+        UTF8_BOM.to_vec()
+    } else {
+        Vec::new()
+    };
+    serde_json::to_writer_pretty(&mut output, &value)
+        .map_err(|_| "Cannot encode hook configuration")?;
     output.push(b'\n');
     let parent = original.parent().ok_or("Invalid hook configuration path")?;
     let temporary = parent.join(format!(".ccgui-hooks-{}.tmp", uuid::Uuid::new_v4()));

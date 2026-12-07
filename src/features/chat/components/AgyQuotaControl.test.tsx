@@ -61,7 +61,7 @@ describe("combined AGY subscription and Vertex credits panel", () => {
     await act(async () => vertex.querySelector("button")!.click());
     expect(ipc.agyVertexCreditsRead).toHaveBeenCalledWith({ force: true });
     await act(async () => window.dispatchEvent(new Event("focus")));
-    expect(ipc.agyQuotaRead).toHaveBeenLastCalledWith({ cacheOnly: false, force: false, providerId: "__local_settings_json__", workspacePath: "C:/project" });
+    expect(ipc.agyQuotaRead).toHaveBeenLastCalledWith({ cacheOnly: true, force: false, providerId: "__local_settings_json__", workspacePath: "C:/project" });
   });
 
   it("keeps native bootstrap API reads and model percentages", async () => {

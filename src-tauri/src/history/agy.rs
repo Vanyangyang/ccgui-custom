@@ -59,8 +59,8 @@ fn parse_agy_session_strict_inner(path: &Path, with_usage: bool) -> Result<Parse
     Ok(parse_agy_steps(path, with_usage, users, steps))
 }
 
-fn parse_agy_steps(path: &Path, with_usage: bool, mut users: Vec<UserTurn>, steps: Vec<(i64, Vec<u8>)>) -> ParsedSession {
-    let mut user_iter = users.drain(..);
+fn parse_agy_steps(path: &Path, with_usage: bool, users: Vec<UserTurn>, steps: Vec<(i64, Vec<u8>)>) -> ParsedSession {
+    let mut user_iter = users.into_iter();
     let mut messages = Vec::new();
     let mut seq = 0i64;
     let mut turn_usage = TurnUsage::default();
@@ -70,8 +70,15 @@ fn parse_agy_steps(path: &Path, with_usage: bool, mut users: Vec<UserTurn>, step
             STEP_USER => {
                 if with_usage { turn_usage.finish(&mut messages); }
                 turn_usage = TurnUsage::new();
+                let step_turn = extract_user_step_turn(&payload);
+                if step_turn.as_ref().is_some_and(|turn| {
+                    crate::engine::agy_acp::is_internal_wakeup_prompt(&turn.text)
+                        && turn.images.is_empty()
+                }) {
+                    continue;
+                }
                 let hist_turn = user_iter.next();
-                let turn = match (extract_user_step_turn(&payload), hist_turn) {
+                let turn = match (step_turn, hist_turn) {
                     (Some(mut step_turn), Some(hist)) => {
                         if step_turn.ts_ms.is_none() {
                             step_turn.ts_ms = hist.ts_ms;
@@ -92,15 +99,34 @@ fn parse_agy_steps(path: &Path, with_usage: bool, mut users: Vec<UserTurn>, step
             }
             STEP_ASSISTANT => {
                 if with_usage { turn_usage.add(&payload); }
+                let strings = proto_strings(&payload);
                 // Tool payloads live in the same sqlite blobs as replies;
-                // reconstructing them yields protobuf/JSON fragments
-                // ("ommandLine", "WaitMsBeforeAsync"). History only keeps
-                // the visible assistant reply.
-                if let Some(text) = pick_assistant(&proto_strings(&payload)) {
+                // only extract well-formed structured JSON tool calls (never
+                // raw protobuf fragments) and visible assistant replies.
+                if let Some(text) = pick_assistant(&strings) {
                     seq += 1;
                     let ts_ms = extract_step_timestamp_ms(&payload);
                     messages.push(plain_message(seq, "assistant", text, ts_ms));
                     turn_usage.last_assistant = Some(messages.len() - 1);
+                } else if let Some((tool_name, path, args)) = extract_structured_tool_step(&strings) {
+                    seq += 1;
+                    let ts_ms = extract_step_timestamp_ms(&payload);
+                    let mut msg = plain_message(seq, "tool", tool_name, ts_ms);
+                    msg.path = path;
+                    msg.args = args;
+                    messages.push(msg);
+                }
+            }
+            STEP_CHECKPOINT => {
+                if let Some(summary) = extract_checkpoint_summary(&payload) {
+                    seq += 1;
+                    let ts_ms = extract_step_timestamp_ms(&payload);
+                    messages.push(plain_message(
+                        seq,
+                        "assistant",
+                        format!("[Checkpoint]\n{summary}"),
+                        ts_ms,
+                    ));
                 }
             }
             _ => {}
@@ -172,6 +198,9 @@ impl TurnUsage {
             for (name, value) in [("input_tokens", self.input), ("output_tokens", self.output), ("cache_read_input_tokens", self.cache)] {
                 if let Some(value) = value { usage[name] = value.into(); }
             }
+            if self.input.is_some() && self.cache.is_some() {
+                usage["cache_counts_complete"] = serde_json::json!(true);
+            }
             // The cache is outside AGY input_tokens; include it exactly once.
             if let Some(total) = self.input.zip(self.output).zip(self.cache)
                 .and_then(|((input, output), cache)| input.checked_add(output)?.checked_add(cache)) {
@@ -184,7 +213,10 @@ impl TurnUsage {
 
 /// What AGY recorded about the model request context in `gen_metadata`
 /// (written on every model step): the request's own token counts and the
-/// `ContextWindowMetadata` (`estimated_tokens_used`, `max_context_tokens`).
+/// `ContextWindowMetadata` (`estimated_tokens_used`, `max_context_tokens`,
+/// `token_breakdown`). This is the basis of Antigravity's own context panel:
+/// its working window (e.g. 512K) differs from the model capacity that ACP
+/// `usage_update.size` reports.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct AgyNativeContext {
     pub estimated_tokens: Option<u64>,
@@ -192,6 +224,45 @@ pub(crate) struct AgyNativeContext {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cache_read_tokens: Option<u64>,
+    /// `token_breakdown` groups mapped to the shared context category ids.
+    pub categories: Vec<(&'static str, u64)>,
+}
+
+const CONVERSATION_CATEGORY: &str = "conversation";
+/// Instructions and tools first, the growing conversation last.
+const CATEGORY_ORDER: [&str; 8] = [
+    "system_prompt",
+    "tools",
+    "mcp",
+    "skills",
+    "rules",
+    "subagents",
+    "uncategorized",
+    CONVERSATION_CATEGORY,
+];
+
+/// `ContextWindowMetadata.TokenGroup.type` first; the display name only when
+/// the type is absent or unknown. Unspecified groups stay visible as other.
+fn native_category_id(group_type: Option<u64>, name: Option<&str>) -> &'static str {
+    match group_type {
+        Some(1) => "system_prompt",
+        Some(2) => "tools",
+        Some(3) => "rules",
+        Some(4) => "mcp",
+        Some(5) => "skills",
+        Some(6) => "subagents",
+        Some(7) => CONVERSATION_CATEGORY,
+        _ => match name {
+            Some("System Prompt") => "system_prompt",
+            Some("Tools") => "tools",
+            Some("Rules") => "rules",
+            Some("Mcp Tools") => "mcp",
+            Some("Skills") => "skills",
+            Some("Subagents") => "subagents",
+            Some("Chat Messages") => CONVERSATION_CATEGORY,
+            _ => "uncategorized",
+        },
+    }
 }
 
 /// Newest `gen_metadata` row that says anything about the context. Best
@@ -222,6 +293,11 @@ fn apply_compaction_override(
     if let Some(ctx) = context.as_mut() {
         if ctx.estimated_tokens.is_some() || ctx.max_tokens.is_some() {
             ctx.estimated_tokens = Some(compacted);
+            // The checkpoint summary stands in for the compacted chat history.
+            if !ctx.categories.is_empty() {
+                ctx.categories.retain(|(id, _)| *id != CONVERSATION_CATEGORY);
+                ctx.categories.push((CONVERSATION_CATEGORY, summary_tokens));
+            }
         } else {
             ctx.input_tokens = Some(compacted);
             ctx.output_tokens = Some(0);
@@ -255,9 +331,21 @@ fn parse_gen_metadata_overhead(data: &[u8]) -> Option<u64> {
     let meta = find_length_delimited_field(data, 1)?;
     let window = find_length_delimited_field(meta, 9)
         .and_then(|start| find_length_delimited_field(start, 10))?;
+    let categories = parse_token_breakdown(window)?;
+    Some(
+        categories
+            .iter()
+            .filter(|(id, _)| *id != CONVERSATION_CATEGORY)
+            .fold(0u64, |sum, (_, tokens)| sum.saturating_add(*tokens)),
+    )
+}
+
+/// `ContextWindowMetadata.token_breakdown` (`field 3`) grouped by category in
+/// [`CATEGORY_ORDER`]; `None` when no group is present or the layout is unknown.
+fn parse_token_breakdown(window: &[u8]) -> Option<Vec<(&'static str, u64)>> {
     let breakdown = find_length_delimited_field(window, 3)?;
+    let mut totals = [0u64; CATEGORY_ORDER.len()];
     let mut i = 0;
-    let mut sum = 0u64;
     let mut seen = false;
     while i < breakdown.len() {
         let (tag, i2) = read_varint(breakdown, i)?;
@@ -281,11 +369,12 @@ fn parse_gen_metadata_overhead(data: &[u8]) -> Option<u64> {
                     let group_type = find_varint_field(group, 2);
                     let group_name = find_length_delimited_field(group, 1)
                         .and_then(|b| std::str::from_utf8(b).ok());
-                    if group_type != Some(7) && group_name != Some("Chat Messages") {
-                        if let Some(tokens) =
-                            find_varint_field(group, 4).filter(|n| *n <= 1_000_000_000_000)
-                        {
-                            sum = sum.saturating_add(tokens);
+                    let id = native_category_id(group_type, group_name);
+                    if let Some(tokens) =
+                        find_varint_field(group, 4).filter(|n| *n <= 1_000_000_000_000)
+                    {
+                        if let Some(slot) = CATEGORY_ORDER.iter().position(|known| *known == id) {
+                            totals[slot] = totals[slot].saturating_add(tokens);
                         }
                     }
                 }
@@ -294,7 +383,14 @@ fn parse_gen_metadata_overhead(data: &[u8]) -> Option<u64> {
             _ => return None,
         }
     }
-    seen.then_some(sum)
+    seen.then(|| {
+        CATEGORY_ORDER
+            .iter()
+            .zip(totals)
+            .filter(|(_, tokens)| *tokens > 0)
+            .map(|(id, tokens)| (*id, tokens))
+            .collect()
+    })
 }
 
 fn latest_compaction_summary_tokens(conn: &rusqlite::Connection) -> Option<u64> {
@@ -343,6 +439,7 @@ fn parse_gen_metadata(data: &[u8]) -> Option<AgyNativeContext> {
     {
         out.estimated_tokens = find_varint_field(window, 1).filter(|n| *n > 0);
         out.max_tokens = find_varint_field(window, 4).filter(|n| *n > 0);
+        out.categories = parse_token_breakdown(window).unwrap_or_default();
     }
     (out != AgyNativeContext::default()).then_some(out)
 }
@@ -353,10 +450,20 @@ fn parse_gen_metadata(data: &[u8]) -> Option<AgyNativeContext> {
 pub(crate) fn native_context_usage(ctx: &AgyNativeContext) -> Option<serde_json::Value> {
     use serde_json::json;
     let mut usage = match (ctx.estimated_tokens, ctx.max_tokens) {
-        (Some(used), Some(_)) => json!({
-            "context_usage_kind": "current_context",
-            "context_usage": {"input_tokens": used, "output_tokens": 0},
-        }),
+        (Some(used), Some(_)) => {
+            let mut context = json!({"input_tokens": used, "output_tokens": 0});
+            if !ctx.categories.is_empty() {
+                context["categories"] = ctx
+                    .categories
+                    .iter()
+                    .map(|(id, tokens)| json!({"id": id, "tokens": tokens}))
+                    .collect();
+            }
+            json!({
+                "context_usage_kind": "current_context",
+                "context_usage": context,
+            })
+        }
         _ => match (ctx.input_tokens, ctx.output_tokens) {
             (Some(input), Some(output)) => json!({
                 "context_usage_kind": "last_prompt",
@@ -406,6 +513,13 @@ fn find_varint_field(buf: &[u8], target_field: u64) -> Option<u64> {
 
 pub(super) fn scan_agy_summary(path: &Path) -> ScanSummary {
     let parsed = parse_agy_session_inner(path, false);
+    let probe = parsed.messages.iter().find(|message| message.role == "user")
+        .is_some_and(|message| runtime_probe_body(&message.text).is_some());
+    let auxiliary_kind = if probe {
+        Some("agy_probe".to_string())
+    } else {
+        native_workflow_parent(path).map(|_| "agy_workflow".to_string())
+    };
     let mut first_ts = None;
     let mut last_ts = None;
     let mut title = String::new();
@@ -419,10 +533,10 @@ pub(super) fn scan_agy_summary(path: &Path) -> ScanSummary {
             last_ts = ts;
         }
         if title.is_empty() && msg.role == "user" && !msg.text.trim().is_empty() {
-            title = msg.text.chars().take(80).collect();
+            title = runtime_probe_body(&msg.text).unwrap_or(&msg.text).chars().take(80).collect();
         }
         if !msg.text.trim().is_empty() && (msg.role == "assistant" || msg.role == "user") {
-            preview = msg.text.chars().take(160).collect();
+            preview = runtime_probe_body(&msg.text).unwrap_or(&msg.text).chars().take(160).collect();
         }
     }
 
@@ -446,13 +560,46 @@ pub(super) fn scan_agy_summary(path: &Path) -> ScanSummary {
 
     ScanSummary {
         prompt_cache: read_cache_reference(path),
-        auxiliary_kind: None,
+        auxiliary_kind,
         title,
         preview,
         first_ts,
         last_ts,
         message_count,
     }
+}
+
+const RUNTIME_PROBE_START: &str = "[ccgui:agy-runtime-probe:v1]\n";
+const RUNTIME_PROBE_END: &str = "\n[/ccgui:agy-runtime-probe:v1]";
+
+fn runtime_probe_body(text: &str) -> Option<&str> {
+    text.strip_prefix(RUNTIME_PROBE_START)?.strip_suffix(RUNTIME_PROBE_END)
+        .filter(|body| !body.trim().is_empty())
+}
+
+fn native_workflow_parent(path: &Path) -> Option<String> {
+    // AGY 1.5.9 native descriptors: CortexTrajectoryMetadata.source_metadata=12;
+    // SourceMetadata.hide_from_conversation_list=3, tool=1;
+    // ToolSourceMetadata.conversation_id=1, tool_call=3; ChatToolCall.name=2.
+    // `agent_name=self`, titles, and prompts are not workflow provenance.
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let conn = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    conn.busy_timeout(std::time::Duration::from_millis(25)).ok()?;
+    let metadata: Vec<u8> = conn.query_row(
+        "SELECT substr(CAST(data AS BLOB),1,?1) FROM trajectory_metadata_blob WHERE id='main'",
+        [LIMIT + 1], |row| row.get(0),
+    ).ok()?;
+    if metadata.len() > LIMIT || !is_valid_proto_message(&metadata) { return None; }
+    let source = find_length_delimited_field(&metadata, 12)?;
+    if !is_valid_proto_message(source) || find_varint_field(source, 3) != Some(1) { return None; }
+    let tool = find_length_delimited_field(source, 1)?;
+    if !is_valid_proto_message(tool) { return None; }
+    let call = find_length_delimited_field(tool, 3)?;
+    if !is_valid_proto_message(call) || find_length_delimited_field(call, 2)? != b"run_workflow" { return None; }
+    let parent = std::str::from_utf8(find_length_delimited_field(tool, 1)?).ok()?;
+    uuid::Uuid::parse_str(parent).ok()?;
+    if conversation_id(path).as_deref() == Some(parent) { return None; }
+    Some(parent.to_owned())
 }
 
 /// The latest completed model step supplies request timing and actual cache
@@ -721,6 +868,9 @@ fn load_user_turns_strict(session: &Path, id: &str) -> Result<Vec<UserTurn>, Str
         if row.conversation_id.as_deref() != Some(id) { continue; }
         let Some(display) = row.display else { continue; };
         let (text, images) = strip_agy_images(&display);
+        if crate::engine::agy_acp::is_internal_wakeup_prompt(&text) && images.is_empty() {
+            continue;
+        }
         if !text.is_empty() || !images.is_empty() {
             users.push(UserTurn { text, images, ts_ms: row.timestamp });
         }
@@ -749,6 +899,9 @@ fn load_user_turns(session: &Path, conversation_id: Option<&str>) -> Vec<UserTur
             continue;
         };
         let (clean_text, images) = strip_agy_images(raw_display);
+        if crate::engine::agy_acp::is_internal_wakeup_prompt(&clean_text) && images.is_empty() {
+            continue;
+        }
         if clean_text.is_empty() && images.is_empty() {
             continue;
         }
@@ -881,6 +1034,112 @@ struct ProtoText {
     depth: u8,
     field: u64,
     text: String,
+}
+
+fn extract_checkpoint_summary(payload: &[u8]) -> Option<String> {
+    let raw = find_length_delimited_field(payload, 30)
+        .and_then(|cp| find_length_delimited_field(cp, 5))
+        .filter(|b| !b.is_empty())?;
+    let text = std::str::from_utf8(raw).ok()?.trim();
+    let unwrapped = text
+        .strip_prefix("<summary>")
+        .and_then(|s| s.strip_suffix("</summary>"))
+        .unwrap_or(text)
+        .trim();
+    if unwrapped.is_empty() || !is_clean_text(unwrapped) {
+        return None;
+    }
+    Some(unwrapped.to_string())
+}
+
+fn bound_agy_tool_field(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let prefix: String = trimmed.chars().take(max_chars).collect();
+        format!("{prefix}…")
+    }
+}
+
+/// Extract a structured tool call from clean JSON embedded in an AGY step
+/// payload when no visible assistant prose was produced for the step.
+fn extract_structured_tool_step(
+    texts: &[ProtoText],
+) -> Option<(String, Option<String>, Option<serde_json::Value>)> {
+    for item in texts {
+        let trimmed = item.text.trim();
+        if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+            continue;
+        }
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed)
+        else {
+            continue;
+        };
+        let str_field = |keys: &[&str]| -> Option<String> {
+            keys.iter()
+                .find_map(|k| map.get(*k).and_then(serde_json::Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| bound_agy_tool_field(s, 512))
+        };
+        let command = str_field(&["CommandLine", "commandLine", "command"]);
+        let path = str_field(&[
+            "TargetFile",
+            "AbsolutePath",
+            "Path",
+            "DirectoryPath",
+            "SearchPath",
+            "path",
+        ]);
+        let query = str_field(&["Query", "query", "Pattern", "pattern"]);
+        let summary = str_field(&["toolSummary", "toolAction", "Description"]);
+        let explicit_name = str_field(&["toolName", "tool", "name"]);
+
+        if command.is_none() && path.is_none() && query.is_none() && summary.is_none() {
+            continue;
+        }
+
+        let tool_name = explicit_name.unwrap_or_else(|| {
+            if command.is_some() {
+                "run_command".to_string()
+            } else if map.contains_key("TargetFile")
+                && (map.contains_key("ReplacementContent")
+                    || map.contains_key("Replacement")
+                    || map.contains_key("CodeContent"))
+            {
+                "edit_file".to_string()
+            } else if query.is_some() {
+                "search".to_string()
+            } else if map.contains_key("DirectoryPath") {
+                "list_dir".to_string()
+            } else if path.is_some() {
+                "read_file".to_string()
+            } else {
+                "tool".to_string()
+            }
+        });
+
+        let mut args = serde_json::Map::new();
+        if let Some(cmd) = command {
+            args.insert("command".into(), serde_json::Value::String(cmd));
+        }
+        if let Some(p) = path.as_ref() {
+            args.insert("path".into(), serde_json::Value::String(p.clone()));
+        }
+        if let Some(q) = query {
+            args.insert("query".into(), serde_json::Value::String(q));
+        }
+        if let Some(s) = summary {
+            args.insert("summary".into(), serde_json::Value::String(s));
+        }
+        return Some((
+            tool_name,
+            path,
+            (!args.is_empty()).then_some(serde_json::Value::Object(args)),
+        ));
+    }
+    None
 }
 
 fn pick_assistant(texts: &[ProtoText]) -> Option<String> {
@@ -1039,6 +1298,16 @@ fn proto_strings(buf: &[u8]) -> Vec<ProtoText> {
     out
 }
 
+/// Protobuf wire format permits field numbers in `1..=536_870_911` (29-bit),
+/// excluding the reserved range `19_000..=19_999`. Newer AGY releases emit
+/// top-level fields above 100 (e.g. `field 158` before `field 20`), so a low
+/// hardcoded cap truncates the remaining fields and drops assistant replies.
+const MAX_PROTO_FIELD: u64 = 536_870_911;
+
+fn is_valid_proto_field(field: u64) -> bool {
+    (1..=MAX_PROTO_FIELD).contains(&field) && !(19_000..=19_999).contains(&field)
+}
+
 fn is_valid_proto_message(buf: &[u8]) -> bool {
     if buf.is_empty() {
         return false;
@@ -1049,7 +1318,7 @@ fn is_valid_proto_message(buf: &[u8]) -> bool {
             return false;
         };
         let field = tag >> 3;
-        if field == 0 || field > 100 {
+        if !is_valid_proto_field(field) {
             return false;
         }
         match (tag & 7) as u32 {
@@ -1087,7 +1356,7 @@ fn walk_proto(buf: &[u8], depth: u8, out: &mut Vec<ProtoText>) {
             break;
         };
         let field = tag >> 3;
-        if field == 0 || field > 100 {
+        if !is_valid_proto_field(field) {
             break;
         }
         match (tag & 7) as u32 {
@@ -1178,6 +1447,66 @@ mod tests {
     }
 
     #[test]
+    fn workflow_auxiliary_requires_native_hidden_tool_provenance() {
+        let fixture = FullHistoryFixture::new();
+        let conn = rusqlite::Connection::open(&fixture.session).unwrap();
+        conn.execute_batch("CREATE TABLE trajectory_metadata_blob(id TEXT PRIMARY KEY,data BLOB)").unwrap();
+        let parent = "909d6b75-d55b-4039-ab29-5db14d887006";
+        let make = |hidden, name: &str, parent: &str| {
+            let call = encode_string_field(2, name);
+            let mut tool = encode_string_field(1, parent);
+            tool.extend(encode_bytes_field(3, &call));
+            let mut source = encode_bytes_field(1, &tool);
+            source.extend(encode_varint_field(3, hidden));
+            encode_bytes_field(12, &source)
+        };
+        for (metadata, expected) in [
+            (make(1, "run_workflow", parent), Some("agy_workflow")),
+            (make(0, "run_workflow", parent), None),
+            (make(1, "read_file", parent), None),
+            (make(1, "run_workflow", ""), None),
+            (encode_string_field(4, "run_workflow self hidden"), None),
+            (vec![0x62, 0xff], None),
+            ({let mut data = make(1, "run_workflow", parent); data.push(0xff); data}, None),
+        ] {
+            conn.execute("INSERT OR REPLACE INTO trajectory_metadata_blob VALUES('main',?1)", [metadata]).unwrap();
+            assert_eq!(scan_agy_summary(&fixture.session).auxiliary_kind.as_deref(), expected);
+        }
+        conn.execute_batch("DROP TABLE trajectory_metadata_blob").unwrap();
+        assert_eq!(scan_agy_summary(&fixture.session).auxiliary_kind, None);
+    }
+
+    #[test]
+    fn runtime_probe_auxiliary_requires_the_complete_first_user_envelope() {
+        for (first, second, expected) in [
+            (format!("{RUNTIME_PROBE_START}Verify a workflow{RUNTIME_PROBE_END}"), None, Some("agy_probe")),
+            ("Please discuss run_workflow".into(), None, None),
+            (format!("{RUNTIME_PROBE_START}Verify a workflow"), None, None),
+            ("ordinary conversation".into(), Some(format!("{RUNTIME_PROBE_START}Verify a workflow{RUNTIME_PROBE_END}")), None),
+        ] {
+            let fixture = FullHistoryFixture::new();
+            let conn = rusqlite::Connection::open(&fixture.session).unwrap();
+            for (idx, text) in std::iter::once(first).chain(second).enumerate() {
+                let payload = encode_bytes_field(19, &encode_string_field(2, &text));
+                conn.execute("INSERT INTO steps VALUES(?1,?2,?3)", rusqlite::params![idx, STEP_USER, payload]).unwrap();
+            }
+            let summary = scan_agy_summary(&fixture.session);
+            assert_eq!(summary.auxiliary_kind.as_deref(), expected);
+            if expected.is_some() { assert_eq!(summary.title, "Verify a workflow"); }
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit real native metadata path required"]
+    fn agy_auxiliary_real_metadata() {
+        let file = std::env::var("CCGUI_AGY_AUX_REAL_DB").expect("explicit native fixture path");
+        let expected = std::env::var("CCGUI_AGY_AUX_EXPECTED").unwrap_or_default();
+        let summary = scan_agy_summary(Path::new(&file));
+        assert_eq!(summary.auxiliary_kind.as_deref().unwrap_or(""), expected);
+        eprintln!("native AGY auxiliary classification verified: {:?}", summary.auxiliary_kind);
+    }
+
+    #[test]
     fn timeline_agy_rejects_corrupt_database_without_changing_soft_scan() {
         let fixture = FullHistoryFixture::new();
         fixture.history("available user text");
@@ -1239,13 +1568,13 @@ mod tests {
 
     #[test]
     fn native_images_merge_marker_paths_in_order_and_decode_file_uri() {
-        let path = "G:/VibeProj/image one.png";
-        let prompt = crate::engine::images::agy_prompt_with_images("look", &[path.into()], Path::new("G:/VibeProj"));
+        let path = "C:/Projects/image one.png";
+        let prompt = crate::engine::images::agy_prompt_with_images("look", &[path.into()], Path::new("C:/Projects"));
         let mut user = encode_string_field(2, &prompt);
-        user.extend(native_image_field("image/png", &[], "file:///G:/VibeProj/image%20one.png"));
+        user.extend(native_image_field("image/png", &[], "file:///C:/Projects/image%20one.png"));
         user.extend(native_image_field("", b"GIF87a", ""));
         user.extend(native_image_field("", b"GIF87a", ""));
-        user.extend(native_image_field("", &[], "G:/VibeProj/not-image.txt"));
+        user.extend(native_image_field("", &[], "C:/Projects/not-image.txt"));
         let turn = extract_user_step_turn(&encode_bytes_field(19, &user)).unwrap();
         assert_eq!(turn.text, "look");
         assert_eq!(turn.images, [path.to_string(), format!("data:image/gif;base64,{}", STANDARD.encode(b"GIF87a"))]);
@@ -1926,6 +2255,62 @@ mod tests {
     }
 
     #[test]
+    fn native_breakdown_maps_official_groups_to_context_categories() {
+        // Group layout and values from a real agy 1.5.25 session (512K window).
+        let group = |name: &str, kind: Option<u64>, tokens: u64| {
+            let mut g = encode_string_field(1, name);
+            if let Some(kind) = kind {
+                g.extend(encode_varint_field(2, kind));
+            }
+            g.extend(encode_varint_field(4, tokens));
+            encode_bytes_field(1, &g)
+        };
+        let mut breakdown = group("System Prompt", Some(1), 3_149);
+        breakdown.extend(group("Mcp Tools", Some(4), 547));
+        breakdown.extend(group("Subagents", Some(6), 598));
+        breakdown.extend(group("Skills", Some(5), 1_959));
+        breakdown.extend(group("Rules", Some(3), 2_643));
+        breakdown.extend(group("Unspecified", None, 40));
+        breakdown.extend(group("Future Bucket", Some(42), 2));
+        breakdown.extend(group("Tools", Some(2), 8_584));
+        breakdown.extend(group("Chat Messages", Some(7), 152));
+        let mut window = encode_varint_field(1, 17_674);
+        window.extend(encode_bytes_field(3, &breakdown));
+        window.extend(encode_varint_field(4, 512_000));
+        let data = encode_bytes_field(1, &encode_bytes_field(9, &encode_bytes_field(10, &window)));
+
+        let ctx = parse_gen_metadata(&data).expect("context");
+        assert_eq!(ctx.max_tokens, Some(512_000));
+        assert_eq!(
+            ctx.categories,
+            vec![
+                ("system_prompt", 3_149),
+                ("tools", 8_584),
+                ("mcp", 547),
+                ("skills", 1_959),
+                ("rules", 2_643),
+                ("subagents", 598),
+                ("uncategorized", 42),
+                ("conversation", 152),
+            ]
+        );
+        assert_eq!(ctx.categories.iter().map(|(_, n)| n).sum::<u64>(), 17_674);
+        assert_eq!(parse_gen_metadata_overhead(&data), Some(17_674 - 152));
+        let usage = native_context_usage(&ctx).unwrap();
+        assert_eq!(usage["model_context_window"], 512_000);
+        assert_eq!(usage["context_usage"]["input_tokens"], 17_674);
+        assert_eq!(usage["context_usage"]["categories"][0]["id"], "system_prompt");
+        assert_eq!(usage["context_usage"]["categories"][7]["tokens"], 152);
+        // A name without a type still maps; a window without groups has none.
+        assert_eq!(native_category_id(None, Some("Chat Messages")), "conversation");
+        let bare = encode_varint_field(1, 10).into_iter()
+            .chain(encode_varint_field(4, 512_000)).collect::<Vec<_>>();
+        let bare = encode_bytes_field(1, &encode_bytes_field(9, &encode_bytes_field(10, &bare)));
+        let usage = native_context_usage(&parse_gen_metadata(&bare).unwrap()).unwrap();
+        assert!(usage["context_usage"].get("categories").is_none());
+    }
+
+    #[test]
     fn checkpoint_step_replaces_chat_messages_in_native_context_until_next_assistant_turn() {
         let root = std::env::temp_dir().join(format!("agy-compact-ctx-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -1964,6 +2349,10 @@ mod tests {
         let before = read_native_context(&path).unwrap();
         assert_eq!(before.estimated_tokens, Some(169_227));
         assert_eq!(before.max_tokens, Some(200_000));
+        assert_eq!(
+            before.categories,
+            vec![("system_prompt", 7_467), ("tools", 11_760), ("conversation", 150_000)]
+        );
 
         let mut checkpoint_usage = encode_varint_field(2, 150_000);
         checkpoint_usage.extend(encode_varint_field(3, 350));
@@ -1983,6 +2372,11 @@ mod tests {
         let compacted = read_native_context(&path).unwrap();
         assert_eq!(compacted.estimated_tokens, Some(7_467 + 11_760 + 350));
         assert_eq!(compacted.max_tokens, Some(200_000));
+        // The breakdown still adds up: the summary replaces the chat history.
+        assert_eq!(
+            compacted.categories,
+            vec![("system_prompt", 7_467), ("tools", 11_760), ("conversation", 350)]
+        );
 
         conn.execute(
             "INSERT INTO steps VALUES (2, ?1, ?2)",
@@ -1991,9 +2385,250 @@ mod tests {
         .unwrap();
         let after_next = read_native_context(&path).unwrap();
         assert_eq!(after_next.estimated_tokens, Some(169_227));
+        assert_eq!(after_next.categories, before.categories);
 
         drop(conn);
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn filters_internal_acp_background_wakeup_prompts_from_sqlite_and_history_jsonl() {
+        let root = std::env::temp_dir().join(format!("agy-wakeup-filter-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("conversations")).unwrap();
+        let sid = "wakeup-conv";
+        let db_path = root.join(format!("conversations/{sid}.db"));
+        std::fs::write(
+            root.join("history.jsonl"),
+            format!(
+                "{{\"display\":\"run build\",\"timestamp\":1000,\"conversationId\":\"{sid}\"}}\n\
+                 {{\"display\":\"{}\",\"timestamp\":2000,\"conversationId\":\"{sid}\"}}\n\
+                 {{\"display\":\"check output\",\"timestamp\":3000,\"conversationId\":\"{sid}\"}}\n",
+                crate::engine::agy_acp::AGY_BG_TASK_WAKEUP_PROMPT
+            ),
+        )
+        .unwrap();
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB);",
+        )
+        .unwrap();
+        let user_blob = |text: &str| encode_bytes_field(19, &encode_string_field(2, text));
+        let rows: Vec<(i64, Vec<u8>)> = vec![
+            (STEP_USER, user_blob("run build")),
+            (STEP_ASSISTANT, assistant_with_usage("Build started in background.", 40, 10, Some(5))),
+            (STEP_USER, user_blob(crate::engine::agy_acp::AGY_BG_TASK_WAKEUP_PROMPT)),
+            (STEP_ASSISTANT, assistant_with_usage("Build finished cleanly.", 60, 15, Some(20))),
+            (STEP_USER, user_blob("check output")),
+            (STEP_ASSISTANT, assistant_with_usage("Artifacts verified.", 80, 12, Some(30))),
+        ];
+        for (idx, (ty, blob)) in rows.into_iter().enumerate() {
+            conn.execute(
+                "INSERT INTO steps VALUES (?1, ?2, ?3)",
+                rusqlite::params![idx as i64, ty, blob],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        for parsed in [
+            parse_agy_session(&db_path),
+            parse_agy_session_timeline_strict(&db_path).unwrap(),
+        ] {
+            let pairs: Vec<(&str, &str)> = parsed
+                .messages
+                .iter()
+                .map(|m| (m.role.as_str(), m.text.as_str()))
+                .collect();
+            assert_eq!(
+                pairs,
+                vec![
+                    ("user", "run build"),
+                    ("assistant", "Build started in background."),
+                    ("assistant", "Build finished cleanly."),
+                    ("user", "check output"),
+                    ("assistant", "Artifacts verified."),
+                ]
+            );
+            assert_eq!(parsed.messages[0].ts.as_deref(), Some("1000"));
+            assert_eq!(parsed.messages[3].ts.as_deref(), Some("3000"));
+        }
+        let strict = parse_agy_session_timeline_strict(&db_path).unwrap();
+        assert_eq!(strict.messages[1].usage.as_ref().unwrap()["output_tokens"], 10);
+        assert_eq!(strict.messages[2].usage.as_ref().unwrap()["output_tokens"], 15);
+        assert_eq!(strict.messages[4].usage.as_ref().unwrap()["output_tokens"], 12);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_background_notifications_preserve_replies_without_user_bubbles() {
+        let fixture = FullHistoryFixture::new();
+        let conn = rusqlite::Connection::open(&fixture.session).unwrap();
+        let user = |text| encode_bytes_field(19, &encode_string_field(2, text));
+        for (index, (kind, payload)) in [
+            (STEP_USER, user("Run a background task")),
+            (STEP_ASSISTANT, assistant_with_usage("Started.", 40, 10, Some(5))),
+            // Actual 1.5.10 SYSTEM_MESSAGE step type. Even user-looking wrappers
+            // in the notification must never consume the next real history row.
+            (101, user("<SYSTEM_MESSAGE>Task finished</SYSTEM_MESSAGE>")),
+            (STEP_ASSISTANT, assistant_with_usage("Native continuation 😀", 60, 15, Some(20))),
+            (STEP_USER, user(crate::engine::agy_acp::AGY_BG_TASK_WAKEUP_PROMPT)),
+            (STEP_ASSISTANT, assistant_with_usage("Legacy continuation retained.", 80, 12, Some(30))),
+            (STEP_USER, user("Real follow-up")),
+        ].into_iter().enumerate() {
+            conn.execute("INSERT INTO steps VALUES(?1,?2,?3)", rusqlite::params![index, kind, payload]).unwrap();
+        }
+        drop(conn);
+        let history = ["Run a background task", crate::engine::agy_acp::AGY_BG_TASK_WAKEUP_PROMPT, "Real follow-up"]
+            .map(|text| serde_json::json!({"conversationId":"synthetic","display":text}).to_string()).join("\n");
+        std::fs::write(fixture.root.join("history.jsonl"), history).unwrap();
+        for parsed in [parse_agy_session(&fixture.session), parse_agy_session_strict(&fixture.session).unwrap(), timeline(&fixture.session).unwrap()] {
+            let visible: Vec<_> = parsed.messages.iter().map(|message| (message.role.as_str(), message.text.as_str())).collect();
+            assert_eq!(visible, [
+                ("user", "Run a background task"), ("assistant", "Started."),
+                ("assistant", "Native continuation 😀"), ("assistant", "Legacy continuation retained."),
+                ("user", "Real follow-up"),
+            ]);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires explicit CCGUI_AGY_NATIVE_HISTORY_DB and expected probe replies; no model requests"]
+    fn native_continuation_real_history_replay() {
+        let path = std::path::PathBuf::from(std::env::var("CCGUI_AGY_NATIVE_HISTORY_DB").expect("explicit probe database"));
+        let expected: Vec<String> = serde_json::from_str(&std::env::var("CCGUI_AGY_HISTORY_REPLIES").expect("expected probe replies")).unwrap();
+        let users: usize = std::env::var("CCGUI_AGY_HISTORY_USERS").unwrap().parse().unwrap();
+        for parsed in [parse_agy_session(&path), parse_agy_session_strict(&path).unwrap(), timeline(&path).unwrap()] {
+            assert_eq!(parsed.messages.iter().filter(|message| message.role == "user").count(), users);
+            let replies: Vec<_> = parsed.messages.iter().filter(|message| message.role == "assistant").collect();
+            assert_eq!(replies.len(), expected.len());
+            for (reply, expected) in replies.iter().zip(&expected) { assert!(reply.text.contains(expected)); }
+        }
+        let parsed = parse_agy_session_strict(&path).unwrap();
+        std::fs::write(path.with_extension("history.json"), serde_json::to_vec_pretty(&parsed.messages).unwrap()).unwrap();
+        eprintln!("native history replay verified: {users} user rows, {} assistant rows", expected.len());
+    }
+
+    #[test]
+    fn proto_walk_skips_high_field_numbers_before_assistant_reply() {
+        let fixture = FullHistoryFixture::new();
+        let conn = rusqlite::Connection::open(&fixture.session).unwrap();
+        let user = encode_bytes_field(19, &encode_string_field(2, "继续聊第一图和宗门小院的关系"));
+
+        // Mirror newer AGY step_payload layout: top-level [1, 4, 5, 158, 20],
+        // where field 158 precedes planner_response (field 20) and contains
+        // nested fields above 100 as well.
+        let mut assistant = encode_varint_field(1, STEP_ASSISTANT as u64);
+        assistant.extend(encode_varint_field(4, 3));
+        let mut usage = encode_varint_field(2, 120);
+        usage.extend(encode_varint_field(3, 45));
+        usage.extend(encode_varint_field(5, 800));
+        let mut ts = encode_varint_field(1, 1_796_421_600);
+        ts.extend(encode_varint_field(2, 500_000_000));
+        let mut meta = encode_bytes_field(1, &ts);
+        meta.extend(encode_bytes_field(9, &usage));
+        assistant.extend(encode_bytes_field(5, &meta));
+        let misalignment = encode_bytes_field(113, &encode_string_field(1, "agent_misalignment_response"));
+        assistant.extend(encode_bytes_field(158, &misalignment));
+        let reply = "**「天衍盟（四宗七派）＋大衍令」**这一笔补完，整条历史线彻底闭环。";
+        let mut planner = encode_varint_field(158, 1);
+        planner.extend(encode_string_field(1, reply));
+        planner.extend(encode_string_field(3, "Hidden reasoning text should stay hidden."));
+        planner.extend(encode_string_field(8, reply));
+        assistant.extend(encode_bytes_field(20, &planner));
+
+        assert_eq!(pick_assistant(&proto_strings(&assistant)).as_deref(), Some(reply));
+
+        conn.execute("INSERT INTO steps VALUES(0, ?1, ?2)", rusqlite::params![STEP_USER, user]).unwrap();
+        conn.execute("INSERT INTO steps VALUES(1, ?1, ?2)", rusqlite::params![STEP_ASSISTANT, assistant]).unwrap();
+        drop(conn);
+
+        for parsed in [
+            parse_agy_session(&fixture.session),
+            parse_agy_session_strict(&fixture.session).unwrap(),
+            timeline(&fixture.session).unwrap(),
+        ] {
+            let visible: Vec<_> = parsed.messages.iter().map(|m| (m.role.as_str(), m.text.as_str())).collect();
+            assert_eq!(visible, [("user", "继续聊第一图和宗门小院的关系"), ("assistant", reply)]);
+        }
+        let strict = timeline(&fixture.session).unwrap();
+        assert_eq!(strict.messages[1].ts.as_deref(), Some("1796421600500"));
+        assert_eq!(strict.messages[1].usage.as_ref().unwrap()["output_tokens"], 45);
+        let summary = scan_agy_summary(&fixture.session);
+        assert_eq!(summary.message_count, 2);
+        assert_eq!(summary.preview, reply);
+    }
+
+    #[test]
+    fn proto_message_validation_accepts_high_fields_and_rejects_reserved_or_out_of_range() {
+        assert!(is_valid_proto_message(&encode_varint_field(158, 1)));
+        assert!(is_valid_proto_message(&encode_varint_field(MAX_PROTO_FIELD, 1)));
+        assert!(!is_valid_proto_message(&encode_varint_field(0, 1)));
+        assert!(!is_valid_proto_message(&encode_varint_field(19_000, 1)));
+        assert!(!is_valid_proto_message(&encode_varint_field(19_999, 1)));
+        assert!(!is_valid_proto_message(&encode_varint_field(MAX_PROTO_FIELD + 1, 1)));
+
+        let fixture = FullHistoryFixture::new();
+        let conn = rusqlite::Connection::open(&fixture.session).unwrap();
+        conn.execute_batch("CREATE TABLE trajectory_metadata_blob(id TEXT PRIMARY KEY,data BLOB)").unwrap();
+        let parent = "909d6b75-d55b-4039-ab29-5db14d887006";
+        let call = encode_string_field(2, "run_workflow");
+        let mut tool = encode_string_field(1, parent);
+        tool.extend(encode_bytes_field(3, &call));
+        let mut source = encode_bytes_field(1, &tool);
+        source.extend(encode_varint_field(3, 1));
+        let mut metadata = encode_bytes_field(158, &encode_varint_field(1, 1));
+        metadata.extend(encode_bytes_field(12, &source));
+        conn.execute("INSERT OR REPLACE INTO trajectory_metadata_blob VALUES('main',?1)", [metadata]).unwrap();
+        assert_eq!(scan_agy_summary(&fixture.session).auxiliary_kind.as_deref(), Some("agy_workflow"));
+    }
+
+    #[test]
+    fn parses_checkpoint_summary_and_structured_tool_steps_without_leaking_fragments() {
+        let fixture = FullHistoryFixture::new();
+        let conn = rusqlite::Connection::open(&fixture.session).unwrap();
+        let user = encode_bytes_field(19, &encode_string_field(2, "Check workspace"));
+        let tool_json = r#"{"CommandLine":"cargo test --lib","DirectoryPath":"/repo","toolSummary":"Run unit tests"}"#;
+        let tool_step = encode_bytes_field(20, &encode_string_field(1, tool_json));
+        let checkpoint = encode_bytes_field(
+            30,
+            &encode_string_field(5, "<summary>Compacted state: verified auth & cache</summary>"),
+        );
+        let reply = assistant_with_usage("All tests passed.", 100, 20, Some(10));
+        for (idx, (kind, payload)) in [
+            (STEP_USER, user),
+            (STEP_ASSISTANT, tool_step),
+            (STEP_CHECKPOINT, checkpoint),
+            (STEP_ASSISTANT, reply),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO steps VALUES(?1,?2,?3)",
+                rusqlite::params![idx as i64, kind, payload],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let parsed = parse_agy_session_strict(&fixture.session).unwrap();
+        assert_eq!(parsed.messages.len(), 4, "{:?}", parsed.messages);
+        assert_eq!(parsed.messages[0].role, "user");
+        assert_eq!(parsed.messages[1].role, "tool");
+        assert_eq!(parsed.messages[1].text, "run_command");
+        assert_eq!(parsed.messages[1].path.as_deref(), Some("/repo"));
+        assert_eq!(
+            parsed.messages[1].args.as_ref().and_then(|a| a.get("command")).and_then(|v| v.as_str()),
+            Some("cargo test --lib")
+        );
+        assert_eq!(parsed.messages[2].role, "assistant");
+        assert_eq!(
+            parsed.messages[2].text,
+            "[Checkpoint]\nCompacted state: verified auth & cache"
+        );
+        assert_eq!(parsed.messages[3].role, "assistant");
+        assert_eq!(parsed.messages[3].text, "All tests passed.");
+    }
 }

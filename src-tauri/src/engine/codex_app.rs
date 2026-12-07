@@ -39,7 +39,7 @@
 //! the final plan item to prove it is unchanged, and atomically starts one
 //! execution (`mode:"default"`) or follow-up planning turn.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,8 +61,8 @@ use super::codex_throughput::CodexThroughput;
 use super::images;
 use super::generated_images;
 use super::qoder_session::{
-    encode_ndjson, jsonrpc_id_key, jsonrpc_request, jsonrpc_result_response, teardown, KILL_POLL,
-    PROMPT_TIMEOUT, RPC_HANDSHAKE_TIMEOUT,
+    encode_ndjson, jsonrpc_error_response, jsonrpc_id_key, jsonrpc_request,
+    jsonrpc_result_response, teardown, KILL_POLL, PROMPT_TIMEOUT, RPC_HANDSHAKE_TIMEOUT,
 };
 use super::plan_review::{self, PlanDecision, PlanReview, PlanReviewKind};
 use super::{
@@ -76,6 +76,76 @@ use super::{
 /// the same contract as the sibling drivers.
 const CANCELLED: &str = "codex turn cancelled";
 
+/// High-volume server notifications unconsumed by CCGUI. Opting out via
+/// `initialize.capabilities.optOutNotificationMethods` avoids unnecessary wire
+/// traffic and prevents oversized `turn/diff/updated` frames from tripping
+/// `MAX_LINE_BYTES`.
+const OPT_OUT_NOTIFICATION_METHODS: &[&str] = &[
+    "turn/diff/updated",
+    "item/commandExecution/outputDelta",
+    "item/fileChange/outputDelta",
+    "item/fileChange/patchUpdated",
+    "command/exec/outputDelta",
+    "process/outputDelta",
+    "thread/realtime/outputAudio/delta",
+    "thread/realtime/transcript/delta",
+    "thread/realtime/item/transcript/delta",
+];
+
+#[derive(Default)]
+struct TurnPerf {
+    started_at: Option<Instant>,
+    spawn_ms: Option<u64>,
+    init_ms: Option<u64>,
+    config_read_ms: u64,
+    model_list_ms: Option<u64>,
+    thread_rpc: Option<&'static str>,
+    thread_rpc_ms: Option<u64>,
+    rollout_bytes: Option<u64>,
+    turn_start_ms: Option<u64>,
+    first_delta_ms: Option<u64>,
+    mcp_startup_total: usize,
+    mcp_startup_failed: usize,
+    logged: bool,
+}
+
+impl TurnPerf {
+    fn mark_first_delta(&mut self) {
+        if self.first_delta_ms.is_none() {
+            if let Some(started) = self.started_at {
+                self.first_delta_ms = Some(started.elapsed().as_millis() as u64);
+            }
+        }
+    }
+
+    fn log_once(&mut self, outcome: &str) {
+        if self.logged {
+            return;
+        }
+        let Some(started) = self.started_at else {
+            return;
+        };
+        self.logged = true;
+        let fmt_opt = |v: Option<u64>| v.map(|n| n.to_string()).unwrap_or_else(|| "-".into());
+        eprintln!(
+            "[perf] codex_turn rpc={} spawn_ms={} init_ms={} config_read_ms={} model_list_ms={} thread_rpc_ms={} rollout_bytes={} turn_start_ms={} first_delta_ms={} total_ms={} mcp_total={} mcp_failed={} outcome={}",
+            self.thread_rpc.unwrap_or("-"),
+            fmt_opt(self.spawn_ms),
+            fmt_opt(self.init_ms),
+            self.config_read_ms,
+            fmt_opt(self.model_list_ms),
+            fmt_opt(self.thread_rpc_ms),
+            fmt_opt(self.rollout_bytes),
+            fmt_opt(self.turn_start_ms),
+            fmt_opt(self.first_delta_ms),
+            started.elapsed().as_millis() as u64,
+            self.mcp_startup_total,
+            self.mcp_startup_failed,
+            outcome,
+        );
+    }
+}
+
 #[path = "sidechat_codex.rs"]
 mod sidechat_codex;
 
@@ -83,8 +153,9 @@ mod sidechat_codex;
 /// workspace that is the expensive call of the whole turn, so it gets far more
 /// headroom than a plain RPC.
 const THREAD_TIMEOUT: Duration = Duration::from_secs(90);
-/// `thread/resume` only re-attaches an existing thread.
-const RESUME_TIMEOUT: Duration = Duration::from_secs(30);
+/// `thread/resume` / `thread/fork` re-attaches an existing thread; large threads
+/// or busy startup share the same 90s budget as `thread/start`.
+const RESUME_TIMEOUT: Duration = Duration::from_secs(90);
 /// Grace for the CLI to react to `turn/interrupt` with its own terminal
 /// notification before the process tree is killed anyway.
 const INTERRUPT_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -153,6 +224,8 @@ struct TurnView {
     auto_reviews: codex_auto_review::Reviews,
     file_changes: HashMap<String, Value>,
     completed_image_tools: HashSet<String>,
+    mcp_servers: BTreeMap<String, Option<String>>,
+    perf: TurnPerf,
 }
 
 /// A turn's JSON-RPC channel to one `codex app-server` child.
@@ -389,6 +462,11 @@ fn route(core: &TurnCore, state: &mut TurnState, view: &mut TurnView, value: &Va
                         view.turn_throughput = Some(json!({
                             "output_tokens": output_tokens,
                             "elapsed_ms": elapsed_ms,
+                            "verified_tool_timing": payload["verifiedToolTiming"],
+                            "wall_ms": payload["breakdown"]["wallMs"],
+                            "tool_ms": payload["breakdown"]["toolMs"],
+                            "wait_ms": payload["breakdown"]["waitMs"],
+                            "startup_ms": payload["breakdown"]["startupMs"],
                         }));
                     }
                 } else if payload.get("status").and_then(Value::as_str) == Some("partial") {
@@ -402,7 +480,9 @@ fn route(core: &TurnCore, state: &mut TurnState, view: &mut TurnView, value: &Va
         Some(id) => {
             let handled = handle_server_request(core, state, view, method, id, &params);
             if matches!(handled, Handled::Parked) {
-                view.throughput.park_wait(id);
+                if let Some(sample) = view.throughput.park_wait(id) {
+                    core.dispatch_event(state, EngineEvent::Throughput(sample));
+                }
             }
             handled
         }
@@ -459,10 +539,37 @@ fn handle_server_request(
             };
             Handled::Answer(jsonrpc_result_response(id, denied))
         }
-        // Unknown ask: only the peer knows the shape. An empty result still
-        // settles its request — silence is what would deadlock the turn.
-        _ => Handled::Answer(jsonrpc_result_response(id, json!({}))),
+        "item/tool/call" => Handled::Answer(jsonrpc_result_response(
+            id,
+            json!({
+                "contentItems": [{
+                    "type": "inputText",
+                    "text": "Dynamic tools are not supported by this client.",
+                }],
+                "success": false,
+            }),
+        )),
+        // Unknown ask: return JSON-RPC Method Not Found so the peer settles
+        // cleanly instead of receiving an empty object that fails schema checks.
+        _ => Handled::Answer(jsonrpc_error_response(
+            id,
+            -32601,
+            &format!("unsupported client request method: {method}"),
+        )),
     }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (i, ch) in cleaned.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// A notification: no reply is expected, so anything unknown is ignorable.
@@ -525,6 +632,7 @@ fn handle_notification(
         "item/agentMessage/delta" => {
             if let Some(delta) = params.get("delta").and_then(Value::as_str) {
                 if !delta.is_empty() {
+                    view.perf.mark_first_delta();
                     // The text streams as deltas and the completed item is then
                     // skipped by the de-dup below, because a `message` row is a
                     // settled snapshot the UI appends on top of the live one.
@@ -538,6 +646,7 @@ fn handle_notification(
         "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
             if let Some(delta) = params.get("delta").and_then(Value::as_str) {
                 if !delta.is_empty() {
+                    view.perf.mark_first_delta();
                     if let Some(item_id) = params.get("itemId").and_then(Value::as_str) {
                         view.streamed_reasoning = Some(item_id.to_string());
                     }
@@ -546,6 +655,9 @@ fn handle_notification(
             }
         }
         "item/started" | "item/completed" => {
+            if method == "item/started" {
+                view.perf.mark_first_delta();
+            }
             if let Some(item) = params.get("item") {
                 let thread_id = params.get("threadId").and_then(Value::as_str);
                 handle_item(core, state, view, item, method == "item/completed", thread_id);
@@ -592,6 +704,143 @@ fn handle_notification(
         "thread/started" => {
             // The matching thread/start, thread/resume or thread/fork RPC reply
             // adopts the session. This notification can announce a child.
+        }
+        "warning" => {
+            if params
+                .get("threadId")
+                .and_then(Value::as_str)
+                .is_some_and(|tid| {
+                    state
+                        .native_session_id
+                        .as_deref()
+                        .is_some_and(|expected| expected != tid)
+                })
+            {
+                return Handled::Ignore;
+            }
+            if let Some(message) = params
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                core.dispatch_event(state, EngineEvent::Warn(message.to_string()));
+            }
+        }
+        "configWarning" | "deprecationNotice" => {
+            if let Some(summary) = params
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let detail = params
+                    .get("details")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let notice = match detail {
+                    Some(detail) => format!("{summary}: {}", truncate_chars(detail, 240)),
+                    None => summary.to_string(),
+                };
+                core.dispatch_event(state, EngineEvent::Warn(notice));
+            }
+        }
+        "model/rerouted" => {
+            if !notification_belongs_to_turn(state, view, params) {
+                return Handled::Ignore;
+            }
+            if let Some(to_model) = params
+                .get("toModel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                core.dispatch_event(state, EngineEvent::Model(to_model.to_string()));
+                let from_model = params
+                    .get("fromModel")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("requested");
+                let reason = params
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("rerouted");
+                core.dispatch_event(
+                    state,
+                    EngineEvent::Warn(format!(
+                        "Model rerouted from {from_model} to {to_model} ({reason})"
+                    )),
+                );
+            }
+        }
+        "mcpServer/startupStatus/updated" => {
+            if params
+                .get("threadId")
+                .and_then(Value::as_str)
+                .is_some_and(|tid| {
+                    state
+                        .native_session_id
+                        .as_deref()
+                        .is_some_and(|expected| expected != tid)
+                })
+            {
+                return Handled::Ignore;
+            }
+            let Some(name) = params
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Handled::Ignore;
+            };
+            let raw_status = params
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let normalized_status = match raw_status {
+                "ready" => "connected",
+                "" => "unknown",
+                other => other,
+            };
+            view.mcp_servers
+                .insert(name.to_string(), Some(normalized_status.to_string()));
+            view.perf.mcp_startup_total = view.mcp_servers.len();
+            view.perf.mcp_startup_failed = view
+                .mcp_servers
+                .values()
+                .filter(|status| status.as_deref() == Some("failed"))
+                .count();
+            let servers = view
+                .mcp_servers
+                .iter()
+                .map(|(server_name, status)| (server_name.clone(), status.clone()))
+                .collect();
+            core.dispatch_event(
+                state,
+                EngineEvent::McpServers {
+                    servers,
+                    tools: Vec::new(),
+                },
+            );
+            if raw_status == "failed" {
+                let reason = params
+                    .get("error")
+                    .or_else(|| params.get("failureReason"))
+                    .and_then(Value::as_str)
+                    .map(|text| truncate_chars(text, 200))
+                    .filter(|s| !s.is_empty());
+                let warning = match reason {
+                    Some(reason) => format!("MCP server '{name}' failed to start: {reason}"),
+                    None => format!("MCP server '{name}' failed to start"),
+                };
+                core.dispatch_event(state, EngineEvent::Warn(warning));
+            }
         }
         // Terminal. A failed turn arrives here as a completion whose status is
         // `failed` with an explanatory message, so both shapes are read the
@@ -1509,7 +1758,7 @@ pub(crate) async fn read_account_quota(
     }
     command.env("CODEX_HOME", &binding.home).env("PATH", super::resolve::cli_search_path());
     crate::development_profile::enforce_homes(&mut command);
-    let mut spawned = spawn_app_server(&mut command, &binding.workspace).map_err(|_| "cli_unavailable")?;
+    let mut spawned = spawn_app_server(&mut command, &binding.run_dir).map_err(|_| "cli_unavailable")?;
     let killed = AtomicBool::new(false);
     let result = async {
         let server = &mut spawned.server;
@@ -1530,7 +1779,7 @@ pub(crate) async fn read_account_quota(
         server.pump("quota initialize", Expect::Reply(&key), Some(deadline), &killed, None, &mut reject_request)
             .await.map_err(|_| "query_failed")?.ok_or("query_failed")?;
         server.write(&json!({"method":"initialized","params":{}})).await.map_err(|_| "query_failed")?;
-        let key = server.request("config/read", json!({"cwd":binding.workspace,"includeLayers":false}))
+        let key = server.request("config/read", json!({"cwd":binding.run_dir,"includeLayers":false}))
             .await.map_err(|_| "query_failed")?;
         let config = server.pump("quota config", Expect::Reply(&key), Some(deadline), &killed, None, &mut reject_request)
             .await.map_err(|_| "query_failed")?.ok_or("query_failed")?;
@@ -1717,6 +1966,14 @@ async fn settle(
             state.native_session_id.clone(),
         );
     }
+    let outcome = if killed.load(Ordering::SeqCst) {
+        "killed"
+    } else if state.saw_error {
+        "error"
+    } else {
+        "ok"
+    };
+    view.perf.log_once(outcome);
     core.sink.flush();
 }
 
@@ -1752,6 +2009,7 @@ async fn drive(
     killed: &Arc<AtomicBool>,
     decision: Option<&DecisionCheck>,
 ) -> Result<(), String> {
+    view.perf.started_at.get_or_insert_with(Instant::now);
     if super::sidechat::is_read_only_run(&core.run_id) {
         sidechat_codex::configure(command);
         // No thread/model operation during discovery. CLI overrides merge
@@ -1776,7 +2034,9 @@ async fn drive(
         view.quota_binding = crate::codex_quota::binding(req.provider_id.as_deref(), Some(&req.workspace)).ok();
     }
     recheck_task_workspace(core, &req.workspace.to_string_lossy())?;
+    let spawn_started = Instant::now();
     let mut spawned = spawn_app_server(command, &req.workspace)?;
+    view.perf.spawn_ms = Some(spawn_started.elapsed().as_millis() as u64);
     view.exit_unconfirmed = true;
     // The answer command writes a parked question's response on this same pipe,
     // so the registry gets the writer from the first frame on.
@@ -2205,19 +2465,26 @@ async fn handshake_and_start(
     // schema: the client must opt into the experimental API to negotiate
     // them. If the server then refuses the fields, the rpc error fails the
     // turn — there is no degraded fallback.
-    view.auto_review = codex_auto_review::enabled(req.permission.as_deref());
+    view.auto_review = req.role_policy.is_none() && codex_auto_review::enabled(req.permission.as_deref());
     let side_run = super::sidechat::is_side_run_id(&core.run_id);
     let side_read_only = super::sidechat::is_read_only_run(&core.run_id);
     let experimental = side_run || view.auto_review || codex_read_only::requested(req)
         || decision.is_some()
         || req.permission.as_deref() == Some("plan");
+    let init_started = Instant::now();
     let key = server
         .request(
             "initialize",
-            json!({ "clientInfo": {
-                "name": "ccgui",
-                "version": env!("CARGO_PKG_VERSION"),
-            }, "capabilities": {"experimentalApi": experimental}}),
+            json!({
+                "clientInfo": {
+                    "name": "ccgui",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "capabilities": {
+                    "experimentalApi": experimental,
+                    "optOutNotificationMethods": OPT_OUT_NOTIFICATION_METHODS,
+                },
+            }),
         )
         .await?;
     let initialized = server
@@ -2231,6 +2498,7 @@ async fn handshake_and_start(
         )
         .await?
         .ok_or_else(|| "the codex app-server ended before initialize was answered".to_string())?;
+    view.perf.init_ms = Some(init_started.elapsed().as_millis() as u64);
     if codex_read_only::requested(req) {
         codex_read_only::validate_version(&initialized)?;
         for (method, params) in [
@@ -2240,6 +2508,7 @@ async fn handshake_and_start(
                 json!({"cwd":req.workspace.to_string_lossy(),"includeLayers":true}),
             ),
         ] {
+            let rpc_started = Instant::now();
             let key = server.request(method, params).await?;
             let response = server
                 .pump(
@@ -2252,6 +2521,12 @@ async fn handshake_and_start(
                 )
                 .await?
                 .ok_or("Codex isolation preflight ended without a response")?;
+            if method == "config/read" {
+                view.perf.config_read_ms = view
+                    .perf
+                    .config_read_ms
+                    .saturating_add(rpc_started.elapsed().as_millis() as u64);
+            }
             if method == "configRequirements/read" {
                 if response.get("requirements") != Some(&Value::Null) {
                     return Err(
@@ -2269,16 +2544,23 @@ async fn handshake_and_start(
         }
     }
     if side_read_only {
+        let cfg_started = Instant::now();
         let key = server.request("config/read", json!({"cwd":req.workspace.to_string_lossy(),"includeLayers":false})).await?;
         let response = server.pump("config/read", Expect::Reply(&key), Some(Instant::now() + RPC_HANDSHAKE_TIMEOUT),
             killed, None, &mut |value| route(core, state, view, value)).await?
             .ok_or("Codex Sidechat configuration verification ended without a response")?;
+        view.perf.config_read_ms = view
+            .perf
+            .config_read_ms
+            .saturating_add(cfg_started.elapsed().as_millis() as u64);
         sidechat_codex::validate_config(&response)?;
     }
     // Read the effective configuration only for managed role turns. Append to
     // the user's own developer instructions; never replace them with our role
     // guidance or write it to config.toml. Empty guidance clears a disabled role.
-    let developer_instructions = if let Some(role) = req.host_instructions.as_deref() {
+    let developer_instructions = if req.role_policy.is_some() || req.host_instructions.is_some() {
+        let role = req.host_instructions.as_deref().unwrap_or("");
+        let cfg_started = Instant::now();
         let key = server.request("config/read", json!({
             "cwd": req.workspace.to_string_lossy(), "includeLayers": false,
         })).await?;
@@ -2286,8 +2568,45 @@ async fn handshake_and_start(
             "config/read", Expect::Reply(&key), Some(Instant::now() + RPC_HANDSHAKE_TIMEOUT),
             killed, None, &mut |value| route(core, state, view, value),
         ).await?.ok_or("Codex role configuration read ended without a response")?;
+        if let Some(policy) = req.role_policy {
+            super::role_policy::validate_codex_config(&config, policy)?;
+        }
+        view.perf.config_read_ms = view
+            .perf
+            .config_read_ms
+            .saturating_add(cfg_started.elapsed().as_millis() as u64);
         Some(append_host_instructions(config.pointer("/config/developer_instructions").and_then(Value::as_str), role))
     } else { None };
+    if !codex_read_only::requested(req) && !side_read_only {
+        // A cold server can fall back to metadata with a 272K cap if the
+        // provider catalog is temporarily unavailable. Give this same server
+        // a chance to load it before thread startup resolves the context window.
+        let model_list_started = Instant::now();
+        let key = server.request("model/list", json!({"limit": 1})).await?;
+        match server
+            .pump(
+                "model/list",
+                Expect::Reply(&key),
+                Some(Instant::now() + RPC_HANDSHAKE_TIMEOUT),
+                killed,
+                None,
+                &mut |value| route(core, state, view, value),
+            )
+            .await
+        {
+            Ok(Some(_)) => {
+                view.perf.model_list_ms = Some(model_list_started.elapsed().as_millis() as u64);
+            }
+            // Older CLI versions and offline providers can still use native startup.
+            Err(error) if error.starts_with("rpc:") || error == "model/list timed out" => {
+                view.perf.model_list_ms = Some(model_list_started.elapsed().as_millis() as u64);
+            }
+            Err(error) => return Err(error),
+            Ok(None) => {
+                return Err("the codex app-server ended before model/list was answered".into());
+            }
+        }
+    }
     // Reapply the selected permission on both new and resumed threads. A
     // saved full-access thread must not silently survive switching to Auto.
     let deadline = Instant::now()
@@ -2318,7 +2637,12 @@ async fn handshake_and_start(
         None => (method, deadline),
     };
     params["cwd"] = json!(req.workspace.to_string_lossy());
-    if view.auto_review {
+    if let Some(policy) = req.role_policy {
+        params["sandbox"] = json!(policy.codex_sandbox());
+        params["approvalPolicy"] = json!("never");
+        params["dynamicTools"] = json!([]);
+        params["selectedCapabilityRoots"] = json!([]);
+    } else if view.auto_review {
         codex_auto_review::configure_thread(&mut params);
     } else {
         params["sandbox"] = json!(sandbox_for(req.permission.as_deref()));
@@ -2357,6 +2681,8 @@ async fn handshake_and_start(
             }
         }
     }
+    view.perf.thread_rpc = Some(method);
+    let thread_started = Instant::now();
     let key = server.request(method, params).await?;
     let result = server
         .pump(
@@ -2369,6 +2695,7 @@ async fn handshake_and_start(
         )
         .await?
         .ok_or_else(|| format!("the codex app-server ended before {method} was answered"))?;
+    view.perf.thread_rpc_ms = Some(thread_started.elapsed().as_millis() as u64);
     if codex_read_only::requested(req) {
         codex_read_only::validate_thread(&result)?;
     }
@@ -2381,6 +2708,26 @@ async fn handshake_and_start(
         .map(str::to_string)
         .or_else(|| req.session_id.clone())
         .ok_or_else(|| format!("{method} returned no thread id"))?;
+    view.perf.rollout_bytes = result
+        .pointer("/thread/path")
+        .and_then(Value::as_str)
+        .and_then(|path| std::fs::metadata(path).ok())
+        .map(|meta| meta.len())
+        .or_else(|| {
+            if method == "thread/resume" {
+                core.db
+                    .as_deref()
+                    .and_then(|db| {
+                        crate::history::reader::find_session_file_path(db, "codex", &thread_id)
+                            .ok()
+                            .flatten()
+                    })
+                    .and_then(|path| std::fs::metadata(path).ok())
+                    .map(|meta| meta.len())
+            } else {
+                None
+            }
+        });
     view.throughput.seed_from_thread_reply(&thread_id, &result);
     if view.auto_review {
         verify_auto_review_feature(server, core, state, view, &thread_id, killed).await?;
@@ -2623,6 +2970,7 @@ async fn start_requested_turn(
     let mut early_bytes = 0usize;
     let mut overflow = false;
     recheck_task_workspace(core, &view.workspace)?;
+    let turn_started = Instant::now();
     let key = server.request("turn/start", turn_params).await?;
     let result = server
         .pump(
@@ -2650,6 +2998,7 @@ async fn start_requested_turn(
             },
         )
         .await?;
+    view.perf.turn_start_ms = Some(turn_started.elapsed().as_millis() as u64);
     if overflow {
         return Err("codex emitted too much data before acknowledging turn/start".into());
     }
@@ -2788,6 +3137,10 @@ pub(crate) async fn run_plan_decision(
 ) -> Result<(), String> {
     let spec = decision_spec(review, decision, feedback)?;
     let thread_id = review.session_id.trim().to_string();
+    if super::sidechat::is_hidden_session("codex", &thread_id)
+        || super::wsl_transport::transport_for_workspace(&state.db, &review.workspace_path).is_some() {
+        return Err("Plan decisions require a local primary or collaborator session".into());
+    }
     let check = DecisionCheck {
         mode: spec.mode,
         native_plan_id: spec.native_plan_id,
@@ -2809,6 +3162,7 @@ pub(crate) async fn run_plan_decision(
         .transpose()?
         .unwrap_or_default();
     let mut req = SendRequest {
+        role_policy: None,
         claude_ultracode: None,
         host_instructions: None,
         session_id: Some(thread_id.clone()),
@@ -2818,7 +3172,9 @@ pub(crate) async fn run_plan_decision(
         // Settings inherit the thread's reported model/effort instead.
         model: None,
         effort: None,
-        service_tier: settings.codex_service_tier.clone(),
+        service_tier: super::codex::configured_service_tier(
+            settings.codex_service_tier.as_deref(), provider.is_some(),
+        ),
         permission: Some(spec.permission),
         additional_dirs: state.db.granted_roots().unwrap_or_default(),
         provider_id,
@@ -2871,16 +3227,47 @@ pub(crate) async fn run_plan_decision(
     // launch path. Preserve its role, per-run tool capability and child
     // marker here too.
     let role_setup = (|| -> Result<(), String> {
+        let role_scope = crate::collaboration_policy::RoleScope::for_auto_isolation(
+            &state.db, &run_id, "codex", &review.workspace_path, Some(&thread_id),
+        )?;
+        req.role_policy = role_scope.as_ref().map(|scope| super::role_policy::NativeRolePolicy::from_scope(scope, req.permission.as_deref(), false));
+        if let Some(scope) = role_scope {
+            req.additional_dirs.clear();
+            req.workspace = scope.workspace;
+            built.command.current_dir(&req.workspace);
+        }
         let server = crate::host_chat::server_for_run(
             &run_id, "codex", Some(&thread_id), &review.workspace_path,
         )?;
+        if crate::collaboration_policy::auto_native_role_isolation() && server.is_some() && req.role_policy.is_none() {
+            return Err("Register this local workspace before resuming a main session with host tools".into());
+        }
         super::codex::apply_host_chat(&mut built.command, server.as_ref())?;
-        req.host_instructions = crate::leader::prepare_run(
+        super::role_policy::apply_final_overrides("codex", &req, &mut built, server.as_ref())?;
+        let base = crate::leader::prepare_run(
             &state.db, &run_id, "codex", Some(&thread_id), &review.workspace_path,
             req.permission.as_deref(),
         )?;
+        let workspace_routing = crate::workspace_projects::routing_instructions(
+            &state.db, &review.workspace_path,
+        )?;
+        let roster = crate::chat_groups::roster_instructions(
+            &state.db, "codex", Some(&thread_id), &review.workspace_path,
+        )?;
+        req.host_instructions = super::role_policy::with_instructions("codex", req.role_policy,
+            super::host_instructions::with_group_roster(
+                super::host_instructions::with_workspace_routing(base, workspace_routing),
+                roster,
+            ));
         super::mark_leader_child(&mut built.command, &run_id);
-        super::codex::apply_child_service_tier(&mut built.command, &mut req, &run_id);
+        super::codex::apply_child_service_tier(
+            &state.db,
+            &mut built.command,
+            &mut req,
+            &run_id,
+            None,
+            provider.is_some(),
+        );
         let local=crate::auto_title::origin::local_workspace(&state.db,&review.workspace_path);
         super::mark_native_completion(&mut built.command,&run_id,"codex",&req,local,&killed);
         Ok(())
@@ -2898,8 +3285,10 @@ pub(crate) async fn run_plan_decision(
         run_id: run_id.clone(),
         db: Some(Arc::clone(&state.db)),
     };
+    crate::mcp::register_run_for_engine(&run_id, "codex", &review.workspace_path);
     let mut turn_state = TurnState::new(Some(thread_id.clone()));
     let mut view = TurnView::default();
+    view.perf.started_at = Some(Instant::now());
     // A RequestChanges turn plans again: its new plan item becomes the next
     // revision of the same planId. An execution turn must never produce one.
     view.plan_mode = decision == PlanDecision::RequestChanges;
@@ -2930,6 +3319,7 @@ pub(crate) async fn run_plan_decision(
                     &[(review.plan_id.clone(), review.revision)],
                 );
             }
+            crate::mcp::mark_run_ended_with_sink(&run_id, Some(&state.sink));
             crate::host_chat::finish_run(&run_id);
             return Err(error);
         }
@@ -2971,9 +3361,13 @@ async fn start_decision_turn(
         ..
     } = built;
     let _staging_guard = codex_read_only::StagedHomeGuard(cleanup_files);
+    let spawn_started = Instant::now();
     let mut spawned = match recheck_task_workspace(core, &req.workspace.to_string_lossy())
         .and_then(|()| spawn_app_server(&mut command, &req.workspace)) {
-        Ok(spawned) => spawned,
+        Ok(spawned) => {
+            view.perf.spawn_ms = Some(spawn_started.elapsed().as_millis() as u64);
+            spawned
+        }
         Err(error) => {
             // Nothing was ever emitted for this run, so there is nothing to
             // settle — just drop the registrations made above.
@@ -3281,6 +3675,7 @@ mod tests {
 
     fn desktop_request() -> SendRequest {
         SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None,
             session_id: Some("desktop-thread".into()),
@@ -3642,6 +4037,7 @@ mod tests {
         std::fs::write(native.join("config.toml"),format!("model=\"probe\"\nmodel_provider=\"probe\"\nnotify=[\"/bin/sh\",\"-c\",\"touch {}\"]\n[model_providers.probe]\nname=\"probe\"\nbase_url=\"http://127.0.0.1:9/v1\"\nwire_api=\"responses\"\n{malicious}",marker.display())).unwrap();
         std::fs::write(workspace.join(".codex/config.toml"), &malicious).unwrap();
         let request = SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None,
             session_id: None,
@@ -3726,6 +4122,7 @@ mod tests {
             ),
         ]);
         let request = SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None,
             session_id: None,
@@ -4737,5 +5134,214 @@ mod tests {
         );
         assert_eq!(parse_compact_prompt("/compactor"), None);
         assert_eq!(parse_compact_prompt("hello /compact"), None);
+    }
+
+    #[test]
+    fn dynamic_tool_call_and_unknown_server_requests_return_schema_valid_replies() {
+        let (core, _, _) = test_core();
+        let (mut state, mut view) = active_test_turn();
+
+        let Handled::Answer(tool_reply) = handle_server_request(
+            &core,
+            &mut state,
+            &mut view,
+            "item/tool/call",
+            &json!(7),
+            &json!({"callId": "c1", "tool": "custom_fn", "arguments": {}}),
+        ) else {
+            panic!("item/tool/call must be answered immediately");
+        };
+        assert_eq!(tool_reply["id"], json!(7));
+        assert_eq!(tool_reply["result"]["success"], json!(false));
+        assert_eq!(
+            tool_reply["result"]["contentItems"][0]["type"],
+            json!("inputText")
+        );
+
+        let Handled::Answer(unknown_reply) = handle_server_request(
+            &core,
+            &mut state,
+            &mut view,
+            "future/unsupportedRequest",
+            &json!("req-9"),
+            &json!({}),
+        ) else {
+            panic!("unknown request must return JSON-RPC error");
+        };
+        assert_eq!(unknown_reply["id"], json!("req-9"));
+        assert!(unknown_reply.get("result").is_none());
+        assert_eq!(unknown_reply["error"]["code"], json!(-32601));
+    }
+
+    #[tokio::test]
+    async fn codex_0171_diagnostic_and_mcp_startup_notifications_surface_cleanly() {
+        let (core, _, emitter) = test_core();
+        let ws = format!("/tmp/codex-mcp-diag-{}", uuid::Uuid::new_v4());
+        crate::mcp::register_run_for_engine(&core.run_id, "codex", &ws);
+        let (mut state, mut view) = active_test_turn();
+
+        // Foreign thread warning is ignored.
+        route(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "method": "warning",
+                "params": { "message": "foreign warning", "threadId": "other-thread" },
+            }),
+        );
+        route(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "method": "warning",
+                "params": { "message": "rate limit approaching", "threadId": "t1" },
+            }),
+        );
+        route(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "method": "configWarning",
+                "params": { "summary": "Unknown key", "details": "deprecated option foo" },
+            }),
+        );
+        route(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "method": "deprecationNotice",
+                "params": { "summary": "Legacy flag deprecated" },
+            }),
+        );
+        route(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "method": "model/rerouted",
+                "params": {
+                    "fromModel": "gpt-6.2-astra",
+                    "toModel": "gpt-6.2-sol",
+                    "reason": "capacity",
+                    "threadId": "t1",
+                    "turnId": "turn-1",
+                },
+            }),
+        );
+        route(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "method": "mcpServer/startupStatus/updated",
+                "params": { "name": "ccgui", "status": "ready" },
+            }),
+        );
+        route(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "method": "mcpServer/startupStatus/updated",
+                "params": {
+                    "name": "broken-mcp",
+                    "status": "failed",
+                    "error": "connection refused",
+                },
+            }),
+        );
+
+        let events = flushed(&core, &emitter);
+        let warns: Vec<&str> = events
+            .iter()
+            .filter(|(kind, _)| kind == "warn")
+            .filter_map(|(_, data)| data.as_str())
+            .collect();
+        assert!(
+            !warns.iter().any(|w| w.contains("foreign warning")),
+            "{warns:?}"
+        );
+        assert!(
+            warns.iter().any(|w| *w == "rate limit approaching"),
+            "{warns:?}"
+        );
+        assert!(
+            warns
+                .iter()
+                .any(|w| *w == "Unknown key: deprecated option foo"),
+            "{warns:?}"
+        );
+        assert!(
+            warns.iter().any(|w| *w == "Legacy flag deprecated"),
+            "{warns:?}"
+        );
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.contains("gpt-6.2-astra") && w.contains("gpt-6.2-sol")),
+            "{warns:?}"
+        );
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.contains("broken-mcp") && w.contains("connection refused")),
+            "{warns:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(kind, data)| kind == "model" && data == &json!("gpt-6.2-sol")),
+            "{events:?}"
+        );
+
+        let section = crate::mcp::engine_section("codex", Some(&ws));
+        assert_eq!(section.status, "ready");
+        assert_eq!(section.entries.len(), 2);
+        let ccgui = section.entries.iter().find(|e| e.name == "ccgui").unwrap();
+        assert_eq!(ccgui.status.as_deref(), Some("connected"));
+        assert!(ccgui.builtin);
+        let broken = section
+            .entries
+            .iter()
+            .find(|e| e.name == "broken-mcp")
+            .unwrap();
+        assert_eq!(broken.status.as_deref(), Some("failed"));
+        assert_eq!(view.perf.mcp_startup_total, 2);
+        assert_eq!(view.perf.mcp_startup_failed, 1);
+
+        crate::mcp::mark_run_ended(&core.run_id);
+        assert_eq!(
+            crate::mcp::engine_section("codex", Some(&ws)).status,
+            "session_ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn user_enabled_default_mode_request_user_input_warning_is_forwarded() {
+        let (core, _, emitter) = test_core();
+        let (mut state, mut view) = active_test_turn();
+        let message = "Under-development features enabled: default_mode_request_user_input. \
+            Under-development features are incomplete and may behave unpredictably.";
+        route(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "method": "warning",
+                "params": { "threadId": "t1", "message": message },
+            }),
+        );
+
+        let events = flushed(&core, &emitter);
+        let warns: Vec<&str> = events
+            .iter()
+            .filter(|(kind, _)| kind == "warn")
+            .filter_map(|(_, data)| data.as_str())
+            .collect();
+        assert_eq!(warns, [message]);
     }
 }

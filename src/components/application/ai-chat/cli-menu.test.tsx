@@ -61,6 +61,9 @@ function VariantHarness() {
     modelsByEngine={{ ...MODELS, agy: [
       { id: "claude-opus-5-5-medium", label: "Claude Opus 5.5 (Medium)" },
       { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)" },
+      { id: "gemini-4-hydrogen-high", label: "Gemini 4 Hydrogen (High)" },
+      { id: "gemini-4-hydrogen-xhigh", label: "Gemini 4 Hydrogen (XHigh)" },
+      { id: "gemini-pro-orchestrator", label: "Orchestrator" },
     ] }}
     models={models} onModelChange={(id, model) => setModels((previous) => ({ ...previous, [id]: model }))}
     efforts={{ codex: "xhigh", agy: "medium" }} onEffortChange={() => {}}
@@ -251,6 +254,48 @@ describe("CliMenu flyout switching", () => {
     await click(document.querySelector('[aria-label="Claude Opus 5.5 · 中"]')!);
     expect(container.querySelector("button")?.getAttribute("aria-label")).toBe("Antigravity CLI / Claude Opus 5.5 · 中");
   });
+  it.each([false, true])("Hydrogen 极高选择在摘要中保持可见且可切回高（mobile=%s）", async (mobile) => {
+    if (mobile) {
+      vi.stubGlobal("matchMedia", (media: string) => ({
+        matches: media.includes("max-width"), media,
+        addEventListener() {}, removeEventListener() {},
+      }));
+    }
+    act(() => root.render(<VariantHarness />));
+    await openMenu();
+    await click(engineRow("Antigravity")!);
+    const xhigh = document.querySelector('[aria-label="Gemini 4 Hydrogen · 极高"]');
+    expect(xhigh).not.toBeNull();
+    await click(xhigh!);
+    const trigger = container.querySelector("button")!;
+    expect(trigger.getAttribute("aria-label")).toBe("Antigravity CLI / Gemini 4 Hydrogen · 极高");
+    const visibleEffort = trigger.querySelector('span[aria-hidden="false"]');
+    expect(visibleEffort?.textContent).toBe("极高");
+    expect(visibleEffort?.classList.contains("invisible")).toBe(false);
+    await click(document.querySelector('[aria-label="Gemini 4 Hydrogen · 高"]')!);
+    expect(trigger.getAttribute("aria-label")).toBe("Antigravity CLI / Gemini 4 Hydrogen · 高");
+  });
+
+  it.each([false, true])("Orchestrator 不继承上个模型的努力层级（mobile=%s）", async (mobile) => {
+    if (mobile) {
+      vi.stubGlobal("matchMedia", (media: string) => ({
+        matches: media.includes("max-width"), media,
+        addEventListener() {}, removeEventListener() {},
+      }));
+    }
+    act(() => root.render(<VariantHarness />));
+    await openMenu();
+    await click(engineRow("Antigravity")!);
+    await click(document.querySelector('[aria-label="Gemini 4 Hydrogen · 极高"]')!);
+    const choice = [...document.querySelectorAll<HTMLButtonElement>('[role="radio"]')]
+      .find(button => button.textContent === "Orchestrator")!;
+    await click(choice);
+    const trigger = container.querySelector("button")!;
+    expect(trigger.getAttribute("aria-label")).toBe("Antigravity CLI / Orchestrator");
+    expect(trigger.querySelector(".inline-grid")).toBeNull();
+    expect(document.querySelector(`[role="radiogroup"][aria-label="${i18n.t("chat.effort")}"]`)).toBeNull();
+  });
+
   const taskProps = () => ({
     selectionScope: "task" as const, options: OPTIONS, value: "codex",
     modelsByEngine: MODELS, models: {}, efforts: {},
@@ -308,6 +353,40 @@ describe("CliMenu flyout switching", () => {
     expect(onTierChange).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])("offers Ultrafast for the selected Codex model when advertised (mobile=%s)", async (mobile) => {
+    if (mobile) vi.stubGlobal("matchMedia", (media: string) => ({
+      matches: media.includes("max-width"), media, addEventListener() {}, removeEventListener() {},
+    }));
+    const onTierChange = vi.fn(async () => {});
+    const props = {
+      ...taskProps(), selectionScope: "chat" as const, codexServiceTier: "default" as const,
+      modelsByEngine: { ...MODELS, codex: [...MODELS.codex, { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", supportsUltrafast: true }] },
+      models: { codex: "gpt-6.2-sol" }, onCodexServiceTierChange: onTierChange,
+    };
+    act(() => root.render(<CliMenu {...props} />));
+    await openMenu();
+    if (mobile) await click(engineRow("Codex")!);
+    const ultra = () => [...document.querySelectorAll<HTMLButtonElement>("button[aria-pressed]")]
+      .find((button) => button.textContent === "Ultrafast");
+    expect(ultra()?.getAttribute("aria-pressed")).toBe("false");
+    await click(ultra()!);
+    expect(onTierChange).toHaveBeenLastCalledWith("ultrafast");
+
+    act(() => root.render(<CliMenu {...props} codexServiceTier="ultrafast" />));
+    expect(container.querySelector("button")?.getAttribute("aria-label")).toContain("Ultrafast");
+    expect(ultra()?.getAttribute("aria-pressed")).toBe("true");
+    await click(ultra()!);
+    expect(onTierChange).toHaveBeenLastCalledWith("default");
+
+    act(() => root.render(<CliMenu {...props} codexServiceTier="ultrafast" models={{ codex: "gpt-6-astra" }} />));
+    expect(ultra()).toBeUndefined();
+    expect(container.textContent).not.toContain("Ultrafast");
+
+    act(() => root.render(<CliMenu {...props} codexServiceTier="ultrafast" allowCodexFast={false} />));
+    expect(ultra()).toBeUndefined();
+    expect(container.textContent).not.toContain("Ultrafast");
+  });
+
   it("task picker hides chat speed controls while retaining effort and channel callbacks", async () => {
     const props = taskProps();
     act(() => root.render(<CliMenu {...props} codexServiceTier="priority" onCodexServiceTierChange={vi.fn()} />));
@@ -322,6 +401,40 @@ describe("CliMenu flyout switching", () => {
     expect(props.onChannelChange).toHaveBeenCalledWith("codex", "c2");
     await click(engineRow("Claude")!);
     expect(document.querySelector('[role="switch"]')).toBeNull();
+  });
+
+  it.each([false, true])("task picker with allowCodexFast enables Codex Fast/Ultrafast without exposing Claude/OMP speed (mobile=%s)", async (mobile) => {
+    if (mobile) vi.stubGlobal("matchMedia", (media: string) => ({
+      matches: media.includes("max-width"), media, addEventListener() {}, removeEventListener() {},
+    }));
+    const onTierChange = vi.fn();
+    const props = {
+      ...taskProps(),
+      allowCodexFast: true,
+      codexServiceTier: "default" as const,
+      onCodexServiceTierChange: onTierChange,
+      modelsByEngine: {
+        ...MODELS,
+        codex: [...MODELS.codex, { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", supportsUltrafast: true }],
+      },
+      models: { codex: "gpt-6.2-sol" },
+    };
+    act(() => root.render(<CliMenu {...props} />));
+    expect(container.querySelector("button")?.getAttribute("aria-label")).not.toContain("Fast");
+    expect(container.querySelector("button")?.getAttribute("aria-label")).not.toContain("Ultrafast");
+    expect([...container.querySelectorAll('span[aria-hidden="true"]')].some(s => s.textContent === "Fast")).toBe(true);
+    await openMenu();
+    if (mobile) await click(engineRow("Codex")!);
+    const buttons = () => [...document.querySelectorAll<HTMLButtonElement>("button[aria-pressed]")];
+    expect(document.querySelector(`[aria-label="${i18n.t("chat.ompFastToggle")}"]`)).not.toBeNull();
+    const ultra = buttons().find(b => b.textContent === "Ultrafast");
+    expect(ultra).toBeTruthy();
+    await click(ultra!);
+    expect(onTierChange).toHaveBeenCalledWith("ultrafast");
+    if (!mobile) {
+      await click(engineRow("Claude")!);
+      expect(document.querySelector('[role="switch"]')).toBeNull();
+    }
   });
 
   it.each([false, true])("disabled engines cannot be selected from an already open picker (mobile=%s)", async (mobile) => {

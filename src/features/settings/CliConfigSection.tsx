@@ -3,6 +3,7 @@ import { CliConfigBody } from "./CliConfigBody";
 import { CliDeleteConfirm, CliProviderDialog } from "./CliConfigDialogs";
 import { CliOfficialEditDialog } from "./CliOfficialEditDialog";
 import { useCliConfig } from "./useCliConfig";
+import { localizeRunError } from "@/features/chat/run-error";
 
 /**
  * One CLI's page under the CLI 管理 nav group — the BoardUI ai-chat "Tools"
@@ -21,7 +22,7 @@ export function CliConfigSection({ engine }: { engine: EngineId }) {
     <div className="flex w-full flex-col gap-6">
       {error && (
         <p role="alert" className="text-body-regular text-text-error-primary">
-          {t("common.error")}: {error}
+          {t("common.error")}: {engine === "claude" ? localizeRunError(error, t) : error}
         </p>
       )}
       {notice && (

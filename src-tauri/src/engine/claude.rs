@@ -2,6 +2,7 @@ use super::{
     command_for_binary, images, push_session_id, tool_call_message, tool_call_patch, BuiltCommand,
     Engine, EngineEvent, SendRequest, INTERRUPT_REQUEST_ID_PREFIX,
 };
+use super::events::ClaudeUltracodeState;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -10,6 +11,17 @@ use std::sync::Mutex;
 mod throughput;
 #[path = "claude_context.rs"]
 mod context;
+
+const ULTRACODE_SETTINGS_REQUEST_PREFIX: &str = "ccgui-ultracode-settings-";
+
+pub(super) fn ultracode_settings_frame() -> String {
+    serde_json::json!({
+        "type": "control_request",
+        "request_id": format!("{ULTRACODE_SETTINGS_REQUEST_PREFIX}{}", uuid::Uuid::new_v4()),
+        "request": { "subtype": "get_settings" },
+    })
+    .to_string()
+}
 
 pub struct ClaudeEngine {
     throughput: Mutex<throughput::ClaudeThroughput>,
@@ -30,7 +42,7 @@ pub struct ClaudeEngine {
     /// used to report accurate post-compaction usage instead of the turn's billing usage.
     compact_post_tokens: Mutex<Option<i64>>,
     /// Per-run native auth metadata; absent for custom channels.
-    quota_stamp: Mutex<Option<(String, std::path::PathBuf)>>,
+    quota_stamp: Mutex<Option<(Option<String>, String, std::path::PathBuf)>>,
 }
 
 pub(crate) fn normalize_effort(effort: &str) -> Result<&str, String> {
@@ -102,7 +114,7 @@ impl Engine for ClaudeEngine {
         bin: &str,
         host_chat_server: Option<&Value>,
     ) -> Result<BuiltCommand, String> {
-        if host_chat_server.is_some() && req.allowed_tools.is_some() {
+        if host_chat_server.is_some() && req.allowed_tools.is_some() && req.role_policy.is_none() {
             return Err("tool-constrained runs cannot mount the host chat bridge".into());
         }
         self.throughput
@@ -112,11 +124,17 @@ impl Engine for ClaudeEngine {
         // 【对话额度】原生 Claude 渠道的每段对话都记标记。setup-token 用令牌哈希，
         // 这样响应头带回的 rate_limit_event 不会因为登录摘要为空被丢掉。
         *self.quota_stamp.lock().unwrap_or_else(|p| p.into_inner()) =
-            if matches!(
+            if let Some(profile) = req.provider_id.as_deref()
+                .filter(|id| crate::claude_profiles::is_profile_id(id))
+            {
+                let profile = crate::claude_profiles::find(profile)?.ok_or("claude_profile_missing")?;
+                crate::claude_quota::managed_stamp(&profile)
+                    .map(|stamp| (Some(profile.id), stamp, req.workspace.clone()))
+            } else if matches!(
                 req.provider_id.as_deref(),
                 Some(crate::config::LOCAL_PROVIDER_ID | crate::config::LEGACY_LOCAL_CONFIG_TOML_ID)
             ) && crate::claude_quota::local_workspace_auth_is_default(&req.workspace) {
-                crate::claude_quota::conversation_stamp().map(|stamp| (stamp, req.workspace.clone()))
+                crate::claude_quota::conversation_stamp().map(|stamp| (None, stamp, req.workspace.clone()))
             } else {
                 None
             };
@@ -145,7 +163,11 @@ impl Engine for ClaudeEngine {
         // (headless -p cannot prompt mid-turn, so anything not listed here
         // gets denied outright).
         let mut preapproved: Vec<&str> = Vec::new();
-        if let Some(tools) = req.allowed_tools.as_deref() {
+        if let Some(role) = req.role_policy {
+            cmd.args(["--strict-mcp-config", "--setting-sources", "", "--tools"]);
+            cmd.arg(if role.native_write { "Read,Grep,Glob,Edit,Write,AskUserQuestion" } else { "AskUserQuestion" });
+            cmd.args(["--permission-mode", if role.native_write { "acceptEdits" } else { "default" }]);
+        } else if let Some(tools) = req.allowed_tools.as_deref() {
             // 任务工作台的只读约束：plan 模式拒绝任何编辑/命令，再叠加
             // 白名单；headless -p 下未列入 --allowedTools 的工具会被拒。
             // 已知写工具额外显式 deny，防止模式解析差异。
@@ -156,7 +178,16 @@ impl Engine for ClaudeEngine {
                 cmd.arg(tool);
             }
             cmd.arg("--disallowedTools");
-            for tool in ["Bash", "Edit", "Write", "NotebookEdit", "Task"] {
+            for tool in [
+                "Bash",
+                "Edit",
+                "Write",
+                "NotebookEdit",
+                "Task",
+                "Workflow",
+                "RunWorkflow",
+                "Agent",
+            ] {
                 if !tools.iter().any(|allowed| allowed == tool) {
                     cmd.arg(tool);
                 }
@@ -179,6 +210,13 @@ impl Engine for ClaudeEngine {
                         // the CLI would deny every web call outright. Pre-approve
                         // the two read-only network tools in auto mode.
                         preapproved.extend(["WebSearch", "WebFetch"]);
+                        // Ultracode's Workflow tool always prompts for approval
+                        // even in acceptEdits; pre-approve it when the user
+                        // explicitly enabled Ultracode in auto mode so headless
+                        // runs do not auto-deny dynamic workflows.
+                        if req.claude_ultracode == Some(true) {
+                            preapproved.push("Workflow");
+                        }
                     }
                 }
             }
@@ -196,32 +234,34 @@ impl Engine for ClaudeEngine {
                 "mcp__ccgui__task_wait", "mcp__ccgui__task_send",
                 "mcp__ccgui__task_renew", "mcp__ccgui__task_stop",
             ]);
+            if req.role_policy.is_some() {
+                preapproved.extend(["mcp__ccgui__workspace_read", "mcp__ccgui__workspace_write", "mcp__ccgui__workspace_dispatch", "mcp__ccgui__workspace_execute", "mcp__ccgui__task_answer_question"]);
+            }
         }
         if req.computer_use == Some(true) {
-            // Computer use: expose this app's screenshot/input driver as an
-            // MCP child process (see computer_use.rs) and pre-approve its
-            // tools — a click-per-approval loop is unusable; the user opted
-            // in via the computer-use dialog and the driver itself fails
-            // closed on missing OS grants.
-            let exe = std::env::current_exe()
-                .map_err(|e| format!("resolve own exe for computer use: {e}"))?;
-            let mut server = serde_json::json!({
-                "command": exe.to_string_lossy(),
-                "args": crate::paths::service_args("--computer-use-mcp"),
-            });
-            // Overlay control channel: the child reports action targets so
-            // the main app's virtual cursor can follow (absent in tests).
-            if let (Some(base), Some(token)) = (
-                crate::cu_overlay::control_base(),
-                crate::cu_overlay::control_token(),
-            ) {
-                server["env"] = serde_json::json!({
-                    "CCGUI_CU_CONTROL": base,
-                    "CCGUI_CU_TOKEN": token,
-                });
-            }
-            mcp_servers.insert("ccgui-computer".to_string(), server);
-            preapproved.push("mcp__ccgui-computer");
+            mcp_servers.insert(
+                crate::computer_use::MCP_SERVER_NAME.to_string(),
+                crate::computer_use::mcp_server(),
+            );
+            // The per-turn opt-in covers ordinary observation, input and
+            // verification. Driver-wide settings and extensions remain
+            // subject to the client's ordinary permission handling.
+            preapproved.extend([
+                "mcp__cua-driver__list_apps", "mcp__cua-driver__list_windows",
+                "mcp__cua-driver__launch_app", "mcp__cua-driver__get_window_state",
+                "mcp__cua-driver__get_desktop_state", "mcp__cua-driver__get_guide",
+                "mcp__cua-driver__click", "mcp__cua-driver__right_click",
+                "mcp__cua-driver__double_click", "mcp__cua-driver__move_cursor",
+                "mcp__cua-driver__drag", "mcp__cua-driver__scroll",
+                "mcp__cua-driver__type_text", "mcp__cua-driver__press_key",
+                "mcp__cua-driver__hotkey", "mcp__cua-driver__set_value",
+                "mcp__cua-driver__invoke_menu", "mcp__cua-driver__verify_state",
+                "mcp__cua-driver__run_steps", "mcp__cua-driver__end_session",
+                "mcp__cua-driver__get_browser_state", "mcp__cua-driver__browser_prepare",
+                "mcp__cua-driver__browser_click", "mcp__cua-driver__browser_type",
+                "mcp__cua-driver__browser_navigate", "mcp__cua-driver__browser_select",
+                "mcp__cua-driver__browser_pointer",
+            ]);
         }
         if !mcp_servers.is_empty() {
             cmd.arg("--mcp-config");
@@ -241,7 +281,17 @@ impl Engine for ClaudeEngine {
         }
         if let Some(enabled) = req.claude_ultracode {
             cmd.arg("--settings");
-            cmd.arg(serde_json::json!({ "ultracode": enabled }).to_string());
+            let settings = if enabled {
+                serde_json::json!({ "ultracode": true })
+            } else {
+                // Turning Ultracode off must also suppress keyword-triggered
+                // workflow elevation when the user types "ultracode" in prompt.
+                serde_json::json!({
+                    "ultracode": false,
+                    "workflowKeywordTriggerEnabled": false,
+                })
+            };
+            cmd.arg(settings.to_string());
         }
         if let Some(effort) = req.effort.as_deref() {
             let effort = normalize_effort(effort)?;
@@ -314,13 +364,15 @@ impl Engine for ClaudeEngine {
         match event_type {
             "rate_limit_event" => {
                 if line.len() <= 256 * 1024 {
-                    if let Some((stamp, workspace)) = self
+                    if let Some((profile, stamp, workspace)) = self
                         .quota_stamp
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .as_ref()
                     {
-                        if crate::claude_quota::local_workspace_auth_is_default(workspace) {
+                        if let Some(profile) = profile {
+                            crate::claude_quota::ingest_profile_stream(profile, stamp, workspace, &value);
+                        } else if crate::claude_quota::local_workspace_auth_is_default(workspace) {
                             crate::claude_quota::ingest_stream(stamp, &value);
                         }
                     }
@@ -344,6 +396,9 @@ impl Engine for ClaudeEngine {
                         message: format_api_retry(&value),
                     });
                 } else if subtype == Some("init") {
+                    if value.get("parent_tool_use_id").is_none_or(Value::is_null) {
+                        out.push(EngineEvent::ReadClaudeUltracode);
+                    }
                     // `system/init` is the only place the CLI reports which MCP
                     // servers it actually loaded. Capture it as an engine event
                     // (session-scoped snapshot for the MCP settings page); its
@@ -402,6 +457,13 @@ impl Engine for ClaudeEngine {
                         });
                         out.push(EngineEvent::Usage(usage_obj));
                     }
+                } else if matches!(
+                    subtype,
+                    Some("informational" | "local_command" | "local_command_output" | "status")
+                ) && value.get("parent_tool_use_id").is_none_or(Value::is_null)
+                    && mentions_ultracode_or_effort(&value)
+                {
+                    out.push(EngineEvent::ReadClaudeUltracode);
                 }
             }
             "stream_event" => parse_stream_event(
@@ -436,6 +498,11 @@ impl Engine for ClaudeEngine {
                 }
             }
             "user" => {
+                if value.get("parent_tool_use_id").is_none_or(Value::is_null)
+                    && is_local_command_ultracode_or_effort(&value)
+                {
+                    out.push(EngineEvent::ReadClaudeUltracode);
+                }
                 // tool_result blocks carry permission denials as is_error
                 // text (headless cannot prompt). Surface them so the UI can
                 // offer a directory grant instead of letting the model
@@ -617,15 +684,24 @@ impl Engine for ClaudeEngine {
                 // error_during_execution result into an interrupted turn end.
                 // A failed interrupt (subtype "error") arms nothing.
                 let response = value.get("response");
-                let acked = response
+                let succeeded = response
                     .and_then(|r| r.get("subtype"))
                     .and_then(Value::as_str)
-                    == Some("success")
-                    && response
-                        .and_then(|r| r.get("request_id"))
-                        .and_then(Value::as_str)
-                        .is_some_and(|id| id.starts_with(INTERRUPT_REQUEST_ID_PREFIX));
-                if acked {
+                    == Some("success");
+                let request_id = response.and_then(|r| r.get("request_id")).and_then(Value::as_str);
+                if succeeded && request_id.is_some_and(|id| id.starts_with(ULTRACODE_SETTINGS_REQUEST_PREFIX)) {
+                    if let Some(applied) = response.and_then(|r| r.pointer("/response/applied")) {
+                        if let Some(enabled) = applied.get("ultracode").and_then(Value::as_bool) {
+                            // The rest of get_settings can contain provider secrets.
+                            out.push(EngineEvent::ClaudeUltracode(ClaudeUltracodeState {
+                                enabled,
+                                requested: applied.get("ultracodeRequested").and_then(Value::as_bool),
+                                available: applied.get("ultracodeAvailable").and_then(Value::as_bool),
+                            }));
+                        }
+                    }
+                }
+                if succeeded && request_id.is_some_and(|id| id.starts_with(INTERRUPT_REQUEST_ID_PREFIX)) {
                     self.lifecycle
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -1019,9 +1095,108 @@ fn parse_content_block_stop(
     out.push(tool_call_patch(tool.name, Some(&args)));
 }
 
+fn mentions_ultracode_or_effort(value: &Value) -> bool {
+    let contains_keyword = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("ultracode") || lower.contains("effort")
+    };
+    for key in ["content", "message", "text", "summary", "status"] {
+        if let Some(s) = value.get(key).and_then(Value::as_str) {
+            if contains_keyword(s) {
+                return true;
+            }
+        }
+    }
+    if let Some(msg) = value.get("message") {
+        if let Some(s) = msg.get("content").and_then(Value::as_str) {
+            if contains_keyword(s) {
+                return true;
+            }
+        }
+        if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+            for block in blocks {
+                if block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(contains_keyword)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_local_command_ultracode_or_effort(value: &Value) -> bool {
+    let matches_local_cmd = |s: &str| {
+        if !(s.contains("<local-command-stdout>") || s.contains("<command-name>")) {
+            return false;
+        }
+        let lower = s.to_ascii_lowercase();
+        lower.contains("ultracode") || lower.contains("effort")
+    };
+    if let Some(content) = value.get("message").and_then(|m| m.get("content")) {
+        if let Some(s) = content.as_str() {
+            return matches_local_cmd(s);
+        }
+        if let Some(blocks) = content.as_array() {
+            return blocks.iter().any(|block| {
+                block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(matches_local_cmd)
+            });
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ultracode_settings_response_reports_applied_booleans_only() {
+        let engine = ClaudeEngine::new();
+        let request: Value = serde_json::from_str(&ultracode_settings_frame()).unwrap();
+        assert_eq!(request["type"], "control_request");
+        assert_eq!(request["request"]["subtype"], "get_settings");
+
+        let mut out = Vec::new();
+        engine.parse_line(r#"{"type":"system","subtype":"init","session_id":"session"}"#, &mut out);
+        assert!(out.iter().any(|event| matches!(event, EngineEvent::ReadClaudeUltracode)));
+        out.clear();
+        engine.parse_line(r#"{"type":"system","subtype":"init","parent_tool_use_id":"agent"}"#, &mut out);
+        assert!(!out.iter().any(|event| matches!(event, EngineEvent::ReadClaudeUltracode)));
+
+        for (subtype, request_id, applied) in [
+            ("error", request["request_id"].clone(), serde_json::json!({"ultracode": true})),
+            ("success", Value::String("another-request".into()), serde_json::json!({"ultracode": true})),
+            ("success", request["request_id"].clone(), serde_json::json!({"ultracode": "false"})),
+            ("success", request["request_id"].clone(), Value::Null),
+        ] {
+            out.clear();
+            engine.parse_line(&serde_json::json!({"type":"control_response","response":{
+                "subtype": subtype, "request_id": request_id,
+                "response":{"applied":applied,"effective":{"ultracode":true}}
+            }}).to_string(), &mut out);
+            assert!(!out.iter().any(|event| matches!(event, EngineEvent::ClaudeUltracode(_))));
+        }
+
+        out.clear();
+        engine.parse_line(&serde_json::json!({"type":"control_response","response":{
+            "subtype":"success","request_id":request["request_id"],
+            "response":{
+                "applied":{"ultracode":false,"ultracodeRequested":true,"ultracodeAvailable":false},
+                "effective":{"ultracode":true,"env":{"ANTHROPIC_AUTH_TOKEN":"fixture-secret"}}
+            }
+        }}).to_string(), &mut out);
+        assert!(matches!(out.as_slice(), [EngineEvent::ClaudeUltracode(ClaudeUltracodeState {
+            enabled: false, requested: Some(true), available: Some(false),
+        })]));
+        assert!(!format!("{out:?}").contains("fixture-secret"));
+    }
 
     #[test]
     fn init_event_reports_mcp_servers_and_tools() {
@@ -1832,6 +2007,7 @@ mod tests {
     fn build_command_passes_effort_and_independent_ultracode_flags() {
         let engine = ClaudeEngine::new();
         let mut request = SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None,
             session_id: None,
@@ -1891,10 +2067,19 @@ mod tests {
                     Some(std::ffi::OsStr::new(expected_effort)));
                 assert!(built.command.as_std().get_envs().all(|(key, _)| key != "MAX_THINKING_TOKENS"));
                 let overlay = args.windows(2).find(|w| w[0] == "--settings").unwrap();
-                assert_eq!(serde_json::from_str::<Value>(&overlay[1]).unwrap(),
-                    serde_json::json!({"ultracode": enabled}));
+                let expected_overlay = if enabled {
+                    serde_json::json!({"ultracode": true})
+                } else {
+                    serde_json::json!({"ultracode": false, "workflowKeywordTriggerEnabled": false})
+                };
+                assert_eq!(
+                    serde_json::from_str::<Value>(&overlay[1]).unwrap(),
+                    expected_overlay
+                );
                 assert_eq!(args.iter().filter(|arg| *arg == "--settings").count(), 1);
                 assert!(!args.windows(2).any(|w| w == ["--effort", "ultracode"]));
+                // In default (auto) mode, Workflow is pre-approved only when ultracode is true.
+                assert_eq!(args.iter().any(|arg| arg == "Workflow"), enabled);
             }
         }
         request.effort = Some("ultracode".into());
@@ -1908,6 +2093,7 @@ mod tests {
         let engine = ClaudeEngine::new();
         assert!(engine.supports_tool_constraints());
         let request = SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None,
             session_id: None,
@@ -1936,7 +2122,16 @@ mod tests {
             .iter()
             .position(|a| a == "--disallowedTools")
             .expect("deny list");
-        for tool in ["Bash", "Edit", "Write", "NotebookEdit", "Task"] {
+        for tool in [
+            "Bash",
+            "Edit",
+            "Write",
+            "NotebookEdit",
+            "Task",
+            "Workflow",
+            "RunWorkflow",
+            "Agent",
+        ] {
             assert!(
                 args[deny_at + 1..].iter().any(|a| a == tool),
                 "{tool} must be explicitly denied"
@@ -1952,6 +2147,7 @@ mod tests {
     fn host_chat_shares_one_mcp_config_without_preapproving_cross_chat_messages() {
         let engine = ClaudeEngine::new();
         let mut request = SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None,
             session_id: Some("11111111-2222-4333-8444-555555555555".into()),
@@ -1985,7 +2181,7 @@ mod tests {
         assert!(!args.iter().any(|arg| arg == "mcp__ccgui__leader_reclaim"));
         assert!(!args.iter().any(|arg| arg.starts_with("mcp__ccgui__leader_")));
         assert!(!args.iter().any(|arg| arg == "mcp__ccgui__send_message"));
-        assert!(config["mcpServers"]["ccgui-computer"].is_object());
+        assert!(config["mcpServers"][crate::computer_use::MCP_SERVER_NAME].is_object());
         assert!(args.windows(2).any(|w| w == ["--permission-mode", "default"]));
         assert!(args.windows(2).any(|w| w == ["--resume", "11111111-2222-4333-8444-555555555555"]));
         assert!(args.windows(2).any(|w| w == ["--effort", "xhigh"]));
@@ -2453,5 +2649,35 @@ mod tests {
             ),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn informational_and_local_command_effort_or_ultracode_trigger_reread() {
+        let engine = ClaudeEngine::new();
+        let mut out = Vec::new();
+        engine.parse_line(
+            r#"{"type":"system","subtype":"informational","content":"Effort level changed to max"}"#,
+            &mut out,
+        );
+        assert!(out.iter().any(|e| matches!(e, EngineEvent::ReadClaudeUltracode)));
+
+        out.clear();
+        engine.parse_line(
+            r#"{"type":"user","message":{"role":"user","content":"<local-command-stdout>Ultracode enabled</local-command-stdout>"}}"#,
+            &mut out,
+        );
+        assert!(out.iter().any(|e| matches!(e, EngineEvent::ReadClaudeUltracode)));
+
+        // Ordinary user text and subagent informational events must not trigger a reread.
+        out.clear();
+        engine.parse_line(
+            r#"{"type":"user","message":{"role":"user","content":"please discuss effort and ultracode"}}"#,
+            &mut out,
+        );
+        engine.parse_line(
+            r#"{"type":"system","subtype":"informational","parent_tool_use_id":"toolu_1","content":"Ultracode enabled"}"#,
+            &mut out,
+        );
+        assert!(!out.iter().any(|e| matches!(e, EngineEvent::ReadClaudeUltracode)));
     }
 }

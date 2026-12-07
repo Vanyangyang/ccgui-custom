@@ -24,7 +24,7 @@ export function useClaudeQuota(engine: string, providerId: string | undefined, w
   const currentRoute = useRef(route);
   currentRoute.current = route;
   const request = useRef<{ route: string; refresh: () => Promise<void> }>();
-  const [state, setState] = useState({ route, snapshot: EMPTY, loading: false });
+  const [state, setState] = useState({ route, enabled, snapshot: EMPTY, loading: false });
   const [now, setNow] = useState(() => Date.now() / 1000);
 
   useEffect(() => {
@@ -34,12 +34,17 @@ export function useClaudeQuota(engine: string, providerId: string | undefined, w
     let queued = false;
     let unlisten: (() => void) | undefined;
     const current = () => !disposed && currentRoute.current === route;
-    setState(previous => (
-      previous.route === route && hasQuotaWindows(previous.snapshot)
-        ? { ...previous, loading: false }
-        : { route, snapshot: EMPTY, loading: false }
-    ));
-    if (!enabled) { request.current = undefined; return; }
+    if (!enabled) {
+      request.current = undefined;
+      setState({ route, enabled: false, snapshot: EMPTY, loading: false });
+      return;
+    }
+    // Local workspaces may share an account; distinct profile IDs never share data.
+    const account = (id?: string) => id || "__local_settings_json__";
+    setState(previous => ({ route, enabled: true, loading: false,
+      snapshot: previous.enabled && account(JSON.parse(previous.route)[1]) === account(providerId)
+        ? previous.snapshot : EMPTY,
+    }));
 
     const read = async (cacheOnly = true): Promise<void> => {
       if (!current() || !subscribed) return;
@@ -50,11 +55,12 @@ export function useClaudeQuota(engine: string, providerId: string | undefined, w
         const snapshot = await ipc.claudeQuotaRead({ cacheOnly, force: !cacheOnly, providerId, workspacePath });
         if (current()) {
           setNow(Date.now() / 1000);
-          setState(previous => ({ route, snapshot: keepUntilNextQuota(previous.snapshot, snapshot), loading: true }));
+          setState(previous => ({ route, enabled: true, snapshot: keepUntilNextQuota(previous.snapshot, snapshot), loading: true }));
         }
       } catch {
         if (current()) setState(previous => ({
           route,
+          enabled: true,
           snapshot: quotaReadFailed(previous.snapshot, EMPTY),
           loading: true,
         }));
@@ -70,6 +76,9 @@ export function useClaudeQuota(engine: string, providerId: string | undefined, w
     // 【对话额度】手动刷新也只重读缓存。额度来自正常对话里的 CLI 事件，不另起进程。
     request.current = { route, refresh: () => read(true) };
     const refreshCache = () => { if (current()) { setNow(Date.now() / 1000); void read(); } };
+    const refreshVisibleCache = () => {
+      if (current() && document.visibilityState !== "hidden") refreshCache();
+    };
     // Subscribe before reading to avoid missing an update during mount.
     void listenClaudeQuotaChanged(refreshCache).then(stop => {
       if (!current()) { stop(); return; }
@@ -80,11 +89,13 @@ export function useClaudeQuota(engine: string, providerId: string | undefined, w
       if (current()) { subscribed = true; refreshCache(); }
     });
     window.addEventListener("focus", refreshCache);
+    document.addEventListener("visibilitychange", refreshVisibleCache);
     const timer = window.setInterval(refreshCache, 60_000);
     return () => {
       disposed = true;
       unlisten?.();
       window.removeEventListener("focus", refreshCache);
+      document.removeEventListener("visibilitychange", refreshVisibleCache);
       window.clearInterval(timer);
       if (request.current?.route === route) request.current = undefined;
     };

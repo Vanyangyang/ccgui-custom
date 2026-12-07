@@ -27,7 +27,7 @@ use super::engine_home;
 struct ProviderDef {
     id: &'static str,
     /// env var the CLI falls back to when no credential is stored;
-    /// `None` marks OAuth-only providers (GitHub Copilot).
+    /// `None` marks OAuth-only providers.
     env_var: Option<&'static str>,
 }
 
@@ -186,6 +186,10 @@ const PROVIDER_CATALOG: &[ProviderDef] = &[
     // OAuth-only (no env var / api_key path).
     ProviderDef {
         id: "github-copilot",
+        env_var: None,
+    },
+    ProviderDef {
+        id: "google-ai-plan",
         env_var: None,
     },
 ];
@@ -1089,6 +1093,26 @@ mod tests {
         // OAuth-only catalog entries refuse API-key writes.
         let err = pi_set_api_key(&dir, "github-copilot", "x").unwrap_err();
         assert!(err.contains("OAUTH_ONLY"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pi_google_ai_plan_oauth_is_listed_and_managed_by_cli() {
+        let dir = temp_dir("pi-google-ai-plan");
+        let path = dir.join("auth.json");
+        let credential = r#"{"google-ai-plan": {"type": "oauth", "refresh": "test-refresh"}}"#;
+        std::fs::write(&path, credential).unwrap();
+
+        let list = pi_list(&dir).unwrap();
+        assert_eq!(list.oauth_providers, vec!["google-ai-plan".to_string()]);
+        assert!(pi_set_api_key(&dir, "google-ai-plan", "x")
+            .unwrap_err()
+            .contains("[PI_FAMILY_AUTH_OAUTH_ONLY]"));
+        assert!(pi_delete_credential(&dir, "google-ai-plan")
+            .unwrap_err()
+            .contains("[PI_FAMILY_AUTH_OAUTH_MANAGED]"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), credential);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

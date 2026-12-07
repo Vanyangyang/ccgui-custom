@@ -9,7 +9,12 @@ vi.mock("@/lib/events", () => ({ listenAgyQuotaChanged: vi.fn() }));
 vi.mock("@/features/settings/providers", () => ({ CLI_CONFIG_CHANGED_EVENT: "ccgui:cli-config-changed" }));
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 const NOW = 1_900_000_000;
-const quota = (usedPercentage = 20): AgyQuotaSnapshot => ({ status: "ready", collectedAt: NOW, groups: [{ id: "gemini", windows: { fiveHour: { usedPercentage } } }] });
+const quota = (usedPercentage = 20, collectedAt = NOW, resetsAt?: number): AgyQuotaSnapshot => ({
+  status: "ready",
+  collectedAt,
+  source: "agy_usage",
+  groups: [{ id: "gemini", windows: { fiveHour: { usedPercentage, ...(resetsAt === undefined ? {} : { resetsAt }) } } }],
+});
 let controls: ReturnType<typeof useAgyQuota>;
 function Probe({ provider, path = "C:/project", engine = "agy" }: { provider?: string; path?: string; engine?: string }) {
   controls = useAgyQuota(engine, provider, path);
@@ -31,7 +36,7 @@ describe("AGY quota lifecycle", () => {
   async function render(provider?: string, path?: string, engine?: string, strict = false) {
     await act(async () => root.render(strict ? <StrictMode><Probe provider={provider} path={path} engine={engine} /></StrictMode> : <Probe provider={provider} path={path} engine={engine} />));
   }
-  it("bootstraps once through the API when startup or remount has no cached sample", async () => {
+  it("bootstraps once through the official CLI when startup or remount has no cached sample", async () => {
     vi.mocked(ipc.agyQuotaRead).mockResolvedValue({ status: "unavailable", groups: [], errorCode: "not_loaded" });
     await render();
     expect(controls.snapshot?.errorCode).toBe("not_loaded");
@@ -41,23 +46,65 @@ describe("AGY quota lifecycle", () => {
     expect(vi.mocked(ipc.agyQuotaRead).mock.calls.map(([options]) => options?.cacheOnly)).toEqual([true, false, true, true, false]);
     expect(vi.mocked(ipc.agyQuotaRead).mock.calls.every(([options]) => options?.force === false)).toBe(true);
   });
-  it("polls the API visibly without force and uses only cache for native events", async () => {
+  it("keeps fresh timers, focus, visibility and native events cache-only, and auto-refreshes after 5 minutes or reset", async () => {
     await render();
+    // Inside 5 minutes, minute ticks and focus stay strictly cache-only.
     await act(async () => vi.advanceTimersByTimeAsync(60_000));
     expect(ipc.agyQuotaRead).toHaveBeenCalledTimes(2);
-    expect(ipc.agyQuotaRead).toHaveBeenLastCalledWith({ cacheOnly: false, force: false, providerId: undefined, workspacePath: "C:/project" });
+    expect(ipc.agyQuotaRead).toHaveBeenLastCalledWith({ cacheOnly: true, force: false, providerId: undefined, workspacePath: "C:/project" });
+    await act(async () => { window.dispatchEvent(new Event("focus")); document.dispatchEvent(new Event("visibilitychange")); });
+    expect(vi.mocked(ipc.agyQuotaRead).mock.calls.every(([options]) => options?.cacheOnly === true)).toBe(true);
+
+    // At 5 minutes age while visible, one silent auto-refresh runs without spinner.
+    vi.mocked(ipc.agyQuotaRead).mockImplementation(async ({ cacheOnly } = {}) =>
+      cacheOnly ? quota(20, NOW) : quota(30, NOW + 300),
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(240_000));
+    expect(vi.mocked(ipc.agyQuotaRead).mock.lastCall?.[0]).toEqual({ cacheOnly: false, force: false, providerId: undefined, workspacePath: "C:/project" });
+    expect(container.textContent).toBe("30 ready");
+    vi.mocked(ipc.agyQuotaRead).mockResolvedValue(quota(30, NOW + 300));
+
+    // Manual refresh forces an immediate CLI read; native events stay cache-only.
     await act(async () => controls.refresh());
     expect(ipc.agyQuotaRead).toHaveBeenLastCalledWith({ cacheOnly: false, force: true, providerId: undefined, workspacePath: "C:/project" });
     await act(async () => changed());
     expect(vi.mocked(ipc.agyQuotaRead).mock.lastCall?.[0]?.cacheOnly).toBe(true);
+
+    // When hidden, even stale/manual attempts stay suppressed.
     Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
-    const count = vi.mocked(ipc.agyQuotaRead).mock.calls.length;
-    await act(async () => { window.dispatchEvent(new Event("focus")); await controls.refresh(); await vi.advanceTimersByTimeAsync(60_000); });
-    expect(ipc.agyQuotaRead).toHaveBeenCalledTimes(count);
+    await act(async () => { await controls.refresh(); });
+    expect(vi.mocked(ipc.agyQuotaRead).mock.lastCall?.[0]?.cacheOnly).toBe(true);
+  });
+  it("auto-refreshes silently when a window reset boundary passes while visible", async () => {
+    vi.mocked(ipc.agyQuotaRead).mockResolvedValueOnce(quota(50, NOW, NOW + 60));
+    await render();
+    expect(container.textContent).toBe("50 ready");
+    vi.mocked(ipc.agyQuotaRead)
+      .mockResolvedValueOnce(quota(50, NOW, NOW + 60))
+      .mockResolvedValueOnce(quota(0, NOW + 60, NOW + 18_060));
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(vi.mocked(ipc.agyQuotaRead).mock.lastCall?.[0]).toEqual({ cacheOnly: false, force: false, providerId: undefined, workspacePath: "C:/project" });
+    expect(container.textContent).toBe("0 ready");
+  });
+  it("bootstraps once when a hidden tab becomes visible without cached quota, but skips non-retryable errors", async () => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    vi.mocked(ipc.agyQuotaRead).mockResolvedValueOnce({ status: "unavailable", groups: [], errorCode: "not_loaded" });
+    await render();
+    expect(ipc.agyQuotaRead).toHaveBeenCalledOnce();
+    vi.mocked(ipc.agyQuotaRead)
+      .mockResolvedValueOnce({ status: "unavailable", groups: [], errorCode: "not_loaded" })
+      .mockResolvedValueOnce(quota(35));
     Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
     await act(async () => document.dispatchEvent(new Event("visibilitychange")));
-    expect(ipc.agyQuotaRead).toHaveBeenCalledTimes(count + 1);
-    expect(ipc.agyQuotaRead).toHaveBeenLastCalledWith({ cacheOnly: false, force: false, providerId: undefined, workspacePath: "C:/project" });
+    expect(vi.mocked(ipc.agyQuotaRead).mock.calls.map(([o]) => o?.cacheOnly)).toEqual([true, true, false]);
+    expect(container.textContent).toBe("35 ready");
+
+    // Non-retryable gate/auth errors from cache do not trigger automatic CLI spawns.
+    vi.mocked(ipc.agyQuotaRead).mockClear();
+    vi.mocked(ipc.agyQuotaRead).mockResolvedValue({ status: "unavailable", groups: [], errorCode: "slash_unexpanded" });
+    await render(undefined, "D:/blocked");
+    expect(ipc.agyQuotaRead).toHaveBeenCalledOnce();
+    expect(vi.mocked(ipc.agyQuotaRead).mock.calls[0]?.[0]?.cacheOnly).toBe(true);
   });
   it("does not bootstrap hidden, remote, custom-provider or other-engine routes", async () => {
     Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
@@ -68,12 +115,19 @@ describe("AGY quota lifecycle", () => {
     await render("custom"); await render("__agy_vertex__"); await render(undefined, undefined, "claude");
     expect(ipc.agyQuotaRead).toHaveBeenCalledOnce();
   });
-  it("clears immediately on route change and ignores old replies", async () => {
+  it("keeps shared quota visible without blank flicker across local AGY routes and ignores old replies", async () => {
     const old = deferred<AgyQuotaSnapshot>();
     vi.mocked(ipc.agyQuotaRead).mockReturnValueOnce(old.promise).mockResolvedValueOnce(quota(45));
-    await render(); await render(undefined, "D:/other");
+    await render();
+    await render(undefined, "D:/other");
     await act(async () => old.resolve(quota(90)));
     expect(container.textContent).toBe("45 ready");
+    // Switching to another local AGY workspace keeps 45 visible while the next cache read is in flight.
+    const nextCache = deferred<AgyQuotaSnapshot>();
+    vi.mocked(ipc.agyQuotaRead).mockReturnValueOnce(nextCache.promise);
+    await render(undefined, "E:/third");
+    expect(container.textContent).toBe("45 ready");
+    await act(async () => nextCache.resolve(quota(45)));
     await render("custom"); expect(controls.snapshot).toBeUndefined();
     expect(controls.loading).toBe(false);
   });
@@ -88,13 +142,16 @@ describe("AGY quota lifecycle", () => {
     expect(ipc.agyQuotaRead).toHaveBeenCalledTimes(3);
     expect(vi.mocked(ipc.agyQuotaRead).mock.lastCall?.[0]?.cacheOnly).toBe(true);
   });
-  it("runs a manual check after an automatic query that was already in flight", async () => {
-    await render();
+  it("runs a manual check after an automatic bootstrap query that was already in flight", async () => {
     const pending = deferred<AgyQuotaSnapshot>();
-    vi.mocked(ipc.agyQuotaRead).mockReturnValueOnce(pending.promise);
+    vi.mocked(ipc.agyQuotaRead)
+      .mockResolvedValueOnce({ status: "unavailable", groups: [], errorCode: "not_loaded" })
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(quota(40));
+    await render();
+    expect(vi.mocked(ipc.agyQuotaRead).mock.lastCall?.[0]).toMatchObject({ cacheOnly: false, force: false });
     let manual!: Promise<void>;
-    await act(async () => { window.dispatchEvent(new Event("focus")); manual = controls.refresh(); });
-    expect(vi.mocked(ipc.agyQuotaRead).mock.lastCall?.[0]?.force).toBe(false);
+    await act(async () => { manual = controls.refresh(); });
     await act(async () => { pending.resolve(quota(30)); await manual; });
     expect(vi.mocked(ipc.agyQuotaRead).mock.lastCall?.[0]).toMatchObject({ cacheOnly: false, force: true });
   });
@@ -124,7 +181,7 @@ describe("AGY quota lifecycle", () => {
     await act(async () => hung.resolve(quota()));
     expect(controls.snapshot).toBeUndefined();
   });
-  it("clears config-invalid data, ignores its pending reply and debounces refresh", async () => {
+  it("clears config-invalid data, ignores its pending reply and debounces cache+bootstrap refresh", async () => {
     await render();
     const pending = deferred<AgyQuotaSnapshot>();
     vi.mocked(ipc.agyQuotaRead).mockReturnValueOnce(pending.promise);
@@ -134,9 +191,12 @@ describe("AGY quota lifecycle", () => {
     expect(controls.snapshot?.groups).toEqual([]);
     await act(async () => { pending.resolve(quota(90)); await refresh; });
     expect(controls.snapshot?.groups).toEqual([]);
+    vi.mocked(ipc.agyQuotaRead)
+      .mockResolvedValueOnce({ status: "unavailable", groups: [], errorCode: "not_loaded" })
+      .mockResolvedValueOnce(quota(15));
     await act(async () => vi.advanceTimersByTimeAsync(250));
-    expect(ipc.agyQuotaRead).toHaveBeenCalledTimes(3);
     expect(ipc.agyQuotaRead).toHaveBeenLastCalledWith({ cacheOnly: false, force: false, providerId: undefined, workspacePath: "C:/project" });
+    expect(container.textContent).toBe("15 ready");
   });
   it("retains stale values on transport failure and reset, but honors identity invalidation", async () => {
     vi.mocked(ipc.agyQuotaRead).mockResolvedValueOnce({ ...quota(), groups: [{ id: "gemini", windows: { fiveHour: { usedPercentage: 20, resetsAt: NOW + 5 } } }] });

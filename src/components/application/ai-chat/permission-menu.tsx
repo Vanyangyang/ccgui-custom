@@ -21,9 +21,7 @@ import { COMPOSER_PERMISSIONS } from "./composer-permissions";
  *
  * A pill trigger that only paints its surface on hover, press, or while its
  * menu is open, and a 323px panel with the four permission modes that opens
- * upward like the add and model menus. Auto is the default. Text is localized
- * (chat.permission*); selection is component-local until a backend permission
- * concept exists — the host can already observe/control it via the props.
+ * upward like the add and model menus. The host controls the effective mode.
  */
 
 export type ComposerPermission = "auto" | "manual" | "plan" | "bypass";
@@ -67,18 +65,20 @@ export interface PermissionMenuProps {
    * than silently sending a different mode to the CLI. */
   supported?: string[];
   supportsAutoReview?: boolean;
+  locked?: boolean;
   className?: string;
 }
 
 export function PermissionMenu({
   engine,
   value,
-  defaultValue = "auto",
+  defaultValue = "bypass",
   onChange,
   learnMoreHref,
   onLearnMore,
   supported,
   supportsAutoReview = false,
+  locked = false,
   className,
 }: PermissionMenuProps) {
   const { t } = useTranslation();
@@ -179,7 +179,8 @@ export function PermissionMenu({
             {COMPOSER_PERMISSIONS.map((option) => {
               const Icon = option.icon;
               const checked = option.id === selected;
-              const disabled = (engine === "agy" && option.id === "manual") || (supported !== undefined && !supported.includes(option.id));
+              const unsupported = (engine === "agy" && option.id === "manual") || (supported !== undefined && !supported.includes(option.id));
+              const disabled = locked || unsupported;
               return (
                 <button
                   key={option.id}
@@ -187,7 +188,7 @@ export function PermissionMenu({
                   role="radio"
                   aria-checked={checked}
                   aria-disabled={disabled || undefined}
-                  title={disabled ? t("chat.permissionUnsupported") : undefined}
+                  title={unsupported ? t("chat.permissionUnsupported") : locked ? t("chat.permissionInUse") : undefined}
                   onClick={() => !disabled && select(option.id)}
                   className={cx(
                     "flex w-full items-center gap-2 rounded-[14px] p-2 text-left outline-none transition-colors",

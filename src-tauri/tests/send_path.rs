@@ -14,7 +14,7 @@ use serde_json::Value;
 use std::sync::{Arc, Mutex, Weak};
 use tauri::{Listener, Manager};
 
-#[path = "send_path_managed_images.rs"]
+#[path = "send_path/managed_images.rs"]
 mod managed_images;
 
 // Managed AppState must not retain its owning AppHandle through its sinks:
@@ -309,6 +309,93 @@ fn write_fake_codex_app_server(fixture: &TestHarness) {
     write_fake_codex_responses(fixture, Vec::new());
 }
 
+fn write_fake_role_cursor(fixture: &TestHarness) {
+    let root = dunce::simplified(fixture.root()).to_string_lossy();
+    #[cfg(windows)]
+    let (path,script) = (fixture.root().join("bin/cursor-agent.ps1"),format!(r#"
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$role = if ($env:CCGUI_LEADER_CHILD -eq '1') {{ 'collaborator' }} else {{ 'main' }}
+$session = 'fixture-cursor-' + $role
+[IO.File]::WriteAllText('{root}/cursor-' + $role + '-args.json', (ConvertTo-Json -Compress -InputObject @($args)))
+[IO.File]::WriteAllText('{root}/cursor-' + $role + '-home.txt', $env:HOME)
+[IO.File]::Copy((Join-Path $env:CURSOR_CONFIG_DIR 'cli-config.json'), '{root}/cursor-' + $role + '-settings.json', $true)
+[IO.File]::Copy((Join-Path $env:CURSOR_CONFIG_DIR 'mcp.json'), '{root}/cursor-' + $role + '-mcp.json', $true)
+[IO.File]::WriteAllText('{root}/cursor-' + $role + '-prompt.txt', [Console]::In.ReadToEnd())
+[Console]::Out.WriteLine(('{{"type":"system","subtype":"init","session_id":"' + $session + '"}}'))
+[Console]::Out.WriteLine('{{"type":"assistant","message":{{"content":[{{"type":"text","text":"role fixture reply"}}]}}}}')
+[Console]::Out.Flush()
+while (!(Test-Path ('{root}/release-cursor-' + $role))) {{ Start-Sleep -Milliseconds 20 }}
+[Console]::Out.WriteLine(('{{"type":"result","subtype":"success","session_id":"' + $session + '","usage":{{"inputTokens":10,"outputTokens":5}}}}'))
+[Console]::Out.Flush()
+"#));
+    #[cfg(unix)]
+    let (path,script) = (fixture.root().join("bin/cursor-agent"),format!(r#"#!/bin/sh
+role=main
+[ "$CCGUI_LEADER_CHILD" = 1 ] && role=collaborator
+printf '%s\n' "$@" > '{root}/cursor-'"$role"'-args.json'
+printf '%s' "$HOME" > '{root}/cursor-'"$role"'-home.txt'
+cat "$CURSOR_CONFIG_DIR/cli-config.json" > '{root}/cursor-'"$role"'-settings.json'
+cat "$CURSOR_CONFIG_DIR/mcp.json" > '{root}/cursor-'"$role"'-mcp.json'
+cat > '{root}/cursor-'"$role"'-prompt.txt'
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"fixture-cursor-'"$role"'"}}'
+printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"role fixture reply"}}]}}}}'
+while [ ! -f '{root}/release-cursor-'"$role" ]; do sleep 0.02; done
+printf '%s\n' '{{"type":"result","subtype":"success","session_id":"fixture-cursor-'"$role"'","usage":{{"inputTokens":10,"outputTokens":5}}}}'
+"#));
+    std::fs::write(&path,script).unwrap();
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    fixture.register_cli("cursor-agent",&path).unwrap();
+}
+
+/// A real ACP peer: it negotiates supported config options and waits for the
+/// host's filesystem callback response before completing the prompt. It never
+/// writes the requested native output itself or invokes any installed model.
+#[cfg(windows)]
+fn write_fake_role_agy(fixture: &TestHarness) {
+    let root=dunce::simplified(fixture.root()).to_string_lossy();
+    let path=fixture.root().join("bin/agy.ps1");
+    let script=format!(r#"
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$role = if ($env:CCGUI_LEADER_CHILD -eq '1') {{ 'collaborator' }} else {{ 'main' }}
+$session = 'fixture-agy-' + $role
+$mode='default'; $model='gemini-4-argon'; $thought='high'
+[IO.File]::WriteAllText('{root}/agy-' + $role + '-home.txt', $env:HOME)
+[IO.File]::Copy((Join-Path $env:HOME '.gemini/antigravity-cli/settings.json'), '{root}/agy-' + $role + '-settings.json', $true)
+function Send-Frame($value) {{ [Console]::Out.WriteLine(($value | ConvertTo-Json -Compress -Depth 30)); [Console]::Out.Flush() }}
+function Config-Options {{ return @(
+    @{{id='mode';currentValue=$script:mode;options=@(@{{value='default'}},@{{value='plan'}},@{{value='accept-edits'}})}},
+    @{{id='model';currentValue=$script:model;options=@(@{{value='gemini-4-argon'}})}},
+    @{{id='thought_level';currentValue=$script:thought;options=@(@{{value='low'}},@{{value='medium'}},@{{value='high'}})}}
+) }}
+while ($null -ne ($line=[Console]::In.ReadLine())) {{
+    [IO.File]::AppendAllText('{root}/agy-' + $role + '-requests.ndjson', $line + [Environment]::NewLine)
+    $frame=$line | ConvertFrom-Json
+    switch ($frame.method) {{
+        'initialize' {{ Send-Frame @{{jsonrpc='2.0';id=$frame.id;result=@{{protocolVersion=1;agentCapabilities=@{{loadSession=$true;promptCapabilities=@{{image=$true}};_meta=@{{antigravity=@{{systemPrompt=@{{append=$true}}}}}}}}}}}} }}
+        'session/new' {{ Send-Frame @{{jsonrpc='2.0';id=$frame.id;result=@{{sessionId=$session;configOptions=(Config-Options)}}}} }}
+        'session/set_config_option' {{
+            switch ($frame.params.configId) {{ 'mode' {{$script:mode=$frame.params.value}} 'model' {{$script:model=$frame.params.value}} 'thought_level' {{$script:thought=$frame.params.value}} }}
+            Send-Frame @{{jsonrpc='2.0';id=$frame.id;result=@{{configOptions=(Config-Options)}}}}
+        }}
+        'session/prompt' {{
+            Send-Frame @{{jsonrpc='2.0';id='fixture-native-write';method='fs/write_text_file';params=@{{sessionId=$session;path=('{root}/ws/native-' + $role + '.txt');content=('native ' + $role)}}}}
+            $permission=[Console]::In.ReadLine()
+            [IO.File]::WriteAllText('{root}/agy-' + $role + '-permission.json',$permission)
+            Send-Frame @{{jsonrpc='2.0';method='session/update';params=@{{sessionId=$session;update=@{{sessionUpdate='agent_message_chunk';content=@{{type='text';text='role fixture reply'}}}}}}}}
+            while (!(Test-Path ('{root}/release-agy-' + $role))) {{ Start-Sleep -Milliseconds 20 }}
+            Send-Frame @{{jsonrpc='2.0';id=$frame.id;result=@{{stopReason='end_turn';usage=@{{inputTokens=10;outputTokens=5}}}}}}
+        }}
+        'session/close' {{ Send-Frame @{{jsonrpc='2.0';id=$frame.id;result=@{{}}}} }}
+        default {{ if ($null -ne $frame.id) {{ Send-Frame @{{jsonrpc='2.0';id=$frame.id;error=@{{code=-32601;message='Unexpected fixture method'}}}} }} }}
+    }}
+}}
+"#);
+    std::fs::write(&path,script).unwrap();
+    fixture.register_cli("agy",&path).unwrap();
+}
+
 /// Resuming fails the way Codex does while another process holds the thread.
 fn write_fake_codex_held_elsewhere(fixture: &TestHarness, thread: &str) {
     write_fake_codex_responses(
@@ -325,6 +412,7 @@ fn write_fake_codex_responses(fixture: &TestHarness, extra: Vec<(&str, Vec<Value
     let mut responses = vec![
         ("initialize", vec![serde_json::json!({"id":REPLY_ID,"result":{}})]),
         ("config/read", vec![serde_json::json!({"id":REPLY_ID,"result":{"config":{}}})]),
+        ("model/list", vec![serde_json::json!({"id":REPLY_ID,"result":{"data":[]}})]),
         ("thread/start", vec![auto_review_thread_reply()]),
         ("experimentalFeature/list", vec![serde_json::json!({"id":REPLY_ID,"result":{
             "data":[{"name":"guardian_approval","enabled":true}],"nextCursor":null,
@@ -338,15 +426,82 @@ fn write_fake_codex_responses(fixture: &TestHarness, extra: Vec<(&str, Vec<Value
     responses.retain(|(method, _)| !extra.iter().any(|(override_method, _)| method == override_method));
     responses.extend(extra);
     let mark = record_leader_mark(&leader_marks_path(fixture), "codex");
+    // Discovery may invoke this shim from Cargo's own cwd. Keep its evidence
+    // inside this test's workspace and capture only actual app-server launches.
+    let trace_path = fixture.root().join("ws");
+    let trace_dir = dunce::simplified(&trace_path).to_string_lossy();
+    #[cfg(windows)]
+    let trace_dir = trace_dir.replace('\'', "''");
+    #[cfg(unix)]
+    let trace_dir = trace_dir.replace('\'', "'\"'\"'");
+    #[cfg(windows)]
+    let mark = format!("{mark}if ($args -notcontains 'app-server') {{ exit 0 }}\r\n");
+    #[cfg(unix)]
+    let mark = format!("{mark}fixture_server=0\nfor arg in \"$@\"; do [ \"$arg\" = app-server ] && fixture_server=1; done\n[ \"$fixture_server\" = 1 ] || exit 0\n");
+    // The mock's config/read must reflect the actual CLI overrides, including
+    // their last-value-wins ordering. Returning an unconditional "safe" config
+    // would conceal a missing final role restriction in the real launch path.
+    #[cfg(windows)]
+    let config_reader = r#"
+$launchOverrides = @()
+for ($i = 0; $i -lt ($args.Count - 1); $i++) {
+    if ($args[$i] -eq '-c') { $launchOverrides += $args[$i + 1]; $i++ }
+}
+function Apply-FixtureConfig($config) {
+    foreach ($override in $launchOverrides) {
+        $parts = $override -split '=', 2
+        $key = $parts[0]
+        if ($parts.Count -ne 2) { throw 'invalid fixture CLI config override' }
+        # Only protocol-visible scalar/array overrides are needed by this fake.
+        # Inline MCP env tables remain in the recorded argv; the ccgui command
+        # and individual enabled/tool entries below establish its actual mount.
+        if ($key -notmatch '^(features\.[^.]+|notify|approval_policy|sandbox_mode|allow_login_shell|mcp_servers\.ccgui\.(command|args|enabled|required|enabled_tools))$') { continue }
+        $raw = $parts[1]
+        if ($raw -eq '[]') { $value = @() } else { $value = ConvertFrom-Json -InputObject $raw -ErrorAction Stop }
+        $keys = $key.Split('.')
+        $node = $config
+        for ($j = 0; $j -lt $keys.Count - 1; $j++) {
+            $part = $keys[$j]
+            if ($null -eq $node.PSObject.Properties[$part]) { $node | Add-Member -NotePropertyName $part -NotePropertyValue ([pscustomobject]@{}) }
+            $node = $node.$part
+        }
+        $node | Add-Member -NotePropertyName $keys[-1] -NotePropertyValue $value -Force
+    }
+}
+"#;
+    #[cfg(unix)]
+    let config_reader = r#"
+fixture_config=''
+fixture_features=''
+fixture_server=''
+fixture_override=0
+for fixture_arg in "$@"; do
+    if [ "$fixture_override" = 1 ]; then
+        fixture_override=0
+        fixture_key=${fixture_arg%%=*}
+        fixture_value=${fixture_arg#*=}
+        case "$fixture_key" in
+            features.*) fixture_features="$fixture_features\"${fixture_key#features.}\":$fixture_value," ;;
+            notify|approval_policy|sandbox_mode|allow_login_shell) fixture_config="$fixture_config\"$fixture_key\":$fixture_value," ;;
+            mcp_servers.ccgui.command|mcp_servers.ccgui.args|mcp_servers.ccgui.enabled|mcp_servers.ccgui.required|mcp_servers.ccgui.enabled_tools)
+                fixture_server="$fixture_server\"${fixture_key#mcp_servers.ccgui.}\":$fixture_value," ;;
+        esac
+    elif [ "$fixture_arg" = '-c' ]; then fixture_override=1; fi
+done
+if [ -n "$fixture_features" ]; then fixture_config="$fixture_config\"features\":{${fixture_features%,}},"; fi
+if [ -n "$fixture_server" ]; then fixture_config="$fixture_config\"mcp_servers\":{\"ccgui\":{${fixture_server%,}}},"; fi
+"#;
     #[cfg(windows)]
     let (path, mut script) = (
         fixture.root().join("bin/codex.ps1"),
-        format!("{mark}[IO.File]::WriteAllText('codex-args.json', (ConvertTo-Json -Compress -InputObject @($args)))\r\nwhile ($null -ne ($line = [Console]::In.ReadLine())) {{\r\n[IO.File]::AppendAllText('codex-requests.ndjson', $line + [Environment]::NewLine)\r\n$frame = $line | ConvertFrom-Json\r\nswitch ($frame.method) {{\r\n"),
+        // The app-server protocol is UTF-8 even when Windows defaults stdin to
+        // CP936. A multibyte prompt must not consume a JSON escape character.
+        format!("[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)\r\n[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\r\n{mark}[IO.File]::WriteAllText('{trace_dir}/codex-args.json', (ConvertTo-Json -Compress -InputObject @($args)))\r\n{config_reader}\r\nwhile ($null -ne ($line = [Console]::In.ReadLine())) {{\r\n[IO.File]::AppendAllText('{trace_dir}/codex-requests.ndjson', $line + [Environment]::NewLine)\r\n$frame = $line | ConvertFrom-Json\r\nswitch ($frame.method) {{\r\n"),
     );
     #[cfg(unix)]
     let (path, mut script) = (
         fixture.root().join("bin/codex"),
-        format!("#!/bin/sh\n{mark}printf '%s\\n' \"$@\" > codex-args.json\nwhile IFS= read -r line; do\nprintf '%s\\n' \"$line\" >> codex-requests.ndjson\nid=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([^,}}]*\\).*/\\1/p')\ncase \"$line\" in\n"),
+        format!("#!/bin/sh\n{mark}printf '%s\\n' \"$@\" > '{trace_dir}/codex-args.json'\n{config_reader}\nwhile IFS= read -r line; do\nprintf '%s\\n' \"$line\" >> '{trace_dir}/codex-requests.ndjson'\nid=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([^,}}]*\\).*/\\1/p')\ncase \"$line\" in\n"),
     );
     for (method, frames) in responses {
         #[cfg(windows)]
@@ -354,6 +509,38 @@ fn write_fake_codex_responses(fixture: &TestHarness, extra: Vec<(&str, Vec<Value
         #[cfg(unix)]
         script.push_str(&format!("*'\"method\":\"{method}\"'*)\n"));
         for frame in frames {
+            if method == "config/read" && frame.pointer("/result/config").is_some() {
+                #[cfg(windows)]
+                script.push_str(&format!("$reply = '{frame}' | ConvertFrom-Json\r\n$reply.id = $frame.id\r\nApply-FixtureConfig $reply.result.config\r\n[Console]::Out.WriteLine(($reply | ConvertTo-Json -Compress -Depth 30))\r\n"));
+                #[cfg(unix)]
+                {
+                    let frame = frame.to_string().replacen("\"config\":{", "\"config\":{FIXTURE_CONFIG_PREFIX", 1);
+                    script.push_str(&format!("printf '%s\\n' '{frame}' | sed \"s|FIXTURE_CONFIG_PREFIX|$fixture_config|; s/\\\"id\\\":{REPLY_ID}/\\\"id\\\":$id/\"\n"));
+                }
+                continue;
+            }
+            if matches!(method,"thread/start"|"thread/resume") && frame.pointer("/result/thread").is_some() {
+                let role_reply=|sandbox: &str| {
+                    let mut reply=frame.clone();
+                    reply["result"]["approvalPolicy"]=serde_json::json!("never");
+                    reply["result"]["approvalsReviewer"]=serde_json::json!("user");
+                    reply["result"]["sandbox"]=if sandbox=="read-only" {
+                        serde_json::json!({"type":"readOnly","networkAccess":false})
+                    } else {
+                        serde_json::json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,
+                            "excludeTmpdirEnvVar":true,"excludeSlashTmp":true})
+                    };
+                    reply["result"]["activePermissionProfile"]["id"]=serde_json::json!(if sandbox=="read-only" {":read-only"} else {":workspace"});
+                    reply
+                };
+                let read_only=role_reply("read-only");
+                let writable=role_reply("workspace-write");
+                #[cfg(windows)]
+                script.push_str(&format!("$replyText = if ($frame.params.sandbox -eq 'read-only') {{ '{read_only}' }} elseif ($frame.params.sandbox -eq 'workspace-write') {{ '{writable}' }} else {{ '{frame}' }}\r\n[Console]::Out.WriteLine($replyText.Replace('\"id\":{REPLY_ID}', '\"id\":' + ($frame.id | ConvertTo-Json -Compress)))\r\n"));
+                #[cfg(unix)]
+                script.push_str(&format!("case \"$line\" in\n*'\"sandbox\":\"read-only\"'*) reply='{read_only}';;\n*'\"sandbox\":\"workspace-write\"'*) reply='{writable}';;\n*) reply='{frame}';;\nesac\nprintf '%s\\n' \"$reply\" | sed \"s/\\\"id\\\":{REPLY_ID}/\\\"id\\\":$id/\"\n"));
+                continue;
+            }
             #[cfg(windows)]
             script.push_str(&format!(
                 "[Console]::Out.WriteLine('{frame}'.Replace('\"id\":{REPLY_ID}', '\"id\":' + ($frame.id | ConvertTo-Json -Compress)))\r\n"
@@ -458,6 +645,7 @@ fn build_app(
         web: ccgui_next_lib::web::WebAccessState::default(),
         relay: ccgui_next_lib::relay::RelayState::default(),
         dsh_host: Arc::new(ccgui_next_lib::dsh_host::DshHostState::default()),
+        agy_acp: Arc::new(ccgui_next_lib::engine::agy_acp::AgyAcpState::default()),
         opencode_server: std::sync::Arc::new(
             ccgui_next_lib::engine::opencode_server::OpencodeServerState::default(),
         ),
@@ -466,6 +654,7 @@ fn build_app(
     app.manage(state);
     app.manage(ConfigStore::default());
     fixture.track_processes(Arc::clone(&app.state::<AppState>().processes));
+    fixture.track_agy_service(Arc::clone(&app.state::<AppState>().agy_acp));
     fixture
         .track_database(Arc::clone(&app.state::<AppState>().db))
         .unwrap();
@@ -499,7 +688,10 @@ async fn isolated_agents_cannot_resume_managed_task_sessions() {
          VALUES('fixture-child','claude','root-with-children',?1,'claude','managed-child','completed','{}','manual')",
         [&workspace],
     ).unwrap();
-    for source in [Source::Plugin, Source::Mission, Source::ConstrainedChat] {
+    // A constrained GUI chat is now an ordinary local source with reduced native
+    // tools and an authenticated host bridge. Independent plugin/mission sources
+    // still cannot adopt any managed main or collaboration identity.
+    for source in [Source::Plugin, Source::Mission] {
         for branch_state in ["completed", "running", "waiting", "reclaiming", "reclaimed"] {
             state.db.0.lock().execute("UPDATE leader_branches SET state=?1 WHERE id='fixture-child'", [branch_state]).unwrap();
             for session in ["managed-root", "managed-child", "root-with-children"] {
@@ -630,14 +822,24 @@ const COORDINATOR_CHILD: &str = "CCGUI_SEND_PATH_COORDINATOR_CHILD";
 /// it re-runs itself alone in a fresh copy of this test binary, so the real
 /// coordinator never leaks into other send-path cases. True inside that child.
 fn in_coordinator_child(name: &str) -> bool {
+    in_coordinator_child_with_env(name, &[])
+}
+
+fn in_isolated_role_child(name: &str) -> bool {
+    in_coordinator_child_with_env(name, &[("CCGUI_TEST_AUTO_NATIVE_ROLE_ISOLATION", "1")])
+}
+
+fn in_coordinator_child_with_env(name: &str, envs: &[(&str, &str)]) -> bool {
     if std::env::var(COORDINATOR_CHILD).as_deref() == Ok(name) {
         return true;
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([name, "--exact", "--nocapture", "--test-threads=1"])
-        .env(COORDINATOR_CHILD, name)
-        .output()
-        .unwrap();
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args([name, "--exact", "--nocapture", "--test-threads=1"])
+        .env(COORDINATOR_CHILD, name);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("1 passed"),
@@ -648,12 +850,13 @@ fn in_coordinator_child(name: &str) -> bool {
 }
 
 /// Real coordinator over fixture state; reclamation only records deletions.
-fn install_recording_coordinator(state: &AppState) -> Arc<Mutex<Vec<String>>> {
+fn install_recording_coordinator(app: &tauri::App<tauri::test::MockRuntime>) -> Arc<Mutex<Vec<String>>> {
+    let state = app.state::<AppState>();
     let deleted = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&deleted);
     let fixture_db = Arc::clone(&state.db);
     ccgui_next_lib::leader::install_test_coordinator(
-        state,
+        state.inner(),
         Arc::new(move |engine: &str, session: &str| {
             seen.lock().unwrap().push(format!("{engine}/{session}"));
             // Simulate the production deletion's cache removal in this fake
@@ -665,6 +868,7 @@ fn install_recording_coordinator(state: &AppState) -> Arc<Mutex<Vec<String>>> {
         }),
     )
     .unwrap();
+    ccgui_next_lib::test_harness::init_host_relay(app.handle()).unwrap();
     deleted
 }
 
@@ -709,6 +913,13 @@ fn retired(run: &str) -> Option<bool> {
     ccgui_next_lib::leader::test_run_retired(run)
 }
 
+fn stored_branch(state: &AppState, branch: &str) -> Value {
+    let raw: String = state.db.0.lock().query_row(
+        "SELECT record_json FROM leader_branches WHERE id=?1", [branch], |row| row.get(0),
+    ).unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
 fn register_root_workspace(state: &AppState, workspace: &str) {
     state.db.0.lock().execute("INSERT INTO workspaces(id,path,name) VALUES('first-root-ws',?1,'ws')", [workspace]).unwrap();
 }
@@ -716,6 +927,269 @@ fn register_root_workspace(state: &AppState, workspace: &str) {
 fn fake_requests(fixture: &TestHarness) -> Vec<Value> {
     std::fs::read_to_string(fixture.root().join("ws/codex-requests.ndjson"))
         .unwrap_or_default().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+fn captured_host_server(fixture: &TestHarness, engine: &str, role: &str) -> Value {
+    match engine {
+        "claude" => {
+            let args=haiku_cli_args(fixture);
+            let config=args.windows(2).find(|pair|pair[0]=="--mcp-config").expect("native CLI lost its MCP bridge");
+            let config:Value=serde_json::from_str(&config[1]).unwrap();
+            config["mcpServers"]["ccgui"].clone()
+        }
+        "cursor" => {
+            let config:Value=serde_json::from_str(&std::fs::read_to_string(fixture.root().join(format!("cursor-{role}-mcp.json"))).unwrap()).unwrap();
+            config["mcpServers"]["ccgui"].clone()
+        }
+        "agy" => {
+            let frames:Vec<Value>=std::fs::read_to_string(fixture.root().join(format!("agy-{role}-requests.ndjson")))
+                .unwrap().lines().map(|line|serde_json::from_str(line).unwrap()).collect();
+            let attach=frames.iter().find(|frame|frame["method"]=="session/new").unwrap();
+            let token_path=attach["params"]["mcpServers"][0]["env"][0]["value"].as_str().unwrap();
+            let token_path=dunce::canonicalize(token_path).unwrap();
+            assert!(token_path.starts_with(dunce::simplified(fixture.root())),"MCP token file escaped its fixture");
+            let config:Value=serde_json::from_str(&std::fs::read_to_string(token_path).unwrap()).unwrap();
+            serde_json::json!({"env":{"CCGUI_HOST_CHAT_URL":config["url"],"CCGUI_HOST_CHAT_TOKEN":config["token"]}})
+        }
+        _=>panic!("unsupported captured MCP transport"),
+    }
+}
+
+async fn host_rpc(server: &Value, method: &str, arguments: Value) -> (reqwest::StatusCode, Value) {
+    // Use exactly the token delivered to the native CLI. Re-registering a run
+    // here would mint authority after a revoked/failed native identity binding.
+    let url = server["env"]["CCGUI_HOST_CHAT_URL"].as_str().unwrap();
+    assert!(url.starts_with("http://127.0.0.1:"), "fixture must remain loopback-only");
+    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(5)).build().unwrap();
+    let response = client.post(url)
+        .bearer_auth(server["env"]["CCGUI_HOST_CHAT_TOKEN"].as_str().unwrap())
+        .json(&serde_json::json!({"method":method,"arguments":arguments})).send().await.unwrap();
+    let status = response.status();
+    (status,response.json().await.unwrap())
+}
+
+#[tokio::test]
+async fn constrained_gui_retains_collaboration_without_gaining_write_or_foreign_identity() {
+    if !in_isolated_role_child("constrained_gui_retains_collaboration_without_gaining_write_or_foreign_identity") { return; }
+    let fixture = TestHarness::new().unwrap();
+    write_fake_cli(&fixture,"claude",true);
+    let workspace = fixture.root().join("ws").to_string_lossy().to_string();
+    let (app,events) = build_app(&fixture);
+    let state = app.state::<AppState>();
+    register_root_workspace(state.inner(),&workspace);
+    install_recording_coordinator(&app);
+    let root_run="constrained-main";
+    engine::isolated_send_test_support::send(state.inner(),Source::ConstrainedChat,"claude".into(),
+        workspace.clone(),None,root_run.into()).await.unwrap();
+    wait_until("constrained main native identity",||count(&events,root_run,&["session"])==1).await;
+    let root_server=captured_host_server(&fixture,"claude","main");
+    let (status,listed)=host_rpc(&root_server,"task_list",serde_json::json!({})).await;
+    assert!(status.is_success(),"{listed}");
+    assert_eq!(listed["result"]["branches"],serde_json::json!([]));
+    let (_,write)=host_rpc(&root_server,"workspace_write",
+        serde_json::json!({"path":"guarded.md","content":"must await authorized work"})).await;
+    assert_eq!(write["result"]["status"],"dispatchRequired","{write}");
+    assert!(!fixture.root().join("ws/guarded.md").exists(),"native tool allowlist reopened host writes");
+    let args=haiku_cli_args(&fixture);
+    assert!(args.windows(2).any(|pair|pair==["--tools","AskUserQuestion"]));
+    assert!(!args.iter().any(|arg|arg=="--dangerously-skip-permissions"));
+
+    // Reduced execution authority on the main session must not force its
+    // explicitly assigned collaboration session into the same read-only mode.
+    write_fake_cli(&fixture,"claude",false);
+    let (status,spawned)=host_rpc(&root_server,"task_spawn",serde_json::json!({
+        "request_id":"constrained-dispatch","engine":"claude","title":"bounded work","task":"Write only within the assigned fixture workspace"
+    })).await;
+    assert!(status.is_success(),"{spawned}");
+    let run=spawned["result"]["branch"]["runId"].as_str().unwrap().to_string();
+    wait_until("authorized collaborator retirement",||retired(&run)==Some(true)).await;
+    let args=haiku_cli_args(&fixture);
+    assert!(args.windows(2).any(|pair|pair==["--tools","Read,Grep,Glob,Edit,Write,AskUserQuestion"]),"authorized collaborator lost its bounded native file tools");
+    assert!(args.windows(2).any(|pair|pair==["--permission-mode","acceptEdits"]));
+    assert!(!args.iter().any(|arg|arg=="--dangerously-skip-permissions"));
+
+    // An actual GUI continuation may resume its bound collaboration identity,
+    // but its explicit allowlist still intersects both native and host writes.
+    let cli=write_fake_cli(&fixture,"claude",true);
+    let script=std::fs::read_to_string(&cli).unwrap().replace("fake-hang-1","fake-session-123");
+    std::fs::write(&cli,script).unwrap();
+    let child_run="constrained-collaboration";
+    engine::isolated_send_test_support::send(state.inner(),Source::ConstrainedChat,"claude".into(),
+        workspace.clone(),Some("fake-session-123".into()),child_run.into()).await.unwrap();
+    wait_until("constrained collaborator identity",||count(&events,child_run,&["session"])==1).await;
+    let child_server=captured_host_server(&fixture,"claude","collaborator");
+    let (status,denied)=host_rpc(&child_server,"workspace_write",
+        serde_json::json!({"path":"forbidden.txt","content":"no"})).await;
+    assert!(!status.is_success(),"{denied}");
+    assert!(!fixture.root().join("ws/forbidden.txt").exists());
+    assert!(haiku_cli_args(&fixture).windows(2).any(|pair|pair==["--tools","AskUserQuestion"]));
+    let before=leader_marks(&fixture).len();
+    let foreign=fixture.root().join("foreign");
+    std::fs::create_dir(&foreign).unwrap();
+    let error=engine::isolated_send_test_support::send(state.inner(),Source::ConstrainedChat,"claude".into(),
+        foreign.to_string_lossy().to_string(),Some("fake-session-123".into()),"forged-constrained-resume".into())
+        .await.err().expect("a constrained GUI cannot adopt a collaboration session in another workspace");
+    assert!(error.contains("identity")||error.contains("workspace"),"{error}");
+    assert_eq!(leader_marks(&fixture).len(),before,"foreign identity launched a process");
+    assert!(state.processes.0.lock().unwrap().contains_key(child_run),"rejected resume disturbed the legitimate run");
+    for run in [root_run,child_run] {
+        let processes=Arc::clone(&state.processes);
+        assert!(tokio::task::spawn_blocking(move||processes.kill(run)).await.unwrap());
+        wait_until("constrained run retirement",||retired(run)==Some(true)).await;
+    }
+}
+
+async fn native_role_transport_case(name: &str, engine_name: &str) {
+    if !in_isolated_role_child(name) { return; }
+    let fixture=TestHarness::new().unwrap();
+    match engine_name {
+        "cursor" => write_fake_role_cursor(&fixture),
+        #[cfg(windows)]
+        "agy" => write_fake_role_agy(&fixture),
+        _ => panic!("unsupported offline role fixture"),
+    }
+    let native_settings=fixture.root().join(if engine_name=="cursor" {
+        ".cursor/cli-config.json"
+    } else { ".gemini/antigravity-cli/settings.json" });
+    std::fs::create_dir_all(native_settings.parent().unwrap()).unwrap();
+    let permissive=serde_json::json!({"approvalMode":"unrestricted","agentMode":"yolo",
+        "permissions":{"allow":["Shell(*)","Write(**)","command(*)"]}}).to_string();
+    std::fs::write(&native_settings,&permissive).unwrap();
+    let model=if engine_name=="agy" {"gemini-4-argon-high"} else {"fixture-cursor-model"};
+    let mut settings=ccgui_next_lib::settings::read_settings().unwrap();
+    settings.default_models.insert(engine_name.into(),model.into());
+    settings.leader_allowed_models.insert(engine_name.into(),Some(vec![model.into()]));
+    ccgui_next_lib::settings::persist_settings(&mut settings).unwrap();
+    let workspace=fixture.root().join("ws").to_string_lossy().to_string();
+    let (app,events)=build_app(&fixture);
+    let state=app.state::<AppState>();
+    register_root_workspace(state.inner(),&workspace);
+    install_recording_coordinator(&app);
+    let run=format!("role-main-{engine_name}");
+    engine::ordinary_task_test_send(state.inner(),"main",engine_name.into(),workspace.clone(),None,run.clone()).await.unwrap();
+    wait_until("native main role protocol",||count(&events,&run,&["delta","error"])>0).await;
+    assert_eq!(count(&events,&run,&["error"]),0,"{:?}",events.lock().unwrap());
+    let root_server=captured_host_server(&fixture,engine_name,"main");
+    let (status,write)=host_rpc(&root_server,"workspace_write",
+        serde_json::json!({"path":"role-plan.md","content":"本区文档验收 😀"})).await;
+    assert!(status.is_success(),"{write}");
+    assert_eq!(write["result"]["status"],"written","{write}");
+    assert_eq!(std::fs::read_to_string(fixture.root().join("ws/role-plan.md")).unwrap(),"本区文档验收 😀");
+    let (status,card)=host_rpc(&root_server,"workspace_execute",serde_json::json!({
+        "path":"production.bin","program":"fixture-never-executed","args":[],
+        "goal":"Create the synthetic production artifact","acceptance":"Only assigned workspace changes"
+    })).await;
+    assert!(status.is_success(),"{card}");
+    assert_eq!(card["result"]["status"],"dispatchRequired","{card}");
+    assert!(!fixture.root().join("ws/production.bin").exists());
+    let (status,spawned)=host_rpc(&root_server,"task_spawn",serde_json::json!({
+        "request_id":"native-role-assignment","engine":engine_name,"model":model,
+        "title":"Native role fixture","task":"Return a bounded receipt from the assigned workspace"
+    })).await;
+    assert!(status.is_success(),"{spawned}");
+    let branch=spawned["result"]["branch"]["id"].as_str().unwrap().to_string();
+    let child_run=spawned["result"]["branch"]["runId"].as_str().unwrap().to_string();
+    wait_until("native collaborator role protocol",||count(&events,&child_run,&["delta","error"])>0).await;
+    assert_eq!(count(&events,&child_run,&["error"]),0,"{:?}",events.lock().unwrap());
+    let child_server=captured_host_server(&fixture,engine_name,"collaborator");
+    let permission:String=state.db.0.lock().query_row("SELECT permission FROM leader_branches WHERE id=?1",
+        [&branch],|row|row.get(0)).unwrap();
+    assert_eq!(permission,"auto","delegated execution must keep its independent raw authorization");
+    let (status,write)=host_rpc(&child_server,"workspace_write",
+        serde_json::json!({"path":"collaborator.rs","content":"// bounded collaborator artifact"})).await;
+    assert!(status.is_success(),"engine={engine_name}; fixture={}; permission={permission}; branch={}; nativeCallback={}; result={write}",
+        fixture.root().display(),stored_branch(state.inner(),&branch),
+        std::fs::read_to_string(fixture.root().join("agy-collaborator-permission.json")).unwrap_or_default());
+    assert_eq!(write["result"]["status"],"written");
+    assert_eq!(std::fs::read_to_string(fixture.root().join("ws/collaborator.rs")).unwrap(),"// bounded collaborator artifact");
+    let (status,rejected)=host_rpc(&child_server,"workspace_write",
+        serde_json::json!({"path":"../outside.txt","content":"forbidden"})).await;
+    // The authenticated relay accepted this request, then the workspace
+    // operation returned a policy error in its durable response envelope.
+    assert_eq!(status,reqwest::StatusCode::OK,"{rejected}");
+    assert_eq!(rejected,serde_json::json!({"error":"The write target is outside this collaboration session's registered workspace"}));
+    assert!(!fixture.root().join("outside.txt").exists());
+
+    for role in ["main","collaborator"] {
+        let captured:Value=serde_json::from_str(&std::fs::read_to_string(
+            fixture.root().join(format!("{engine_name}-{role}-settings.json"))).unwrap()).unwrap();
+        let home=std::fs::read_to_string(fixture.root().join(format!("{engine_name}-{role}-home.txt"))).unwrap();
+        let home=dunce::canonicalize(home).unwrap();
+        assert!(home.starts_with(dunce::simplified(fixture.root())));
+        assert_ne!(home,dunce::simplified(fixture.root()));
+        if engine_name=="cursor" {
+            assert_eq!(captured["approvalMode"],"allowlist");
+            assert_eq!(captured["sandbox"]["networkAccess"],"disabled");
+            for denied in ["Shell(*)","Read(**)","Write(**)","WebFetch(*)"] {
+                assert!(captured["permissions"]["deny"].as_array().unwrap().contains(&serde_json::json!(denied)));
+            }
+            let raw=std::fs::read_to_string(fixture.root().join(format!("cursor-{role}-args.json"))).unwrap();
+            #[cfg(windows)] let args:Vec<String>=serde_json::from_str(&raw).unwrap();
+            #[cfg(unix)] let args:Vec<String>=raw.lines().map(str::to_owned).collect();
+            assert!(args.windows(2).any(|pair|pair==["--mode","plan"]));
+            assert!(args.windows(2).any(|pair|pair==["--sandbox","enabled"]));
+            assert!(!args.iter().any(|arg|matches!(arg.as_str(),"--force"|"--approve-mcps"|"--add-dir")));
+            let prompt=std::fs::read_to_string(fixture.root().join(format!("cursor-{role}-prompt.txt"))).unwrap();
+            assert!(prompt.contains(if role=="main" {"Role: 主会话 / main session"} else {"Role: 协作会话 / collaborator session"}));
+            assert!(prompt.contains("workspace_execute"));
+        } else {
+            assert_eq!(captured["agentMode"],if role=="main" {"plan"} else {"accept-edits"});
+            assert_eq!(captured["allowNonWorkspaceAccess"],false);
+            assert_eq!(captured["enableTerminalSandbox"],true);
+            assert!(captured["permissions"]["deny"].as_array().unwrap().contains(&serde_json::json!("command(*)")));
+            let reply:Value=serde_json::from_str(&std::fs::read_to_string(fixture.root().join(format!("agy-{role}-permission.json"))).unwrap()).unwrap();
+            assert_eq!(reply["id"],"fixture-native-write");
+            let native=fixture.root().join(format!("ws/native-{role}.txt"));
+            if role=="main" { assert!(reply.get("error").is_some(),"{reply}"); assert!(!native.exists()); }
+            else { assert!(reply.get("result").is_some(),"{reply}"); assert_eq!(std::fs::read_to_string(native).unwrap(),"native collaborator"); }
+            let requests:Vec<Value>=std::fs::read_to_string(fixture.root().join(format!("agy-{role}-requests.ndjson")))
+                .unwrap().lines().map(|line|serde_json::from_str(line).unwrap()).collect();
+            let new=requests.iter().find(|frame|frame["method"]=="session/new").unwrap();
+            assert_eq!(new["params"]["mcpServers"].as_array().unwrap().len(),1);
+            let rules=new["params"]["_meta"]["antigravity"]["systemPrompt"]["append"].as_str().unwrap();
+            assert!(rules.contains(if role=="main" {"Role: 主会话 / main session"} else {"Role: 协作会话 / collaborator session"}));
+            assert!(rules.contains("workspace_execute"));
+        }
+    }
+    std::fs::write(fixture.root().join(format!("release-{engine_name}-collaborator")),"").unwrap();
+    wait_until("native role collaborator retirement",||retired(&child_run)==Some(true)).await;
+    let (status,waited)=host_rpc(&root_server,"task_wait",
+        serde_json::json!({"branch_ids":[branch],"timeout_seconds":1})).await;
+    assert!(status.is_success(),"{waited}");
+    assert_eq!(waited["result"]["branches"][0]["receipt"]["summary"],"role fixture reply");
+    assert!(waited["result"]["branches"][0]["returnBudget"]["textBytes"].as_u64().unwrap()>0);
+    assert!(waited["result"]["branches"][0].get("result").is_none());
+    std::fs::write(fixture.root().join(format!("release-{engine_name}-main")),"").unwrap();
+    wait_until("native role main retirement",||retired(&run)==Some(true)).await;
+    assert_eq!(std::fs::read_to_string(native_settings).unwrap(),permissive,
+        "role isolation must not rewrite the user's native permission settings");
+}
+
+#[tokio::test]
+async fn a_connected_main_session_cannot_drop_its_role_using_an_unregistered_directory() {
+    if !in_isolated_role_child("a_connected_main_session_cannot_drop_its_role_using_an_unregistered_directory") { return; }
+    let fixture = TestHarness::new().unwrap();
+    write_fake_cli(&fixture,"claude",false);
+    let (app,_) = build_app(&fixture);
+    install_recording_coordinator(&app);
+    let workspace = fixture.root().join("ws").to_string_lossy().into_owned();
+    let result = engine::send_message_inner(app.state::<AppState>().inner(),"claude".into(),workspace,None,
+        "bounded role probe".into(),None,None,None,Some("bypass".into()),None,Some("unregistered-main".into()),None,None).await;
+    assert_eq!(result.err().expect("unregistered main session launched"),
+        "Register this local workspace before starting a main session with host tools");
+    assert!(leader_marks(&fixture).is_empty());
+}
+
+#[tokio::test]
+async fn cursor_native_roles_keep_host_tools_and_private_permissions() {
+    native_role_transport_case("cursor_native_roles_keep_host_tools_and_private_permissions","cursor").await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn agy_native_roles_enforce_stdio_callbacks_and_private_permissions() {
+    native_role_transport_case("agy_native_roles_enforce_stdio_callbacks_and_private_permissions","agy").await;
 }
 
 #[tokio::test]
@@ -758,6 +1232,10 @@ async fn fixed_instructions_codex_resume_after_compaction_preserves_user_config_
         assert!(events.lock().unwrap().iter().any(|e| e["runId"] == run && e["kind"] == "compaction"));
     }
     let frames = fake_requests(&fixture);
+    let startup_methods: Vec<_> = frames.iter().filter_map(|frame| frame["method"].as_str())
+        .filter(|method| matches!(*method, "model/list" | "thread/start" | "thread/resume"))
+        .collect();
+    assert_eq!(startup_methods, ["model/list", "thread/start", "model/list", "thread/resume"]);
     let threads: Vec<_> = frames.iter().filter(|f| f["method"] == "thread/start" || f["method"] == "thread/resume").collect();
     assert_eq!(threads.len(), 2);
     for (index, frame) in threads.iter().enumerate() {
@@ -965,12 +1443,18 @@ async fn codex_steer_cancel_wakes_pending_acknowledgement() {
 }
 
 const ORDINARY_TASK_GUIDANCE: &str = concat!(
-    "Collaboration is available for this task without a separate mode. You retain responsibility for decisions, integration and acceptance. ",
-    "Delegate within the user's task when useful and verify deliverables before reporting completion. ",
-    "Each child sees only its task and shares workspace files: specify scope and coordinate edits. ",
-    "Operate only direct children you created. Existing chats contacted with send_message remain independent. ",
-    "Use task_wait when results are needed. TTL expiry prompts inspection, not termination. Completion preserves conversations.",
+    "You are the main session. Solve tasks directly in your current workspace with native tools when they can be handled atomically here. ",
+    "Only when work belongs to another atomic workspace (for its own skills, prompts, rules or files) or benefits from parallel/context isolation, ",
+    "dispatch a collaboration session with task_spawn(workspace_path=...) and verify its delivered result. ",
+    "Every collaboration session receives its assignment and shares workspace files in its assigned directory. ",
+    "Specify each assignment's write scope and keep one writer per file or deliverable. Manage only collaboration sessions assigned by this session. ",
+    "Existing chats remain independent. Use task_wait to collect results. TTL expiry prompts inspection. Completion preserves conversations.",
 );
+
+fn main_role_instructions() -> String {
+    format!("{ORDINARY_TASK_GUIDANCE}\n\n{}",
+        include_str!("../../src/features/interactive-answer/capability-instructions.txt"))
+}
 
 async fn first_root_live_case(name: &str, root_engine: &str) {
     if !in_coordinator_child(name) { return; }
@@ -986,7 +1470,7 @@ async fn first_root_live_case(name: &str, root_engine: &str) {
     let (app, events) = build_app(&fixture);
     let state = app.state::<AppState>();
     register_root_workspace(state.inner(), &workspace);
-    install_recording_coordinator(state.inner());
+    install_recording_coordinator(&app);
     // Ordinary first sends must not write a mode marker, even when the legacy
     // table remains present for stored-data migration.
     state.db.0.lock().execute_batch("CREATE TRIGGER reject_legacy_role_write BEFORE INSERT ON leader_roles BEGIN SELECT RAISE(ABORT, 'ordinary task must not write a role'); END;").unwrap();
@@ -1008,10 +1492,14 @@ async fn first_root_live_case(name: &str, root_engine: &str) {
     if root_engine == "claude" {
         let args = claude_args(&fixture);
         let instructions = std::fs::read_to_string(fixture.root().join("ws/claude-system.txt")).unwrap();
-        assert!(args.contains("--append-system-prompt-file"), "missing initial root prompt file: {args}");
-        let expected_instructions = format!("{ORDINARY_TASK_GUIDANCE}\n\n{}",
-            include_str!("../../src/features/interactive-answer/capability-instructions.txt"));
+        assert!(args.contains("--append-system-prompt-file"), "missing initial root prompt file");
+        let expected_instructions = main_role_instructions();
         assert_eq!(instructions, expected_instructions, "incomplete initial root system guidance");
+        let argv = haiku_cli_args(&fixture);
+        // Under default AUTO_NATIVE_ROLE_ISOLATION=false, ordinary local chats keep
+        // native tools and user settings while mounting the host MCP bridge.
+        assert!(!argv.windows(2).any(|pair| pair == ["--tools", "AskUserQuestion"]));
+        assert!(argv.windows(2).any(|pair| pair[0] == "--mcp-config"));
         let tasks = std::fs::read_to_string(fixture.root().join("ws/claude-tasks.ndjson")).unwrap();
         assert_eq!(tasks.lines().count(), 1);
         assert!(tasks.contains("first root task"));
@@ -1019,10 +1507,11 @@ async fn first_root_live_case(name: &str, root_engine: &str) {
         wait_until("Codex first task", || fake_requests(&fixture).iter().any(|frame| frame["method"] == "turn/start")).await;
         let requests = fake_requests(&fixture);
         let thread = requests.iter().find(|frame| frame["method"] == "thread/start").unwrap();
-        let expected_instructions = format!("{ORDINARY_TASK_GUIDANCE}\n\n{}",
-            include_str!("../../src/features/interactive-answer/capability-instructions.txt"));
+        let expected_instructions = main_role_instructions();
         assert_eq!(thread["params"]["developerInstructions"].as_str().unwrap(), expected_instructions,
             "Codex must preserve the complete task role followed by the presentation capability text");
+        // Under default AUTO_NATIVE_ROLE_ISOLATION=false, Codex is not forced into read-only lockdown.
+        assert_ne!(thread["params"]["sandbox"], "read-only");
         let configured = requests.iter().position(|frame| frame["method"] == "thread/start").unwrap();
         let first_turn = requests.iter().position(|frame| frame["method"] == "turn/start").unwrap();
         assert!(configured < first_turn, "root guidance must precede the first model turn");
@@ -1070,6 +1559,41 @@ async fn first_root_codex_guidance_and_tools_before_indexing() {
     first_root_live_case("first_root_codex_guidance_and_tools_before_indexing", "codex").await;
 }
 
+#[tokio::test]
+async fn registered_codex_rejects_unverified_role_config_before_model_and_recovers() {
+    if !in_isolated_role_child("registered_codex_rejects_unverified_role_config_before_model_and_recovers") { return; }
+    let fixture=TestHarness::new().unwrap();
+    write_fake_codex_app_server(&fixture);
+    #[cfg(windows)] let cli=fixture.root().join("bin/codex.ps1");
+    #[cfg(unix)] let cli=fixture.root().join("bin/codex");
+    let script=std::fs::read_to_string(&cli).unwrap();
+    #[cfg(windows)] let script=script.replace("Apply-FixtureConfig $reply.result.config",
+        "Apply-FixtureConfig $reply.result.config\r\n$reply.result.config.features.PSObject.Properties.Remove('shell_tool')");
+    #[cfg(unix)] let script=script.replace("features.*)","features.shell_tool) ;;\n            features.*)");
+    std::fs::write(&cli,script).unwrap();
+    let workspace=fixture.root().join("ws").to_string_lossy().to_string();
+    let (app,events)=build_app(&fixture);
+    let state=app.state::<AppState>();
+    register_root_workspace(state.inner(),&workspace);
+    install_recording_coordinator(&app);
+    let rejected="unverified-role-config";
+    engine::ordinary_task_test_send(state.inner(),"main","codex".into(),workspace.clone(),None,rejected.into()).await.unwrap();
+    wait_until("Codex role configuration refusal",||retired(rejected)==Some(true)).await;
+    assert_eq!(count(&events,rejected,&["error"]),1);
+    assert_eq!(count(&events,rejected,&["session","delta","done"]),0);
+    let requests=fake_requests(&fixture);
+    assert!(requests.iter().any(|frame|frame["method"]=="config/read"));
+    assert!(requests.iter().all(|frame|frame["method"]!="thread/start"&&frame["method"]!="turn/start"));
+    assert!(state.processes.0.lock().unwrap().is_empty());
+    write_fake_codex_app_server(&fixture);
+    let retry="verified-role-config";
+    engine::ordinary_task_test_send(state.inner(),"main","codex".into(),workspace,None,retry.into()).await.unwrap();
+    wait_until("Codex verified configuration retry",||retired(retry)==Some(true)).await;
+    assert_eq!(count(&events,retry,&["error"]),0,"{:?}",events.lock().unwrap());
+    assert_eq!(count(&events,retry,&["done"]),1);
+    assert_eq!(fake_requests(&fixture).iter().filter(|frame|frame["method"]=="turn/start").count(),1);
+}
+
 async fn first_root_rejection_case(name: &str, engine_name: &str, failure: &str) {
     if !in_coordinator_child(name) { return; }
     let fixture = TestHarness::new().unwrap();
@@ -1079,7 +1603,7 @@ async fn first_root_rejection_case(name: &str, engine_name: &str, failure: &str)
     let (app, events) = build_app(&fixture);
     let state = app.state::<AppState>();
     register_root_workspace(state.inner(), &workspace);
-    install_recording_coordinator(state.inner());
+    install_recording_coordinator(&app);
     let session = if engine_name == "claude" { "fake-hang-1" } else { "fake-codex-thread" };
     if failure == "storage" {
         // New parents no longer persist roles. Make the authority lookup fail
@@ -1134,7 +1658,7 @@ async fn first_root_command_rejects_nonmain_resumed_remote_and_unregistered() {
     let (app, events) = build_app(&fixture);
     let state = app.state::<AppState>();
     register_root_workspace(state.inner(), &workspace);
-    install_recording_coordinator(state.inner());
+    install_recording_coordinator(&app);
     for (window, engine_name, path, session) in [
         ("web", "claude", workspace.clone(), None),
         ("main", "claude", workspace.clone(), Some("saved-session".into())),
@@ -1155,8 +1679,7 @@ async fn first_root_command_rejects_nonmain_resumed_remote_and_unregistered() {
     wait_for_settlement(&app, &events).await;
     assert_eq!(state.db.0.lock().query_row("SELECT COUNT(*) FROM leader_roles", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
     assert!(!claude_args(&fixture).contains("You are this chat's Leader"));
-    let expected_instructions = format!("{ORDINARY_TASK_GUIDANCE}\n\n{}",
-        include_str!("../../src/features/interactive-answer/capability-instructions.txt"));
+    let expected_instructions = main_role_instructions();
     assert_eq!(std::fs::read_to_string(fixture.root().join("ws/claude-system.txt")).unwrap(), expected_instructions);
 }
 
@@ -1179,7 +1702,7 @@ async fn first_root_stop_before_identity_case(name: &str, engine_name: &str) {
     let (app, events) = build_app(&fixture);
     let state = app.state::<AppState>();
     register_root_workspace(state.inner(), &workspace);
-    install_recording_coordinator(state.inner());
+    install_recording_coordinator(&app);
     let run = "root-stopped-before-sid";
     engine::ordinary_task_test_send(state.inner(), "main", engine_name.into(), workspace.clone(), None, run.into()).await.unwrap();
     wait_until("engine waiting before native identity", || {
@@ -1227,7 +1750,7 @@ async fn first_root_real_scanner_indexes_own_transcript_before_native_header() {
     let (app, events) = build_app(&fixture);
     let state = app.state::<AppState>();
     register_root_workspace(state.inner(), &workspace);
-    install_recording_coordinator(state.inner());
+    install_recording_coordinator(&app);
     let run = "root-before-scanner-header";
     engine::ordinary_task_test_send(state.inner(), "main", "claude".into(), workspace.clone(), None, run.into()).await.unwrap();
     wait_until("fake CLI first task before native header", || {
@@ -1280,7 +1803,7 @@ async fn coordinator_accepts_real_retries_of_completed_isolated_run_ids() {
     let workspace = fixture.root().join("ws").to_string_lossy().to_string();
     let (app, chat_events) = build_app(&fixture);
     let state = app.state::<AppState>();
-    let deleted = install_recording_coordinator(state.inner());
+    let deleted = install_recording_coordinator(&app);
     for (source, event_name) in [
         (Source::Plugin, ccgui_next_lib::event_sink::PLUGIN_AGENT_EVENT_NAME),
         (Source::Mission, ccgui_next_lib::event_sink::MISSION_AGENT_EVENT_NAME),
@@ -1330,7 +1853,7 @@ async fn coordinator_rejected_retry_cannot_retire_the_previous_run() {
     let workspace = fixture.root().join("ws").to_string_lossy().to_string();
     let (app, chat_events) = build_app(&fixture);
     let state = app.state::<AppState>();
-    install_recording_coordinator(state.inner());
+    install_recording_coordinator(&app);
     let (events, _listener) = capture(&app, ccgui_next_lib::event_sink::PLUGIN_AGENT_EVENT_NAME);
     let run = "retry-window";
     let send = || engine::isolated_send_test_support::send(
@@ -1389,7 +1912,7 @@ async fn coordinator_managed_child_never_claims_a_colliding_session() {
             [&workspace],
         ).unwrap();
     }
-    let deleted = install_recording_coordinator(state.inner());
+    let deleted = install_recording_coordinator(&app);
     let caller = ccgui_next_lib::leader::Caller {
         run_id: "parent-run".into(),
         engine: "claude".into(),
@@ -1477,7 +2000,7 @@ async fn coordinator_marks_only_managed_child_processes() {
     let mut settings = ccgui_next_lib::settings::read_settings().unwrap();
     settings.codex_service_tier = Some("priority".into());
     let workspace = fixture.root().join("ws").to_string_lossy().to_string();
-    let (app, _chat_events) = build_app(&fixture);
+    let (app, chat_events) = build_app(&fixture);
     ccgui_next_lib::settings::update_app_settings(app.handle().clone(), settings).unwrap();
     let state = app.state::<AppState>();
     ccgui_next_lib::leader::prepare_run(&state.db, "schema-only", "pi", None, &workspace, None).unwrap();
@@ -1490,7 +2013,7 @@ async fn coordinator_marks_only_managed_child_processes() {
             [&workspace],
         ).unwrap();
     }
-    install_recording_coordinator(state.inner());
+    install_recording_coordinator(&app);
     let caller = ccgui_next_lib::leader::Caller {
         run_id: "parent-run".into(),
         engine: "claude".into(),
@@ -1509,6 +2032,7 @@ async fn coordinator_marks_only_managed_child_processes() {
         if engine == "codex" { codex_branch = spawned["branch"]["id"].as_str().unwrap().to_string(); }
         let run = spawned["branch"]["runId"].as_str().unwrap().to_string();
         wait_until(&format!("{engine} child retirement"), || retired(&run) == Some(true)).await;
+        assert_eq!(count(&chat_events,&run,&["error"]),0,"{:?}",chat_events.lock().unwrap());
     }
     assert_eq!(leader_marks(&fixture), ["claude:[1]", "codex:[1]"]);
     assert_codex_service_tier(&fixture, "default");
@@ -1534,14 +2058,14 @@ async fn coordinator_marks_only_managed_child_processes() {
     wait_until("Codex task_send retirement", || retired(continued_run) == Some(true)).await;
     assert_codex_service_tier(&fixture, "default");
 
-    // Null app preference must still emit an explicit default over CLI config.
+    // Null app preference must still emit an explicit default over CLI config when child tier is unset.
     let mut settings = ccgui_next_lib::settings::read_settings().unwrap();
     settings.codex_service_tier = None;
     ccgui_next_lib::settings::update_app_settings(app.handle().clone(), settings.clone()).unwrap();
     engine::send_message(
         app.state(), "codex".into(), workspace.clone(), Some("fake-codex-thread".into()),
         "child follow-up".into(), None, None, None, Some("auto".into()), None,
-        Some("codex-child-tab".into()), None, None, None, Some("priority".into()),
+        Some("codex-child-tab".into()), None, None, None, None,
     ).await.unwrap();
     wait_until("Codex child tab retirement", || retired("codex-child-tab") == Some(true)).await;
     assert_codex_service_tier(&fixture, "default");
@@ -1550,9 +2074,74 @@ async fn coordinator_marks_only_managed_child_processes() {
     assert_eq!(leader_marks(&fixture).last().unwrap(), "codex:[1]");
     assert_eq!(ccgui_next_lib::settings::read_settings().unwrap().codex_service_tier, None);
 
+    // Collaborating Codex tab can independently enable Fast/priority without mutating global settings.
+    ccgui_next_lib::history::reader::remember_codex_session_service_tier(
+        app.state(), "fake-codex-thread".into(), Some("priority".into()),
+    ).unwrap();
+    engine::send_message(
+        app.state(), "codex".into(), workspace.clone(), Some("fake-codex-thread".into()),
+        "child priority follow-up".into(), None, None, None, Some("auto".into()), None,
+        Some("codex-child-priority-tab".into()), None, None, None, Some("priority".into()),
+    ).await.unwrap();
+    wait_until("Codex child priority tab retirement", || retired("codex-child-priority-tab") == Some(true)).await;
+    assert_codex_service_tier(&fixture, "priority");
+    assert_eq!(fake_requests(&fixture).iter().rev().find(|frame| frame["method"] == "thread/resume").unwrap()["params"]["config"]["service_tier"], "priority");
+    assert_eq!(leader_marks(&fixture).last().unwrap(), "codex:[1]");
+    assert_eq!(ccgui_next_lib::settings::read_settings().unwrap().codex_service_tier, None);
+
+    // task_send inherits the stored child tier, and explicit reset returns to default.
+    let priority_send = ccgui_next_lib::leader::dispatch(state.inner(), caller.clone(), "task_send", serde_json::json!({
+        "request_id":"codex-continue-priority", "branch_id":codex_branch, "message":"parent priority follow-up",
+    })).await.unwrap();
+    let priority_run = priority_send["branch"]["runId"].as_str().unwrap().to_string();
+    wait_until("Codex task_send priority retirement", || retired(&priority_run) == Some(true)).await;
+    assert_codex_service_tier(&fixture, "priority");
+    ccgui_next_lib::history::reader::remember_codex_session_service_tier(
+        app.state(), "fake-codex-thread".into(), Some("default".into()),
+    ).unwrap();
+    engine::send_message(
+        app.state(), "codex".into(), workspace.clone(), Some("fake-codex-thread".into()),
+        "child reset follow-up".into(), None, None, None, Some("auto".into()), None,
+        Some("codex-child-reset-tab".into()), None, None, None, None,
+    ).await.unwrap();
+    wait_until("Codex child reset tab retirement", || retired("codex-child-reset-tab") == Some(true)).await;
+    assert_codex_service_tier(&fixture, "default");
+    assert_eq!(ccgui_next_lib::settings::read_settings().unwrap().codex_service_tier, None);
+
+    // task_spawn supports optional Codex service_tier and validates unsupported/invalid values.
+    let mut fast_reply = auto_review_thread_reply();
+    fast_reply["result"]["thread"]["id"] = serde_json::json!("fake-codex-fast-thread");
+    write_fake_codex_responses(&fixture, vec![
+        ("thread/start", vec![fast_reply]),
+        ("turn/start", vec![
+            serde_json::json!({"id":REPLY_ID,"result":{"turn":{"id":"fast-turn"}}}),
+            serde_json::json!({"method":"turn/completed","params":{"threadId":"fake-codex-fast-thread","turn":{"id":"fast-turn","status":"completed"}}}),
+        ]),
+    ]);
+    let spawned_fast = ccgui_next_lib::leader::dispatch(state.inner(), caller.clone(), "task_spawn", serde_json::json!({
+        "request_id": "mark-codex-fast", "engine": "codex", "title": "fast collab", "task": "fast task",
+        "model": "gpt-6-astra", "service_tier": "priority",
+    })).await.unwrap();
+    let fast_run = spawned_fast["branch"]["runId"].as_str().unwrap().to_string();
+    wait_until("Codex fast spawn retirement", || retired(&fast_run) == Some(true)).await;
+    assert_codex_service_tier(&fixture, "priority");
+    assert_eq!(fake_requests(&fixture).iter().rev().find(|frame| frame["method"] == "thread/start").unwrap()["params"]["config"]["service_tier"], "priority");
+    assert_eq!(ccgui_next_lib::settings::read_settings().unwrap().codex_service_tier, None);
+
+    for (req_id, payload) in [
+        ("invalid-tier-claude", serde_json::json!({"request_id":"invalid-tier-claude","engine":"claude","title":"bad","task":"bad","model":"sonnet","service_tier":"priority"})),
+        ("invalid-tier-value", serde_json::json!({"request_id":"invalid-tier-value","engine":"codex","title":"bad","task":"bad","model":"gpt-6-astra","service_tier":"fast"})),
+        ("invalid-tier-ultrafast", serde_json::json!({"request_id":"invalid-tier-ultrafast","engine":"codex","title":"bad","task":"bad","model":"gpt-6-astra","service_tier":"ultrafast"})),
+    ] {
+        let err = ccgui_next_lib::leader::dispatch(state.inner(), caller.clone(), "task_spawn", payload)
+            .await.err().unwrap_or_else(|| panic!("{req_id} should reject invalid service_tier"));
+        assert!(err.contains("service_tier") || err.contains("ultrafast") || err.contains("Codex"), "{req_id}: {err}");
+    }
+
     // The ordinary Codex root still honors the user's Fast selection.
     settings.codex_service_tier = Some("priority".into());
     ccgui_next_lib::settings::update_app_settings(app.handle().clone(), settings).unwrap();
+    write_fake_codex_app_server(&fixture);
     let mut root_reply = auto_review_thread_reply();
     root_reply["result"]["thread"]["id"] = serde_json::json!("ordinary-codex-root");
     write_fake_codex_responses(&fixture, vec![
@@ -1580,6 +2169,7 @@ async fn codex_service_tier_override_is_per_launch_and_validated() {
     let workspace = fixture.root().join("ws").to_string_lossy().to_string();
     for (index, (global, requested, expected)) in [
         (Some("default"), Some("priority"), "priority"),
+        (Some("default"), Some("ultrafast"), "ultrafast"),
         (Some("priority"), Some("default"), "default"),
         (Some("priority"), None, "priority"),
     ].into_iter().enumerate() {
@@ -1612,7 +2202,7 @@ fn assert_codex_service_tier(fixture: &TestHarness, expected: &str) {
     let tier = args.windows(2).filter(|pair| pair[0] == "-c")
         .filter_map(|pair| pair[1].strip_prefix("service_tier="))
         .last();
-    assert_eq!(tier, Some(format!("\"{expected}\"").as_str()), "effective CLI tier: {args:?}");
+    assert_eq!(tier, Some(format!("\"{expected}\"").as_str()), "effective CLI tier must match the requested task tier");
 }
 
 #[tokio::test]
@@ -1643,7 +2233,7 @@ async fn completed_delegation_remains_readable_while_human_continues_child() {
         conn.execute("INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms)
             VALUES('claude','delegating-parent',?1,'fixture',0,0)", [&workspace]).unwrap();
     }
-    install_recording_coordinator(state.inner());
+    install_recording_coordinator(&app);
     let caller = ccgui_next_lib::leader::Caller {
         run_id: "parent-waiting".into(), engine: "claude".into(),
         session_id: "delegating-parent".into(), workspace_path: workspace.clone(),
@@ -1658,7 +2248,8 @@ async fn completed_delegation_remains_readable_while_human_continues_child() {
     let spawned = ccgui_next_lib::leader::dispatch(state.inner(), caller.clone(), "task_spawn", spawn_args.clone()).await.unwrap();
     let branch_id = spawned["branch"]["id"].as_str().unwrap().to_string();
     let delegated_run = spawned["branch"]["runId"].as_str().unwrap().to_string();
-    wait_until("delegated turn initial output", || count(&events, &delegated_run, &["delta"]) == 1).await;
+    wait_until("delegated turn initial output", || count(&events, &delegated_run, &["delta","error"]) > 0).await;
+    assert_eq!(count(&events,&delegated_run,&["error"]),0,"{:?}",events.lock().unwrap());
     let delegated_input = fake_requests(&fixture).into_iter().find(|request| request["method"] == "turn/start").unwrap()["params"]["input"][0]["text"].as_str().unwrap().to_string();
     assert!(delegated_input.contains("[Message from CC GUI "));
     assert!(delegated_input.contains("\"session_id\":\"delegating-parent\""));
@@ -1675,7 +2266,11 @@ async fn completed_delegation_remains_readable_while_human_continues_child() {
     assert_eq!(waited["timedOut"], false);
     assert_eq!(waited["branches"][0]["delegation"]["requestId"], "original-delegation");
     assert_eq!(waited["branches"][0]["delegation"]["state"], "completed");
-    assert_eq!(waited["branches"][0]["delegation"]["result"], "delegated reply after guidance");
+    assert_eq!(waited["branches"][0]["receipt"]["summary"], "delegated reply after guidance");
+    assert_eq!(waited["branches"][0]["receipt"]["hostVerified"], false);
+    assert!(waited["branches"][0]["delegation"].get("result").is_none());
+    let first_budget = waited["branches"][0]["returnBudget"]["textBytes"].as_u64().unwrap();
+    assert!(first_budget > 0 && first_budget <= 32768);
     assert_eq!(fake_requests(&fixture).iter().filter(|request| request["method"] == "turn/start").count(), 1);
     wait_until("delegated turn finished", || retired(&delegated_run) == Some(true)).await;
 
@@ -1704,9 +2299,24 @@ async fn completed_delegation_remains_readable_while_human_continues_child() {
     assert_eq!(branch["delegation"]["requestId"], "original-delegation");
     assert_eq!(branch["delegation"]["runId"], delegated_run);
     assert_eq!(branch["delegation"]["state"], "completed");
-    assert_eq!(branch["delegation"]["result"], "delegated reply after guidance");
-    assert_eq!(branch["delegation"]["taskPreview"], "original parent assignment");
-    assert!(branch["delegation"].get("task").is_none());
+    assert_eq!(branch["receipt"]["summary"], "delegated reply after guidance");
+    for field in ["result", "task", "taskPreview", "images"] {
+        assert!(branch["delegation"].get(field).is_none(), "model delivery leaked {field}");
+    }
+    assert!(branch["returnBudget"]["textBytes"].as_u64().unwrap() > first_budget,
+        "repeated reads must consume the same cumulative task budget");
+    // Projection removes raw content only from model delivery. Persisted chat
+    // evidence and the original assignment remain available for human review.
+    let stored = stored_branch(state.inner(), &branch_id);
+    assert_eq!(stored["task"], "original parent assignment");
+    assert!(stored.get("delegation").is_none(), "legacy branch-record shape must remain compatible");
+    let raw: String = state.db.0.lock().query_row(
+        "SELECT record_json FROM leader_requests WHERE request_id='original-delegation'", [], |row| row.get(0),
+    ).unwrap();
+    let stored_request: Value = serde_json::from_str(&raw).unwrap();
+    let persisted = &stored_request["response"]["branch"]["$ccguiDelegation"]["delegation"];
+    assert_eq!(persisted["result"], "delegated reply after guidance");
+    assert_eq!(persisted["task"], "original parent assignment");
 
     let processes = Arc::clone(&state.processes);
     assert!(tokio::task::spawn_blocking(move || processes.kill("human-child-run")).await.unwrap());
@@ -1817,6 +2427,7 @@ async fn send_message_streams_events_end_to_end() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn auto_title_origin_local_send_adopts_native_identity_and_retires_after_exit() {
+    if !in_coordinator_child("auto_title_origin_local_send_adopts_native_identity_and_retires_after_exit") { return; }
     let fixture = TestHarness::new().unwrap();
     write_fake_cli_with_origin_gate(&fixture, "claude", false, true);
     let workspace = fixture.root().join("ws");
@@ -1824,6 +2435,7 @@ async fn auto_title_origin_local_send_adopts_native_identity_and_retires_after_e
     let (app, events) = build_app(&fixture);
     let state = app.state::<AppState>();
     register_root_workspace(state.inner(), &workspace_path);
+    install_recording_coordinator(&app);
     assert_ne!(
         ccgui_next_lib::settings::read_settings().unwrap_or_default().auto_title_enabled,
         Some(true),
@@ -1877,12 +2489,14 @@ async fn auto_title_origin_local_send_adopts_native_identity_and_retires_after_e
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn auto_title_origin_isolated_sends_never_register_even_in_a_local_workspace() {
+    if !in_coordinator_child("auto_title_origin_isolated_sends_never_register_even_in_a_local_workspace") { return; }
     let fixture = TestHarness::new().unwrap();
     write_fake_cli_with_origin_gate(&fixture, "claude", false, true);
     let workspace = fixture.root().join("ws");
     let workspace_path = workspace.to_string_lossy().to_string();
     let (app, chat_events) = build_app(&fixture);
     register_root_workspace(app.state::<AppState>().inner(), &workspace_path);
+    install_recording_coordinator(&app);
     assert_ne!(
         ccgui_next_lib::settings::read_settings().unwrap_or_default().auto_title_enabled,
         Some(true)
@@ -1892,6 +2506,12 @@ async fn auto_title_origin_isolated_sends_never_register_even_in_a_local_workspa
         (Source::Mission, ccgui_next_lib::event_sink::MISSION_AGENT_EVENT_NAME),
         (Source::ConstrainedChat, ENGINE_EVENT_NAME),
     ] {
+        // Each fresh native process owns a distinct session, as real CLIs do.
+        // Reusing one fake ID would manufacture an isolated-to-GUI identity claim.
+        let session=format!("title-fixture-{source:?}");
+        let path=write_fake_cli_with_origin_gate(&fixture,"claude",false,true);
+        let script=std::fs::read_to_string(&path).unwrap().replace("fake-session-123",&session);
+        std::fs::write(path,script).unwrap();
         let events = Arc::new(Mutex::new(Vec::<Value>::new()));
         let captured = Arc::clone(&events);
         let listener = app.listen_any(event_name, move |event| {
@@ -1914,10 +2534,10 @@ async fn auto_title_origin_isolated_sends_never_register_even_in_a_local_workspa
         {
             let collected = events.lock().unwrap();
             let session = collected.iter().find(|event| event["runId"] == run && event["kind"] == "session").unwrap();
-            assert_eq!(session["data"], "fake-session-123");
+            assert_eq!(session["data"],format!("title-fixture-{source:?}"));
             let done = collected.iter().find(|event| event["runId"] == run && event["kind"] == "done").unwrap();
             assert_eq!(done["sourceRunId"], run);
-            assert_eq!(done["sessionId"], "fake-session-123");
+            assert_eq!(done["sessionId"],format!("title-fixture-{source:?}"));
             assert_eq!(done["data"]["usage"]["output_tokens"], 5);
             assert_ne!(done["data"]["interrupted"], true);
         }

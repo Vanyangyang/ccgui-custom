@@ -1,23 +1,7 @@
-//! Codex adapter probe: drives the REAL send_message + run_reader pipeline
-//! (tokio select + 500ms usage-tail poll) against a fake `codex` CLI that
-//! mimics `codex exec --json` output, to check the turn always settles with a
-//! `done` event - including when the final agent_message is a very long line
-//! that spans multiple pipe reads (the select tick can land mid-line).
-//!
-//! The fake CLI is placed in `%APPDATA%\npm`, the FIRST extra search path
-//! `resolve::find_cli_binary` probes on Windows (before PATH), so the real
-//! codex install is never consulted. APPDATA/USERPROFILE/LOCALAPPDATA are
-//! redirected into the temp home so no real user state is touched.
-//!
-//! No Tauri app is built: the state is constructed directly and the sink
-//! writes into a capturing `Emit`. `tauri::test::mock_builder` links the GUI
-//! crates into the test exe, which then fails to load on Windows without a
-//! comctl32 v6 manifest (0xc0000139) - the app exe gets one from tauri-build,
-//! a bare `cargo test` binary does not.
-//!
-//! Windows-only: the fake CLI is a .cmd shim resolved via the %APPDATA%\npm
-//! probe path, which does not exist on unix — there the real codex install
-//! would be spawned instead. The whole target is gated accordingly.
+//! Offline Windows Codex app-server probe. Each test runs in a separate test
+//! process and an explicitly selected temporary desktop profile. A pinned Node
+//! fixture emits real stdio protocol frames, including a 400 KiB response split
+//! across pipe reads. No engine credentials or installed application are used.
 #![cfg(target_os = "windows")]
 
 use ccgui_next_lib::db::Db;
@@ -26,8 +10,9 @@ use ccgui_next_lib::event_sink::{BroadcastEmit, Emit, EventSink, ENGINE_EVENT_NA
 use ccgui_next_lib::AppState;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+#[path = "fixtures/offline_profile.rs"]
+mod offline_profile;
+use offline_profile::isolated;
 
 /// Collects the batched `engine://event` payloads the reader emits.
 struct Capture(Mutex<Vec<Value>>);
@@ -43,83 +28,22 @@ impl Emit for Capture {
     }
 }
 
-fn temp_home(tag: &str) -> std::path::PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("ccgui-codex-probe-{}-{}", tag, std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-/// Redirect the known-folder env vars so Windows extra search paths and the
-/// npm-prefix probe all resolve inside `home` (the fake codex.cmd then wins
-/// the binary resolution). Restores nothing - each test uses its own temp
-/// home and the guard is process-lifetime anyway.
-fn redirect_env(home: &std::path::Path) {
-    std::env::set_var("HOME", home);
+fn fixture(scenario: &str) -> std::path::PathBuf {
+    let home = offline_profile::initialize();
+    std::env::set_var("HOME", &home);
     std::env::set_var("APPDATA", home.join("appdata"));
-    std::env::set_var("USERPROFILE", home.join("profile"));
+    std::env::set_var("USERPROFILE", &home);
     std::env::set_var("LOCALAPPDATA", home.join("localappdata"));
-    ccgui_next_lib::engine::resolve::clear_search_paths_cache();
-}
-
-/// Fake codex CLI: `%APPDATA%\npm\codex.cmd` running a Node script that reads
-/// the prompt from stdin and emits codex-exec-style NDJSON, then exits.
-fn write_fake_codex(home: &std::path::Path) {
-    let bin_dir = home.join("appdata").join("npm");
+    std::env::set_var("CODEX_HOME", home.join("codex-home"));
+    let bin_dir = home.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
-    let cmd = bin_dir.join("codex.cmd");
-    std::fs::write(&cmd, "@echo off\r\nnode \"%~dp0fake-codex.js\" %*\r\n").unwrap();
-    let js = bin_dir.join("fake-codex.js");
-    // Scenario via env: the test process sets it per run. The script reads
-    // all of stdin (prompt), then writes the NDJSON events. In the "long"
-    // scenario the final agent_message is ~400KB written in small chunks
-    // with delays, so the reader's 500ms poll tick lands mid-line.
-    std::fs::write(
-        &js,
-        r#"const process = require("process");
-let prompt = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (c) => (prompt += c));
-process.stdin.on("end", () => {
-  const scenario = process.env.CODEX_PROBE_SCENARIO || "normal";
-  const out = (s) => process.stdout.write(s + "\n");
-  if (scenario === "early-error") {
-    out(JSON.stringify({ type: "turn.failed", error: { message: "failed before thread started" } }));
-    return;
-  }
-  out(JSON.stringify({ type: "thread.started", thread_id: "thread-probe-1" }));
-  if (scenario === "long") {
-    // A very long agent_message line, delivered in chunks with pauses so a
-    // 500ms poll tick lands mid-line.
-    const body = "LONG-ANSWER-START|" + "x".repeat(400 * 1024) + "|LONG-ANSWER-END";
-    const payload = JSON.stringify({ type: "item.completed", item: { id: "item_1", type: "agent_message", text: body } });
-    let i = 0;
-    const step = 8192;
-    const finish = () => {
-      out(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 2 } }));
-      setTimeout(() => process.exit(0), 50);
-    };
-    const writeNext = () => {
-      if (i < payload.length) {
-        const chunk = payload.slice(i, i + step);
-        i += step;
-        process.stdout.write(chunk);
-        setTimeout(writeNext, 8);
-      } else {
-        out("");
-        finish();
-      }
-    };
-    writeNext();
-    return;
-  }
-  out(JSON.stringify({ type: "item.completed", item: { id: "item_1", type: "agent_message", text: "hello from fake codex" } }));
-  out(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 2 } }));
-  setTimeout(() => process.exit(0), 50);
-});
-"#,
-    )
-    .unwrap();
+    std::fs::write(bin_dir.join("scenario"),scenario).unwrap();
+    let shim = bin_dir.join("codex.cmd");
+    std::fs::write(&shim,"@echo off\r\nnode \"%~dp0codex_probe.cjs\" %*\r\n").unwrap();
+    std::fs::write(bin_dir.join("codex_probe.cjs"), include_bytes!("fixtures/codex_probe.cjs")).unwrap();
+    std::fs::write(ccgui_next_lib::paths::settings_path(), serde_json::json!({"codexBin":shim}).to_string()).unwrap();
+    assert_eq!(ccgui_next_lib::settings::read_settings().unwrap().bin_override("codex"), shim.to_str());
+    home
 }
 
 fn build_state(home: &std::path::Path) -> (AppState, Arc<Capture>) {
@@ -130,6 +54,8 @@ fn build_state(home: &std::path::Path) -> (AppState, Arc<Capture>) {
     let state = AppState {
         db: Arc::new(Db::open_at(&home.join("app.db")).unwrap()),
         sink,
+        plugin_sink: EventSink::with_name(Arc::clone(&emitter), ccgui_next_lib::event_sink::PLUGIN_AGENT_EVENT_NAME),
+        mission_sink: EventSink::with_name(Arc::clone(&emitter), ccgui_next_lib::event_sink::MISSION_AGENT_EVENT_NAME),
         terminal_sink: EventSink::with_name(
             Arc::clone(&emitter),
             ccgui_next_lib::terminal::TERMINAL_OUTPUT_EVENT,
@@ -140,6 +66,7 @@ fn build_state(home: &std::path::Path) -> (AppState, Arc<Capture>) {
         web: ccgui_next_lib::web::WebAccessState::default(),
         relay: ccgui_next_lib::relay::RelayState::default(),
         dsh_host: Arc::new(ccgui_next_lib::dsh_host::DshHostState::default()),
+        agy_acp: Arc::default(),
         opencode_server: std::sync::Arc::new(
             ccgui_next_lib::engine::opencode_server::OpencodeServerState::default(),
         ),
@@ -153,7 +80,7 @@ async fn send_codex_and_wait(
     events: &Arc<Capture>,
     deadline_ms: u64,
 ) -> Vec<Value> {
-    let workspace = std::env::temp_dir().join(format!("ccgui-codex-ws-{}", std::process::id()));
+    let workspace = offline_profile::home().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let result = engine::send_message_inner(
         state,
@@ -200,25 +127,14 @@ async fn send_codex_and_wait(
 }
 
 fn collected_text(events: &[Value]) -> String {
-    events
-        .iter()
-        .filter(|e| e.get("kind").and_then(Value::as_str) == Some("message"))
-        .filter_map(|e| {
-            e.get("data")
-                .and_then(|d| d.get("text"))
-                .and_then(Value::as_str)
-        })
-        .collect()
+    events.iter().filter(|event| event["kind"] == "delta")
+        .filter_map(|event| event["data"].as_str()).collect()
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn codex_error_before_session_id_keeps_the_client_run_id() {
-    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let home = temp_home("early-error");
-    redirect_env(&home);
-    write_fake_codex(&home);
-    std::env::set_var("CODEX_PROBE_SCENARIO", "early-error");
+    if isolated("codex_error_before_session_id_keeps_the_client_run_id") { return; }
+    let home = fixture("early-error");
     let (state, events) = build_state(&home);
     let collected = send_codex_and_wait(&state, &events, 15_000).await;
     let error = collected.iter().find(|e| e["kind"] == "error").unwrap();
@@ -227,13 +143,9 @@ async fn codex_error_before_session_id_keeps_the_client_run_id() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn codex_normal_turn_settles_with_done() {
-    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let home = temp_home("normal");
-    redirect_env(&home);
-    write_fake_codex(&home);
-    std::env::set_var("CODEX_PROBE_SCENARIO", "normal");
+    if isolated("codex_normal_turn_settles_with_done") { return; }
+    let home = fixture("normal");
 
     let (state, events) = build_state(&home);
     let collected = send_codex_and_wait(&state, &events, 15_000).await;
@@ -259,13 +171,9 @@ async fn codex_normal_turn_settles_with_done() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn codex_long_final_message_settles_and_keeps_text() {
-    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let home = temp_home("long");
-    redirect_env(&home);
-    write_fake_codex(&home);
-    std::env::set_var("CODEX_PROBE_SCENARIO", "long");
+    if isolated("codex_long_final_message_settles_and_keeps_text") { return; }
+    let home = fixture("long");
 
     let (state, events) = build_state(&home);
     let collected = send_codex_and_wait(&state, &events, 20_000).await;
@@ -284,4 +192,7 @@ async fn codex_long_final_message_settles_and_keeps_text() {
         text.len(),
         &text[..text.len().min(80)]
     );
+    let body = text.strip_prefix("LONG-ANSWER-START|").unwrap().strip_suffix("|LONG-ANSWER-END").unwrap();
+    assert_eq!(body.len(),400 * 1024);
+    assert!(body.bytes().all(|byte| byte == b'x'));
 }

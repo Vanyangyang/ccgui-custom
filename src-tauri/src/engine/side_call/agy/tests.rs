@@ -10,6 +10,28 @@ fn call<'a>(schema: &'a Value) -> StructuredCall<'a> {
 fn scratch() -> PathBuf { std::env::temp_dir().join(format!("ccgui-agy-test-{}", uuid::Uuid::new_v4())) }
 
 #[test]
+fn native_settings_bom_stages_only_allowlisted_fields_without_changing_source() {
+    let root = scratch();
+    std::fs::create_dir(&root).unwrap();
+    let source = root.join("settings.json");
+    let content = concat!("\u{feff}", r#"{"modelProvider":"gemini","unknown":{"command":"\"C:\\Program Files\\AGY\\agy.exe\""},"hooks":{"startup":"forbidden"}}"#);
+    std::fs::write(&source, content).unwrap();
+    let settings = read_native_settings(&source).unwrap();
+    let schema = json!({"type":"object"});
+    let (home, _) = stage(&root, &call(&schema), &settings).unwrap();
+    let staged = std::fs::read(home.join(".gemini/antigravity-cli/settings.json")).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&staged).unwrap(), json!({"modelProvider":"gemini"}));
+    assert_eq!(std::fs::read(&source).unwrap(), content.as_bytes());
+    for invalid in ["\u{feff}{broken", "\u{feff}\u{feff}{}", "\u{feff}null"] {
+        std::fs::write(&source, invalid).unwrap();
+        assert!(read_native_settings(&source).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), invalid.as_bytes());
+        assert_eq!(std::fs::read(home.join(".gemini/antigravity-cli/settings.json")).unwrap(), staged);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn only_supported_agent_versions_are_accepted() {
     for version in ["1.3.4", "v1.4.7\n", "Antigravity CLI 1.4.9"] { assert!(version_result(version.as_bytes()).is_ok()); }
     for version in ["", "unknown", "1.2.11", "1.3.3", "1.3.4-rc1", "0.99.9"] { assert!(version_result(version.as_bytes()).is_err()); }
@@ -44,6 +66,69 @@ fn stage_imports_no_user_customizations_and_commands_keep_model_and_homes_privat
     assert!(cwd.starts_with(&root));
     assert!(crate::engine::agy::session_homes().iter().all(|path| !home.starts_with(path)));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn handoff_fits_a_full_unicode_segment_without_changing_the_observer_bound() {
+    let text = "😀".repeat(64_000) + &"m".repeat(64_000);
+    let schema = json!({"type":"object"});
+    let call = StructuredCall { input:&text, model:"gemini-4-neon-medium", effort:"", ..call(&schema) };
+    assert!(valid_call(&call, MAX_HANDOFF_INPUT_BYTES, 512));
+    assert!(!valid_call(&call, 16 * 1024, 256));
+    let home = scratch();
+    let context = Context { bin:"agy".into(), env:HashMap::new(), settings:NativeSettings::default() };
+    let command = request_command(&context, &home, &call);
+    let args = command.as_std().get_args().map(|arg| arg.to_string_lossy()).collect::<Vec<_>>();
+    assert!(args.windows(2).any(|pair| pair == ["--model", "gemini-4-neon-medium"]));
+    assert!(!args.iter().any(|arg| arg == "--effort"));
+}
+
+#[test]
+fn structured_and_handoff_effort_validation_accepts_xhigh_encoded_and_no_effort_models() {
+    for (model, effort) in [
+        ("gemini-4-neon-xhigh", "xhigh"),
+        ("gemini-4-hydrogen-xhigh", "xhigh"),
+        ("gemini-3.8-flash-high", "high"),
+        ("gemini-pro-orchestrator", ""),
+        ("gemini-pro-orchestrator", "medium"),
+        ("gemini-pro-orchestrator-neon", ""),
+        ("gemini-pro-orchestrator-neon", "medium"),
+        ("gemini-custom", "low"),
+    ] {
+        assert!(valid_effort(model, effort, false), "structured should accept {model} / {effort}");
+        assert!(valid_effort(model, effort, true), "handoff should accept {model} / {effort}");
+    }
+    for (model, effort) in [
+        ("gemini-4-neon-xhigh", "high"),
+        ("gemini-4-neon-xhigh", ""),
+        ("gemini-pro-orchestrator", "xhigh"),
+        ("gemini-pro-orchestrator-neon", "xhigh"),
+        ("gemini-custom", "xhigh"),
+        ("gemini-custom", ""),
+    ] {
+        assert!(!valid_effort(model, effort, false), "structured must reject {model} / {effort}");
+    }
+    assert!(valid_effort("gemini-4-neon-xhigh", "", true));
+    assert!(valid_effort("gemini-custom", "", true));
+    let schema = json!({"type":"object"});
+    let xhigh_call = StructuredCall { model: "gemini-4-neon-xhigh", effort: "xhigh", ..call(&schema) };
+    let home = scratch();
+    let context = Context { bin: "agy".into(), env: HashMap::new(), settings: NativeSettings::default() };
+    let command = request_command(&context, &home, &xhigh_call);
+    let args = command.as_std().get_args().map(|arg| arg.to_string_lossy()).collect::<Vec<_>>();
+    assert!(args.windows(2).any(|pair| pair == ["--model", "gemini-4-neon-xhigh"]));
+    assert!(!args.iter().any(|arg| arg == "--effort"));
+}
+
+#[tokio::test]
+async fn structured_and_handoff_return_invalid_request_on_parameter_contract_mismatch() {
+    let schema = json!({"type":"object"});
+    let mismatch = StructuredCall { model: "gemini-4-neon-xhigh", effort: "high", ..call(&schema) };
+    assert_eq!(structured(mismatch).await.unwrap_err(), SideCallError::InvalidRequest);
+    let bad_model = StructuredCall { model: "--bad-flag", effort: "medium", ..call(&schema) };
+    assert_eq!(structured(bad_model).await.unwrap_err(), SideCallError::InvalidRequest);
+    let bad_handoff = StructuredCall { model: "gemini-4-neon-xhigh", effort: "high", ..call(&schema) };
+    assert_eq!(handoff(bad_handoff).await.unwrap_err(), SideCallError::InvalidRequest);
 }
 
 #[test]

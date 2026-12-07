@@ -39,6 +39,20 @@ describe("Claude quota route isolation", () => {
     expect(ipc.claudeQuotaRead).toHaveBeenCalledWith({ cacheOnly: true, force: false, providerId: undefined, workspacePath: "C:/project" });
     expect(container.textContent).toBe("20 ready");
   });
+  it("isolates A, B and local snapshots including late responses and failed reads", async () => {
+    await render("__claude_profile__a");
+    expect(container.textContent).toBe("20 ready");
+    const pending = deferred<ClaudeQuotaSnapshot>();
+    vi.mocked(ipc.claudeQuotaRead).mockReturnValueOnce(pending.promise);
+    await render("__claude_profile__b");
+    expect(container.textContent).toBe("unknown unavailable");
+    vi.mocked(ipc.claudeQuotaRead).mockRejectedValueOnce(new Error("local failure"));
+    await render("__local_settings_json__");
+    expect(container.textContent).toBe("unknown unavailable");
+    await act(async () => pending.resolve(quota(90)));
+    expect(container.textContent).toBe("unknown unavailable");
+    expect(vi.mocked(ipc.claudeQuotaRead).mock.calls.every(([options]) => options?.cacheOnly === true && options.force === false)).toBe(true);
+  });
   it("never actively polls: event, focus and minute refresh are cache-only", async () => {
     await render();
     await act(async () => changed());
@@ -165,5 +179,21 @@ describe("Claude quota route isolation", () => {
     expect(container.textContent).toBe("20 stale");
     expect(controls.snapshot?.windows.fiveHour?.usedPercentage).toBe(20);
     expect(vi.mocked(ipc.claudeQuotaRead).mock.calls.every(([options]) => options?.cacheOnly === true)).toBe(true);
+  });
+  it("keeps shared quota visible across local Claude workspaces and reloads cache on visibility return", async () => {
+    await render(undefined, "C:/project-a");
+    expect(container.textContent).toBe("20 ready");
+    const nextCache = deferred<ClaudeQuotaSnapshot>();
+    vi.mocked(ipc.claudeQuotaRead).mockReturnValueOnce(nextCache.promise);
+    await render(undefined, "D:/project-b");
+    expect(container.textContent).toBe("20 ready");
+    await act(async () => nextCache.resolve(quota(28)));
+    expect(container.textContent).toBe("28 ready");
+
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    vi.mocked(ipc.claudeQuotaRead).mockResolvedValueOnce(quota(34));
+    await act(async () => document.dispatchEvent(new Event("visibilitychange")));
+    expect(container.textContent).toBe("34 ready");
+    expect(vi.mocked(ipc.claudeQuotaRead).mock.calls.every(([options]) => options?.cacheOnly === true && options.force === false)).toBe(true);
   });
 });

@@ -346,10 +346,20 @@ async fn run_cli(
 ) -> Result<String, String> {
     let settings = crate::settings::read_settings().unwrap_or_default();
     let bin = crate::engine::engine_bin(&settings, engine);
+    run_cli_with_bin(engine, &bin, args, workspace, limit).await
+}
+
+async fn run_cli_with_bin(
+    engine: &str,
+    bin: &str,
+    args: &[String],
+    workspace: Option<&str>,
+    limit: Duration,
+) -> Result<String, String> {
     #[cfg(windows)]
-    let mut command = guarded_windows::prepare(&bin, args)?;
+    let mut command = guarded_windows::prepare(bin, args)?;
     #[cfg(not(windows))]
-    let mut command = crate::engine::command_for_binary(&bin);
+    let mut command = crate::engine::command_for_binary(bin);
     command.env("PATH", crate::engine::resolve::cli_search_path());
     if engine == "codex" {
         command.env(
@@ -418,7 +428,7 @@ async fn run_cli(
     };
     #[cfg(windows)]
     drop(job);
-    let (stdout, _stderr) = crate::cli_lifecycle::finish_output_readers(
+    let (stdout, stderr) = crate::cli_lifecycle::finish_output_readers(
         &mut out_task,
         &mut err_task,
         Duration::from_secs(3),
@@ -431,6 +441,12 @@ async fn run_cli(
     if !status.success() {
         // Do not expose raw stdout/stderr; native plugin output can include
         // environment values, headers, or installation command payloads.
+        if engine == "agy"
+            && String::from_utf8_lossy(&stderr)
+                .contains("plugins are disabled by your organization")
+        {
+            return Err("agy_plugins_disabled_by_org".into());
+        }
         return Err(format!(
             "{engine}: plugin command failed ({status}); inspect the native CLI for details"
         ));
@@ -1394,6 +1410,62 @@ pub(crate) async fn cli_plugins_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn fake_plugin_cli(engine: &str, stderr: &str, exit_code: u8) -> Result<String, String> {
+        #[cfg(windows)]
+        let (bin, args) = (
+            "powershell.exe",
+            vec![
+                "-NoLogo".into(), "-NoProfile".into(), "-NonInteractive".into(), "-Command".into(),
+                format!("[Console]::Out.Write('fake-output-key'); [Console]::Error.Write('{stderr}'); exit {exit_code}"),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (bin, args) = (
+            "/bin/sh",
+            vec![
+                "-c".into(),
+                format!("printf fake-output-key; printf '{stderr}' >&2; exit {exit_code}"),
+            ],
+        );
+        run_cli_with_bin(engine, bin, &args, None, Duration::from_secs(20)).await
+    }
+
+    #[tokio::test]
+    async fn agy_plugin_org_policy_error_is_safe_and_specific() {
+        let diagnostic = "plugins are disabled by your organization; fake-api-key https://secret.test/?token=fake-token";
+        let error = fake_plugin_cli("agy", diagnostic, 1).await.unwrap_err();
+        assert_eq!(error, "agy_plugins_disabled_by_org");
+    }
+
+    #[tokio::test]
+    async fn plugin_other_failures_remain_generic_and_private() {
+        for (engine, diagnostic) in [
+            (
+                "claude",
+                "plugins are disabled by your organization; fake-api-key",
+            ),
+            ("agy", "unknown failure fake-api-key"),
+        ] {
+            let error = fake_plugin_cli(engine, diagnostic, 1).await.unwrap_err();
+            assert!(
+                error.starts_with(&format!("{engine}: plugin command failed (")),
+                "{error}"
+            );
+            assert!(error.ends_with("inspect the native CLI for details"));
+            assert!(!error.contains("fake-"));
+        }
+    }
+
+    #[tokio::test]
+    async fn agy_plugin_success_does_not_classify_stderr() {
+        assert_eq!(
+            fake_plugin_cli("agy", "plugins are disabled by your organization", 0)
+                .await
+                .unwrap(),
+            "fake-output-key"
+        );
+    }
 
     #[test]
     fn kimi_inventory_is_read_only_and_rejects_mutations() {

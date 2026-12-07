@@ -16,6 +16,7 @@ mod model_attribution_tests {
             command.args(["-NoProfile", "-NonInteractive", "-Command", r#"
                 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
                 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+                $catalogRequested = $false
                 while ($null -ne ($line = [Console]::ReadLine())) {
                     $request = $line | ConvertFrom-Json
                     if ($null -eq $request.id) { continue }
@@ -23,7 +24,19 @@ mod model_attribution_tests {
                         'initialize' {
                             @{id=$request.id;result=@{userAgent='codex/0.162.1'}} | ConvertTo-Json -Compress
                         }
+                        'model/list' {
+                            $catalogRequested = $true
+                            if ($env:CCGUI_MODEL_TEST_REQUEST) {
+                                @{id=$request.id;result=@{data=@(@{model=$env:CCGUI_MODEL_TEST_REQUEST})}} | ConvertTo-Json -Compress -Depth 5
+                            } else {
+                                @{id=$request.id;error=@{code=-32601;message='method not found'}} | ConvertTo-Json -Compress -Depth 5
+                            }
+                        }
                         'thread/resume' {
+                            if (!$catalogRequested) {
+                                @{id=$request.id;error=@{message='resumed before requesting the model catalog'}} | ConvertTo-Json -Compress -Depth 5
+                                exit
+                            }
                             if ($request.params.model -ne $env:CCGUI_MODEL_TEST_REQUEST -and $env:CCGUI_MODEL_TEST_REQUEST) {
                                 @{id=$request.id;error=@{message='wrong resume model'}} | ConvertTo-Json -Compress -Depth 5
                                 exit

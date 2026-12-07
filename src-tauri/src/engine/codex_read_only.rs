@@ -173,39 +173,30 @@ pub(super) fn validate_version(response: &Value) -> Result<(), String> {
 }
 
 pub(super) fn validate_config(response: &Value, isolated_home: &Path) -> Result<(), String> {
-    let config = response
-        .get("config")
-        .ok_or("Missing isolated Codex config")?;
+    let config = super::codex_config::CodexConfig::from_read_response(
+        response,
+        "Missing isolated Codex config",
+    )?;
     if !config
-        .get("mcp_servers")
-        .and_then(Value::as_object)
+        .mcp_servers_object()
         .is_some_and(|servers| servers.is_empty())
     {
         return Err("Isolated Codex planning refuses inherited MCP servers".into());
     }
-    for feature in DISABLED_FEATURES {
-        if config
-            .get("features")
-            .and_then(|features| features.get(*feature))
-            != Some(&json!(false))
-        {
-            return Err(format!(
-                "Codex planning cannot verify features.{feature} is disabled"
-            ));
-        }
-    }
-    for (field, expected) in [
-        ("notify", json!([])),
-        ("allow_login_shell", json!(false)),
-        ("sandbox_mode", json!("read-only")),
-        ("approval_policy", json!("never")),
-        ("web_search", json!("disabled")),
-        ("project_root_markers", json!([])),
-    ] {
-        if config.get(field) != Some(&expected) {
-            return Err(format!("Codex planning cannot verify {field}"));
-        }
-    }
+    config.require_features_disabled(DISABLED_FEATURES, |feature| {
+        format!("Codex planning cannot verify features.{feature} is disabled")
+    })?;
+    config.require_settings(
+        &[
+            ("notify", json!([])),
+            ("allow_login_shell", json!(false)),
+            ("sandbox_mode", json!("read-only")),
+            ("approval_policy", json!("never")),
+            ("web_search", json!("disabled")),
+            ("project_root_markers", json!([])),
+        ],
+        |field| format!("Codex planning cannot verify {field}"),
+    )?;
     let layers = response
         .get("layers")
         .and_then(Value::as_array)
@@ -399,5 +390,18 @@ mod tests {
         )
         .unwrap();
         assert!(validate_config(&config, Path::new("/private/plan-home")).is_err());
+    }
+
+    #[test]
+    fn accepts_disabled_object_code_mode_and_rejects_unverified_shapes() {
+        let mut config = safe_config();
+        config["config"]["features"]["code_mode"] =
+            json!({"enabled":false,"direct_only_tool_namespaces":["example"]});
+        assert!(validate_config(&config, Path::new("/private/plan-home")).is_ok());
+        for invalid in [json!({"enabled":true}), json!({})] {
+            let mut config = safe_config();
+            config["config"]["features"]["code_mode"] = invalid;
+            assert!(validate_config(&config, Path::new("/private/plan-home")).is_err());
+        }
     }
 }

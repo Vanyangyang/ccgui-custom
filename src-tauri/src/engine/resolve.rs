@@ -28,14 +28,20 @@ use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 /// `npm config get prefix` probing is a blocking spawn; a process-level cache
-/// (30s TTL) keeps repeated detection rounds from re-probing. Worst-case
+/// (30s TTL) keeps repeated fallback lookups from re-probing. Worst-case
 /// staleness after a fresh CLI install is one TTL.
 const RESOLUTION_CACHE_TTL: Duration = Duration::from_secs(30);
+/// `--task-worker` processes receive the host's already-discovered search paths
+/// in `WorkerConfig`; keeping that seed warm avoids repeated registry/dir scans.
+const WORKER_SEEDED_CACHE_TTL: Duration = Duration::from_secs(3600);
+const MAX_SEEDED_SEARCH_PATHS: usize = 256;
 const NPM_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const NPM_REAP_TIMEOUT: Duration = Duration::from_millis(250);
 const NPM_PREFIX_MAX_BYTES: u64 = 16 * 1024;
 
-static EXTRA_SEARCH_PATHS_CACHE: StdMutex<Option<(Vec<PathBuf>, Instant)>> = StdMutex::new(None);
+static EXTRA_SEARCH_PATHS_CACHE: StdMutex<Option<(Vec<PathBuf>, Instant, Duration)>> =
+    StdMutex::new(None);
+static NPM_GLOBAL_BIN_CACHE: StdMutex<Option<(Option<PathBuf>, Instant)>> = StdMutex::new(None);
 
 fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
     if !paths.iter().any(|existing| paths_equal(existing, &path)) {
@@ -473,11 +479,6 @@ fn get_extra_search_paths() -> Vec<PathBuf> {
         }
     }
 
-    let seed_paths = build_seed_search_paths(None, &paths);
-    if let Some(npm_global_bin) = discover_npm_global_bin_dir(&seed_paths) {
-        push_unique_path(&mut paths, npm_global_bin);
-    }
-
     paths
 }
 
@@ -485,21 +486,75 @@ pub fn clear_search_paths_cache() {
     if let Ok(mut guard) = EXTRA_SEARCH_PATHS_CACHE.lock() {
         *guard = None;
     }
+    if let Ok(mut guard) = NPM_GLOBAL_BIN_CACHE.lock() {
+        *guard = None;
+    }
 }
 
 fn cached_extra_search_paths() -> Vec<PathBuf> {
     if let Ok(guard) = EXTRA_SEARCH_PATHS_CACHE.try_lock() {
-        if let Some((paths, cached_at)) = guard.as_ref() {
-            if cached_at.elapsed() <= RESOLUTION_CACHE_TTL {
+        if let Some((paths, cached_at, ttl)) = guard.as_ref() {
+            if cached_at.elapsed() <= *ttl {
                 return paths.clone();
             }
         }
     }
     let paths = get_extra_search_paths();
     if let Ok(mut guard) = EXTRA_SEARCH_PATHS_CACHE.lock() {
-        *guard = Some((paths.clone(), Instant::now()));
+        *guard = Some((paths.clone(), Instant::now(), RESOLUTION_CACHE_TTL));
     }
     paths
+}
+
+/// Snapshot existing search dirs discovered in the host so freshly spawned
+/// `--task-worker` processes inherit them without re-probing the registry or
+/// filesystem on every turn.
+pub(crate) fn snapshot_extra_search_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for path in cached_extra_search_paths() {
+        if out.len() >= MAX_SEEDED_SEARCH_PATHS {
+            break;
+        }
+        if path.is_absolute() && path.is_dir() {
+            push_unique_path(&mut out, path);
+        }
+    }
+    out
+}
+
+/// Seed the process-local extra search path cache from trusted host config.
+/// Empty or invalid inputs leave the cache untouched so discovery falls back
+/// to normal local probing.
+pub(crate) fn seed_extra_search_paths(paths: &[PathBuf]) {
+    let mut seeded = Vec::new();
+    for path in paths.iter().take(MAX_SEEDED_SEARCH_PATHS) {
+        if path.is_absolute() && path.is_dir() {
+            push_unique_path(&mut seeded, path.clone());
+        }
+    }
+    if seeded.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = EXTRA_SEARCH_PATHS_CACHE.lock() {
+        *guard = Some((seeded, Instant::now(), WORKER_SEEDED_CACHE_TTL));
+    }
+}
+
+/// Lazy fallback for non-standard `npm config get prefix` layouts: only runs
+/// when static well-known dirs, live registry PATH and process PATH all miss.
+fn cached_npm_global_bin_dir(seed_paths: &[PathBuf]) -> Option<PathBuf> {
+    if let Ok(guard) = NPM_GLOBAL_BIN_CACHE.try_lock() {
+        if let Some((cached, cached_at)) = guard.as_ref() {
+            if cached_at.elapsed() <= RESOLUTION_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let discovered = discover_npm_global_bin_dir(seed_paths);
+    if let Ok(mut guard) = NPM_GLOBAL_BIN_CACHE.lock() {
+        *guard = Some((discovered.clone(), Instant::now()));
+    }
+    discovered
 }
 
 fn build_seed_search_paths(custom_bin: Option<&str>, extra_paths: &[PathBuf]) -> Vec<PathBuf> {
@@ -605,16 +660,14 @@ fn upgrade_executable_variant(path: PathBuf) -> PathBuf {
     }
 }
 
-/// The (program, leading args) a batch wrapper needs, or None for binaries
-/// CreateProcess can launch directly. Test-gated so the mapping is exercised
-/// on every platform.
+/// The (program, leading args) PowerShell scripts need. Batch files must be
+/// passed directly to Command so Rust applies its cmd.exe-specific escaping.
+/// Test-gated so the mapping is exercised on every platform.
 #[cfg(any(windows, test))]
 fn windows_wrapper(bin: &str) -> Option<(&'static str, Vec<String>)> {
     let trimmed = bin.trim();
     let lower = trimmed.to_ascii_lowercase();
-    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-        Some(("cmd", vec!["/c".to_string(), trimmed.to_string()]))
-    } else if lower.ends_with(".ps1") {
+    if lower.ends_with(".ps1") {
         Some((
             "powershell",
             vec![
@@ -630,9 +683,121 @@ fn windows_wrapper(bin: &str) -> Option<(&'static str, Vec<String>)> {
     }
 }
 
-/// A spawnable command for `bin`. On Windows, `.cmd`/`.bat` wrappers run via
-/// `cmd /c` and `.ps1` via `powershell -File`; everything else (and all of
-/// Unix) spawns directly. Args are appended by the caller afterwards.
+/// Resolve an npm-installed Windows `codex.cmd` shim directly to its same-package
+/// vendor `codex.exe`, skipping `cmd.exe` + `node.exe` startup (~150-300ms/turn).
+/// Returns `(codex_exe_path, canonical_package_root)` only when the shim belongs
+/// to an npm global `@openai/codex` package whose own vendor binary matches the
+/// current architecture (never crossing into another installed Codex version).
+#[cfg(any(windows, test))]
+fn resolve_npm_codex_vendor_binary(bin: &str) -> Option<(PathBuf, PathBuf)> {
+    let trimmed = bin.trim();
+    let bin_path = Path::new(trimmed);
+    let file_name = bin_path.file_name()?.to_str()?;
+    if !file_name.eq_ignore_ascii_case("codex.cmd") {
+        return None;
+    }
+    let parent = bin_path.parent()?;
+    let node_modules = parent.join("node_modules");
+    // Leave pnpm/bun-managed shims to their own wrapper so their package-manager
+    // ownership env vars stay accurate.
+    if node_modules.join(".modules.yaml").exists() {
+        return None;
+    }
+    let lower_path = trimmed.to_ascii_lowercase();
+    if lower_path.contains(".bun\\install\\global") || lower_path.contains(".bun/install/global") {
+        return None;
+    }
+    let pkg_root = node_modules.join("@openai").join("codex");
+    if !pkg_root.join("bin").join("codex.js").is_file() {
+        return None;
+    }
+    let canonical_root = strip_verbatim(dunce::canonicalize(&pkg_root).unwrap_or_else(|_| pkg_root.clone()));
+
+    let (platform_pkg, triple) = match std::env::consts::ARCH {
+        "x86_64" => ("codex-win32-x64", "x86_64-pc-windows-msvc"),
+        "aarch64" => ("codex-win32-arm64", "aarch64-pc-windows-msvc"),
+        _ => return None,
+    };
+
+    // 1. Nested optional dependency inside `@openai/codex/node_modules`.
+    let nested = pkg_root
+        .join("node_modules")
+        .join("@openai")
+        .join(platform_pkg)
+        .join("vendor")
+        .join(triple)
+        .join("bin")
+        .join("codex.exe");
+    if nested.is_file() {
+        return Some((strip_verbatim(nested), canonical_root));
+    }
+
+    // 2. Embedded vendor tree directly under `@openai/codex/vendor`.
+    let embedded = pkg_root
+        .join("vendor")
+        .join(triple)
+        .join("bin")
+        .join("codex.exe");
+    if embedded.is_file() {
+        return Some((strip_verbatim(embedded), canonical_root));
+    }
+
+    // 3. Hoisted sibling `@openai/codex-win32-*`, only if its version matches
+    //    `@openai/codex/package.json`'s declared optional dependency.
+    let hoisted_pkg = node_modules.join("@openai").join(platform_pkg);
+    let hoisted_exe = hoisted_pkg
+        .join("vendor")
+        .join(triple)
+        .join("bin")
+        .join("codex.exe");
+    if hoisted_exe.is_file() && hoisted_codex_package_matches(&pkg_root, &hoisted_pkg, platform_pkg) {
+        return Some((strip_verbatim(hoisted_exe), canonical_root));
+    }
+
+    None
+}
+
+#[cfg(any(windows, test))]
+fn hoisted_codex_package_matches(pkg_root: &Path, hoisted_pkg: &Path, platform_pkg: &str) -> bool {
+    let Ok(parent_json) = std::fs::read_to_string(pkg_root.join("package.json")) else {
+        return false;
+    };
+    let Ok(hoisted_json) = std::fs::read_to_string(hoisted_pkg.join("package.json")) else {
+        return false;
+    };
+    let Ok(parent_val) = serde_json::from_str::<serde_json::Value>(&parent_json) else {
+        return false;
+    };
+    let Ok(hoisted_val) = serde_json::from_str::<serde_json::Value>(&hoisted_json) else {
+        return false;
+    };
+    let Some(actual_ver) = hoisted_val.get("version").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let dep_key = format!("@openai/{platform_pkg}");
+    if let Some(expected_spec) = parent_val
+        .get("optionalDependencies")
+        .and_then(|deps| deps.get(&dep_key))
+        .and_then(|v| v.as_str())
+    {
+        if expected_spec == actual_ver
+            || expected_spec
+                .rsplit_once('@')
+                .is_some_and(|(_, ver)| ver == actual_ver)
+        {
+            return true;
+        }
+    }
+    parent_val
+        .get("version")
+        .and_then(|v| v.as_str())
+        .is_some_and(|ver| ver == actual_ver)
+}
+
+/// A spawnable command for `bin`. On Windows, Rust handles `.cmd`/`.bat`
+/// escaping (and rejects arguments such as newlines that it cannot escape);
+/// explicitly invoking `cmd /c` would bypass that protection. `.ps1` still
+/// uses `powershell -File`. Args are appended by the caller afterwards.
 pub(crate) fn command_for_binary(bin: &str) -> Command {
     #[cfg(feature = "test-harness")]
     let fixture_binary = crate::test_harness::launchable_binary(bin).map(strip_verbatim);
@@ -658,6 +823,23 @@ pub(crate) fn command_for_binary(bin: &str) -> Command {
         cmd.env_remove(super::NATIVE_COMPLETION_OWNER);
         return cmd;
     }
+    #[cfg(windows)]
+    let mut command = if let Some((exe, pkg_root)) = resolve_npm_codex_vendor_binary(bin) {
+        let mut cmd = Command::new(exe);
+        cmd.env("CODEX_MANAGED_PACKAGE_ROOT", pkg_root);
+        cmd.env_remove("CODEX_MANAGED_BY_BUN");
+        cmd.env_remove("CODEX_MANAGED_BY_PNPM");
+        cmd.env_remove("CODEX_MANAGED_BY_VITE_PLUS");
+        cmd.env("CODEX_MANAGED_BY_NPM", "1");
+        cmd
+    } else {
+        let bin = match Path::new(bin.trim()).extension().and_then(|ext| ext.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat") => bin.trim(),
+            _ => bin,
+        };
+        Command::new(bin)
+    };
+    #[cfg(not(windows))]
     #[allow(unused_mut)]
     let mut command = Command::new(bin);
     #[cfg(feature = "test-harness")]
@@ -720,7 +902,29 @@ pub(crate) fn find_cli_binary(name: &str, custom_bin: Option<&str>) -> Option<Pa
         }
     }
 
-    which::which(name).ok().map(upgrade_executable_variant)
+    if let Some(found) = which::which(name).ok().map(upgrade_executable_variant) {
+        return Some(found);
+    }
+
+    // Lazy fallback: only pay for `npm config get prefix` when static dirs,
+    // live registry PATH, and process PATH all failed to locate `name`.
+    let seed_paths = build_seed_search_paths(custom_bin, &cached_extra_search_paths());
+    if let Some(npm_bin_dir) = cached_npm_global_bin_dir(&seed_paths) {
+        #[cfg(windows)]
+        for ext in ["cmd", "exe", "bat", "com", "ps1"] {
+            let candidate = npm_bin_dir.join(format!("{name}.{ext}"));
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            if let Ok(found) = which::which_in(name, Some(npm_bin_dir.as_os_str()), &cwd) {
+                return Some(upgrade_executable_variant(found));
+            }
+        }
+    }
+
+    None
 }
 
 /// Resolve a CLI name or path to something CreateProcess can actually launch:
@@ -1071,14 +1275,9 @@ mod tests {
     }
 
     #[test]
-    fn windows_wrapper_maps_batch_and_ps1() {
-        let (program, leading) = windows_wrapper(r"C:\npm\claude.cmd").unwrap();
-        assert_eq!(program, "cmd");
-        assert_eq!(leading, vec!["/c", r"C:\npm\claude.cmd"]);
-
-        let (program, leading) = windows_wrapper(r"C:\npm\claude.BAT").unwrap();
-        assert_eq!(program, "cmd");
-        assert_eq!(leading[0], "/c");
+    fn windows_wrapper_leaves_batch_escaping_to_rust_and_maps_ps1() {
+        assert!(windows_wrapper(r"C:\npm\claude.cmd").is_none());
+        assert!(windows_wrapper(r"C:\npm\claude.BAT").is_none());
 
         let (program, leading) = windows_wrapper(r"C:\npm\claude.ps1").unwrap();
         assert_eq!(program, "powershell");
@@ -1095,6 +1294,65 @@ mod tests {
 
         assert!(windows_wrapper(r"C:\npm\claude.exe").is_none());
         assert!(windows_wrapper("/usr/local/bin/claude").is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_batch_arguments_round_trip_or_fail_before_execution() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let node = which::which("node.exe").expect("Node is required for the argv fixture");
+        let fixture = Fixture(std::env::temp_dir().join(format!(
+            "ccgui batch argv {}", uuid::Uuid::new_v4()
+        )));
+        std::fs::create_dir_all(&fixture.0).unwrap();
+        std::fs::write(
+            fixture.0.join("argv.cjs"),
+            "console.log(JSON.stringify(process.argv.slice(2)));",
+        ).unwrap();
+        let marker = fixture.0.join("executed.txt");
+        let arguments = [
+            "", "plain", "hello world", "say \"hello\"", "trailing\\",
+            "space and trailing\\", "%CCGUI_ARGV_FAKE_VALUE%", "!CCGUI_ARGV_FAKE_VALUE!",
+            "a&b|c<d>e^f(g)", "x\"&echo CCGUI_EXTRA_COMMAND&rem \"", "中文😀",
+        ];
+        for extension in ["cmd", "BAT"] {
+            let batch = fixture.0.join(format!("argv.{extension}"));
+            std::fs::write(&batch, concat!(
+                "@echo off\r\n",
+                ">\"%~dp0executed.txt\" echo executed\r\n",
+                "\"%CCGUI_ARGV_NODE%\" \"%~dp0argv.cjs\" %*\r\n",
+            )).unwrap();
+            let make_command = || {
+                let mut command = command_for_binary(batch.to_str().unwrap());
+                command.env_clear()
+                    .env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
+                    .env("CCGUI_ARGV_NODE", &node)
+                    .env("CCGUI_ARGV_FAKE_VALUE", "EXPANDED_TEST_VALUE")
+                    .creation_flags(0x08000000);
+                command
+            };
+            for argument in arguments {
+                let output = make_command().args(["--print", argument]).output().await.unwrap();
+                assert!(output.status.success(), "{extension}: {argument:?}");
+                assert!(output.stderr.is_empty(), "{extension}: {argument:?}");
+                // Parsing the entire stdout also rejects any extra command output.
+                let actual: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(actual, ["--print", argument], "{extension}");
+                assert!(marker.exists());
+                std::fs::remove_file(&marker).unwrap();
+            }
+            for argument in ["first\nsecond", "first\r\nsecond", "first\n&echo CCGUI_EXTRA_COMMAND"] {
+                let error = make_command().args(["--print", argument]).output().await.unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+                assert!(!marker.exists(), "invalid input must not execute the batch file");
+            }
+        }
     }
 
     #[test]
@@ -1219,5 +1477,106 @@ mod tests {
             "/definitely/missing/claude"
         };
         assert_eq!(resolve_launchable_cli_binary(missing), missing);
+    }
+
+    #[test]
+    fn seed_extra_search_paths_validates_and_populates_cache() {
+        let dir = std::env::temp_dir().join(format!("ccgui-seed-paths-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("does-not-exist");
+        let relative = PathBuf::from("relative/bin");
+
+        clear_search_paths_cache();
+        seed_extra_search_paths(&[relative, missing, dir.clone(), dir.clone()]);
+        let cached = cached_extra_search_paths();
+        assert_eq!(cached, vec![dir.clone()]);
+
+        clear_search_paths_cache();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_npm_codex_vendor_binary_matches_same_package_and_guards_hoisted() {
+        let root = std::env::temp_dir().join(format!("ccgui-npm-codex-{}", uuid::Uuid::new_v4()));
+        let (platform_pkg, triple) = match std::env::consts::ARCH {
+            "x86_64" => ("codex-win32-x64", "x86_64-pc-windows-msvc"),
+            "aarch64" => ("codex-win32-arm64", "aarch64-pc-windows-msvc"),
+            _ => return,
+        };
+        let cmd = root.join("codex.cmd");
+        let pkg_root = root.join("node_modules").join("@openai").join("codex");
+        let codex_js = pkg_root.join("bin").join("codex.js");
+        std::fs::create_dir_all(codex_js.parent().unwrap()).unwrap();
+        std::fs::write(&cmd, "@echo off\r\n").unwrap();
+        std::fs::write(&codex_js, "// entry").unwrap();
+
+        // No vendor binary yet -> falls back to codex.cmd.
+        assert!(resolve_npm_codex_vendor_binary(&cmd.to_string_lossy()).is_none());
+
+        // Nested vendor binary resolves directly to same-package codex.exe.
+        let nested_exe = pkg_root
+            .join("node_modules")
+            .join("@openai")
+            .join(platform_pkg)
+            .join("vendor")
+            .join(triple)
+            .join("bin")
+            .join("codex.exe");
+        std::fs::create_dir_all(nested_exe.parent().unwrap()).unwrap();
+        std::fs::write(&nested_exe, b"MZ").unwrap();
+        let (resolved_exe, resolved_root) =
+            resolve_npm_codex_vendor_binary(&cmd.to_string_lossy()).expect("nested codex.exe");
+        assert!(paths_equal(&resolved_exe, &nested_exe));
+        assert!(paths_equal(
+            &resolved_root,
+            &strip_verbatim(dunce::canonicalize(&pkg_root).unwrap())
+        ));
+
+        #[cfg(windows)]
+        {
+            let command = command_for_binary(&cmd.to_string_lossy());
+            assert!(paths_equal(Path::new(command.as_std().get_program()), &nested_exe));
+            let envs: Vec<_> = command.as_std().get_envs().collect();
+            assert!(envs.iter().any(|(k, v)| *k == "CODEX_MANAGED_BY_NPM" && *v == Some(std::ffi::OsStr::new("1"))));
+            assert!(envs.iter().any(|(k, v)| *k == "CODEX_MANAGED_PACKAGE_ROOT" && v.is_some()));
+            assert!(envs.iter().any(|(k, v)| *k == "CODEX_MANAGED_BY_PNPM" && v.is_none()));
+        }
+
+        // Remove nested, test hoisted version guard (mismatch rejected, match accepted).
+        std::fs::remove_file(&nested_exe).unwrap();
+        let hoisted_pkg = root.join("node_modules").join("@openai").join(platform_pkg);
+        let hoisted_exe = hoisted_pkg
+            .join("vendor")
+            .join(triple)
+            .join("bin")
+            .join("codex.exe");
+        std::fs::create_dir_all(hoisted_exe.parent().unwrap()).unwrap();
+        std::fs::write(&hoisted_exe, b"MZ").unwrap();
+        std::fs::write(
+            pkg_root.join("package.json"),
+            format!(r#"{{"version":"0.171.0","optionalDependencies":{{"@openai/{platform_pkg}":"0.171.0-win32"}}}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            hoisted_pkg.join("package.json"),
+            r#"{"version":"0.167.2-win32"}"#,
+        )
+        .unwrap();
+        assert!(resolve_npm_codex_vendor_binary(&cmd.to_string_lossy()).is_none());
+
+        std::fs::write(
+            hoisted_pkg.join("package.json"),
+            r#"{"version":"0.171.0-win32"}"#,
+        )
+        .unwrap();
+        let (resolved_hoisted, _) =
+            resolve_npm_codex_vendor_binary(&cmd.to_string_lossy()).expect("matching hoisted");
+        assert!(paths_equal(&resolved_hoisted, &hoisted_exe));
+
+        // pnpm marker disables npm bypass so pnpm wrapper sets CODEX_MANAGED_BY_PNPM.
+        std::fs::write(root.join("node_modules").join(".modules.yaml"), "storeDir: x\n").unwrap();
+        assert!(resolve_npm_codex_vendor_binary(&cmd.to_string_lossy()).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

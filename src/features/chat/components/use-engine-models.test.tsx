@@ -7,6 +7,7 @@ import "@/lib/i18n";
 import i18n from "@/lib/i18n";
 import { useEngineModels, type EngineModelsState } from "./use-engine-models";
 import { CLI_CONFIG_CHANGED_EVENT } from "@/features/settings/providers";
+vi.mock("@/lib/transport", () => ({ isWeb: false }));
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
@@ -39,6 +40,32 @@ const engineInfo = (id: string, available: boolean): EngineInfo => ({
 });
 
 const noopPin = async () => {};
+
+it("places Claude profiles beside official channels only in local contexts", async () => {
+  engines = [engineInfo("claude", true)];
+  vi.mocked(ipc.getCliConfig).mockResolvedValue({ claude: { current: null, providers: {}, claudeLocalAccountName: "Main Personal", claudeProfiles: [{ id: "__claude_profile__a", name: "Account A", directory: "C:/profiles/a" }] } } as CliConfig);
+  vi.mocked(ipc.listEngineModels).mockResolvedValue({ models: [], authoritative: false });
+  await render({ models: {}, pinModels: noopPin });
+  expect(latest.channelsByEngine.claude).toEqual([
+    { id: "__local_settings_json__", label: "Main Personal" },
+    { id: "__claude_profile__a", label: "Account A" },
+  ]);
+  vi.mocked(ipc.listEngineModels).mockResolvedValue({ models: [], authoritative: false, remote: true });
+  await render({ models: {}, pinModels: noopPin, workspacePath: WS_REMOTE });
+  expect(latest.channelsByEngine.claude).toEqual([]);
+});
+
+it("excludes pending Claude accounts from the account switcher", async () => {
+  engines = [engineInfo("claude", true)];
+  vi.mocked(ipc.getCliConfig).mockResolvedValue({ claude: { current: null, providers: {}, claudeProfiles: [
+    { id: "ready", name: "Ready", directory: "C:/ready" },
+  ], claudeAccountDrafts: [
+    { id: "pending", name: "Pending", directory: "C:/pending" },
+  ] } } as CliConfig);
+  vi.mocked(ipc.listEngineModels).mockResolvedValue({ models: [], authoritative: false });
+  await render({ models: {}, pinModels: noopPin });
+  expect(latest.channelsByEngine.claude.map(channel => channel.id)).toEqual(["__local_settings_json__", "ready"]);
+});
 
 beforeEach(() => {
   container = document.createElement("div");
@@ -115,6 +142,28 @@ describe("useEngineModels channel models", () => {
     qoder: EMPTY_SECTION,
     "qoder-cn": EMPTY_SECTION,
     cursor: EMPTY_SECTION,
+  });
+
+  it.each([false, true])("exposes Codex Ultrafast only on the native channel (remote=%s)", async (remote) => {
+    vi.mocked(ipc.getCliConfig).mockResolvedValue({
+      ...cliConfigWith(EMPTY_SECTION),
+      codex: { current: null, providers: { relay: { name: "relay" } } },
+    });
+    vi.mocked(ipc.listEngineModels).mockResolvedValue({
+      models: [
+        { id: "gpt-6.2-sol", provider: "codex" },
+        { id: "gpt-6.2-astra", provider: "codex" },
+      ],
+      codexUltrafastModels: ["gpt-6.2-sol"],
+      authoritative: true,
+      remote,
+    });
+    const ultrafast = () => latest.modelsByEngine.codex.filter((model) => model.supportsUltrafast).map((model) => model.id);
+    const workspace = remote ? WS_REMOTE : undefined;
+    await show([engineInfo("codex", true)], workspace);
+    expect(ultrafast()).toEqual(["gpt-6.2-sol"]);
+    await show(null, workspace, { codex: "relay" });
+    expect(ultrafast()).toEqual([]);
   });
 
   it("切换渠道后别名行改指该渠道映射的模型", async () => {

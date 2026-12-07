@@ -2,6 +2,8 @@
 //! SDK uses session_state_changed/idle to keep control stdin available through
 //! notification followups. We also retain background Bash/Monitor tasks while
 //! they run: sending EOF at an earlier idle would ask the CLI to abandon them.
+#[cfg(test)]
+use super::events::WorkflowTaskStats;
 use super::events::{EngineEvent, NativeTask};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -127,10 +129,30 @@ impl ClaudeLifecycle {
                 self.background = next;
                 self.snapshot_ids = ids;
                 self.snapshot_seen = true;
+                let now_opt = Self::now_opt();
                 for task in tasks {
+                    let prev = text(task, "task_id")
+                        .and_then(|id| self.tasks.iter().find(|t| t.id == id))
+                        .map(|t| {
+                            (
+                                t.status.clone(),
+                                t.summary.clone(),
+                                t.progress.clone(),
+                                t.workflow_stats.clone(),
+                            )
+                        });
                     if let Some(row) = self.row(task) {
                         Self::patch(row, task);
                         row.background = Some(true);
+                        let changed = prev.is_none_or(|(status, summary, progress, workflow_stats)| {
+                            status != row.status
+                                || summary != row.summary
+                                || progress != row.progress
+                                || workflow_stats != row.workflow_stats
+                        });
+                        if changed && now_opt.is_some() {
+                            row.last_progress_at = now_opt;
+                        }
                     }
                 }
                 self.publish_tasks(out);
@@ -155,9 +177,16 @@ impl ClaudeLifecycle {
                         self.background.insert(id);
                     }
                 }
+                let now_opt = Self::now_opt();
                 if let Some(row) = self.row(value) {
                     Self::patch(row, value);
                     row.status = "running".into();
+                    if row.started_at.is_none() {
+                        row.started_at = now_opt;
+                    }
+                    if now_opt.is_some() {
+                        row.last_progress_at = now_opt;
+                    }
                 }
                 self.publish_tasks(out);
             }
@@ -176,8 +205,12 @@ impl ClaudeLifecycle {
                         self.background.insert(id.clone());
                     }
                 }
+                let now_opt = Self::now_opt();
                 if let Some(row) = self.row(value) {
                     Self::patch(row, patch);
+                    if now_opt.is_some() {
+                        row.last_progress_at = now_opt;
+                    }
                     let terminal = matches!(row.status.as_str(), "completed" | "failed" | "stopped");
                     let quiet = row.status == "stopped" || row.ambient == Some(true);
                     if (terminal || quiet) && !self.snapshot_seen {
@@ -200,8 +233,12 @@ impl ClaudeLifecycle {
                 if !self.snapshot_seen {
                     self.background.remove(&id);
                 }
+                let now_opt = Self::now_opt();
                 if let Some(row) = self.row(value) {
                     Self::patch(row, value);
+                    if now_opt.is_some() {
+                        row.last_progress_at = now_opt;
+                    }
                 }
                 self.publish_tasks(out);
                 let stopped = self.tasks.iter().any(|task| task.id == id && task.status == "stopped");
@@ -225,12 +262,20 @@ impl ClaudeLifecycle {
                 }
             }
             "task_progress" => {
+                let now_opt = Self::now_opt();
                 if let Some(row) = self.row(value) {
+                    if let Some(kind) = text(value, "task_type") {
+                        row.kind = kind;
+                    }
                     if let Some(summary) = text(value, "summary") {
                         row.summary = Some(summary);
                     }
                     row.progress =
                         text(value, "description").or_else(|| text(value, "last_tool_name"));
+                    Self::apply_workflow_progress(row, value);
+                    if now_opt.is_some() {
+                        row.last_progress_at = now_opt;
+                    }
                 }
                 self.publish_tasks(out);
             }
@@ -381,11 +426,17 @@ impl ClaudeLifecycle {
         out.push(EngineEvent::Done { session_id, usage });
     }
 
+    fn now_opt() -> Option<u64> {
+        let ts = super::events::now_epoch_ms();
+        (ts > 0).then_some(ts)
+    }
+
     fn row(&mut self, value: &Value) -> Option<&mut NativeTask> {
         let id = text(value, "task_id")?;
         let i = if let Some(i) = self.tasks.iter().position(|t| t.id == id) {
             i
         } else {
+            let now_opt = Self::now_opt();
             self.tasks.push(NativeTask {
                 description: id.clone(),
                 id,
@@ -396,6 +447,9 @@ impl ClaudeLifecycle {
                 progress: None,
                 background: None,
                 ambient: None,
+                started_at: now_opt,
+                last_progress_at: now_opt,
+                workflow_stats: None,
             });
             self.tasks.len() - 1
         };
@@ -432,6 +486,236 @@ impl ClaudeLifecycle {
             }
             .into();
         }
+        Self::apply_workflow_progress(row, value);
+    }
+
+    fn apply_workflow_progress(row: &mut NativeTask, value: &Value) {
+        let workflow_name = text(value, "workflow_name")
+            .or_else(|| text(value, "workflowName"));
+        let progress_items = value
+            .get("workflow_progress")
+            .or_else(|| value.get("workflowProgress"))
+            .and_then(Value::as_array);
+        let omitted = value
+            .get("workflow_progress_omitted")
+            .or_else(|| value.get("workflowProgressOmitted"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let usage_limit_raw = value
+            .get("usage_limit_wait")
+            .or_else(|| value.get("usageLimitWait"));
+        let explicit_rate_limited = usage_limit_raw.map(|v| match v {
+            Value::Bool(b) => *b,
+            Value::Null => false,
+            Value::Number(n) => n.as_f64().is_some_and(|x| x > 0.0),
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Object(obj) => !obj.is_empty(),
+            Value::Array(arr) => !arr.is_empty(),
+        });
+
+        let has_signal = workflow_name.is_some()
+            || progress_items.is_some()
+            || omitted > 0
+            || explicit_rate_limited.is_some();
+        if !has_signal {
+            if matches!(row.status.as_str(), "completed" | "failed" | "stopped") {
+                if let Some(stats) = row.workflow_stats.as_mut() {
+                    if stats.rate_limited == Some(true) {
+                        stats.rate_limited = None;
+                    }
+                }
+            }
+            return;
+        }
+
+        if row.kind == "task" {
+            row.kind = "local_workflow".into();
+        }
+        if let Some(name) = workflow_name.as_ref() {
+            if row.description == row.id {
+                row.description = name.clone();
+            }
+        }
+
+        let mut stats = row.workflow_stats.clone().unwrap_or_default();
+        if let Some(name) = workflow_name {
+            stats.workflow_name = Some(name);
+        }
+
+        let mut active_phase_title: Option<String> = None;
+        if let Some(items) = progress_items {
+            let mut phases: Vec<(Option<u64>, u32, Option<String>, Option<String>)> = Vec::new();
+            let mut agent_phase_indices: Vec<(Option<u64>, bool)> = Vec::new();
+            let mut total_agents: u32 = 0;
+            let mut completed_agents: u32 = 0;
+            let mut failed_agents: u32 = 0;
+            let mut running_agents: u32 = 0;
+
+            for item in items {
+                let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+                match kind {
+                    "workflow_phase" => {
+                        let ordinal = (phases.len() as u32).saturating_add(1);
+                        let raw_idx = item.get("index").and_then(Value::as_u64);
+                        let title = text(item, "title").or_else(|| text(item, "label"));
+                        let state = text(item, "state").map(|s| s.to_ascii_lowercase());
+                        phases.push((raw_idx, ordinal, title, state));
+                    }
+                    "workflow_agent" => {
+                        total_agents = total_agents.saturating_add(1);
+                        let state = item
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .map(str::to_ascii_lowercase);
+                        let is_error = item
+                            .get("error")
+                            .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+                            || item.get("blocked").and_then(Value::as_bool) == Some(true);
+                        let is_done = item.get("cached").and_then(Value::as_bool) == Some(true)
+                            || item.get("skipped").and_then(Value::as_bool) == Some(true);
+                        let mut active = false;
+                        match state.as_deref() {
+                            Some("done" | "completed" | "cached" | "skipped") => {
+                                completed_agents = completed_agents.saturating_add(1);
+                            }
+                            Some("error" | "failed" | "blocked") => {
+                                failed_agents = failed_agents.saturating_add(1);
+                            }
+                            Some("start" | "running" | "in_progress" | "queued" | "pending") => {
+                                running_agents = running_agents.saturating_add(1);
+                                active = true;
+                            }
+                            _ if is_error => {
+                                failed_agents = failed_agents.saturating_add(1);
+                            }
+                            _ if is_done => {
+                                completed_agents = completed_agents.saturating_add(1);
+                            }
+                            _ => {
+                                running_agents = running_agents.saturating_add(1);
+                                active = true;
+                            }
+                        }
+                        let phase_idx = item
+                            .get("phaseIndex")
+                            .or_else(|| item.get("phase_index"))
+                            .and_then(Value::as_u64);
+                        agent_phase_indices.push((phase_idx, active));
+                    }
+                    _ => {}
+                }
+            }
+
+            if !phases.is_empty() {
+                let total_phases = phases.len() as u32;
+                let map_phase = |raw: u64| -> Option<(u32, Option<String>)> {
+                    phases
+                        .iter()
+                        .find(|(idx, _, _, _)| *idx == Some(raw))
+                        .map(|(_, ord, title, _)| (*ord, title.clone()))
+                };
+                // Prefer the latest phase with an active agent, then an active
+                // phase state, then the latest phase with any agent, else last phase.
+                let chosen = agent_phase_indices
+                    .iter()
+                    .rev()
+                    .find(|(_, active)| *active)
+                    .and_then(|(raw, _)| (*raw).and_then(map_phase))
+                    .or_else(|| {
+                        phases
+                            .iter()
+                            .rev()
+                            .find(|(_, _, _, state)| {
+                                matches!(
+                                    state.as_deref(),
+                                    Some("running" | "start" | "in_progress")
+                                )
+                            })
+                            .map(|(_, ord, title, _)| (*ord, title.clone()))
+                    })
+                    .or_else(|| {
+                        agent_phase_indices
+                            .iter()
+                            .rev()
+                            .find_map(|(raw, _)| (*raw).and_then(map_phase))
+                    })
+                    .or_else(|| {
+                        phases
+                            .last()
+                            .map(|(_, ord, title, _)| (*ord, title.clone()))
+                    });
+                stats.total_phases = Some(total_phases);
+                if let Some((ord, title)) = chosen {
+                    stats.current_phase = Some(ord);
+                    active_phase_title = title;
+                }
+            } else {
+                let mut distinct_phases: Vec<u64> = agent_phase_indices
+                    .iter()
+                    .filter_map(|(raw, _)| *raw)
+                    .collect();
+                distinct_phases.sort_unstable();
+                distinct_phases.dedup();
+                if !distinct_phases.is_empty() {
+                    stats.total_phases = Some(distinct_phases.len() as u32);
+                    let cur_raw = agent_phase_indices
+                        .iter()
+                        .rev()
+                        .find(|(raw, active)| *active && raw.is_some())
+                        .or_else(|| agent_phase_indices.iter().rev().find(|(raw, _)| raw.is_some()))
+                        .and_then(|(raw, _)| *raw);
+                    stats.current_phase = cur_raw
+                        .and_then(|raw| distinct_phases.iter().position(|&v| v == raw))
+                        .map(|pos| (pos as u32).saturating_add(1));
+                }
+            }
+
+            stats.total_agents = total_agents;
+            stats.completed_agents = completed_agents;
+            stats.failed_agents = failed_agents;
+            stats.running_agents = running_agents;
+            stats.rate_limited = match explicit_rate_limited {
+                Some(true) => Some(true),
+                Some(false) | None => None,
+            };
+        } else if let Some(limited) = explicit_rate_limited {
+            stats.rate_limited = limited.then_some(true);
+        }
+
+        if matches!(row.status.as_str(), "completed" | "failed" | "stopped")
+            && explicit_rate_limited != Some(true)
+        {
+            stats.rate_limited = None;
+        }
+
+        let mut parts: Vec<String> = Vec::new();
+        if let (Some(cur), Some(tot)) = (stats.current_phase, stats.total_phases) {
+            match active_phase_title.as_deref() {
+                Some(title) if !title.is_empty() => parts.push(format!("Phase {cur}/{tot}: {title}")),
+                _ => parts.push(format!("Phase {cur}/{tot}")),
+            }
+        }
+        if stats.total_agents > 0 {
+            let mut agent_summary = format!("{}/{} agents", stats.completed_agents, stats.total_agents);
+            if stats.running_agents > 0 {
+                agent_summary.push_str(&format!(", {} running", stats.running_agents));
+            }
+            if stats.failed_agents > 0 {
+                agent_summary.push_str(&format!(", {} failed", stats.failed_agents));
+            }
+            parts.push(agent_summary);
+        }
+        if omitted > 0 {
+            parts.push(format!("+{omitted} omitted"));
+        }
+        if stats.rate_limited == Some(true) {
+            parts.push("rate limit wait".into());
+        }
+
+        if !parts.is_empty() {
+            row.progress = Some(parts.join(" · "));
+        }
+        row.workflow_stats = Some(stats);
     }
 
     fn publish_tasks(&mut self, out: &mut Vec<EngineEvent>) {
@@ -1325,5 +1609,152 @@ mod tests {
         lifecycle.interrupt_acknowledged(&mut events);
         state(&mut lifecycle, "idle", &mut events);
         assert!(lifecycle.take_interrupt());
+    }
+
+    #[test]
+    fn task_progress_advances_last_progress_at_while_sibling_snapshots_preserve_silent_task() {
+        let mut lifecycle = ClaudeLifecycle::default();
+        let mut events = vec![];
+        state(&mut lifecycle, "running", &mut events);
+        lifecycle.system(
+            &json!({"subtype":"task_started", "task_id":"silent-bg", "task_type":"local_bash", "description":"long wait", "is_backgrounded":true}),
+            &mut events,
+        );
+        lifecycle.system(
+            &json!({"subtype":"task_started", "task_id":"active-bg", "task_type":"local_bash", "description":"active work", "is_backgrounded":true}),
+            &mut events,
+        );
+        let initial_silent = last_tasks(&events)
+            .into_iter()
+            .find(|t| t.id == "silent-bg")
+            .expect("silent-bg exists");
+        let started_at = initial_silent.started_at.expect("started_at populated");
+        assert!(initial_silent.last_progress_at.unwrap_or(0) >= started_at);
+
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        // Unchanged sibling in a snapshot must not refresh silent-bg's last_progress_at.
+        snapshot(
+            &mut lifecycle,
+            json!([
+                {"task_id":"silent-bg", "status":"running", "description":"long wait"},
+                {"task_id":"active-bg", "status":"running", "description":"active work", "summary":"step 2"}
+            ]),
+            &mut events,
+        );
+        let after_sibling = last_tasks(&events);
+        let silent_after_sibling = after_sibling.iter().find(|t| t.id == "silent-bg").unwrap();
+        let active_after_sibling = after_sibling.iter().find(|t| t.id == "active-bg").unwrap();
+        assert_eq!(silent_after_sibling.last_progress_at, initial_silent.last_progress_at);
+        assert!(active_after_sibling.last_progress_at.unwrap() > started_at);
+
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        lifecycle.system(
+            &json!({"subtype":"task_progress", "task_id":"silent-bg", "description":"resumed output"}),
+            &mut events,
+        );
+        let after_progress = last_tasks(&events)
+            .into_iter()
+            .find(|t| t.id == "silent-bg")
+            .unwrap();
+        assert_eq!(after_progress.started_at, Some(started_at));
+        assert!(after_progress.last_progress_at.unwrap() > initial_silent.last_progress_at.unwrap());
+        assert_eq!(after_progress.progress.as_deref(), Some("resumed output"));
+    }
+
+    #[test]
+    fn local_workflow_progress_populates_structured_stats_and_readable_progress() {
+        let mut lifecycle = ClaudeLifecycle::default();
+        let mut events = vec![];
+        state(&mut lifecycle, "running", &mut events);
+        lifecycle.system(
+            &json!({
+                "subtype": "task_started",
+                "task_id": "wf-1",
+                "task_type": "local_workflow",
+                "workflow_name": "Deep Refactor",
+                "description": "Deep Refactor",
+                "is_backgrounded": true
+            }),
+            &mut events,
+        );
+        lifecycle.system(
+            &json!({
+                "subtype": "task_progress",
+                "task_id": "wf-1",
+                "task_type": "local_workflow",
+                "workflow_name": "Deep Refactor",
+                "workflow_progress_omitted": 2,
+                "usage_limit_wait": {"retryAfterMs": 15000},
+                "workflow_progress": [
+                    {"type": "workflow_phase", "index": 0, "title": "Inspect", "state": "done"},
+                    {"type": "workflow_agent", "index": 0, "label": "scout", "state": "done", "phaseIndex": 0},
+                    {"type": "workflow_phase", "index": 1, "title": "Implement", "state": "running"},
+                    {"type": "workflow_agent", "index": 1, "label": "backend", "state": "running", "phaseIndex": 1},
+                    {"type": "workflow_agent", "index": 2, "label": "lint", "state": "error", "phaseIndex": 1}
+                ]
+            }),
+            &mut events,
+        );
+        let tasks = last_tasks(&events);
+        let wf = tasks.iter().find(|t| t.id == "wf-1").unwrap();
+        assert_eq!(wf.kind, "local_workflow");
+        assert_eq!(
+            wf.workflow_stats,
+            Some(WorkflowTaskStats {
+                total_phases: Some(2),
+                current_phase: Some(2),
+                total_agents: 3,
+                completed_agents: 1,
+                failed_agents: 1,
+                running_agents: 1,
+                rate_limited: Some(true),
+                workflow_name: Some("Deep Refactor".into()),
+            })
+        );
+        let progress = wf.progress.as_deref().unwrap();
+        assert!(progress.contains("Phase 2/2: Implement"), "{progress}");
+        assert!(progress.contains("1/3 agents"), "{progress}");
+        assert!(progress.contains("1 running"), "{progress}");
+        assert!(progress.contains("1 failed"), "{progress}");
+        assert!(progress.contains("+2 omitted"), "{progress}");
+        assert!(progress.contains("rate limit wait"), "{progress}");
+
+        // Notification clears rate limit wait and keeps structured summary.
+        lifecycle.system(
+            &json!({
+                "subtype": "task_notification",
+                "task_id": "wf-1",
+                "task_type": "local_workflow",
+                "status": "completed",
+                "summary": "All phases finished",
+                "workflow_progress": [
+                    {"type": "workflow_phase", "index": 0, "title": "Inspect", "state": "done"},
+                    {"type": "workflow_agent", "index": 0, "label": "scout", "state": "done", "phaseIndex": 0},
+                    {"type": "workflow_phase", "index": 1, "title": "Implement", "state": "done"},
+                    {"type": "workflow_agent", "index": 1, "label": "backend", "state": "done", "phaseIndex": 1},
+                    {"type": "workflow_agent", "index": 2, "label": "lint", "state": "done", "phaseIndex": 1}
+                ]
+            }),
+            &mut events,
+        );
+        let done_tasks = last_tasks(&events);
+        let wf_done = done_tasks.iter().find(|t| t.id == "wf-1").unwrap();
+        assert_eq!(wf_done.status, "completed");
+        assert_eq!(wf_done.summary.as_deref(), Some("All phases finished"));
+        let stats = wf_done.workflow_stats.as_ref().unwrap();
+        assert_eq!(stats.completed_agents, 3);
+        assert_eq!(stats.running_agents, 0);
+        assert_eq!(stats.failed_agents, 0);
+        assert_eq!(stats.rate_limited, None);
+        assert_eq!(stats.workflow_name.as_deref(), Some("Deep Refactor"));
+
+        // Verify camelCase JSON wire shape expected by frontend.
+        let wire = serde_json::to_value(wf_done).unwrap();
+        assert_eq!(wire["workflowStats"]["totalPhases"], 2);
+        assert_eq!(wire["workflowStats"]["currentPhase"], 2);
+        assert_eq!(wire["workflowStats"]["totalAgents"], 3);
+        assert_eq!(wire["workflowStats"]["completedAgents"], 3);
+        assert_eq!(wire["workflowStats"]["workflowName"], "Deep Refactor");
+        assert!(wire["workflowStats"].get("rateLimited").is_none());
     }
 }

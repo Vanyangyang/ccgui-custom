@@ -22,12 +22,68 @@ pub(super) fn with_plugin_instructions(host: Option<String>, plugin: Option<Stri
     }
 }
 
+pub(crate) fn with_workspace_routing(host: Option<String>, routing: Option<String>) -> Option<String> {
+    match (host, routing.filter(|text| !text.is_empty())) {
+        (Some(host), Some(routing)) => Some(format!("{host}\n\n{routing}")),
+        (host, None) => host,
+        (None, Some(routing)) => Some(routing),
+    }
+}
+
+pub(crate) fn with_group_roster(host: Option<String>, roster: Option<String>) -> Option<String> {
+    match (host, roster.filter(|text| !text.is_empty())) {
+        (Some(host), Some(roster)) => Some(format!("{host}\n\n{roster}")),
+        (host, None) => host,
+        (None, Some(roster)) => Some(roster),
+    }
+}
+
 pub(super) fn with_chat_presentation(engine: &str, ordinary_chat: bool, role: Option<String>) -> Option<String> {
+    append_presentation(engine, ordinary_chat, role, CHAT_PRESENTATION)
+}
+
+/// Collaboration sessions report to their main session through receipts,
+/// which never carry cards, so they keep only the image, task-label and
+/// chat-link conventions that follow the card protocol.
+pub(super) fn with_collaborator_presentation(engine: &str, ordinary_chat: bool, role: Option<String>) -> Option<String> {
+    append_presentation(engine, ordinary_chat, role, collaborator_presentation())
+}
+
+fn collaborator_presentation() -> &'static str {
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| {
+        let opening = CHAT_PRESENTATION.find('\n').map(|end| &CHAT_PRESENTATION[..=end]);
+        let conventions = CHAT_PRESENTATION.find("\nImages:").map(|start| &CHAT_PRESENTATION[start + 1..]);
+        match (opening, conventions) {
+            (Some(opening), Some(conventions)) => format!("{opening}{conventions}"),
+            // Never drop guidance if the source file is restructured.
+            _ => CHAT_PRESENTATION.to_string(),
+        }
+    })
+}
+
+fn append_presentation(engine: &str, ordinary_chat: bool, role: Option<String>, presentation: &str) -> Option<String> {
     if !ordinary_chat || !PRESENTATION_ENGINES.contains(&engine) { return role; }
     Some(match role.filter(|text| !text.is_empty()) {
-        Some(text) => format!("{text}\n\n{CHAT_PRESENTATION}"),
-        None => CHAT_PRESENTATION.to_string(),
+        Some(text) => format!("{text}\n\n{presentation}"),
+        None => presentation.to_string(),
     })
+}
+
+fn strip_optional_workspace_routing(text: &str) -> &str {
+    let header = crate::workspace_projects::WORKSPACE_ROUTING_HEADER;
+    if text == header || (text.starts_with(&format!("{header}\n")) && !text.contains("\n\n")) {
+        return "";
+    }
+    let marker = format!("\n\n{header}\n");
+    if let Some((prefix, tail)) = text.rsplit_once(&marker) {
+        // Only strip when the routing block is the final optional section,
+        // never when plugin policies or group rosters follow it.
+        if !tail.contains("\n\n") {
+            return prefix;
+        }
+    }
+    text
 }
 
 /// Built-in availability/presentation hints carry no task ownership. They may
@@ -35,9 +91,14 @@ pub(super) fn with_chat_presentation(engine: &str, ordinary_chat: bool, role: Op
 /// instructions and any unknown custom guidance still require this host.
 pub(super) fn requires_local_host(instructions: Option<&str>) -> bool {
     let Some(text) = instructions.filter(|text| !text.is_empty()) else { return false; };
+    let stripped = strip_optional_workspace_routing(text);
+    if stripped.is_empty() {
+        return false;
+    }
     let ordinary = crate::leader::unscoped_task_instructions();
-    text != CHAT_PRESENTATION && text != ordinary
-        && text != format!("{ordinary}\n\n{CHAT_PRESENTATION}")
+    stripped != CHAT_PRESENTATION
+        && stripped != ordinary
+        && stripped != format!("{ordinary}\n\n{CHAT_PRESENTATION}")
 }
 
 fn stage(root: &Path, instructions: &str) -> Result<PathBuf, String> {
@@ -105,6 +166,18 @@ mod tests {
             assert!(requires_local_host(Some(&role)));
             assert!(requires_local_host(with_chat_presentation("codex", true, Some(role)).as_deref()));
         }
+        let plain = with_chat_presentation("codex", true, Some(crate::leader::unscoped_task_instructions()));
+        assert!(!requires_local_host(with_group_roster(plain.clone(), None).as_deref()));
+        let routing = format!("{}\nProject: Demo\n- [Current] Plan (G:/demo/plan)", crate::workspace_projects::WORKSPACE_ROUTING_HEADER);
+        assert!(!requires_local_host(Some(&routing)));
+        assert!(requires_local_host(with_plugin_instructions(Some(routing.clone()), Some("plugin policy".into())).as_deref()));
+        assert!(requires_local_host(with_group_roster(Some(routing.clone()), Some("[CCGUI Collaboration Group Roster (read-only)]\n- [Anchor] A".into())).as_deref()));
+        let with_routing = with_workspace_routing(plain.clone(), Some(routing.clone()));
+        assert!(!requires_local_host(with_routing.as_deref()));
+        assert!(!requires_local_host(with_workspace_routing(Some(crate::leader::unscoped_task_instructions()), Some(routing.clone())).as_deref()));
+        assert!(requires_local_host(with_workspace_routing(Some(crate::leader::owned_task_instructions()), Some(routing.clone())).as_deref()));
+        assert!(requires_local_host(with_group_roster(with_routing, Some("[CCGUI Collaboration Group Roster (read-only)]\n- [Anchor] A".into())).as_deref()));
+        assert!(requires_local_host(with_group_roster(plain, Some("[CCGUI Collaboration Group Roster (read-only)]\n- [Anchor] A".into())).as_deref()));
     }
 
     #[test]
@@ -140,5 +213,29 @@ mod tests {
         crate::engine::cleanup_staged_files(&[first.clone(), second.clone()]);
         assert!(!first.exists() && !second.exists());
         std::fs::remove_dir(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod collaborator_presentation_tests {
+    use super::*;
+
+    #[test]
+    fn collaboration_sessions_keep_conventions_without_the_card_protocol() {
+        let trimmed = collaborator_presentation();
+        assert!(trimmed.starts_with("<ccgui-presentation-capabilities>"));
+        assert!(trimmed.trim_end().ends_with("</ccgui-presentation-capabilities>"));
+        for kept in ["Images:", "Task labels:", "Chat links:"] {
+            assert!(trimmed.contains(kept), "missing {kept}");
+        }
+        assert!(!trimmed.contains("ccgui-ui"), "card protocol must not reach collaboration sessions");
+        assert!(trimmed.len() * 3 < CHAT_PRESENTATION.len(), "trimmed={} full={}", trimmed.len(), CHAT_PRESENTATION.len());
+
+        let child = with_collaborator_presentation("agy", true, Some(crate::leader::managed_child_instructions())).unwrap();
+        assert_eq!(child, format!("{}\n\n{trimmed}", crate::leader::managed_child_instructions()));
+        assert!(requires_local_host(Some(&child)), "collaboration sessions stay on the local host");
+        assert_eq!(with_collaborator_presentation("claude", false, Some("role".into())), Some("role".into()));
+        // Main sessions keep the full protocol.
+        assert!(with_chat_presentation("claude", true, Some("role".into())).unwrap().contains("ccgui-ui"));
     }
 }

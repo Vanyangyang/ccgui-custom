@@ -11,6 +11,7 @@ fn auto_view() -> TurnView {
 
 fn auto_request() -> SendRequest {
     SendRequest {
+        role_policy: None,
         claude_ultracode: None,
         host_instructions: None,
         session_id: None,

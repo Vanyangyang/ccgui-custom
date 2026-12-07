@@ -16,19 +16,11 @@ use ccgui_next_lib::engine::{self, ProcessRegistry};
 use ccgui_next_lib::event_sink::{EventSink, ENGINE_EVENT_NAME};
 use ccgui_next_lib::AppState;
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tauri::{Listener, Manager};
 
-/// Tests mutate process-global HOME; serialize them (same rationale as
-/// send_path.rs — the std guard is held across awaits on purpose; a
-/// parking_lot guard is not Send and cannot do that).
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-fn temp_home(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("ccgui-plan-test-{}-{}", tag, std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
+#[path = "fixtures/offline_profile.rs"]
+mod offline_profile;
 
 fn build_app(home: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
     std::env::set_var("HOME", home);
@@ -56,6 +48,7 @@ fn build_app(home: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
         web: ccgui_next_lib::web::WebAccessState::default(),
         relay: ccgui_next_lib::relay::RelayState::default(),
         dsh_host: Arc::new(ccgui_next_lib::dsh_host::DshHostState::default()),
+        agy_acp: Arc::default(),
         opencode_server: std::sync::Arc::new(
             ccgui_next_lib::engine::opencode_server::OpencodeServerState::default(),
         ),
@@ -114,10 +107,9 @@ fn review_status(db: &Db, plan_id: &str) -> (String, String, Option<String>) {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn plan_requests_fail_closed_for_unproven_engines() {
-    let _env_guard = ENV_LOCK.lock().unwrap();
-    let home = temp_home("fail-closed");
+    if offline_profile::isolated("plan_requests_fail_closed_for_unproven_engines") { return; }
+    let home = offline_profile::initialize();
     let workspace = home.join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
     let app = build_app(&home);
@@ -171,10 +163,9 @@ async fn plan_requests_fail_closed_for_unproven_engines() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn unknown_or_stale_plan_ids_are_errors_not_silent_success() {
-    let _env_guard = ENV_LOCK.lock().unwrap();
-    let home = temp_home("stale");
+    if offline_profile::isolated("unknown_or_stale_plan_ids_are_errors_not_silent_success") { return; }
+    let home = offline_profile::initialize();
     let app = build_app(&home);
     let db = Arc::clone(&app.state::<AppState>().db);
 
@@ -203,10 +194,9 @@ async fn unknown_or_stale_plan_ids_are_errors_not_silent_success() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn a_missing_parked_request_reverts_without_reporting_success() {
-    let _env_guard = ENV_LOCK.lock().unwrap();
-    let home = temp_home("revert");
+    if offline_profile::isolated("a_missing_parked_request_reverts_without_reporting_success") { return; }
+    let home = offline_profile::initialize();
     let app = build_app(&home);
     let state = app.state::<AppState>();
     let db = Arc::clone(&state.db);
@@ -237,10 +227,9 @@ async fn a_missing_parked_request_reverts_without_reporting_success() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn defer_applies_without_any_native_write() {
-    let _env_guard = ENV_LOCK.lock().unwrap();
-    let home = temp_home("defer");
+    if offline_profile::isolated("defer_applies_without_any_native_write") { return; }
+    let home = offline_profile::initialize();
     let app = build_app(&home);
     let state = app.state::<AppState>();
     let db = Arc::clone(&state.db);
@@ -265,10 +254,9 @@ async fn defer_applies_without_any_native_write() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn list_plan_reviews_round_trips_camel_case_records() {
-    let _env_guard = ENV_LOCK.lock().unwrap();
-    let home = temp_home("list");
+    if offline_profile::isolated("list_plan_reviews_round_trips_camel_case_records") { return; }
+    let home = offline_profile::initialize();
     let app = build_app(&home);
     let state = app.state::<AppState>();
     let db = Arc::clone(&state.db);

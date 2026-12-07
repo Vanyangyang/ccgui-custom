@@ -188,23 +188,25 @@ pub(crate) fn apply_app_proxy_settings(settings: &AppSettings) -> Result<(), Str
     Ok(())
 }
 
-fn strict_launch_proxy() -> bool {
+pub(crate) fn strict_launch_proxy() -> bool {
     STRICT_LAUNCH_PROXY.load(Ordering::Acquire)
 }
 
+pub(crate) fn approved_proxy_environment() -> [(&'static str, &'static str); PROXY_ENV_KEYS.len()] {
+    PROXY_ENV_KEYS.map(|key| {
+        let value = if key.eq_ignore_ascii_case("NO_PROXY") {
+            DEFAULT_NO_PROXY
+        } else {
+            APPROVED_LAUNCH_PROXY
+        };
+        (key, value)
+    })
+}
+
 fn force_approved_proxy_env() {
-    for key in [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-    ] {
-        std::env::set_var(key, APPROVED_LAUNCH_PROXY);
+    for (key, value) in approved_proxy_environment() {
+        std::env::set_var(key, value);
     }
-    std::env::set_var("NO_PROXY", DEFAULT_NO_PROXY);
-    std::env::set_var("no_proxy", DEFAULT_NO_PROXY);
     std::env::set_var(
         "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
         WEBVIEW_PROXY_ARGUMENTS,

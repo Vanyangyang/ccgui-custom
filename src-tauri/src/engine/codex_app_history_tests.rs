@@ -15,6 +15,9 @@ mod history_tests {
                     'initialize' {
                         @{id=$request.id;result=@{userAgent='codex/0.162.1'}} | ConvertTo-Json -Compress
                     }
+                    'model/list' {
+                        @{id=$request.id;result=@{data=@(@{model='fixture-model'})}} | ConvertTo-Json -Compress -Depth 5
+                    }
                     { $_ -in 'thread/resume','thread/fork','thread/read' } {
                         $turns = @()
                         if ($request.params.excludeTurns -ne $true) {

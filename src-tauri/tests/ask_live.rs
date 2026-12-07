@@ -75,6 +75,7 @@ fn build_app(
         web: ccgui_next_lib::web::WebAccessState::default(),
         relay: ccgui_next_lib::relay::RelayState::default(),
         dsh_host: Arc::new(ccgui_next_lib::dsh_host::DshHostState::default()),
+        agy_acp: Arc::default(),
         opencode_server: Arc::new(
             ccgui_next_lib::engine::opencode_server::OpencodeServerState::default(),
         ),

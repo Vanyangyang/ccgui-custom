@@ -66,11 +66,14 @@ describe("AGY remaining usage status", () => {
           agyQuotaRemaining: "{{percentage}} remaining",
           agyQuotaGemini: "Gemini",
           agyQuotaThirdParty: "Third-party",
-          agyQuotaSource: "Read-only AGY quota API",
+          agyQuotaSource: "Native /usage",
           agyQuotaUnavailable: "AGY usage unavailable",
           agyQuotaCooldown: "Refresh cooldown",
           agyQuotaQueryFailed: "Could not update AGY usage",
-          agyQuotaManualWarning: "Reads existing credentials without refreshing or writing them back",
+          agyQuotaManualWarning: "Queries quotas through the official AGY CLI read-only commands (/usage, /credits)",
+          agyQuotaCliUnavailable: "AGY CLI binary unavailable",
+          agyQuotaSlashUnexpanded: "AGY CLI version does not safely expand /usage",
+          agyQuotaProbeRequiresManual: "Click refresh to verify /usage",
           agyQuotaCredits: "Antigravity credits",
           agyVertexCredits: "Vertex promotional credits",
           agyQuotaPromoTrial: "Free Trial",
@@ -161,8 +164,8 @@ describe("AGY remaining usage status", () => {
     expect(dialog.textContent).toContain(new Date((NOW + 3660) * 1000).toLocaleString("en"));
     expect(dialog.textContent).toContain("in 1h 1m");
     expect(dialog.textContent).toContain(new Date(NOW * 1000).toLocaleString("en"));
-    expect(dialog.textContent).toContain("Read-only AGY quota API");
-    expect(dialog.textContent).toContain("Reads existing credentials without refreshing or writing them back");
+    expect(dialog.textContent).toContain("Native /usage");
+    expect(dialog.textContent).toContain("Queries quotas through the official AGY CLI read-only commands (/usage, /credits)");
     expect(dialog.textContent).not.toContain("Account");
     expect(refresh).not.toHaveBeenCalled();
     await act(async () => dialog.querySelector("button")!.click());
@@ -181,7 +184,7 @@ describe("AGY remaining usage status", () => {
     expect(dialog.textContent).toContain(i18n.t("chat.agyQuotaTimeout"));
     await render({ ...quota(), status: "stale", errorCode: "refresh_cooldown" });
     expect(dialog.textContent).toContain("Refresh cooldown");
-    for (const [errorCode, key] of [["auth_missing", "AuthMissing"], ["auth_invalid", "AuthInvalid"], ["auth_read_failed", "AuthReadFailed"], ["auth_expired", "AuthExpired"], ["auth_changed", "AuthChanged"], ["unsupported_auth_context", "UnsupportedContext"], ["unsupported_auth_platform", "UnsupportedPlatform"], ["quota_forbidden", "Forbidden"], ["quota_rate_limited", "RateLimited"], ["invalid_response", "InvalidResponse"]]) {
+    for (const [errorCode, key] of [["auth_missing", "AuthMissing"], ["auth_invalid", "AuthInvalid"], ["auth_read_failed", "AuthReadFailed"], ["auth_expired", "AuthExpired"], ["auth_changed", "AuthChanged"], ["unsupported_auth_context", "UnsupportedContext"], ["unsupported_auth_platform", "UnsupportedPlatform"], ["cli_unavailable", "CliUnavailable"], ["slash_unexpanded", "SlashUnexpanded"], ["probe_requires_manual", "ProbeRequiresManual"], ["quota_forbidden", "Forbidden"], ["quota_rate_limited", "RateLimited"], ["invalid_response", "InvalidResponse"]]) {
       await render({ status: "unavailable", groups: [], errorCode });
       expect(dialog.textContent).toContain(i18n.t(`chat.agyQuota${key}`));
     }

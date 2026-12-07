@@ -1,4 +1,4 @@
-use super::{run_probe, EngineModel};
+use super::{run_probe, EngineCatalog, EngineModel};
 
 /// Codex's active model from its own config: `$CODEX_HOME/config.toml`
 /// (default ~/.codex). Channel overrides remain scoped to their child process.
@@ -29,18 +29,18 @@ fn parse_codex_config_model(content: &str) -> Option<EngineModel> {
 /// `codex debug models` → {"models":[{slug,display_name,visibility,
 /// context_window,…}]}; `visibility: "list"` marks exactly the entries the
 /// interactive picker offers ("hide" = internal/deprecated).
-pub(super) async fn run_codex_debug_models(bin: &str) -> Result<Vec<EngineModel>, String> {
+pub(super) async fn run_codex_debug_models(bin: &str) -> Result<EngineCatalog, String> {
     parse_codex_models_json(&run_probe(bin, &["debug", "models"], "debug models").await?)
 }
 
-pub fn parse_codex_models_json(stdout: &str) -> Result<Vec<EngineModel>, String> {
+pub(super) fn parse_codex_models_json(stdout: &str) -> Result<EngineCatalog, String> {
     let value: serde_json::Value =
         serde_json::from_str(stdout).map_err(|e| format!("invalid codex models json: {e}"))?;
     let rows = value
         .get("models")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "codex models json has no models array".to_string())?;
-    let mut models = Vec::new();
+    let mut catalog = EngineCatalog::authoritative(Vec::new());
     let mut seen = std::collections::HashSet::new();
     for row in rows {
         if row.get("visibility").and_then(serde_json::Value::as_str) != Some("list") {
@@ -52,7 +52,16 @@ pub fn parse_codex_models_json(stdout: &str) -> Result<Vec<EngineModel>, String>
         if slug.is_empty() || !seen.insert(slug.to_string()) {
             continue;
         }
-        models.push(EngineModel {
+        if let Some(tiers) = row["service_tiers"].as_array() {
+            let supports = |id| tiers.iter().any(|tier| tier["id"].as_str() == Some(id));
+            if supports("priority") {
+                catalog.codex_fast_models.push(slug.to_string());
+            }
+            if supports("ultrafast") {
+                catalog.codex_ultrafast_models.push(slug.to_string());
+            }
+        }
+        catalog.models.push(EngineModel {
             id: slug.to_string(),
             name: row
                 .get("display_name")
@@ -65,7 +74,7 @@ pub fn parse_codex_models_json(stdout: &str) -> Result<Vec<EngineModel>, String>
                 .and_then(serde_json::Value::as_u64),
         });
     }
-    Ok(models)
+    Ok(catalog)
 }
 
 #[cfg(test)]
@@ -88,16 +97,25 @@ mod tests {
     #[test]
     fn codex_catalog_keeps_only_picker_visible_entries() {
         let stdout = r#"{"models":[
-          {"slug":"gpt-5.6-sol","display_name":"GPT-5.6-Sol","visibility":"list","context_window":272000},
-          {"slug":"gpt-daybreak-blue-latest","display_name":"Daybreak Blue","visibility":"hide","context_window":272000},
-          {"slug":"gpt-5.5","display_name":"GPT-5.5","visibility":"list","context_window":272000},
-          {"slug":"gpt-5.5","display_name":"GPT-5.5","visibility":"list","context_window":272000}
+          {"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","context_window":272000,"service_tiers":[{"id":"priority"},{"id":"ultrafast"}]},
+          {"slug":"hidden","visibility":"hide","service_tiers":[{"id":"ultrafast"}]},
+          {"slug":"gpt-6.2-astra","display_name":"GPT-6.2-Astra","visibility":"list","service_tiers":[{"id":"priority"}]},
+          {"slug":"gpt-6.2-astra","visibility":"list","service_tiers":[{"id":"ultrafast"}]},
+          {"slug":"older-model","visibility":"list"}
         ]}"#;
-        let models = parse_codex_models_json(stdout).unwrap();
-        assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "gpt-5.6-sol");
-        assert_eq!(models[0].name.as_deref(), Some("GPT-5.6-Sol"));
+        let catalog = parse_codex_models_json(stdout).unwrap();
+        assert_eq!(catalog.codex_fast_models, ["gpt-6.2-sol", "gpt-6.2-astra"]);
+        assert_eq!(catalog.codex_ultrafast_models, ["gpt-6.2-sol"]);
+        assert_eq!(serde_json::to_value(&catalog).unwrap()["codexFastModels"], serde_json::json!(["gpt-6.2-sol", "gpt-6.2-astra"]));
+        assert_eq!(serde_json::to_value(&catalog).unwrap()["codexUltrafastModels"], serde_json::json!(["gpt-6.2-sol"]));
+        assert!(catalog.supports_codex_service_tier("gpt-6.2-astra", "priority"));
+        assert!(!catalog.supports_codex_service_tier("gpt-6.2-astra", "ultrafast"));
+        assert!(!catalog.supports_codex_service_tier("older-model", "priority"));
+        let models = catalog.models;
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].id, "gpt-6.2-sol");
+        assert_eq!(models[0].name.as_deref(), Some("GPT-6.2-Sol"));
         assert_eq!(models[0].context_window, Some(272_000));
-        assert_eq!(models[1].id, "gpt-5.5");
+        assert_eq!(models[1].id, "gpt-6.2-astra");
     }
 }

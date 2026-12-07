@@ -286,4 +286,40 @@ describe("Codex quota route isolation", () => {
     expect(container.textContent).toBe("20 stale");
     expect(vi.mocked(ipc.codexQuotaRead).mock.calls.filter(([options]) => options?.cacheOnly === false)).toHaveLength(1);
   });
+  it("keeps shared quota visible across local Codex workspaces and silently refreshes stale or reset cache on focus", async () => {
+    vi.mocked(ipc.codexQuotaRead).mockResolvedValueOnce({ ...quota(30), windows: { fiveHour: { usedPercentage: 30, resetsAt: NOW + 60 }, sevenDay: { usedPercentage: 25 } } });
+    await render(undefined, "C:/project-a");
+    expect(container.textContent).toBe("30 ready");
+
+    // Switching to another local Codex workspace keeps 30 visible without flashing blanks.
+    const nextCache = deferred<CodexQuotaSnapshot>();
+    vi.mocked(ipc.codexQuotaRead).mockReturnValueOnce(nextCache.promise);
+    await render(undefined, "D:/project-b");
+    expect(container.textContent).toBe("30 ready");
+    await act(async () => nextCache.resolve({ ...quota(30), windows: { fiveHour: { usedPercentage: 30, resetsAt: NOW + 60 }, sevenDay: { usedPercentage: 25 } } }));
+
+    // Focusing after reset boundary passed triggers one silent refresh without spinner.
+    const expiredSample: CodexQuotaSnapshot = { ...quota(30), windows: { fiveHour: { usedPercentage: 30, resetsAt: NOW + 60 }, sevenDay: { usedPercentage: 25 } } };
+    const refreshedSample: CodexQuotaSnapshot = { ...quota(5), collectedAt: NOW + 60, windows: { fiveHour: { usedPercentage: 5, resetsAt: NOW + 18_060 }, sevenDay: { usedPercentage: 25 } } };
+    vi.mocked(ipc.codexQuotaRead).mockImplementation(async (options) =>
+      options?.cacheOnly ? expiredSample : refreshedSample,
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    // Minute timer stays passive even after reset; returning focus refreshes silently.
+    expect(ipc.codexQuotaRead).toHaveBeenLastCalledWith({ cacheOnly: true, force: false, providerId: undefined, workspacePath: "D:/project-b" });
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(ipc.codexQuotaRead).toHaveBeenLastCalledWith({ cacheOnly: false, force: true, providerId: undefined, workspacePath: "D:/project-b" });
+    expect(container.textContent).toBe("5 ready");
+    expect(controls.loading).toBe(false);
+
+    // Focusing again 5 minutes later silently refreshes stale cache.
+    const agedSample: CodexQuotaSnapshot = { ...quota(12), collectedAt: NOW + 360, windows: { fiveHour: { usedPercentage: 12, resetsAt: NOW + 18_060 }, sevenDay: { usedPercentage: 25 } } };
+    vi.mocked(ipc.codexQuotaRead).mockImplementation(async (options) =>
+      options?.cacheOnly ? refreshedSample : agedSample,
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(300_000));
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(ipc.codexQuotaRead).toHaveBeenLastCalledWith({ cacheOnly: false, force: true, providerId: undefined, workspacePath: "D:/project-b" });
+    expect(container.textContent).toBe("12 ready");
+  });
 });

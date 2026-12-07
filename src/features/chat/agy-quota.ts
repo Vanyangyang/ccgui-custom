@@ -39,8 +39,12 @@ export function agyQuotaErrorKey(error?: string): string {
     auth_missing: "AuthMissing", auth_invalid: "AuthInvalid", auth_read_failed: "AuthReadFailed",
     auth_expired: "AuthExpired", auth_changed: "AuthChanged",
     unsupported_auth_context: "UnsupportedContext", unsupported_auth_platform: "UnsupportedPlatform",
+    cli_unavailable: "CliUnavailable", cli_version_unavailable: "CliUnavailable",
+    slash_unexpanded: "SlashUnexpanded", probe_requires_manual: "ProbeRequiresManual",
+    probe_history_unavailable: "QueryFailed", probe_history_full: "QueryFailed",
     quota_forbidden: "Forbidden", quota_rate_limited: "RateLimited", query_timeout: "Timeout",
-    invalid_response: "InvalidResponse", query_failed: "QueryFailed", read_failed: "QueryFailed",
+    invalid_response: "InvalidResponse", response_too_large: "InvalidResponse",
+    query_failed: "QueryFailed", read_failed: "QueryFailed",
     refresh_cooldown: "Cooldown", quota_expired: "Expired",
   };
   return `chat.agyQuota${keys[error ?? ""] ?? "Unavailable"}`;

@@ -91,6 +91,9 @@ pub struct SessionMeta {
     /// Independent Claude switch remembered by this app; absent for older sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_ultracode: Option<bool>,
+    /// Per-session Codex service tier override ("default" | "priority" | "ultrafast").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_service_tier: Option<String>,
     /// In-app channel this session last ran. Spawn injects that channel's env
     /// onto the child; native CLI files stay official. Absent until a send
     /// remembers one — the engine default `current` then applies.
@@ -109,6 +112,8 @@ pub struct SessionFile {
     pub session_id: String,
     pub workspace_path: String,
     pub file_path: PathBuf,
+    /// AGY summary-index classification, absent for legacy or unavailable metadata.
+    pub agy_subagent: Option<bool>,
 }
 
 pub fn stat_signature(path: &Path) -> Option<(i64, i64)> {

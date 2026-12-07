@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
@@ -303,6 +304,7 @@ pub struct ClaudeQuotaState {
     query: tokio::sync::Mutex<()>,
     changed: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     persistence_path: Option<std::path::PathBuf>,
+    previous_managed_path: Option<std::path::PathBuf>,
     persistence_warned: std::sync::atomic::AtomicBool,
 }
 
@@ -322,6 +324,73 @@ pub static STATE: LazyLock<Arc<ClaudeQuotaState>> =
         },
         ..ClaudeQuotaState::default()
     }));
+
+// Each registered identity has its own memory and disk cache. The bounded map
+// only evicts idle cache handles; persisted observations survive eviction.
+static MANAGED_STATES: LazyLock<Mutex<std::collections::BTreeMap<String, Arc<ClaudeQuotaState>>>> =
+    LazyLock::new(|| Mutex::new(std::collections::BTreeMap::new()));
+
+fn managed_state(profile: &crate::claude_profiles::ClaudeProfile) -> Arc<ClaudeQuotaState> {
+    let file = format!("ccgui-quota-{}.json", account_fingerprint(&profile.id));
+    let previous = profile.id.strip_prefix(crate::claude_profiles::PREFIX)
+        .filter(|uuid| crate::claude_profiles::profile_root().join(uuid) == profile.directory)
+        .map(|_| profile.directory.join(&file));
+    managed_state_at(crate::paths::app_home().join("claude-quota").join(file), previous)
+}
+
+fn managed_state_at(path: std::path::PathBuf, previous_managed_path: Option<std::path::PathBuf>) -> Arc<ClaudeQuotaState> {
+    let key = path.to_string_lossy().into_owned();
+    let mut states = MANAGED_STATES.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(state) = states.get(&key) { return state.clone(); }
+    if states.len() >= 64 {
+        states.retain(|_, state| Arc::strong_count(state) > 1);
+    }
+    let state = Arc::new(ClaudeQuotaState {
+        persistence_path: Some(path),
+        previous_managed_path,
+        ..ClaudeQuotaState::default()
+    });
+    state.set_notifier(|| STATE.notify_changed());
+    // Concurrent readers may temporarily occupy every slot; do not grow the map.
+    if states.len() < 64 { states.insert(key, state.clone()); }
+    state
+}
+
+/// The caller supplies a registry-validated profile. Credential contents are
+/// never opened: identity changes are detected solely from file metadata.
+pub(crate) fn managed_stamp(profile: &crate::claude_profiles::ClaudeProfile) -> Option<String> {
+    let mut stamp = format!("managed:{}:{}", profile.id, profile.directory.display());
+    for name in [".credentials.json", "settings.json", "settings.local.json"] {
+        let path = profile.directory.join(name);
+        if name != ".credentials.json" && !settings_auth_is_default(&path) { return None; }
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() && (name != ".credentials.json" || meta.len() > 0) => {
+                stamp.push_str(&format!("|{name}:{}:{:?}:{:?}", meta.len(), meta.modified().ok(), meta.created().ok()));
+            }
+            Err(error) if name != ".credentials.json" && error.kind() == std::io::ErrorKind::NotFound => {
+                stamp.push_str(&format!("|{name}:missing"));
+            }
+            _ => return None,
+        }
+    }
+    Some(stamp)
+}
+
+fn managed_channel_unchanged(profile_id: &str, stamp: &str, workspace: Option<&Path>) -> bool {
+    workspace.is_none_or(local_workspace_auth_is_default)
+        && crate::claude_profiles::find(profile_id).ok().flatten()
+            .and_then(|profile| managed_stamp(&profile)).as_deref() == Some(stamp)
+}
+
+pub(crate) fn ingest_profile_stream(profile_id: &str, stamp: &str, workspace: &Path, value: &Value) {
+    let Ok(Some(profile)) = crate::claude_profiles::find(profile_id) else { return; };
+    if managed_stamp(&profile).as_deref() != Some(stamp)
+        || !local_workspace_auth_is_default(workspace) { return; }
+    let Some(windows) = parse_stream(value, now_seconds()) else { return; };
+    managed_state(&profile).ingest_bound_checked(stamp, windows, || {
+        managed_channel_unchanged(profile_id, stamp, Some(workspace))
+    });
+}
 
 /// Never emit quota values or account metadata on the global event channel.
 /// Every consumer re-reads through the account/project-validated cache command.
@@ -830,7 +899,18 @@ impl ClaudeQuotaState {
         }
     }
     fn refresh_persisted(&self, cache: &mut Cache, stamp: &str) {
-        let Some(record) = self.persistence_path.as_deref().and_then(read_persisted) else {
+        let Some(path) = self.persistence_path.as_deref() else { return; };
+        let stored = read_persisted(path).or_else(|| {
+            // Older internally-created profiles have a snapshot inside their
+            // directory. Keep reading it until a new event populates app storage.
+            // Once app storage exists, never resurrect a superseded snapshot.
+            if path.symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+                self.previous_managed_path.as_deref().and_then(read_persisted)
+            } else {
+                None
+            }
+        });
+        let Some(record) = stored else {
             return;
         };
         let Some(snapshot) = record.snapshot(stamp, now_seconds()) else { return; };
@@ -974,6 +1054,20 @@ impl ClaudeQuotaState {
         cache_only: bool,
         workspace: Option<&std::path::Path>,
     ) -> ClaudeQuotaSnapshot {
+        match crate::claude_profiles::effective_profile(provider) {
+            Ok(Some(profile)) => {
+                let Some(stamp) = managed_stamp(&profile) else {
+                    return ClaudeQuotaSnapshot::unavailable("auth_metadata_unavailable");
+                };
+                return managed_state(&profile).cached_bound(&stamp, || {
+                    workspace.is_none_or(local_workspace_auth_is_default)
+                        && crate::claude_profiles::effective_profile(provider).ok().flatten()
+                            .and_then(|current| managed_stamp(&current)).as_deref() == Some(stamp.as_str())
+                });
+            }
+            Err(_) => return ClaudeQuotaSnapshot::unavailable("auth_changed"),
+            Ok(None) => {}
+        }
         if !native_provider(provider) {
             return ClaudeQuotaSnapshot::unavailable("custom_channel");
         }
@@ -1143,6 +1237,105 @@ mod tests {
             source: Some("native_control"),
             error_code: None,
         }).unwrap()).unwrap()
+    }
+    fn managed_fixture(root: &QuotaScratch, id: &str) -> crate::claude_profiles::ClaudeProfile {
+        let directory = root.0.join(id);
+        std::fs::create_dir_all(&directory).unwrap();
+        // Deliberately not JSON: quota validation must never parse credentials.
+        std::fs::write(directory.join(".credentials.json"), b"offline-opaque-credential-fixture").unwrap();
+        crate::claude_profiles::ClaudeProfile { id: id.to_owned(), name: format!("Offline {id}"), directory }
+    }
+
+    #[test]
+    fn managed_offline_metadata_rejects_missing_credentials_and_auth_overrides() {
+        let root = QuotaScratch::new();
+        let profile = managed_fixture(&root, "a");
+        let original = managed_stamp(&profile).unwrap();
+        assert!(!original.contains("offline-opaque-credential-fixture"));
+        std::fs::write(profile.directory.join(".credentials.json"), [b'x'; 100]).unwrap();
+        assert_ne!(managed_stamp(&profile).as_deref(), Some(original.as_str()));
+        std::fs::write(profile.directory.join("settings.local.json"), br#"{"env":{"ANTHROPIC_API_KEY":"fixture"}}"#).unwrap();
+        assert!(managed_stamp(&profile).is_none());
+        std::fs::remove_file(profile.directory.join("settings.local.json")).unwrap();
+        std::fs::remove_file(profile.directory.join(".credentials.json")).unwrap();
+        assert!(managed_stamp(&profile).is_none());
+    }
+
+    #[test]
+    fn managed_offline_isolates_profiles_and_restores_worker_disk_in_host() {
+        let root = QuotaScratch::new();
+        let a = managed_fixture(&root, "a");
+        let b = managed_fixture(&root, "b");
+        let stamp_a = managed_stamp(&a).unwrap();
+        let stamp_b = managed_stamp(&b).unwrap();
+        assert_ne!(stamp_a, stamp_b);
+        let worker = managed_state_at(root.0.join("app-cache/a.json"), None);
+        let other = managed_state_at(root.0.join("app-cache/b.json"), None);
+        assert!(!Arc::ptr_eq(&worker, &other));
+        assert_ne!(worker.persistence_path, other.persistence_path);
+        assert_eq!(other.cached_bound(&stamp_b, || true).windows, QuotaWindows::default());
+        let host = ClaudeQuotaState { persistence_path: worker.persistence_path.clone(), ..ClaudeQuotaState::default() };
+        assert_eq!(host.cached_bound(&stamp_a, || true).windows, QuotaWindows::default());
+        let event = serde_json::json!({"type":"rate_limit_event","rate_limits":{"five_hour":{"used_percentage":37}}});
+        worker.ingest_bound_checked(&stamp_a, parse_stream(&event, now_seconds()).unwrap(), || managed_stamp(&a).as_deref() == Some(&stamp_a));
+        assert_eq!(host.cached_bound(&stamp_a, || true).windows.five_hour.unwrap().used_percentage, 37.0);
+        assert_eq!(other.cached_bound(&stamp_b, || true).windows, QuotaWindows::default());
+        assert_eq!(host.cached_bound(&stamp_b, || true).windows, QuotaWindows::default());
+        let disk = std::fs::read_to_string(worker.persistence_path.as_ref().unwrap()).unwrap();
+        assert!(!disk.contains("offline-opaque-credential-fixture"));
+        assert_eq!(std::fs::read_dir(&a.directory).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn managed_offline_rejects_late_events_and_workspace_override() {
+        let root = QuotaScratch::new();
+        let profile = managed_fixture(&root, "a");
+        let stamp = managed_stamp(&profile).unwrap();
+        let state = managed_state_at(root.0.join("app-cache/a.json"), None);
+        state.ingest_bound_checked(&stamp, known_window(), || false);
+        assert!(!state.persistence_path.as_ref().unwrap().exists());
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        state.ingest_bound_checked(&stamp, known_window(), || {
+            checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0
+        });
+        assert!(state.cache.lock().unwrap().snapshot.is_none());
+        assert!(!state.persistence_path.as_ref().unwrap().exists());
+        std::fs::remove_file(profile.directory.join(".credentials.json")).unwrap();
+        state.ingest_bound_checked(&stamp, known_window(), || managed_stamp(&profile).as_deref() == Some(&stamp));
+        assert!(!state.persistence_path.as_ref().unwrap().exists());
+        // A missing registry entry cannot accept a packet, even with a formerly
+        // valid stamp. No real account or CLI is required for this assertion.
+        assert!(!managed_channel_unchanged(&profile.id, &stamp, None));
+        let workspace = root.0.join("workspace");
+        std::fs::create_dir_all(workspace.join(".claude")).unwrap();
+        std::fs::write(workspace.join(".claude/settings.json"), br#"{"env":{"ANTHROPIC_BASE_URL":"https://invalid.example"}}"#).unwrap();
+        assert!(!local_workspace_auth_is_default(&workspace));
+        assert_eq!(state.cached_bound(&stamp, || false).error_code, Some("auth_changed"));
+    }
+
+    #[test]
+    fn managed_offline_keeps_previous_cache_until_app_storage_is_populated() {
+        let root = QuotaScratch::new();
+        let profile = managed_fixture(&root, "a");
+        let stamp = managed_stamp(&profile).unwrap();
+        let old_path = profile.directory.join("old-cache.json");
+        let old = ClaudeQuotaState { persistence_path: Some(old_path.clone()), ..ClaudeQuotaState::default() };
+        let previous = known_window();
+        old.ingest_bound_checked(&stamp, previous.clone(), || true);
+        let old_bytes = std::fs::read(&old_path).unwrap();
+        let new_path = root.0.join("app-cache/a.json");
+        let current = managed_state_at(new_path.clone(), Some(old_path.clone()));
+        assert_eq!(current.cached_bound(&stamp, || true).windows, previous);
+        assert!(!new_path.exists());
+        let update = serde_json::json!({"type":"rate_limit_event","rate_limits":{"five_hour":{"used_percentage":54}}});
+        current.ingest_bound_checked(&stamp, parse_stream(&update, now_seconds()).unwrap(), || true);
+        let reopened = ClaudeQuotaState {
+            persistence_path: Some(new_path),
+            previous_managed_path: Some(old_path.clone()),
+            ..ClaudeQuotaState::default()
+        };
+        assert_eq!(reopened.cached_bound(&stamp, || true).windows.five_hour.unwrap().used_percentage, 54.0);
+        assert_eq!(std::fs::read(old_path).unwrap(), old_bytes);
     }
     #[tokio::test]
     async fn restart_restores_validated_account_and_quota_without_query_or_cooldown() {

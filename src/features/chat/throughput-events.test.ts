@@ -37,6 +37,56 @@ beforeEach(() => {
 });
 afterEach(() => { drainPending(key); });
 
+describe("first-text timing", () => {
+  it("measures the first non-blank text from send and stamps the final assistant row", async () => {
+    patch({ streaming: false, messages: [] });
+    const clock = vi.spyOn(Date, "now");
+    try {
+      clock.mockReturnValue(10_000);
+      await useChatStore.getState().send("prompt", [], { requestedRunId: run }, tab);
+      clock.mockReturnValue(10_250);
+      emit(event("thinking", 1, "model reasoning"), event("delta", 2, " \n"),
+        event("message", 3, { role: "tool", text: "tool output" }),
+        event("message", 4, { role: "assistant", text: "", images: ["image.png"] }));
+      expect(session().firstTextTiming).toEqual({ runId: run });
+      clock.mockReturnValue(11_500);
+      emit(event("delta", 5, "答"));
+      clock.mockReturnValue(12_000);
+      emit(event("delta", 6, "案"), event("message", 7, { role: "assistant", text: "最终回复" }),
+        event("done", 8, { usage: null }));
+      expect(session().messages.at(-1)).toMatchObject({ text: "最终回复", firstTextMs: 1_500, durationMs: 2_000 });
+      expect(session().firstTextTiming).toBeUndefined();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("leaves observed turns without a locally measured send time unmarked", () => {
+    patch({ turnStartedAt: Date.now() - 1_000 });
+    emit(event("delta", 1, "observed reply"), event("done", 2, { usage: null }));
+    expect(session().messages.at(-1)).toMatchObject({ text: "observed reply" });
+    expect(session().messages.at(-1)).not.toHaveProperty("firstTextMs");
+  });
+
+  it("starts fresh for a same-process follow-up and accepts full assistant messages", async () => {
+    patch({ turnStartedAt: 10_000, firstTextTiming: { runId: run }, liveLaunch: { model: null, effort: null, provider: null, permission: "auto" } });
+    const clock = vi.spyOn(Date, "now");
+    try {
+      clock.mockReturnValue(11_000);
+      emit(event("delta", 1, "first response"), event("turn_complete", 2, { usage: null }), event("activity", 3, { state: "waiting" }));
+      clock.mockReturnValue(40_000);
+      await useChatStore.getState().sendWhileBusy("follow-up", [], undefined, tab);
+      expect(ipc.sendFollowUp).toHaveBeenCalledOnce();
+      clock.mockReturnValue(40_300);
+      emit(event("message", 4, { role: "assistant", text: "second response" }), event("turn_complete", 5, { usage: null, interrupted: true }));
+      expect(session().messages.filter(row => row.role === "assistant").map(row => row.firstTextMs)).toEqual([1_000, 300]);
+      expect(session().firstTextTiming).toBeUndefined();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+});
+
 describe("throughput sidecar lifecycle", () => {
   it("accepts AGY measurements only for their own engine and run", () => {
     const agy = { ...tab, engine: "agy" };
@@ -241,13 +291,14 @@ describe("throughput sidecar lifecycle", () => {
     // 会话级 occupancy 保持为 last 请求，不含 turn_throughput
     expect(parseUsage(settled.usage)).toMatchObject({ input: 9_000, cacheRead: 36_000, output: 90, total: 45_090 });
     expect((settled.usage as Record<string, unknown>).turn_throughput).toBeUndefined();
-    // 回答页脚小结读取可信终态 sample：output=6000、outputTps=20，且不伪装整轮 input 或缓存比
+    // 回答页脚从可信终态样本读取整轮输出和速度，输入和缓存仍属于末次请求。
     const summary = buildTurnSummary(assistant, 5);
     expect(summary).toMatchObject({
       input: 45_000,
       output: 6_000,
       usageComplete: false,
-      cacheHitPercent: null,
+      cacheHitPercent: 80,
+      cacheHitScope: "last_request",
       tools: 5,
       outputTps: 20,
     });
@@ -354,6 +405,58 @@ describe("throughput sidecar lifecycle", () => {
       cacheHitPercent: null,
       outputTps: null,
     });
+  });
+
+  it.each([
+    ["grok", { usage_scope: "last_request", inputTokens: 100, outputTokens: 12,
+      cached_input_tokens: 80, totalTokens: 113 }, 100, 80, "last_request"],
+    ["omp", { inputTokens: 10, outputTokens: 12, cacheRead: 80, cacheWrite: 10, totalTokens: 112 }, 100, 80, "turn"],
+    ["opencode", { input: 10, output: 12, cache: { read: 80, write: 10 } }, 100, 80, "turn"],
+    ["omp", { outputTokens: 12, cacheRead: 80, totalTokens: 112 }, 80, null, null],
+    ["omp", { inputTokens: 100, outputTokens: 12, cacheRead: 0, totalTokens: 112 }, 100, 0, "turn"],
+    ["omp", { inputTokens: 100, outputTokens: 12, totalTokens: 112 }, 100, null, null],
+  ])("preserves %s cache evidence through Usage and Done", (engine, usage, input, percent, scope) => {
+    const channel = { ...tab, engine };
+    const channelKey = sessionKey(engine, channel.sessionId, channel.workspacePath);
+    useChatStore.setState({ active: channel, openTabs: [channel], activeEngine: engine,
+      bySession: { [channelKey]: { ...session() } } });
+    runRouting.set(run, channelKey);
+    emit(
+      { ...event("delta", 2, "cached reply"), engine },
+      { ...event("usage", 3, usage), engine },
+      { ...event("done", 4, { usage }), engine },
+    );
+    const reply = useChatStore.getState().bySession[channelKey].messages.findLast(m => m.role === "assistant")!;
+    expect(buildTurnSummary(reply, 0, engine)).toMatchObject({ input, output: 12,
+      cacheHitPercent: percent, cacheHitScope: scope });
+    if (engine === "omp" && !("cacheRead" in usage)) {
+      expect(reply.usage).toMatchObject({ cache_counts_complete: false });
+      expect(reply.usage).not.toHaveProperty("cache_read_input_tokens");
+    }
+    drainPending(channelKey);
+  });
+
+  it("retains valid input and output while propagating an invalid cache count across reports and restore", () => {
+    const channel = { ...tab, engine: "opencode" };
+    const channelKey = sessionKey(channel.engine, channel.sessionId, channel.workspacePath);
+    const first = { input: 20, output: 5, cache: { read: 80 } };
+    const last = { input: 100, output: 12, cache: { read: Number.NaN } };
+    useChatStore.setState({ active: channel, openTabs: [channel], activeEngine: channel.engine,
+      bySession: { [channelKey]: { ...session() } } });
+    runRouting.set(run, channelKey);
+    emit(
+      { ...event("delta", 2, "cached reply"), engine: channel.engine },
+      { ...event("usage", 3, first), engine: channel.engine },
+      { ...event("usage", 4, last), engine: channel.engine },
+      { ...event("done", 5, { usage: last }), engine: channel.engine },
+    );
+    const reply = useChatStore.getState().bySession[channelKey].messages.findLast(m => m.role === "assistant")!;
+    const restored = JSON.parse(JSON.stringify(reply));
+    expect(restored.usage).toMatchObject({ input_tokens: 120, output_tokens: 17,
+      cache_read_input_tokens: 80, cache_counts_complete: false });
+    expect(buildTurnSummary(restored, 0, channel.engine)).toMatchObject({ input: 200, output: 17,
+      cacheHitPercent: null, cacheHitScope: null });
+    drainPending(channelKey);
   });
 
   it("stamps Cursor active-time breakdown onto TurnSummaryBar and suppresses Claude subagent_mixed fallback", () => {

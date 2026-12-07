@@ -365,8 +365,13 @@ pub(crate) fn prepare_app_dir() -> Result<String, String> {
         return Err("Vertex route requires the default Antigravity home under ~/.gemini".into());
     }
     let dir = app_home();
+    prepare_settings(&native, &dir)?;
+    Ok(APP_DIR_NAME.to_string())
+}
+
+fn prepare_settings(native: &std::path::Path, dir: &std::path::Path) -> Result<(), String> {
     let mut settings = match std::fs::read_to_string(native.join("settings.json")) {
-        Ok(text) => serde_json::from_str::<Value>(&text)
+        Ok(text) => serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(&text))
             .ok()
             .filter(Value::is_object)
             .ok_or("Cannot prepare Vertex settings: native settings.json is not a JSON object")?,
@@ -382,7 +387,7 @@ pub(crate) fn prepare_app_dir() -> Result<String, String> {
     if std::fs::read_to_string(&path).ok().as_deref() != Some(rendered.as_str()) {
         crate::settings::atomic_write(&path, &rendered)?;
     }
-    Ok(APP_DIR_NAME.to_string())
+    Ok(())
 }
 
 /// Points the agy process at the loopback bridge and removes variables that
@@ -1135,6 +1140,30 @@ mod tests {
         // The same bridge is reused, never re-bound per launch.
         assert_eq!(ensure_bridge().unwrap().0, base);
         std::fs::remove_file(lease).unwrap();
+    }
+
+    #[test]
+    fn vertex_settings_bom_preserves_native_and_unknown_fields() {
+        let root = std::env::temp_dir().join(format!("ccgui-vertex-bom-{}", uuid::Uuid::new_v4()));
+        let native = root.join("native");
+        let derived = root.join("derived");
+        std::fs::create_dir_all(&native).unwrap();
+        let source = native.join("settings.json");
+        let content = concat!("\u{feff}", r#"{"modelProvider":"antigravity","unknown":{"command":"\"C:\\Program Files\\AGY\\agy.exe\""}}"#);
+        std::fs::write(&source, content).unwrap();
+        prepare_settings(&native, &derived).unwrap();
+        let rendered = std::fs::read(derived.join("settings.json")).unwrap();
+        let value: Value = serde_json::from_slice(&rendered).unwrap();
+        assert_eq!(value["modelProvider"], "gemini");
+        assert_eq!(value["unknown"]["command"], r#""C:\Program Files\AGY\agy.exe""#);
+        assert_eq!(std::fs::read(&source).unwrap(), content.as_bytes());
+        for invalid in ["\u{feff}{broken", "\u{feff}\u{feff}{}", "\u{feff}[]"] {
+            std::fs::write(&source, invalid).unwrap();
+            assert!(prepare_settings(&native, &derived).is_err());
+            assert_eq!(std::fs::read(derived.join("settings.json")).unwrap(), rendered);
+            assert_eq!(std::fs::read(&source).unwrap(), invalid.as_bytes());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// `cargo test --lib agy_vertex_live -- --ignored --nocapture`

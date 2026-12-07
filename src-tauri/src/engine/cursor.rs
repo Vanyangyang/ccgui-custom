@@ -254,10 +254,15 @@ fn normalize_usage(usage: &Value) -> Option<Value> {
     let input = num("inputTokens")?;
     let mut out = json!({
         "input_tokens": input,
-        "cache_read_input_tokens": num("cacheReadTokens").unwrap_or(0),
-        "cache_creation_input_tokens": num("cacheWriteTokens").unwrap_or(0),
         "usage_scope": "turn",
     });
+    if let Some(cache) = num("cacheReadTokens") {
+        out["cache_read_input_tokens"] = json!(cache);
+        out["cache_counts_complete"] = json!(true);
+    }
+    if let Some(cache) = num("cacheWriteTokens") {
+        out["cache_creation_input_tokens"] = json!(cache);
+    }
     if let Some(output) = num("outputTokens") {
         out["output_tokens"] = json!(output);
     }
@@ -296,7 +301,9 @@ impl Engine for CursorEngine {
         ] {
             cmd.arg(arg);
         }
-        if req.permission.as_deref() == Some("ask") {
+        if req.role_policy.is_some() {
+            cmd.args(["--mode", "plan", "--sandbox", "enabled"]);
+        } else if req.permission.as_deref() == Some("ask") {
             cmd.arg("--mode");
             cmd.arg("ask");
         } else {
@@ -335,7 +342,7 @@ impl Engine for CursorEngine {
             .iter()
             .filter_map(|raw| super::images::absolutize_image_path(raw, &req.workspace))
             .any(|path| path.starts_with(&pasted_dir));
-        if uses_pasted && seen.insert(pasted_dir.to_string_lossy().to_string()) {
+        if uses_pasted && req.role_policy.is_none() && seen.insert(pasted_dir.to_string_lossy().to_string()) {
             cmd.arg("--add-dir");
             cmd.arg(pasted_dir.as_os_str());
         }
@@ -347,7 +354,12 @@ impl Engine for CursorEngine {
         // Windows, which would mangle `!` / `%` in argv.
         Ok(BuiltCommand {
             command: cmd,
-            stdin_payload: Some(prompt_with_images(&req.prompt, &req.images, &req.workspace)),
+            stdin_payload: Some(if req.role_policy.is_some() {
+                prompt_with_images(&req.prompt, &req.images, &req.workspace).replace(
+                    "You MUST read each path below with your file Read tool before answering any question about visual content.",
+                    "Use workspace_read for attachments within the assigned workspace. If an attachment is outside the workspace or its format is unsupported, report that limitation; native Read is disabled by this role.",
+                )
+            } else { prompt_with_images(&req.prompt, &req.images, &req.workspace) }),
             keep_stdin_open: false,
             cleanup_files: Vec::new(),
             mcp_restore: None,
@@ -364,7 +376,10 @@ impl Engine for CursorEngine {
         let Some(server) = server else {
             return self.build_command(req, bin);
         };
-        if req.allowed_tools.is_some() {
+        // Role runs mount exactly one server in their private native home in
+        // apply_final_overrides, after channel/model configuration is applied.
+        if req.role_policy.is_some() { return self.build_command(req, bin); }
+        if req.allowed_tools.is_some() && req.role_policy.is_none() {
             return Err("Tool-constrained Cursor runs cannot mount the host chat capability".into());
         }
         let root = stage_host_chat(&crate::paths::app_home().join(HOST_STAGING), server)?;
@@ -373,7 +388,7 @@ impl Engine for CursorEngine {
             Ok(mut built) => {
                 built.command.arg("--plugin-dir");
                 built.command.arg(plugin_dir.as_os_str());
-                if self.resolve_permission(req.permission.as_deref()) == "plan" {
+                if req.role_policy.is_none() && self.resolve_permission(req.permission.as_deref()) == "plan" {
                     built.command.arg("--approve-mcps");
                 }
                 built.cleanup_files.push(root);
@@ -514,6 +529,7 @@ mod tests {
 
     fn req(permission: Option<&str>) -> SendRequest {
         SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None,
             session_id: None,
@@ -724,6 +740,15 @@ mod tests {
         assert_eq!(tools, [("read", false), ("read", true)]);
         assert!(matches!(events.last(), Some(EngineEvent::Done { session_id: Some(id), usage: Some(u) })
             if id == "s1" && u["cache_read_input_tokens"] == 3));
+    }
+
+    #[test]
+    fn cache_count_preserves_zero_and_omits_unreported_cursor_reads() {
+        let missing = normalize_usage(&json!({"inputTokens":100,"outputTokens":5})).unwrap();
+        assert!(missing.get("cache_read_input_tokens").is_none());
+        let zero = normalize_usage(&json!({"inputTokens":100,"outputTokens":5,"cacheReadTokens":0})).unwrap();
+        assert_eq!(zero["cache_read_input_tokens"], 0);
+        assert_eq!(zero["cache_counts_complete"], true);
     }
 
     #[test]

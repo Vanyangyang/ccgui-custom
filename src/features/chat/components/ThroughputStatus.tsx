@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Dialog, DialogTrigger, Popover } from "react-aria-components";
 import { useDismissOnOutsidePress, useTriggerToggle } from "@/utils/use-dismiss-on-outside-press";
@@ -28,9 +28,10 @@ const ENGINE_LABELS: Record<string, string> = {
 function formatBreakdown(
   breakdown: ThroughputBreakdown,
   t: (key: string, options?: Record<string, unknown>) => string,
+  codex = false,
 ): string {
   const parts: string[] = [
-    t("chat.throughputBreakdownModel", { value: formatDuration(breakdown.modelMs) ?? "0.0s" }),
+    t(codex ? "chat.throughputCodexBreakdownModel" : "chat.throughputBreakdownModel", { value: formatDuration(breakdown.modelMs) ?? "0.0s" }),
   ];
   if (breakdown.toolMs >= 50) {
     parts.push(t("chat.throughputBreakdownTool", { value: formatDuration(breakdown.toolMs) ?? "0.1s" }));
@@ -101,12 +102,29 @@ export function ThroughputStatus({
   const allowOpenChange = useTriggerToggle(open, triggerRef);
 
   const sample = throughput?.sample;
-  const average = averageTps(sample);
-  const observed = observedOutputTps(sample);
+  const codex = sample?.source === "codex_app_server";
   const isRunning = sample?.status === "running";
-  const liveRate = isRunning
-    ? (liveEstimateTps(sample) ?? (sample?.source === "claude" ? observed : null))
-    : null;
+  const [expiredLive, setExpiredLive] = useState<typeof sample>(null);
+  useEffect(() => {
+    if (!codex || sample.status !== "running" || !sample.liveEstimate) return;
+    const timer = window.setTimeout(() => setExpiredLive(sample), 2000);
+    return () => window.clearTimeout(timer);
+  }, [codex, sample]);
+  const sampleAverage = averageTps(sample);
+  const average = codex && isRunning ? null : sampleAverage;
+  const observed = observedOutputTps(sample);
+  const streamRate = isRunning && (!codex || sample !== expiredLive) ? liveEstimateTps(sample) : null;
+  const nativeProgressRate = isRunning && codex && sample.verifiedToolTiming ? sampleAverage : null;
+  const liveRate = streamRate ?? nativeProgressRate ?? (isRunning && sample?.source === "claude" ? observed : null);
+  const usesNativeProgress = streamRate === null && nativeProgressRate !== null;
+  const liveLabel = usesNativeProgress
+    ? "chat.throughputCodexNativeEstimate"
+    : codex ? "chat.throughputCodexLiveEstimate" : "chat.throughputLiveEstimate";
+  const liveHint = t(usesNativeProgress
+    ? "chat.throughputCodexNativeHint"
+    : codex ? "chat.throughputCodexLiveHint" : "chat.throughputLiveEstimateHint");
+  const showLive = liveRate !== null && (scope !== undefined || codex || sample?.liveEstimate != null);
+  const averageHint = t(codex ? "chat.throughputCodexAverageHint" : "chat.throughputAverageHint");
   const endToEnd = endToEndTps(sample);
   const stats = useThroughputStats(scope);
   const sessionAverage = aggregateTps(stats.snapshot?.session);
@@ -124,7 +142,7 @@ export function ThroughputStatus({
       segments.push({
         key: "turn",
         text: t("chat.throughputTurn", { value: fmt(average) }),
-        tip: t("chat.throughputAverageHint"),
+        tip: averageHint,
       });
     } else {
       segments.push({
@@ -133,25 +151,12 @@ export function ThroughputStatus({
         tip: t("chat.throughputAggregateHint"),
       });
     }
-    if (isRunning && liveRate !== null) {
-      segments.push({
-        key: "live",
-        text: t("chat.throughputLiveEstimate", { value: fmt(liveRate) }),
-        tip: t("chat.throughputLiveEstimateHint"),
-      });
-    }
-  } else {
-    if (isRunning && sample?.liveEstimate && liveRate !== null) {
-      segments.push({
-        key: "live",
-        text: t("chat.throughputLiveEstimate", { value: fmt(liveRate) }),
-        tip: t("chat.throughputLiveEstimateHint"),
-      });
-    } else if (average !== null) {
+  } else if (!showLive) {
+    if (average !== null) {
       segments.push({
         key: "turn",
         text: t("chat.throughputTurn", { value: fmt(average) }),
-        tip: t("chat.throughputAverageHint"),
+        tip: averageHint,
       });
     } else if (observed !== null && sample?.source === "claude") {
       segments.push({
@@ -160,6 +165,13 @@ export function ThroughputStatus({
         tip: t("chat.throughputGenerationHint"),
       });
     }
+  }
+  if (showLive) {
+    segments.push({
+      key: "live",
+      text: t(liveLabel, { value: fmt(liveRate) }),
+      tip: liveHint,
+    });
   }
 
   if (segments.length === 0) return null;
@@ -176,7 +188,11 @@ export function ThroughputStatus({
   const minWindow = sample?.status === "running" ? MIN_RUNNING_WINDOW_MS : MIN_COMPLETE_WINDOW_MS;
   const turnReason =
     sample?.turnReason ??
-    (sample?.status === "partial"
+    (codex && isRunning
+      ? "insufficient_timing"
+      : codex && !sample.verifiedToolTiming && (sample.breakdown?.toolMs ?? 0) > 0
+        ? "legacy_unknown"
+        : sample?.status === "partial"
       ? "incomplete"
       : sample?.outputTokens == null || sample.outputTokens <= 0
         ? "missing_usage"
@@ -202,7 +218,7 @@ export function ThroughputStatus({
     >
       <Button
         ref={triggerRef}
-        aria-label={`${label} · ${t(`chat.throughputStatus.${status}`)} · ${t("chat.throughputAverageHint")}`}
+        aria-label={`${label} · ${t(`chat.throughputStatus.${status}`)} · ${averageHint}`}
         className="flex min-w-0 max-w-full cursor-pointer flex-wrap items-center rounded-full bg-background-secondary-default px-2.5 py-1 text-caption-1-regular tabular-nums text-text-tertiary outline-none transition-colors duration-150 hover:bg-background-tertiary-default focus-visible:ring-2 focus-visible:ring-border-focus-ring motion-reduce:transition-none"
       >
         {segments.map((segment, index) => (
@@ -222,7 +238,7 @@ export function ThroughputStatus({
         <Dialog aria-label={t("chat.throughputDetails")} className="flex flex-col gap-3 outline-none">
           <div className="flex flex-col gap-2 text-caption-1-regular">
             <dl className="flex flex-wrap items-start justify-between gap-x-3">
-              <dt className="text-text-secondary">{t("chat.throughputAverageTitle")}</dt>
+              <dt className="text-text-secondary">{t(codex ? "chat.throughputCodexAverageTitle" : "chat.throughputAverageTitle")}</dt>
               <dd className="tabular-nums text-text-secondary">
                 {isRunning && average === null && liveRate !== null
                   ? `~${fmt(liveRate)} tok/s`
@@ -230,12 +246,10 @@ export function ThroughputStatus({
               </dd>
             </dl>
             <p className="text-text-tertiary">
-              {isRunning && sample?.liveEstimate
-                ? t("chat.throughputLiveEstimateHint")
-                : t("chat.throughputAverageHint")}
+              {showLive ? liveHint : averageHint}
             </p>
-            {sample?.breakdown && sample.status === "complete" && sample.turnReason == null && (
-              <p className="text-text-tertiary">{formatBreakdown(sample.breakdown, t)}</p>
+            {sample?.breakdown && sample.status === "complete" && average !== null && (
+              <p className="text-text-tertiary">{formatBreakdown(sample.breakdown, t, codex)}</p>
             )}
             {endToEnd !== null && (
               <dl className="flex flex-wrap items-start justify-between gap-x-3 pt-0.5">

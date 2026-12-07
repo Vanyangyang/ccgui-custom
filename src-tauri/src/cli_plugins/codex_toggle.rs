@@ -645,7 +645,7 @@ mod tests {
     #[tokio::test]
     async fn hook_toggle_changes_only_enabled_and_verifies_the_native_result() {
         let f = Fixture::new();
-        let key = r"C:\Users\Administrator\sample\hooks.json:pre_tool_use:0:0";
+        let key = r"C:\Users\fixture\sample\hooks.json:pre_tool_use:0:0";
         let id = format!("{:x}", Sha256::digest(key.as_bytes()));
         let hash = format!("sha256:{}", "a".repeat(64));
         let list = |enabled| json!({"data":[{"hooks":[{"key":key,"currentHash":hash,"isManaged":false,"enabled":enabled}]}]});

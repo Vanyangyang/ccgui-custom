@@ -13,14 +13,15 @@ import { CLI_DISPLAY_NAMES, inferModelEngine } from "@/components/foundations/ic
 import { ChevronDownSmall } from "@/components/foundations/icons/chevrons";
 import { EngineIcon } from "@/components/foundations/icons/engine-icon";
 import { supportsOmpFastMode, type OmpServiceTier } from "@/lib/omp-service-tier";
+import type { CodexServiceTier } from "@/lib/codex-service-tier";
 import { cx } from "@/utils/cx";
 import { OmpSpeedSection } from "./omp-speed-section";
 import { filterModels, groupModelsByProvider, type ModelGroup } from "./model-list";
 import { EFFORT_LABEL_KEYS, getEffortLevels, normalizeEffortLevel, supportsEffort, type EffortLevel } from "./effort-levels";
 import { EffortPicker } from "./effort-picker";
-import { encodedModelEffort, modelChoiceRows, type ModelChoiceRow } from "./model-effort";
+import { supportsIndependentModelEffort, modelChoiceRows, type ModelChoiceRow } from "./model-effort";
 import { CursorModelList } from "./cursor-model-picker";
-import type { CursorModel } from "./cursor-models";
+import type { CursorCatalogError, CursorModel } from "./cursor-models";
 import type { MenuOption, ModelOption } from "./cli-menu";
 
 export interface ChannelOption {
@@ -259,13 +260,13 @@ function ModelVariantsRow({ row, selectedModelId, engineId, onPick }: {
 }) {
   const { t } = useTranslation();
   const selected = row.variants!.some(({ model }) => model.id === selectedModelId);
-  return <div className={cx("flex w-full items-center gap-2 rounded-md px-2 py-1.5", selected && "bg-background-primary-hover")}>
+  return <div className={cx("flex w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-md px-2 py-1.5", selected && "bg-background-primary-hover")}>
     <EngineIcon engine={inferModelEngine(row.model.label) ?? engineId} size={18} className="shrink-0 text-foreground-icon-primary" />
-    <span className="min-w-0 flex-1" title={row.model.label}>
+    <span className="min-w-28 flex-1" title={row.model.label}>
       <span className="block truncate text-body-medium text-text-primary">{row.model.label}</span>
       {row.model.description && <span className="block truncate text-body-2-regular text-text-secondary">{row.model.description}</span>}
     </span>
-    <span className="flex shrink-0 gap-0.5">
+    <span className="ml-auto flex shrink-0 gap-0.5">
       {row.variants!.map(({ model, effort }) => <button
         key={model.id} type="button" role="radio" aria-checked={model.id === selectedModelId}
         aria-label={`${row.model.label} · ${t(EFFORT_LABEL_KEYS[effort])}`}
@@ -484,6 +485,16 @@ function ModelSearchField({
   );
 }
 
+/** Known older Claude models that lack xhigh reasoning / Ultracode workflow support. */
+const LEGACY_NON_XHIGH_CLAUDE_RE =
+  /^(?:claude-3[-.]|.*(?:opus-4-[0156]|sonnet-4-[056]|haiku-4-5)(?:$|[^0-9]))/i;
+
+function isLegacyNonXhighClaudeModel(modelId: string): boolean {
+  const trimmed = modelId.trim();
+  if (!trimmed || trimmed.toLowerCase() === "default") return false;
+  return LEGACY_NON_XHIGH_CLAUDE_RE.test(trimmed);
+}
+
 /** Panel footer: full-bleed divider (like the reference submenu) over the
  *  effort section. For OMP models supporting Fast mode and for Codex the
  *  effort header additionally carries the speed-tier picker. */
@@ -493,11 +504,13 @@ function EffortFooter({
   effort,
   onEffortChange,
   claudeUltracode = false,
+  claudeUltracodeStatus,
   onClaudeUltracodeChange,
   ompServiceTier,
   onOmpServiceTierChange,
   codexServiceTier,
-  allowCodexFast = true,
+  allowCodexFast,
+  supportsUltrafast,
   onCodexServiceTierChange,
   selectionScope,
 }: {
@@ -506,28 +519,34 @@ function EffortFooter({
   effort: EffortLevel;
   onEffortChange: (engine: string, level: EffortLevel) => void;
   claudeUltracode?: boolean;
+  claudeUltracodeStatus?: string;
   onClaudeUltracodeChange?: (enabled: boolean) => void;
   ompServiceTier?: OmpServiceTier;
   onOmpServiceTierChange?: (tier: OmpServiceTier) => Promise<void>;
-  codexServiceTier?: OmpServiceTier;
+  codexServiceTier?: CodexServiceTier;
   allowCodexFast?: boolean;
-  onCodexServiceTierChange?: (tier: OmpServiceTier) => Promise<void>;
+  supportsUltrafast?: boolean;
+  onCodexServiceTierChange?: (tier: CodexServiceTier) => Promise<void>;
   selectionScope?: "chat" | "task";
 }) {
   const { t } = useTranslation();
   const ultracodeDescriptionId = useId();
   const displayEffort = normalizeEffortLevel(engineId, effort);
-  const ompFast = engineId === "omp" && supportsOmpFastMode(selectedModelId);
-  const codexFast = engineId === "codex";
-  const showFast = selectionScope !== "task" && (ompFast || (codexFast && allowCodexFast));
-  const fastTier = codexFast ? codexServiceTier : ompServiceTier;
-  const onFastChange = codexFast ? onCodexServiceTierChange : onOmpServiceTierChange;
+  const effectiveAllowCodexFast = allowCodexFast ?? (selectionScope !== "task");
+  const ompFast = selectionScope !== "task" && engineId === "omp" && supportsOmpFastMode(selectedModelId);
+  const codexFast = engineId === "codex" && effectiveAllowCodexFast;
+  const showFast = ompFast || codexFast;
+  const fastTier = engineId === "codex" ? codexServiceTier : ompServiceTier;
+  const onFastChange = engineId === "codex" ? onCodexServiceTierChange : onOmpServiceTierChange;
   const header = showFast && onFastChange ? (
     <OmpSpeedSection
       model={selectedModelId}
-      supported={codexFast || undefined}
+      supported={engineId === "codex" || undefined}
       value={fastTier ?? null}
       onChange={onFastChange}
+      onEnableUltrafast={engineId === "codex" && supportsUltrafast && onCodexServiceTierChange
+        ? () => onCodexServiceTierChange("ultrafast")
+        : undefined}
     >
       <span className="text-body-medium text-text-secondary">{t("chat.effort")}</span>
     </OmpSpeedSection>
@@ -546,8 +565,17 @@ function EffortFooter({
           <div className="min-w-0 flex-1">
             <span className="text-body-medium text-text-primary">{t("chat.ultracode")}</span>
             <p id={ultracodeDescriptionId} className="mt-1 text-body-2-regular text-text-secondary">
+              {claudeUltracodeStatus && <span className="mb-1 block text-text-primary">{claudeUltracodeStatus}</span>}
               {t("chat.ultracodeDescription")}
             </p>
+            {isLegacyNonXhighClaudeModel(selectedModelId) && (
+              <p
+                data-testid="ultracode-legacy-model-hint"
+                className="mt-1 text-caption-1-regular text-text-warning-primary"
+              >
+                {t("chat.ultracodeLegacyModelHint")}
+              </p>
+            )}
           </div>
           <Switch
             size="sm"
@@ -581,6 +609,7 @@ export function EngineModelPanel({
   onPickModel,
   onEffortChange,
   claudeUltracode,
+  claudeUltracodeStatus,
   onClaudeUltracodeChange,
   channels,
   selectedChannelId,
@@ -588,12 +617,13 @@ export function EngineModelPanel({
   ompServiceTier,
   onOmpServiceTierChange,
   codexServiceTier,
-  allowCodexFast = true,
+  allowCodexFast,
   onCodexServiceTierChange,
   onRefresh,
   onClose,
   loading,
   cursorModels,
+  cursorCatalogError,
   selectionScope = "chat",
 }: {
   option: MenuOption;
@@ -605,15 +635,16 @@ export function EngineModelPanel({
   onPickModel: (engine: string, id: string) => void;
   onEffortChange: (engine: string, level: EffortLevel) => void;
   claudeUltracode?: boolean;
+  claudeUltracodeStatus?: string;
   onClaudeUltracodeChange?: (enabled: boolean) => void;
   channels?: ChannelOption[];
   selectedChannelId?: string;
   onPickChannel?: (engine: string, id: string) => void;
   ompServiceTier?: OmpServiceTier;
   onOmpServiceTierChange?: (tier: OmpServiceTier) => Promise<void>;
-  codexServiceTier?: OmpServiceTier;
+  codexServiceTier?: CodexServiceTier;
   allowCodexFast?: boolean;
-  onCodexServiceTierChange?: (tier: OmpServiceTier) => Promise<void>;
+  onCodexServiceTierChange?: (tier: CodexServiceTier) => Promise<void>;
   selectionScope?: "chat" | "task";
   /** Re-probe provider configs and model catalogs without an app restart. */
   onRefresh?: () => void | Promise<void>;
@@ -622,6 +653,7 @@ export function EngineModelPanel({
   loading?: boolean;
   /** Cursor 的基础模型。有它时不再按努力档铺开文本目录。 */
   cursorModels?: CursorModel[];
+  cursorCatalogError?: CursorCatalogError | null;
 }) {
   const { t } = useTranslation();
   const { groups, empty } = useOrderedModelGroups(models, query, selectedModelId);
@@ -657,25 +689,38 @@ export function EngineModelPanel({
           onQueryChange={setChannelQuery}
         />
       )}
-      <ModelSearchField query={query} onQueryChange={onQueryChange} />
-      {option.id === "cursor" && cursorModels && cursorModels.length > 0 ? (
-        <CursorModelList
-          models={cursorModels}
-          selectedModelId={selectedModelId}
-          query={query}
-          onPick={(id) => onPickModel(option.id, id)}
-        />
+      {option.id === "cursor" && cursorCatalogError === "grok-build" ? (
+        <div role="alert" className="mx-1 rounded-md bg-background-tertiary-warning px-2 py-1.5 text-caption-1-regular text-text-warning-primary">
+          <p>{t("chat.cursorCatalogGrokBuild")}</p>
+          <a className="mt-1 inline-block underline" href="#/settings?page=cli%3Agrok" onClick={onClose}>
+            {t("chat.cursorCatalogOpenGrokBuildSettings")}
+          </a>
+        </div>
       ) : (
-      <ModelGroupList
-        groups={groups}
-        empty={empty}
-        loading={loading}
-        selectedModelId={selectedModelId}
-        engineId={option.id}
-        onPickModel={onPickModel}
-      />
+        <>
+          <ModelSearchField query={query} onQueryChange={onQueryChange} />
+          {option.id === "cursor" && (cursorCatalogError || (cursorModels && cursorModels.length > 0)) ? (
+            <CursorModelList
+              models={cursorModels ?? []}
+              selectedModelId={selectedModelId}
+              query={query}
+              catalogError={cursorCatalogError}
+              onRefreshCatalog={onRefresh}
+              onPick={(id) => onPickModel(option.id, id)}
+            />
+          ) : (
+            <ModelGroupList
+              groups={groups}
+              empty={empty}
+              loading={loading}
+              selectedModelId={selectedModelId}
+              engineId={option.id}
+              onPickModel={onPickModel}
+            />
+          )}
+        </>
       )}
-      {option.id !== "cursor" && supportsEffort(option.id) && !encodedModelEffort(option.id, selectedModelId) && (
+      {option.id !== "cursor" && supportsEffort(option.id) && supportsIndependentModelEffort(option.id, selectedModelId) && (
         <EffortFooter
           selectionScope={selectionScope}
           engineId={option.id}
@@ -683,11 +728,13 @@ export function EngineModelPanel({
           effort={effort}
           onEffortChange={onEffortChange}
           claudeUltracode={claudeUltracode}
+          claudeUltracodeStatus={claudeUltracodeStatus}
           onClaudeUltracodeChange={onClaudeUltracodeChange}
           ompServiceTier={ompServiceTier}
           onOmpServiceTierChange={onOmpServiceTierChange}
           allowCodexFast={allowCodexFast}
           codexServiceTier={codexServiceTier}
+          supportsUltrafast={models.find((model) => model.id === selectedModelId)?.supportsUltrafast}
           onCodexServiceTierChange={onCodexServiceTierChange}
         />
       )}

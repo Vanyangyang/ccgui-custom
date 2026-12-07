@@ -20,6 +20,24 @@ export interface CursorModel {
 
 export type CursorParamValues = Record<string, string>;
 
+export type CursorCatalogError = "auth" | "grok-build" | "failed";
+
+/** 将底层 Cursor 目录探测报错归一化为面板提示类型；开发隔离/主动禁用不报错误。 */
+export function classifyCursorCatalogError(message: string): CursorCatalogError | null {
+  if (/cursor_cli_uses_grok_build/i.test(message)) return "grok-build";
+  if (/cursor_auth_required|authentication required/i.test(message)) return "auth";
+  if (/disabled in development profiles|^cursor is disabled$/i.test(message.trim())) return null;
+  return "failed";
+}
+
+export function cursorCatalogMessageKey(error: CursorCatalogError) {
+  switch (error) {
+    case "auth": return "chat.cursorCatalogAuthRequired";
+    case "grok-build": return "chat.cursorCatalogGrokBuild";
+    case "failed": return "chat.cursorCatalogLoadFailed";
+  }
+}
+
 const PINS_KEY = "ccgui.cursor.visible-models";
 const PARAMS_KEY = "ccgui.cursor.model-parameters";
 export const CURSOR_PREFS_EVENT = "ccgui-cursor-model-prefs";

@@ -16,7 +16,7 @@
 //!   same net outcome; config denies never reach us.
 //! - Interrupt sends `POST /session/:id/abort`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,6 +40,7 @@ struct TurnView {
     part_types: HashMap<(String, String), String>,
     /// Usage from the latest finished assistant message (Done snapshot).
     last_usage: Option<Value>,
+    reported_messages: HashSet<String>,
     turn_ended: bool,
     saw_content: bool,
 }
@@ -406,10 +407,18 @@ async fn handle_server_event(
             if info.get("role").and_then(Value::as_str) != Some("assistant") {
                 return;
             }
-            // Finished assistant messages carry the authoritative token usage.
-            if let Some(tokens) = info.get("tokens").filter(|t| !t.is_null()) {
-                view.last_usage = Some(tokens.clone());
-                core.dispatch_event(state, EngineEvent::Usage(tokens.clone()));
+            // Only report each finished assistant message once. Earlier
+            // snapshots and repeat updates are not new token usage.
+            if info.pointer("/time/completed").and_then(Value::as_u64).is_some() {
+                if let (Some(id), Some(tokens)) = (
+                    info.get("id").and_then(Value::as_str),
+                    info.get("tokens").filter(|tokens| tokens.is_object()),
+                ) {
+                    if view.reported_messages.insert(id.to_string()) {
+                        view.last_usage = Some(tokens.clone());
+                        core.dispatch_event(state, EngineEvent::Usage(tokens.clone()));
+                    }
+                }
             }
             // A model/API error embedded in the assistant message fails the
             // turn when nothing else recovers it.
@@ -802,8 +811,16 @@ mod tests {
                         .await;
                     respond_json(&mut socket, "true").await;
                     if let Some(sse) = sse_socket.as_mut() {
+                        let completed = json!({"type":"message.updated","properties":{"sessionID":"ses_mock1",
+                            "info":{"id":"m1","role":"assistant","time":{"completed":2},
+                                    "tokens":{"input":20,"output":5,"cache":{"read":80,"write":0}}}}});
                         let frames = [
                             json!({"type":"message.part.delta","properties":{"sessionID":"ses_mock1","messageID":"m1","partID":"p1","field":"text","delta":",已收到 prod"}}),
+                            json!({"type":"message.updated","properties":{"sessionID":"ses_mock1",
+                                "info":{"id":"m1","role":"assistant","time":{"created":1},
+                                        "tokens":{"input":5,"output":0,"cache":{"read":20,"write":0}}}}}),
+                            completed.clone(),
+                            completed,
                             json!({"type":"session.status","properties":{"sessionID":"ses_mock1","status":{"type":"idle"}}}),
                         ];
                         for frame in frames {
@@ -844,6 +861,7 @@ mod tests {
             },
         );
         let req = SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None,
             session_id: None,
@@ -939,7 +957,11 @@ mod tests {
             question["input"]["questions"][0]["options"][1]["label"],
             "prod"
         );
-        assert!(kinds.iter().any(|(k, _)| k == "done"), "{kinds:?}");
+        let usage: Vec<_> = kinds.iter().filter(|(k, _)| k == "usage").map(|(_, data)| data).collect();
+        assert_eq!(usage.len(), 1, "{kinds:?}");
+        assert_eq!(usage[0]["cache"]["read"], 80);
+        let done = kinds.iter().find(|(k, _)| k == "done").expect("no done event");
+        assert_eq!(&done.1["usage"], usage[0]);
         assert!(!kinds.iter().any(|(k, _)| k == "error"), "{kinds:?}");
 
         // The answered card must be out of the parked map (answer path removes

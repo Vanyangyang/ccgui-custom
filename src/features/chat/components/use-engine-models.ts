@@ -3,12 +3,16 @@ import { useTranslation } from "react-i18next";
 import type { ModelOption } from "@/components/application/ai-chat/cli-menu";
 import type { ChannelOption } from "@/components/application/ai-chat/engine-model-panel";
 import {
+  classifyCursorCatalogError,
   collapseCursorModels,
   matchCursorBase,
   publishCursorCatalog,
   seedCursorParamsFromSlug,
+  type CursorCatalogError,
   type CursorModel,
 } from "@/components/application/ai-chat/cursor-models";
+import { errorText } from "@/lib/errors";
+import { isWeb } from "@/lib/transport";
 import { ipc, type CliConfig, type CursorCatalogModel, type EngineCatalog, type EngineInfo } from "@/lib/ipc";
 import {
   CLI_CONFIG_CHANGED_EVENT,
@@ -38,6 +42,8 @@ export interface EngineModelsState {
   channelsByEngine: Record<string, ChannelOption[]>;
   /** 本地 Cursor 的基础模型。远程工作区为空，选择器退回该环境自己的目录。 */
   cursorPickerModels: CursorModel[];
+  /** 本地 Cursor ACP 目录认证过期或获取失败时的显式提示状态。 */
+  cursorCatalogError?: CursorCatalogError | null;
   refresh: () => Promise<void>;
   pendingEngines: Record<string, true>;
   currentChannels: Record<string, string>;
@@ -112,6 +118,7 @@ export function useEngineModels(
   );
   // 【cursor模型】ACP 目录带上下文等参数；失败时留空，改由文本目录折叠。
   const [cursorCatalog, setCursorCatalog] = useState<CursorModel[] | null>(null);
+  const [cursorCatalogError, setCursorCatalogError] = useState<CursorCatalogError | null>(null);
   const [remoteCatalogsByWs, setRemoteCatalogsByWs] = useState<
     Record<string, Record<string, EngineCatalog>>
   >({});
@@ -140,6 +147,11 @@ export function useEngineModels(
   const cursorEnabled = engines.some(engine => engine.id === "cursor" && engine.available && engine.enabled);
   const cursorEnabledRef = useRef(cursorEnabled);
   cursorEnabledRef.current = cursorEnabled;
+  const grokEnabled = engines.some(engine => engine.id === "grok" && engine.available && engine.enabled);
+  const grokEnabledRef = useRef(grokEnabled);
+  grokEnabledRef.current = grokEnabled;
+  const canProbeCatalog = useCallback((engine: string) =>
+    (engine !== "cursor" || cursorEnabledRef.current) && (engine !== "grok" || grokEnabledRef.current), []);
   const cursorRequest = useRef<object | null>(null);
   const appliedCatalogRevisions = useRef(new Map<string, number>());
   const lastAgyProbeAt = useRef(0);
@@ -154,6 +166,7 @@ export function useEngineModels(
   useEffect(() => {
     if (cursorEnabled) return;
     cursorRequest.current = null;
+    setCursorCatalogError(null);
     for (const key of catalogRequests.current.keys()) {
       if (JSON.parse(key)[0] === "cursor") catalogRequests.current.delete(key);
     }
@@ -244,16 +257,22 @@ export function useEngineModels(
     if (!cursorEnabled || cursorRemote || selectionScope === "task") return;
     publishCursorCatalog(cursorPickerModels);
   }, [cursorEnabled, selectionScope, cursorRemote, cursorPickerModels]);
-  const loadCursorCatalog = useCallback(async () => {
+  const loadCursorCatalog = useCallback(async (force = false) => {
     if (selectionScope === "task") return;
     if (!cursorEnabled || !cursorEnabledRef.current) return;
     const token = {};
     cursorRequest.current = token;
     try {
-      const catalog = await ipc.cursorModelCatalog();
-      if (cursorEnabledRef.current && cursorRequest.current === token) setCursorCatalog(adoptCursorCatalog(catalog));
-    } catch {
-      if (cursorEnabledRef.current && cursorRequest.current === token) setCursorCatalog([]);
+      const catalog = await (force ? ipc.cursorModelCatalog(true) : ipc.cursorModelCatalog());
+      if (cursorEnabledRef.current && cursorRequest.current === token) {
+        setCursorCatalog(adoptCursorCatalog(catalog));
+        setCursorCatalogError(null);
+      }
+    } catch (reason) {
+      if (cursorEnabledRef.current && cursorRequest.current === token) {
+        setCursorCatalog([]);
+        setCursorCatalogError(classifyCursorCatalogError(errorText(reason)));
+      }
     }
   }, [cursorEnabled, selectionScope]);
   useEffect(() => {
@@ -315,7 +334,7 @@ export function useEngineModels(
   // per-engine model flyouts all read from this map.
   const requestCatalog = useCallback(
     (engineId: string, ws: string, force = false) => {
-      if (engineId === "cursor" && !cursorEnabledRef.current) return Promise.resolve();
+      if (!canProbeCatalog(engineId)) return Promise.resolve();
       const key = JSON.stringify([engineId, ws]);
       const current = catalogRequests.current.get(key);
       if (current && !force) return current.promise;
@@ -328,7 +347,7 @@ export function useEngineModels(
         .then((list) => {
           // A settings/manual refresh can overtake an older probe. Only the
           // latest request may replace its catalog or clear its spinner.
-          if (catalogRequests.current.get(key)?.token === token && (engineId !== "cursor" || cursorEnabledRef.current)) {
+          if (catalogRequests.current.get(key)?.token === token && canProbeCatalog(engineId)) {
             applyCatalog(engineId, ws, list, revision);
             setFailedByWs(prev => {
               const next = { ...(prev[ws] ?? {}) };
@@ -338,10 +357,11 @@ export function useEngineModels(
           }
         })
         .catch(error => {
-          if (catalogRequests.current.get(key)?.token === token && (engineId !== "cursor" || cursorEnabledRef.current)) {
+          const isCurrent = catalogRequests.current.get(key)?.token === token && canProbeCatalog(engineId);
+          if (isCurrent) {
             setFailedByWs(prev => ({ ...prev, [ws]: { ...(prev[ws] ?? {}), [engineId]: true } }));
           }
-          if (force && selectionScope === "task") throw error;
+          if (force && (selectionScope === "task" || (engineId === "grok" && isCurrent))) throw error;
         })
         .finally(() => {
           if (catalogRequests.current.get(key)?.token === token) {
@@ -352,7 +372,7 @@ export function useEngineModels(
       catalogRequests.current.set(key, { token, promise });
       return promise;
     },
-    [applyCatalog, markPending, selectionScope],
+    [applyCatalog, canProbeCatalog, markPending, selectionScope],
   );
   const probeCatalog = useCallback(
     (engineId: string) => requestCatalog(engineId, wsKey),
@@ -367,12 +387,17 @@ export function useEngineModels(
     // Retrying is explicit (`refresh`) or follows an availability flip.
     const probed = (probedByWs.current[wsKey] ??= new Set<string>());
     engines
-      .filter((engine) => (engine.id !== "cursor" || cursorEnabled) && !(engine.id in catalogs) && !probed.has(probeKey(engine)))
+      .filter((engine) => engine.id !== "grok" && canProbeCatalog(engine.id) && !(engine.id in catalogs) && !probed.has(probeKey(engine)))
       .forEach((engine) => {
         probed.add(probeKey(engine));
         probeCatalog(engine.id);
       });
-  }, [engines, cursorEnabled, catalogs, wsKey, probeCatalog]);
+  }, [engines, canProbeCatalog, catalogs, wsKey, probeCatalog]);
+  // The Grok account catalog may become available when enabling the engine
+  // from CLI Management, even if this workspace already had a cached list.
+  useEffect(() => {
+    if (grokEnabled) void requestCatalog("grok", wsKey);
+  }, [grokEnabled, requestCatalog, wsKey]);
 
   // Per-engine model lists for the CLI menu flyouts: the backend catalog
   // plus the session (or engine-default) channel's configured model — spawn
@@ -390,13 +415,12 @@ export function useEngineModels(
         continue;
       }
       const configured = configuredModel(engine.id, cliConfig, providers[engine.id]);
-      const families = providerFamilyModels(
-        engine.id,
-        channelRaw(engine.id, cliConfig, providers[engine.id]),
-      );
+      const channel = channelRaw(engine.id, cliConfig, providers[engine.id]);
+      const families = providerFamilyModels(engine.id, channel);
       const providerModels = configured ? [configured] : [];
       const current = selectionScope === "task" ? undefined : models[engine.id]?.trim();
       const catalog = catalogs[engine.id]?.models ?? [];
+      const ultrafastModels = channel ? undefined : catalogs[engine.id]?.codexUltrafastModels;
       // Remote workspace (WSL distro): local channel/custom models cannot
       // run there — the distro CLI's own list is the entire menu.
       if (catalogs[engine.id]?.remote) {
@@ -405,6 +429,7 @@ export function useEngineModels(
           label: m.name || m.id,
           description: m.description ?? undefined,
           provider: m.provider,
+          supportsUltrafast: ultrafastModels?.includes(m.id),
         }));
         continue;
       }
@@ -446,6 +471,7 @@ export function useEngineModels(
           // Channel/override ids keep the "provider/model" shape, so the
           // prefix stands in when the catalog doesn't name the provider.
           provider: entry?.provider ?? (m.includes("/") ? m.slice(0, m.indexOf("/")) : undefined),
+          supportsUltrafast: ultrafastModels?.includes(m),
         };
       });
     }
@@ -484,10 +510,17 @@ export function useEngineModels(
         engine.id as EngineId,
         cliConfig?.[engine.id as EngineId],
       ).map((entry) => ({ id: entry.id, label: entry.name }));
-      result[engine.id] = customs.length > 0 ? [official, ...customs] : [];
+      const profiles = engine.id === "claude" && !isWeb && context === "local"
+        ? (cliConfig?.claude?.claudeProfiles ?? []).map(profile => ({ id: profile.id, label: profile.name }))
+        : [];
+      const claudeLocalName = engine.id === "claude" && !isWeb && context === "local"
+        ? cliConfig?.claude?.claudeLocalAccountName?.trim()
+        : "";
+      const officialOption = claudeLocalName ? { id: PSEUDO_LOCAL, label: claudeLocalName } : official;
+      result[engine.id] = customs.length + profiles.length > 0 ? [officialOption, ...profiles, ...customs] : [];
     }
     return result;
-  }, [engines, cliConfig, t]);
+  }, [engines, cliConfig, t, context]);
   const currentChannels = useMemo(() => Object.fromEntries(engines.map(engine => [
     engine.id, cliConfig?.[engine.id as EngineId]?.current || PSEUDO_LOCAL,
   ])), [engines, cliConfig]);
@@ -570,9 +603,9 @@ export function useEngineModels(
       }
     }
     const results = await Promise.allSettled(probes);
+    if (context === "local") await loadCursorCatalog(true);
     const failed = results.find(result => result.status === "rejected");
     if (failed?.status === "rejected") throw failed.reason;
-    if (context === "local") await loadCursorCatalog();
   }, [engines, wsKey, context, requestCatalog, contextByWs, loadCursorCatalog, loadConfig, loadSettings, selectionScope]);
 
   // AGY's account catalog changes independently of the application. Keep the
@@ -604,6 +637,7 @@ export function useEngineModels(
     modelsByEngine,
     channelsByEngine,
     cursorPickerModels,
+    cursorCatalogError: context === "local" && !cursorRemote && cursorEnabled && selectionScope !== "task" ? cursorCatalogError : null,
     refresh,
     pendingEngines: pending,
     currentChannels,

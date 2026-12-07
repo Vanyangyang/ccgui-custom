@@ -47,6 +47,33 @@ describe("useEngineModels task isolation", () => {
     expect(pinModels.mock.calls.some(([updates]) => "cursor" in updates)).toBe(false);
   });
 
+  it("loads the Grok Build model list when enabled in CLI Management", async () => {
+    const grok = { id: "grok", available: true, enabled: false } as EngineInfo;
+    await act(async () => root.render(<Harness scope="chat" engineList={[grok]} />));
+    await act(async () => state.refresh());
+    expect(mocks.listEngineModels).not.toHaveBeenCalled();
+
+    mocks.listEngineModels.mockResolvedValueOnce({
+      authoritative: true,
+      models: [{ id: "grok-4.7", name: "Grok 4.7", provider: "grok" }],
+    });
+    await act(async () => root.render(<Harness scope="chat" engineList={[{ ...grok, enabled: true }]} />));
+    expect(mocks.listEngineModels).toHaveBeenCalledWith("grok", undefined);
+    expect(state.modelsByEngine.grok.map(model => model.id)).toContain("grok-4.7");
+  });
+
+  it("reports a Grok Build refresh failure without discarding its last catalog", async () => {
+    const grok = { id: "grok", available: true, enabled: true } as EngineInfo;
+    await act(async () => root.render(<Harness scope="chat" engineList={[grok]} />));
+    mocks.listEngineModels.mockRejectedValueOnce(new Error("grok_auth_required"));
+
+    await act(async () => {
+      await expect(state.refresh()).rejects.toThrow("grok_auth_required");
+    });
+    expect(state.failedEngines.grok).toBe(true);
+    expect(state.modelsByEngine.grok.map(model => model.id)).toContain("grok-default");
+  });
+
   it("ignores both late Cursor catalog responses after disabling without publishing or pinning", async () => {
     const priorCatalog = publishedCursorCatalog();
     const priorParams = localStorage.getItem("ccgui.cursor.model-parameters");
@@ -150,6 +177,26 @@ describe("useEngineModels task isolation", () => {
       expect(pinModels.mock.calls.some(([updates]) => updates.codex === "codex-default" && updates.claude === "claude-default")).toBe(true);
     } finally {
       if (previousParams === null) localStorage.removeItem("ccgui.cursor.model-parameters"); else localStorage.setItem("ccgui.cursor.model-parameters", previousParams);
+      publishCursorCatalog(previousCatalog);
+    }
+  });
+
+  it("surfaces Cursor auth-required error, ignores dev-profile guard, and clears on forced refresh", async () => {
+    const previousCatalog = publishedCursorCatalog();
+    try {
+      mocks.cursorModelCatalog.mockRejectedValueOnce("cursor_auth_required: Sign in to Cursor explicitly before refreshing models");
+      await act(async () => root.render(<Harness scope="chat" />));
+      expect(state.cursorCatalogError).toBe("auth");
+      mocks.cursorModelCatalog.mockResolvedValueOnce([{ id: "grok-4.7", name: "Grok 4.7", parameters: [] }]);
+      await act(async () => state.refresh());
+      expect(mocks.cursorModelCatalog).toHaveBeenLastCalledWith(true);
+      expect(state.cursorCatalogError).toBeNull();
+      expect(state.cursorPickerModels.map(model => model.id)).toEqual(["grok-4.7"]);
+
+      mocks.cursorModelCatalog.mockRejectedValueOnce("Cursor automatic model discovery is disabled in development profiles");
+      await act(async () => state.refresh());
+      expect(state.cursorCatalogError).toBeNull();
+    } finally {
       publishCursorCatalog(previousCatalog);
     }
   });

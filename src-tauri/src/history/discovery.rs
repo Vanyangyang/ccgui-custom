@@ -72,9 +72,11 @@ pub(super) fn discover_claude(workspace: &Path) -> Vec<SessionFile> {
     // The CLI's config root honors CLAUDE_CONFIG_DIR; pinning ~/.claude here
     // would lose the history of users who relocate it.
     let base = crate::engine::engine_home(Some("CLAUDE_CONFIG_DIR"), ".claude").join("projects");
+    let extra = crate::claude_profiles::directories();
+    let bases = std::iter::once(base).chain(extra.into_iter().map(|profile| profile.directory.join("projects")));
     let mut out = Vec::new();
     let mut seen_sessions = std::collections::HashSet::new();
-    for dir in claude_project_dirs(&base, workspace) {
+    for dir in bases.flat_map(|base| claude_project_dirs(&base, workspace)) {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -94,6 +96,7 @@ pub(super) fn discover_claude(workspace: &Path) -> Vec<SessionFile> {
                 session_id: stem.to_string(),
                 workspace_path: workspace.to_string_lossy().to_string(),
                 file_path: path,
+                agy_subagent: None,
             });
         }
     }
@@ -210,6 +213,7 @@ fn discover_kimi_in(base: &Path, workspace: &Path) -> Vec<SessionFile> {
                 session_id,
                 workspace_path: workspace.to_string_lossy().to_string(),
                 file_path: wire,
+                agy_subagent: None,
             });
         }
     }
@@ -296,6 +300,7 @@ pub(super) fn discover_qoder(
                 session_id: stem.to_string(),
                 workspace_path: workspace.to_string_lossy().to_string(),
                 file_path: path,
+                agy_subagent: None,
             });
         }
     }
@@ -369,6 +374,7 @@ pub(super) fn discover_cursor(workspace: &Path) -> Vec<SessionFile> {
                     session_id: id,
                     workspace_path: raw.clone(),
                     file_path: file,
+                    agy_subagent: None,
                 });
             }
         }
@@ -488,6 +494,7 @@ pub(super) fn discover_opencode(workspace: &Path) -> Vec<SessionFile> {
                     session_id,
                     workspace_path: workspace.to_string_lossy().to_string(),
                     file_path: path,
+                    agy_subagent: None,
                 });
             }
         }
@@ -586,6 +593,7 @@ fn discover_grok_in(sessions_root: &Path, workspace: &Path) -> Vec<SessionFile> 
                 session_id,
                 workspace_path: workspace.to_string_lossy().to_string(),
                 file_path: chat,
+                agy_subagent: None,
             });
         }
     }
@@ -655,29 +663,54 @@ fn discover_agy_workspaces_in(
     sessions
 }
 
+struct AgySummaryIndexEntry {
+    workspace_uris: String,
+    subagent: Option<bool>,
+}
+
 fn discover_agy_home_workspaces(
     workspaces: &[String],
     pinned: &std::collections::HashMap<String, String>,
     home: &Path,
 ) -> Vec<SessionFile> {
     let conv_dir = home.join("conversations");
-    let mut summary_uris_by_id: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
+    let mut summaries_by_id = std::collections::HashMap::new();
 
     if let Ok(conn) = rusqlite::Connection::open_with_flags(
         home.join("conversation_summaries.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     ) {
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT conversation_id, workspace_uris FROM conversation_summaries")
-        {
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(25));
+        let stmt = conn
+            .prepare(
+                "SELECT conversation_id, workspace_uris, parent_conversation_id, nesting_depth, agent_name
+                 FROM conversation_summaries",
+            )
+            .or_else(|_| conn.prepare(
+                "SELECT conversation_id, workspace_uris, NULL, NULL, NULL FROM conversation_summaries",
+            ));
+        if let Ok(mut stmt) = stmt {
             if let Ok(rows) = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                let id: String = row.get(0)?;
+                let id = id.trim();
+                let subagent = row.get::<_, Option<i64>>(3).ok().flatten().map(|depth| {
+                    depth > 0
+                        && row.get::<_, String>(4).is_ok_and(|name| !name.trim().is_empty())
+                        && row.get::<_, String>(2).is_ok_and(|parent| {
+                            matches!(
+                                (uuid::Uuid::parse_str(id), uuid::Uuid::parse_str(parent.trim())),
+                                (Ok(child), Ok(parent)) if !parent.is_nil() && child != parent
+                            )
+                        })
+                });
+                Ok((id.to_owned(), AgySummaryIndexEntry {
+                    workspace_uris: row.get(1)?,
+                    subagent,
+                }))
             }) {
-                for (id, uris) in rows.flatten() {
-                    let id = id.trim();
+                for (id, entry) in rows.flatten() {
                     if !id.is_empty() {
-                        summary_uris_by_id.insert(id.to_string(), uris);
+                        summaries_by_id.insert(id, entry);
                     }
                 }
             }
@@ -704,7 +737,7 @@ fn discover_agy_home_workspaces(
     }
 
     let mut candidate_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    candidate_ids.extend(summary_uris_by_id.keys().cloned());
+    candidate_ids.extend(summaries_by_id.keys().cloned());
     candidate_ids.extend(exact_cwds_by_id.keys().cloned());
     for id in pinned.keys() {
         let id = id.trim();
@@ -719,6 +752,8 @@ fn discover_agy_home_workspaces(
         if !file_path.is_file() {
             continue;
         }
+        let index_entry = summaries_by_id.get(&session_id);
+        let agy_subagent = index_entry.and_then(|entry| entry.subagent);
 
         // Priority 1: Authoritative workspace recorded by CCGUI (`meta`,
         // `sessions`, `leader_branches`, or `usage_ledger`). If pinned to an
@@ -732,6 +767,7 @@ fn discover_agy_home_workspaces(
                     session_id,
                     workspace_path: ws.to_string(),
                     file_path,
+                    agy_subagent,
                 });
             }
             continue;
@@ -750,6 +786,7 @@ fn discover_agy_home_workspaces(
                     session_id,
                     workspace_path: ws.to_string(),
                     file_path,
+                    agy_subagent,
                 });
             }
             continue;
@@ -757,13 +794,14 @@ fn discover_agy_home_workspaces(
 
         // Priority 3: `conversation_summaries.db` `workspace_uris` (for
         // external CLI / ACP sessions not initiated through CCGUI).
-        if let Some(uris_json) = summary_uris_by_id.get(&session_id) {
-            if let Some(ws) = best_agy_workspace_from_uris(uris_json, workspaces) {
+        if let Some(entry) = index_entry {
+            if let Some(ws) = best_agy_workspace_from_uris(&entry.workspace_uris, workspaces) {
                 out.push(SessionFile {
                     engine: "agy",
                     session_id,
                     workspace_path: ws.to_string(),
                     file_path,
+                    agy_subagent,
                 });
             }
         }
@@ -1172,9 +1210,9 @@ mod tests {
     #[test]
     fn file_uri_decodes_windows_drive_and_percent_encoded_paths() {
         for (uri, path) in [
-            ("file:///G:/VibeProj/ccgui-custom", "G:/VibeProj/ccgui-custom"),
-            ("file:///G%3A/VibeProj/hello%20%E4%B8%AD%E6%96%87", "G:/VibeProj/hello 中文"),
-            ("file://localhost/G:/VibeProj/space%20dir", "G:/VibeProj/space dir"),
+            ("file:///C:/Projects/ccgui-custom", "C:/Projects/ccgui-custom"),
+            ("file:///C%3A/Projects/hello%20%E4%B8%AD%E6%96%87", "C:/Projects/hello 中文"),
+            ("file://localhost/C:/Projects/space%20dir", "C:/Projects/space dir"),
             ("file:///tmp/space%20dir", "/tmp/space dir"),
         ] {
             assert_eq!(file_uri_path(uri), Some(PathBuf::from(path)));
@@ -1185,8 +1223,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn agy_windows_workspace_matching_ignores_case_but_respects_segments() {
-        assert!(agy_path_matches_workspace(Path::new("g:/VIBEPROJ/ccgui-custom/src"), Path::new(r"G:\VibeProj\ccgui-custom")));
-        assert!(!agy_path_matches_workspace(Path::new("G:/VibeProj/ccgui-custom-other"), Path::new("g:/vibeproj/ccgui-custom")));
+        assert!(agy_path_matches_workspace(Path::new("c:/PROJECTS/ccgui-custom/src"), Path::new(r"C:\Projects\ccgui-custom")));
+        assert!(!agy_path_matches_workspace(Path::new("C:/Projects/ccgui-custom-other"), Path::new("c:/projects/ccgui-custom")));
     }
 
     #[test]

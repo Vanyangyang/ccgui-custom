@@ -243,7 +243,7 @@ async fn handshake_and_prompt(
         )
         .await?
     };
-    if let Some(usage) = prompt_usage(&result) {
+    if let Some(usage) = prompt_usage(&result, core.engine_id == "grok") {
         view.last_usage = Some(usage.clone());
         core.dispatch_event(state, EngineEvent::Usage(usage));
     }
@@ -366,11 +366,7 @@ fn handle_session_update(
             let name = tool_name
                 .or_else(|| view.tool_names.get(&tool_id).cloned())
                 .unwrap_or_else(|| "tool".to_string());
-            let result = match (output, error) {
-                (Some(output), _) => output,
-                (None, Some(error)) => json!({ "text": error, "isError": true }),
-                (None, None) => Value::Null,
-            };
+            let result = super::qoder_session::tool_completion_result(output, error);
             core.dispatch_event(state, super::tool_result_patch(name, Some(&result)));
         }
         QoderSessionUpdate::Ignore => {}
@@ -492,11 +488,9 @@ fn normalize_questions(params: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// grok reports the turn's totals in the prompt result's `_meta`. Project them
-/// onto the names the frontend's usage parser reads: it knows `totalTokens`,
-/// `inputTokens` and `outputTokens`, but not grok's `cachedReadTokens` — an
-/// unrecognized cache key reports zero cache hits.
-fn prompt_usage(result: &Value) -> Option<Value> {
+/// Grok's flat `_meta` fields describe the last model request. `inputTokens`
+/// includes the cache slices, and `totalTokens` is used by the context meter.
+fn prompt_usage(result: &Value, grok: bool) -> Option<Value> {
     let meta = result.get("_meta").filter(|meta| meta.is_object())?;
     let input = meta.get("inputTokens").and_then(Value::as_u64);
     let output = meta.get("outputTokens").and_then(Value::as_u64);
@@ -514,6 +508,15 @@ fn prompt_usage(result: &Value) -> Option<Value> {
     }
     if let Some(cached) = meta.get("cachedReadTokens").and_then(Value::as_u64) {
         usage.insert("cacheRead".to_string(), json!(cached));
+        if grok {
+            usage.insert("cached_input_tokens".to_string(), json!(cached));
+        }
+    }
+    if grok {
+        usage.insert("usage_scope".to_string(), json!("last_request"));
+        if let Some(written) = meta.get("cacheCreationTokens").and_then(Value::as_u64) {
+            usage.insert("cache_write_input_tokens".to_string(), json!(written));
+        }
     }
     Some(Value::Object(usage))
 }
@@ -547,6 +550,22 @@ mod tests {
     use crate::engine::plan_review;
     use crate::event_sink::{Emit, EventSink};
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn prompt_usage_preserves_grok_last_request_cache_and_context() {
+        let result = json!({"_meta": {"inputTokens": 100, "outputTokens": 5,
+            "cachedReadTokens": 80, "cacheCreationTokens": 10, "totalTokens": 106}});
+        let usage = prompt_usage(&result, true).expect("Grok reported usage");
+        assert_eq!(usage["usage_scope"], "last_request");
+        assert_eq!(usage["inputTokens"], 100);
+        assert_eq!(usage["cached_input_tokens"], 80);
+        assert_eq!(usage["cache_write_input_tokens"], 10);
+        assert_eq!(usage["totalTokens"], 106);
+
+        let kimi = prompt_usage(&result, false).expect("shared result format");
+        assert_eq!(kimi["cacheRead"], 80);
+        assert!(kimi.get("usage_scope").is_none());
+    }
 
     /// Keeps the raw event JSON: parking is only observable through what the
     /// frontend receives and what the registry holds for the answer.

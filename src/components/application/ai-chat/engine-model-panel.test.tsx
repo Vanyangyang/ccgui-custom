@@ -211,4 +211,51 @@ describe("EngineModelPanel channel picker", () => {
     expect(container.querySelector('[role="switch"]')).toBeNull();
   });
 
+  it("renders the Cursor re-login alert even when no concrete models are loaded", () => {
+    const onRefresh = vi.fn(async () => {});
+    act(() => {
+      root.render(
+        <EngineModelPanel
+          option={{ id: "cursor", label: "Cursor CLI" }}
+          models={[]}
+          selectedModelId="auto"
+          query=""
+          onQueryChange={() => {}}
+          effort="medium"
+          onPickModel={() => {}}
+          onEffortChange={() => {}}
+          onRefresh={onRefresh}
+          cursorModels={[]}
+          cursorCatalogError="auth"
+        />,
+      );
+    });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      i18n.t("chat.cursorCatalogAuthRequired"),
+    );
+    expect(container.textContent).not.toContain(i18n.t("chat.noMatchingModels"));
+  });
+
+  it("directs a migrated Cursor install to Grok Build and hides the stale picks", () => {
+    act(() => root.render(
+      <EngineModelPanel
+        option={{ id: "cursor", label: "Cursor CLI" }}
+        models={[]}
+        selectedModelId="grok-4.7"
+        query=""
+        onQueryChange={vi.fn()}
+        effort="medium"
+        onPickModel={vi.fn()}
+        onEffortChange={vi.fn()}
+        cursorModels={[{ id: "grok-4.7", name: "Grok 4.7", parameters: [] }]}
+        cursorCatalogError="grok-build"
+      />,
+    ));
+    const alert = container.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain(i18n.t("chat.cursorCatalogGrokBuild"));
+    expect(alert?.querySelector("a")?.getAttribute("href")).toBe("#/settings?page=cli%3Agrok");
+    expect(container.textContent).not.toContain("Grok 4.7");
+    expect(container.querySelector('[role="radio"]')).toBeNull();
+  });
+
 });

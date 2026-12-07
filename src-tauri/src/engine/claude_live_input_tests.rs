@@ -162,11 +162,74 @@ fn parse(line: &str) -> Value {
     serde_json::from_str(line).unwrap_or_else(|e| panic!("not one intact JSON frame ({e}): {line:.200}"))
 }
 
+#[tokio::test]
+async fn ultracode_settings_read_reaches_the_same_cli_after_the_user_frame() {
+    use super::{claude::ClaudeEngine, reader::{TurnCore, TurnState}, Engine};
+    use crate::event_sink::{Emit, EventSink};
+
+    #[derive(Default)]
+    struct Collector(Mutex<Vec<Value>>);
+    impl Emit for Collector {
+        fn emit_json(&self, name: &str, raw: &str) {
+            if name == crate::event_sink::ENGINE_EVENT_NAME {
+                self.0.lock().unwrap().extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
+            }
+        }
+    }
+
+    let user = json!({"type":"user","message":{"role":"user","content":"initial"}});
+    let h = Harness::spawn_with_payload("sink", 0, Some(user.to_string()));
+    let registry = Arc::new(ProcessRegistry::default());
+    registry.insert("run-1".into(), h.registry.get("run-1").unwrap());
+    let collector = Arc::new(Collector::default());
+    let core = TurnCore {
+        sink: EventSink::new(collector.clone()),
+        registry,
+        engine_id: "claude".into(),
+        run_id: "run-1".into(),
+        db: None,
+    };
+    let mut state = TurnState::new(Some("session-1".into()));
+    let engine = ClaudeEngine::new();
+    let mut events = Vec::new();
+    engine.parse_line(r#"{"type":"system","subtype":"init","session_id":"session-1"}"#, &mut events);
+    for event in events.drain(..) {
+        core.dispatch_event(&mut state, event);
+    }
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while std::fs::read_to_string(&h.sink).unwrap_or_default().matches('\n').count() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("settings read must reach the existing stdin");
+    let frames = h.finish().await;
+    assert_eq!(frames.len(), 2);
+    assert_eq!(parse(&frames[0]), user);
+    let request = parse(&frames[1]);
+    assert_eq!(request["request"], json!({"subtype":"get_settings"}));
+
+    let report = json!({"type":"control_response","response":{
+        "subtype":"success","request_id":request["request_id"],
+        "response":{"applied":{"ultracode":false,"ultracodeRequested":true,"ultracodeAvailable":false}}
+    }});
+    engine.parse_line(&report.to_string(), &mut events);
+    for event in events {
+        core.dispatch_event(&mut state, event);
+    }
+    core.sink.flush();
+    let events = collector.0.lock().unwrap();
+    let mode = events.iter().find(|event| event["kind"] == "claude_ultracode").unwrap();
+    assert_eq!(mode["runId"], "run-1");
+    assert_eq!(mode["sessionId"], "session-1");
+    assert_eq!(mode["data"], json!({"enabled":false,"requested":true,"available":false}));
+}
+
 fn stoppable_task() -> super::events::NativeTask {
     super::events::NativeTask {
         id: "bg".into(), kind: "local_bash".into(), description: "Test scan".into(),
         status: "running".into(), tool_use_id: None, summary: None,
         progress: None, background: Some(true), ambient: None,
+        started_at: None, last_progress_at: None, workflow_stats: None,
     }
 }
 

@@ -4,6 +4,7 @@ use crate::engine::{Engine, SendRequest};
 
 fn request(permission: Option<&str>) -> SendRequest {
     SendRequest {
+        role_policy: None,
         claude_ultracode: None,
         host_instructions: None,
         session_id: None,

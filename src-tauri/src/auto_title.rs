@@ -341,6 +341,10 @@ async fn evaluate_inner(
     config: &NamingConfig,
     origin: Option<&origin::SettledOrigin>,
 ) -> Result<Evaluation, Stop> {
+    // Manual title generation can start while all chat runs are idle. Share the
+    // native admission fence so a final shutdown check cannot miss that launch.
+    let _activity = crate::handoff::activity("auto-title-pending")
+        .map_err(|_| Stop::Failed("failed"))?;
     EVALUATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let _lifetime = EvaluationLifetime;
     check_origin_cancelled(origin)?;
@@ -367,6 +371,18 @@ async fn evaluate_inner(
         .map_err(|_| Stop::Failed("failed"))??
     };
     check_prepared_origin(&prepared, origin)?;
+    if crate::workspace_engine_access::is_session_engine_denied(
+        db,
+        engine,
+        session_id,
+        &prepared.workspace_path,
+        &config.engine,
+    ) {
+        return Err(match mode {
+            Mode::Auto => Stop::Skipped("engine_restricted"),
+            Mode::Suggest => Stop::Failed("engine_disabled"),
+        });
+    }
     let _permit = PERMITS
         .acquire()
         .await
@@ -392,6 +408,7 @@ async fn evaluate_inner(
     check_prepared_origin(&prepared, origin)?;
     let answer = answer.map_err(|error| {
         Stop::Failed(match error {
+            SideCallError::InvalidRequest => "invalid_request",
             SideCallError::Unavailable => "engine_disabled",
             SideCallError::Timeout => "timeout",
             SideCallError::BadOutput => "invalid_output",

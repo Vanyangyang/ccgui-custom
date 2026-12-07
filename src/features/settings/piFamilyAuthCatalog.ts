@@ -104,14 +104,15 @@ export interface PiFamilyOauthProvider {
   loginArg: string;
   /** Credential-store ids that mean "authorized" for this row. */
   statusIds: readonly string[];
-  /** i18n key suffix (settings.piAuth.oauthDesc.*). */
-  descKey: "claude" | "codex" | "copilot" | "xai" | "openrouter" | "radius" | "kimi" | "zai" | "antigravity" | "geminiCli";
+  /** i18n key suffix for settings.piAuthOauthDesc. */
+  descKey: "claude" | "codex" | "copilot" | "googleAiPlan" | "xai" | "openrouter" | "radius" | "kimi" | "zai" | "antigravity" | "geminiCli";
 }
 
 const PI_OAUTH_PROVIDERS: readonly PiFamilyOauthProvider[] = [
   { id: "anthropic", name: "Claude Pro / Max", iconSrc: claudeIcon, loginArg: "anthropic", statusIds: ["anthropic"], descKey: "claude" },
   { id: "openai", name: "ChatGPT Plus / Pro (Codex)", iconSrc: openaiIcon, loginArg: "openai", statusIds: ["openai", "openai-codex"], descKey: "codex" },
   { id: "github-copilot", name: "GitHub Copilot", iconSrc: copilotIcon, loginArg: "github-copilot", statusIds: ["github-copilot"], descKey: "copilot" },
+  { id: "google-ai-plan", name: "Google AI Ultra (Gemini)", iconSrc: geminiIcon, loginArg: "google-ai-plan", statusIds: ["google-ai-plan"], descKey: "googleAiPlan" },
   { id: "xai", name: "xAI (Grok / X)", iconSrc: xaiIcon, loginArg: "xai", statusIds: ["xai"], descKey: "xai" },
   { id: "openrouter", name: "OpenRouter", iconSrc: openrouterIcon, loginArg: "openrouter", statusIds: ["openrouter"], descKey: "openrouter" },
   { id: "radius", name: "Radius", iconSrc: null, loginArg: "radius", statusIds: ["radius"], descKey: "radius" },

@@ -230,6 +230,7 @@ mod channel_tests {
         assert!(KimiEngine.transport_for(false) == super::super::Transport::Own);
         assert!(KimiEngine.transport_for(true) == super::super::Transport::Child);
         let req = SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None,
             session_id: None,
@@ -254,6 +255,7 @@ mod channel_tests {
     #[test]
     fn independent_channel_uses_ephemeral_model_instead_of_native_alias() {
         let mut req = SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None,
             session_id: Some("existing-session".into()),

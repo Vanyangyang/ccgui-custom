@@ -52,6 +52,30 @@ impl IntervalTracker {
         true
     }
 
+    /// A lifecycle pair bounds the reported execution interval. An observed
+    /// model event inside that interval rules out treating it all as idle.
+    pub(crate) fn close_measured(
+        &mut self,
+        key: &str,
+        at_ms: u64,
+        duration_ms: Option<u64>,
+        last_model_activity_ms: Option<u64>,
+    ) {
+        let Some(opened_ms) = self.open.remove(key) else {
+            return;
+        };
+        let Some(duration_ms) = duration_ms.filter(|duration| *duration > 0) else {
+            return;
+        };
+        let start_ms = opened_ms.max(at_ms.saturating_sub(duration_ms) as f64);
+        let end_ms = at_ms as f64;
+        if end_ms > start_ms
+            && !last_model_activity_ms.is_some_and(|activity| activity as f64 >= start_ms)
+        {
+            push_and_merge(&mut self.closed, (start_ms, end_ms));
+        }
+    }
+
     pub(crate) fn close_all(&mut self, at_ms: f64) {
         let keys: Vec<String> = self.open.keys().cloned().collect();
         for key in keys {
@@ -261,10 +285,6 @@ impl StreamTokenEstimator {
             .min(MAX_SAFE_INTEGER);
     }
 
-    pub(crate) fn set_completed_tokens(&mut self, tokens: u64) {
-        self.completed_tokens = tokens.min(MAX_SAFE_INTEGER);
-    }
-
     pub(crate) fn inflight_tokens(&self) -> u64 {
         if self.inflight_units == 0 {
             0
@@ -344,10 +364,22 @@ mod tests {
 
     #[test]
     fn complete_gate_rejects_zero_tokens_short_windows_and_implausible_rates() {
-        assert_eq!(validate_complete_gate(None, Some(2000.0)), Some("missing_usage"));
-        assert_eq!(validate_complete_gate(Some(0), None), Some("missing_timing"));
-        assert_eq!(validate_complete_gate(Some(10), Some(0.0)), Some("missing_timing"));
-        assert_eq!(validate_complete_gate(Some(0), Some(2000.0)), Some("missing_usage"));
+        assert_eq!(
+            validate_complete_gate(None, Some(2000.0)),
+            Some("missing_usage")
+        );
+        assert_eq!(
+            validate_complete_gate(Some(0), None),
+            Some("missing_timing")
+        );
+        assert_eq!(
+            validate_complete_gate(Some(10), Some(0.0)),
+            Some("missing_timing")
+        );
+        assert_eq!(
+            validate_complete_gate(Some(0), Some(2000.0)),
+            Some("missing_usage")
+        );
         assert_eq!(
             validate_complete_gate(Some(20), Some(999.0)),
             Some("insufficient_timing")

@@ -10,10 +10,20 @@ fn model(id: &str, label: &str) -> EngineModel {
 }
 
 fn fallback() -> EngineCatalog {
-    EngineCatalog { models: vec![model("auto", "Auto")], authoritative: false, remote: false }
+    EngineCatalog {
+        authoritative: false,
+        ..EngineCatalog::authoritative(vec![model("auto", "Auto")])
+    }
 }
 
 fn project_catalog(cache: &mut HashMap<String, Vec<EngineModel>>, bin: &str, result: Result<Vec<CursorPickerModel>, String>) -> EngineCatalog {
+    if result.as_ref().is_err_and(|error| error == cursor_picker::GROK_BUILD_INSTEAD_OF_CURSOR) {
+        cache.remove(bin);
+        return EngineCatalog {
+            authoritative: false,
+            ..EngineCatalog::authoritative(Vec::new())
+        };
+    }
     if let Ok(models) = result {
         let models: Vec<_> = models.iter().map(|entry| model(&entry.id, &entry.name)).collect();
         if !models.is_empty() {
@@ -22,8 +32,8 @@ fn project_catalog(cache: &mut HashMap<String, Vec<EngineModel>>, bin: &str, res
         }
     }
     EngineCatalog {
-        models: cache.get(bin).cloned().unwrap_or_else(|| fallback().models),
-        authoritative: false, remote: false,
+        authoritative: false,
+        ..EngineCatalog::authoritative(cache.get(bin).cloned().unwrap_or_else(|| fallback().models))
     }
 }
 
@@ -72,5 +82,17 @@ mod tests {
         let missing = project_catalog(&mut cache, "other-fake", Err("unavailable".into()));
         assert!(!missing.authoritative);
         assert_eq!(missing.models[0].id, "auto");
+    }
+
+    #[test]
+    fn migrated_binary_drops_stale_legacy_catalog() {
+        let mut cache = HashMap::new();
+        project_catalog(&mut cache, "shim", Ok(vec![acp_model()]));
+        let replaced = project_catalog(
+            &mut cache, "shim", Err(cursor_picker::GROK_BUILD_INSTEAD_OF_CURSOR.into()),
+        );
+        assert!(!replaced.authoritative);
+        assert!(replaced.models.is_empty());
+        assert!(!cache.contains_key("shim"));
     }
 }

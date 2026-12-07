@@ -81,7 +81,7 @@ pub(crate) fn list_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>,
                 !(engine == "agy"
                     && model
                         .as_deref()
-                        .is_some_and(crate::engine::agy::model_encodes_effort))
+                        .is_some_and(|model| !crate::engine::agy::model_supports_independent_effort(model)))
             });
             Ok(SessionMeta {
                 prompt_cache: None,
@@ -104,6 +104,7 @@ pub(crate) fn list_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>,
                 effort,
                 provider: r.get(15)?,
                 claude_ultracode: r.get(16)?,
+                codex_service_tier: None,
                 remote: None,
                 remote_path: None,
             })
@@ -111,12 +112,16 @@ pub(crate) fn list_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>,
     )?;
     let mut cache = super::prompt_cache::load_all(&db.0.lock()).map_err(|e| e.to_string())?;
     let mut placements = crate::session_sidebar::storage::load_all(&db.0.lock())?;
+    let mut codex_tiers = crate::db::codex_session_service_tier::load_all_sessions(&db.0.lock())?;
     Ok(rows
         .into_iter()
         .filter(|s| !crate::engine::sidechat::is_hidden_session(&s.engine, &s.session_id))
         .map(|mut s| {
             s.prompt_cache = cache.remove(&format!("{}:{}", s.engine, s.session_id));
             s.sidebar_workspace_path = placements.remove(&(s.engine.clone(), s.session_id.clone()));
+            if s.engine == "codex" {
+                s.codex_service_tier = codex_tiers.remove(&s.session_id);
+            }
             s
         })
         .collect())
@@ -159,7 +164,7 @@ pub fn list_archived_sessions(
     list_archived_sessions_from(&state.db)
 }
 
-fn archive_session_in(db: &crate::db::Db, session: &SessionMeta) -> Result<(), String> {
+pub(crate) fn archive_session_in(db: &crate::db::Db, session: &SessionMeta) -> Result<(), String> {
     if session.engine.trim().is_empty()
         || session.session_id.trim().is_empty()
         || session.workspace_path.trim().is_empty()
@@ -204,6 +209,13 @@ pub fn archive_session(
     let _retirement =
         crate::leader::begin_retirement(&state.db, &session.engine, &session.session_id)?;
     archive_session_in(&state.db, &session)?;
+    if crate::chat_groups::on_independent_session_removed(
+        &state.db.0.lock(),
+        &session.engine,
+        &session.session_id,
+    )? {
+        state.sink.emit_chat_groups_changed();
+    }
     state.sink.emit_sessions_changed();
     Ok(())
 }
@@ -238,6 +250,7 @@ pub(crate) fn restore_session_in(
 ) -> Result<(), String> {
     let conn = db.0.lock();
     crate::leader::ensure_session_not_group_archived(&conn, engine, session_id)?;
+    crate::chat_groups::ensure_session_not_group_archived(&conn, engine, session_id)?;
     restore_claude_options_from_archive(&conn, engine, session_id)?;
     conn.execute(
         "DELETE FROM session_archives WHERE engine=?1 AND session_id=?2",
@@ -324,6 +337,56 @@ pub fn remember_claude_ultracode(
     Ok(())
 }
 
+/// Remember a Codex session's independent service tier (`default` | `priority` | `ultrafast`),
+/// or clear it (`None`) back to standard tier without touching global settings.
+#[tauri::command]
+pub fn remember_codex_session_service_tier(
+    state: tauri::State<'_, crate::AppState>,
+    session_id: String,
+    tier: Option<String>,
+) -> Result<(), String> {
+    if session_id.trim().is_empty() || session_id.len() > 256 || session_id.chars().any(char::is_control) {
+        return Err("invalid session id".into());
+    }
+    let normalized = tier
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    if let Some(value) = normalized {
+        if !crate::engine::valid_codex_service_tier(value) {
+            return Err("Codex service tier must be default, priority, or ultrafast".into());
+        }
+    }
+    {
+        let mut conn = state.db.0.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        crate::db::codex_session_service_tier::set_session(&tx, &session_id, normalized)?;
+        // Keep active collaboration branch tier aligned if one owns this session id.
+        let has_branches: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='leader_branches')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if has_branches {
+            let branch_ids: Vec<String> = tx
+                .prepare("SELECT id FROM leader_branches WHERE engine='codex' AND session_id=?1 AND state!='reclaimed'")
+                .map_err(|e| e.to_string())?
+                .query_map([&session_id], |r| r.get(0))
+                .map_err(|e| e.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?;
+            for branch_id in branch_ids {
+                crate::db::codex_session_service_tier::set_branch(&tx, &branch_id, normalized)?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+    state.sink.emit_sessions_changed();
+    Ok(())
+}
+
 /// Remember the in-app channel a session ran. Spawn injects env from this id
 /// and never rewrites the CLI's own files — see [`SessionMeta::provider`].
 #[tauri::command]
@@ -352,6 +415,11 @@ pub fn remember_session_provider(
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
     {
         return Err("invalid provider id".into());
+    }
+    if engine == "claude" && crate::claude_profiles::is_profile_id(&provider_id)
+        && state.db.session_provider("claude", &session_id)?.as_deref() != Some(&provider_id)
+    {
+        return Err("claude_profile_session_bound".into());
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -390,6 +458,40 @@ pub(crate) fn resolve_session_file_path(
     Ok(None)
 }
 
+/// Resolve multiple `(engine, session_id)` keys to native session file paths,
+/// triggering at most one fallback workspace scan across the entire batch when
+/// any non-hidden keys are missing from the database.
+pub(crate) fn resolve_session_file_paths_batch(
+    db: &crate::db::Db,
+    keys: &[(&str, &str)],
+) -> Result<HashMap<(String, String), PathBuf>, String> {
+    let mut resolved = HashMap::new();
+    let mut missing: Vec<(&str, &str)> = Vec::new();
+    let mut seen_missing: HashSet<(&str, &str)> = HashSet::new();
+    for &(engine, session_id) in keys {
+        let key = (engine.to_string(), session_id.to_string());
+        if resolved.contains_key(&key) {
+            continue;
+        }
+        if let Some(path) = find_session_file_path(db, engine, session_id)? {
+            resolved.insert(key, path);
+        } else if !crate::engine::sidechat::is_hidden_session(engine, session_id)
+            && seen_missing.insert((engine, session_id))
+        {
+            missing.push((engine, session_id));
+        }
+    }
+    if !missing.is_empty() && !db.workspace_paths()?.is_empty() {
+        let _ = super::scanner::scan_with(db, || {});
+        for (engine, session_id) in missing {
+            if let Some(path) = find_session_file_path(db, engine, session_id)? {
+                resolved.insert((engine.to_string(), session_id.to_string()), path);
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 pub(crate) fn find_session_file_path(
     db: &crate::db::Db,
     engine: &str,
@@ -418,21 +520,37 @@ struct CachedSession {
     fold: SubagentFold,
 }
 
-/// A request-local fresh AGY parse. The shared timeline cache only keys the
-/// database, whereas full reads also depend on history.jsonl, including absence.
-pub(crate) struct FullAgyHistory {
+/// A request-local fresh parse. Full-history input and its final verification
+/// must not reuse a timeline cache keyed only by file size and millisecond mtime.
+pub(crate) struct FullSessionHistory {
     cached: CachedSession,
 }
 
-impl FullAgyHistory {
+impl FullSessionHistory {
     pub(crate) fn page(&self, before_seq: Option<i64>) -> SessionPage {
         page_from_cached(&self.cached, Some(500), before_seq)
     }
 }
 
-pub(crate) fn load_full_agy_history_blocking(path: &Path) -> Result<FullAgyHistory, String> {
-    let parsed = super::agy::parse_agy_session_strict(path)?;
-    Ok(FullAgyHistory { cached: CachedSession { parsed, fold: Vec::new() } })
+pub(crate) fn load_full_history_blocking(
+    db: &crate::db::Db,
+    engine: &str,
+    session_id: &str,
+    path: &Path,
+) -> Result<FullSessionHistory, String> {
+    let parsed = if engine == "agy" {
+        // Includes this conversation's shared prompt history and propagates
+        // database read failures instead of returning a partial fallback.
+        super::agy::parse_agy_session_strict(path)?
+    } else {
+        let handed = if engine == "codex" {
+            db.codex_desktop_prompts(session_id)?
+        } else {
+            HashSet::new()
+        };
+        parse_session_file_with_handoffs(engine, path, handed)?
+    };
+    Ok(FullSessionHistory { cached: CachedSession { parsed, fold: Vec::new() } })
 }
 
 /// Parsed sessions keyed by (path, size, mtime_ms): paging re-slices a cached
@@ -1098,7 +1216,7 @@ pub(crate) fn delete_session_blocking(
     engine: &str,
     session_id: &str,
 ) -> Result<(), String> {
-    delete_session_blocking_owned(db, engine, session_id, false)
+    delete_session_blocking_owned(db, engine, session_id, false).map(|_| ())
 }
 
 pub(crate) fn delete_leader_session_blocking(
@@ -1106,7 +1224,7 @@ pub(crate) fn delete_leader_session_blocking(
     engine: &str,
     session_id: &str,
 ) -> Result<(), String> {
-    delete_session_blocking_owned(db, engine, session_id, true)
+    delete_session_blocking_owned(db, engine, session_id, true).map(|_| ())
 }
 
 fn delete_session_blocking_owned(
@@ -1114,7 +1232,7 @@ fn delete_session_blocking_owned(
     engine: &str,
     session_id: &str,
     leader_owned: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     // A failed first turn can announce an id before its transcript is indexed.
     // Hold the scan lock through deletion so an older scan cannot reinsert it.
     if !crate::config::ENGINES.contains(&engine) {
@@ -1125,10 +1243,15 @@ fn delete_session_blocking_owned(
         if leader_owned {
             crate::leader::ensure_leader_delete_owned(conn, engine, session_id)
         } else {
-            crate::leader::ensure_session_archive_delete_allowed(conn, engine, session_id)
+            crate::leader::ensure_session_archive_delete_allowed(conn, engine, session_id)?;
+            crate::chat_groups::ensure_session_not_group_archived(conn, engine, session_id)
         }
     };
-    check(&db.0.lock())?;
+    {
+        let conn = db.0.lock();
+        check(&conn)?;
+        crate::collaboration_policy::ensure_schema(&conn).map_err(|e| e.to_string())?;
+    }
     let mut path = find_session_file_path(db, engine, session_id)?;
     if path.is_none() {
         super::scanner::scan_with_guard(db, || {}, &scan_guard)
@@ -1151,6 +1274,7 @@ fn delete_session_blocking_owned(
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     check(&tx)?;
     for table in [
+        "collaboration.collaboration_dispatch_cards",
         "sessions",
         "session_models",
         "session_efforts",
@@ -1167,6 +1291,9 @@ fn delete_session_blocking_owned(
         tx.execute("DELETE FROM session_claude_options WHERE session_id=?1", [session_id])
             .map_err(|e| e.to_string())?;
     }
+    if engine == "codex" {
+        crate::db::codex_session_service_tier::delete_session(&tx, session_id)?;
+    }
     if engine == "agy" {
         crate::db::Db::forget_agy_session_workspace_tx(&tx, session_id)?;
     }
@@ -1174,7 +1301,13 @@ fn delete_session_blocking_owned(
     crate::session_sidebar::storage::delete_session(&tx, engine, session_id)?;
     super::prompt_cache::set(&tx, engine, session_id, None).map_err(|e| e.to_string())?;
     crate::engine::plan_review::delete_reviews_for_session(&tx, engine, session_id)?;
-    tx.commit().map_err(|e| e.to_string())
+    let group_changed = if !leader_owned {
+        crate::chat_groups::on_independent_session_removed(&tx, engine, session_id)?
+    } else {
+        false
+    };
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(group_changed)
 }
 
 #[tauri::command]
@@ -1186,12 +1319,16 @@ pub async fn delete_session(
     let _retirement = crate::leader::begin_retirement(&state.db, &engine, &session_id)?;
     let db = Arc::clone(&state.db);
     let sink = Arc::clone(&state.sink);
-    tauri::async_runtime::spawn_blocking(move || {
-        delete_session_blocking(&db, &engine, &session_id)?;
-        crate::leader::forget_session(&db, &engine, &session_id)
+    let group_changed = tauri::async_runtime::spawn_blocking(move || {
+        let changed = delete_session_blocking_owned(&db, &engine, &session_id, false)?;
+        crate::leader::forget_session(&db, &engine, &session_id)?;
+        Ok::<_, String>(changed)
     })
     .await
     .map_err(|e| e.to_string())??;
+    if group_changed {
+        sink.emit_chat_groups_changed();
+    }
     sink.emit_sessions_changed();
     Ok(())
 }
@@ -1532,6 +1669,7 @@ pub fn remove_workspace(
         .map_err(|e| e.to_string())?;
     if let Some(path) = path {
         crate::db::session_auxiliary::delete_for_workspace(&tx, &path).map_err(|e| e.to_string())?;
+        crate::db::codex_session_service_tier::delete_for_workspace(&tx, &path)?;
         super::prompt_cache::delete_for_workspace(&tx, &path).map_err(|e| e.to_string())?;
         tx.execute(
             "DELETE FROM sessions WHERE workspace_path=?1",
@@ -1843,6 +1981,7 @@ mod tests {
             model: Some("provider/model".into()),
             effort: Some("high".into()),
             claude_ultracode: None,
+            codex_service_tier: None,
             provider: Some("provider".into()),
             remote: None,
             remote_path: None,
@@ -2475,5 +2614,48 @@ mod tests {
             parsed_footprint(&full) > parsed_footprint(&bare) + 39_000,
             "the payloads, not the row, drive the footprint",
         );
+    }
+
+    #[test]
+    fn resolve_session_file_paths_batch_resolves_known_and_deduplicates_keys() {
+        let dir = std::env::temp_dir().join(format!("ccgui-batch-resolve-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open_at(&dir.join("test.db")).unwrap();
+        {
+            let conn = db.0.lock();
+            conn.execute(
+                "INSERT INTO sessions (engine, session_id, workspace_path, file_path, file_size, file_mtime_ms)
+                 VALUES (?1, ?2, ?3, ?4, 0, 0)",
+                rusqlite::params!["claude", "sess-a", "/ws", "/tmp/a.jsonl"],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions (engine, session_id, workspace_path, file_path, file_size, file_mtime_ms)
+                 VALUES (?1, ?2, ?3, ?4, 0, 0)",
+                rusqlite::params!["cursor", "sess-b", "/ws", "/tmp/b.jsonl"],
+            )
+            .unwrap();
+        }
+        let resolved = resolve_session_file_paths_batch(
+            &db,
+            &[
+                ("claude", "sess-a"),
+                ("claude", "sess-a"),
+                ("cursor", "sess-b"),
+                ("claude", "sess-missing"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(
+            resolved.get(&("claude".into(), "sess-a".into())),
+            Some(&PathBuf::from("/tmp/a.jsonl"))
+        );
+        assert_eq!(
+            resolved.get(&("cursor".into(), "sess-b".into())),
+            Some(&PathBuf::from("/tmp/b.jsonl"))
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

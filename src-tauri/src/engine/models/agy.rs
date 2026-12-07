@@ -85,6 +85,8 @@ impl CatalogCache {
             models: self.get(&key).unwrap_or_else(fallback_models),
             authoritative: false,
             remote: false,
+            codex_fast_models: Vec::new(),
+            codex_ultrafast_models: Vec::new(),
         }
     }
 }

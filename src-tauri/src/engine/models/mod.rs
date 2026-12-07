@@ -23,12 +23,10 @@
 //! provider registry — `kimi provider list --json` is the authoritative
 //! selector catalog (and, offline, the `[models.*]` tables in
 //! $KIMI_CODE_HOME/config.toml — `kimi -m` takes aliases, not relay ids).
-//! Grok's `-m` resolves `[model.<alias>]` sections (or
-//! built-in names), never relay API ids, so its catalog is the `[model.*]`
-//! tables in $GROK_HOME/config.toml with `[models].default` leading — the
-//! same entries the CLI's own /model menu lists. The CLI-maintained
-//! models_cache.json holds the relay's /v1/models ids, which `-m` cannot
-//! resolve, so it is deliberately not a source. agy probes structured JSON
+//! Grok Build 2 reads its signed-in catalog from `grok models`. Grok 1
+//! uses the configured aliases from $GROK_HOME/config.toml. The relay's
+//! models_cache.json isn't a catalog of selectors accepted by `-m`.
+//! agy probes structured JSON
 //! (`agy --output-format json models`), with legacy TSV compatibility and
 //! non-authoritative last-success/offline snapshots. OpenCode lists `provider/model` ids via `opencode
 //! models` (ANSI table), with a generated fallback catalog when the probe
@@ -116,6 +114,14 @@ async fn run_configured_probe(
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+pub(super) async fn grok_cli_major(bin: &str) -> Result<Option<u32>, String> {
+    let output = run_configured_probe(bin, &["--version"], "--version", |cmd| {
+        cmd.env("GROK_DISABLE_AUTOUPDATER", "1");
+    })
+    .await?;
+    Ok(grok::parse_cli_major(&output))
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineModel {
@@ -145,6 +151,12 @@ pub struct EngineCatalog {
     /// into it — only the distro CLI's own list is runnable there.
     #[serde(default)]
     pub remote: bool,
+    /// Models whose native Codex catalog advertises Fast (`priority`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub codex_fast_models: Vec<String>,
+    /// Models whose native Codex catalog advertises the Ultrafast service tier.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub codex_ultrafast_models: Vec<String>,
 }
 
 impl EngineCatalog {
@@ -153,6 +165,8 @@ impl EngineCatalog {
             models,
             authoritative: true,
             remote: false,
+            codex_fast_models: Vec::new(),
+            codex_ultrafast_models: Vec::new(),
         }
     }
 
@@ -163,7 +177,18 @@ impl EngineCatalog {
             models,
             authoritative: true,
             remote: true,
+            codex_fast_models: Vec::new(),
+            codex_ultrafast_models: Vec::new(),
         }
+    }
+
+    pub(crate) fn supports_codex_service_tier(&self, model: &str, tier: &str) -> bool {
+        let models = match tier {
+            "priority" => &self.codex_fast_models,
+            "ultrafast" => &self.codex_ultrafast_models,
+            _ => return false,
+        };
+        models.iter().any(|id| id == model)
     }
 }
 
@@ -207,7 +232,7 @@ pub(crate) async fn local_catalog(engine: &str) -> Result<EngineCatalog, String>
     match engine {
         "codex" => Ok(codex_catalog().await),
         "kimi" => Ok(kimi_catalog().await),
-        "grok" => Ok(grok_catalog()),
+        "grok" => grok_catalog().await,
         "claude" => Ok(claude_catalog()),
         "pi" | "omp" => Ok(pi_family_catalog(engine).await),
         "dsh" => dsh_catalog().await,
@@ -485,18 +510,19 @@ fn flatten_llm_models(
 async fn codex_catalog() -> EngineCatalog {
     let settings = crate::settings::read_settings().unwrap_or_default();
     let bin = super::engine_bin(&settings, "codex");
-    if let Ok(mut models) = codex::run_codex_debug_models(&bin).await {
-        if !models.is_empty() {
+    if let Ok(mut catalog) = codex::run_codex_debug_models(&bin).await {
+        if !catalog.models.is_empty() {
             let configured = codex::codex_config_model();
             // The explicit CLI setting overrides its catalog default (e.g.
             // a configured 1M window). max_context_window alone is capability,
             // not the window this request actually uses.
             if let Some(window) = configured.as_ref().and_then(|model| model.context_window) {
-                for model in &mut models {
+                for model in &mut catalog.models {
                     model.context_window = Some(window);
                 }
             }
-            return EngineCatalog::authoritative(with_default_first(models, configured));
+            catalog.models = with_default_first(catalog.models, configured);
+            return catalog;
         }
     }
     EngineCatalog::authoritative(codex::codex_config_model().into_iter().collect())
@@ -524,12 +550,34 @@ async fn kimi_catalog() -> EngineCatalog {
     EngineCatalog::authoritative(kimi::kimi_default_model().into_iter().collect())
 }
 
-fn grok_catalog() -> EngineCatalog {
-    // No provider-channel probe here: `grok -m` resolves
-    // `[model.<alias>]` sections or built-in names only, so relay API ids
-    // would list entries the CLI cannot run. The frontend already merges
-    // the app channel's configured model into the picker.
-    EngineCatalog::authoritative(grok::grok_local_models())
+async fn grok_catalog() -> Result<EngineCatalog, String> {
+    let local = grok::grok_local_models();
+    // Installing a CLI doesn't authorize it in an isolated profile or
+    // re-enable a CLI the user has turned off.
+    if !crate::development_profile::automatic_integrations_allowed()
+        || crate::config::read_config()?
+            .section("grok")
+            .and_then(|section| section.current.as_deref())
+            == Some(crate::config::DISABLED_PROVIDER_ID)
+    {
+        return Ok(EngineCatalog::authoritative(local));
+    }
+    let settings = crate::settings::read_settings()?;
+    let bin = super::engine_bin(&settings, "grok");
+    match grok_cli_major(&bin).await {
+        Ok(Some(2..)) => {}
+        Ok(_) => return Ok(EngineCatalog::authoritative(local)),
+        Err(_) => return Ok(EngineCatalog {
+            authoritative: false,
+            ..EngineCatalog::authoritative(local)
+        }),
+    }
+    let output = run_configured_probe(&bin, &["models"], "models", |cmd| {
+        cmd.env("GROK_DISABLE_AUTOUPDATER", "1");
+    })
+    .await?;
+    let models = grok::parse_live_models(&output)?;
+    Ok(EngineCatalog::authoritative(grok::merge_live_models(models, local)))
 }
 
 pub(crate) fn claude_catalog() -> EngineCatalog {

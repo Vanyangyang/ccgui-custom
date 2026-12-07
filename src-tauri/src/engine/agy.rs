@@ -59,7 +59,7 @@ pub(super) fn validate_resume(id: &str, bridged: bool) -> Result<(), String> {
 /// subscription turns. Vertex-bridged models (`--app_data_dir`), remote WSL
 /// workspaces, and tool-constrained runs stay on their dedicated child paths.
 pub(super) fn acp_turn_requested(req: &SendRequest, wsl: bool) -> bool {
-    if wsl || req.allowed_tools.is_some() {
+    if wsl || (req.allowed_tools.is_some() && req.role_policy.is_none()) {
         return false;
     }
     if std::env::var_os("CCGUI_AGY_DISABLE_ACP")
@@ -102,7 +102,7 @@ impl AgyEngine {
         server: &Value,
         staging_parent: &std::path::Path,
     ) -> Result<BuiltCommand, String> {
-        if req.allowed_tools.is_some() {
+        if req.allowed_tools.is_some() && req.role_policy.is_none() {
             return Err("Tool-constrained AGY runs cannot mount the host chat capability".into());
         }
         // Every launch, including native resume, gets newly materialized rules.
@@ -254,11 +254,11 @@ pub(super) fn attach_context_window(mut usage: Value) -> Value {
     usage
 }
 
-/// AGY never puts the model's window on the stream; it records it (and its own
-/// estimate of the live context) in the conversation's `gen_metadata`. When
-/// that is readable it replaces the per-request prompt counts, which are not an
-/// occupancy. Unreadable (not yet flushed, locked, other layout) leaves `usage`
-/// untouched — the post-turn re-read picks the metadata up later.
+/// Native history / legacy-stream fallback. ACP 1.5.8+ reports context through
+/// usage_update, which the ACP driver prefers. Other paths read the window and
+/// live-context estimate from gen_metadata rather than mistaking request totals
+/// for occupancy. Unreadable metadata (not flushed, locked, unknown layout)
+/// leaves usage untouched; a later history read may pick it up.
 pub(super) fn read_native_context_usage(conversation_id: Option<&str>) -> Option<Value> {
     let id = conversation_id.filter(|id| !id.is_empty() && !id.contains(['/', '\\', '.']))?;
     let db = session_db(id).ok().flatten()?;
@@ -341,7 +341,7 @@ impl Engine for AgyEngine {
         cmd.arg("--print-timeout");
         cmd.arg("60m");
 
-        match self.resolve_permission(req.permission.as_deref()) {
+        match req.role_policy.map(|p| p.permission()).unwrap_or_else(|| self.resolve_permission(req.permission.as_deref())) {
             "bypass" => {
                 if !is_compact {
                     cmd.arg("--disable-slash-commands");
@@ -405,7 +405,7 @@ impl Engine for AgyEngine {
             .iter()
             .filter_map(|raw| super::images::absolutize_image_path(raw, &req.workspace))
             .any(|path| path.starts_with(&pasted_dir));
-        if uses_pasted_sandbox {
+        if uses_pasted_sandbox && req.role_policy.is_none() {
             let dir_str = pasted_dir.to_string_lossy().to_string();
             if !dir_str.is_empty() && seen_dirs.insert(dir_str) {
                 cmd.arg("--add-dir");
@@ -590,12 +590,11 @@ impl Engine for AgyEngine {
     }
 }
 
-/// `--effort` only when the request names one and the model slug does not
-/// already encode it (`gemini-3.8-flash-high`). The requested string is passed
-/// through unchanged.
+/// `--effort` only when the request names one and the model supports an
+/// independent effort. The requested string is passed through unchanged.
 pub(crate) fn effort_flag<'a>(requested: Option<&'a str>, model: &str) -> Option<&'a str> {
     let effort = requested.map(str::trim).filter(|e| !e.is_empty())?;
-    if model_encodes_effort(model) {
+    if !model_supports_independent_effort(model) {
         return None;
     }
     Some(effort)
@@ -603,7 +602,21 @@ pub(crate) fn effort_flag<'a>(requested: Option<&'a str>, model: &str) -> Option
 
 pub(crate) fn model_encodes_effort(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
-    lower.ends_with("-high") || lower.ends_with("-medium") || lower.ends_with("-low")
+    lower.ends_with("-xhigh")
+        || lower.ends_with("-high")
+        || lower.ends_with("-medium")
+        || lower.ends_with("-low")
+}
+
+pub(crate) fn model_has_no_effort(model: &str) -> bool {
+    let trimmed = model.trim();
+    trimmed.eq_ignore_ascii_case("gemini-pro-orchestrator")
+        || trimmed.eq_ignore_ascii_case("gemini-pro-orchestrator-argon")
+        || trimmed.eq_ignore_ascii_case("gemini-pro-orchestrator-neon")
+}
+
+pub(crate) fn model_supports_independent_effort(model: &str) -> bool {
+    !model_has_no_effort(model) && !model_encodes_effort(model)
 }
 
 fn event_name(value: &Value) -> &str {
@@ -789,6 +802,7 @@ mod tests {
 
     fn req(permission: Option<&str>) -> SendRequest {
         SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None,
             session_id: None,
@@ -1634,7 +1648,46 @@ mod tests {
     }
 
     #[test]
+    fn orchestrator_ignores_stale_effort_in_commands_and_history() {
+        for model in [
+            "gemini-pro-orchestrator",
+            "gemini-pro-orchestrator-argon",
+            "gemini-pro-orchestrator-neon",
+        ] {
+            assert!(!model_encodes_effort(model));
+            assert_eq!(effort_flag(Some("high"), model), None);
+            assert_eq!(effort_flag(Some("medium"), &format!(" {} ", model.to_ascii_uppercase())), None);
+            let mut request = req(Some("auto"));
+            request.model = Some(model.into());
+            request.effort = Some("high".into());
+            let args = argv(&request);
+            assert!(!args.iter().any(|arg| arg == "--effort"));
+            assert!(args.windows(2).any(|pair| pair == ["--model", model]));
+        }
+        assert_eq!(effort_flag(Some("medium"), "gemini-pro-orchestrator-preview"), Some("medium"));
+        let model = "gemini-pro-orchestrator";
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.0.lock().execute(
+            "INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms) VALUES('agy','orchestrator','/tmp/ws','/tmp/ws/o.jsonl',1,1)", [],
+        ).unwrap();
+        db.remember_session_model("agy", "orchestrator", model, 1).unwrap();
+        db.remember_session_effort("agy", "orchestrator", "high", 1).unwrap();
+        let sessions = crate::history::reader::list_sessions_from(&db).unwrap();
+        assert_eq!(sessions[0].model.as_deref(), Some(model));
+        assert_eq!(sessions[0].effort, None);
+    }
+
+    #[test]
     fn suppresses_independent_effort_when_model_id_encodes_tier() {
+        assert_eq!(effort_flag(Some("medium"), "gemini-4-hydrogen-xhigh"), None);
+        assert!(model_encodes_effort(" GEMINI-4-HYDROGEN-XHIGH "));
+        assert!(!model_encodes_effort("gemini-4-hydrogen-xhigh-preview"));
+        let mut request = req(Some("auto"));
+        request.model = Some("gemini-4-hydrogen-xhigh".into());
+        request.effort = Some("medium".into());
+        let args = argv(&request);
+        assert!(!args.iter().any(|arg| arg == "--effort"));
+        assert!(args.windows(2).any(|pair| pair == ["--model", "gemini-4-hydrogen-xhigh"]));
         assert_eq!(effort_flag(Some("medium"), "gemini-4-argon-high"), None);
         assert_eq!(effort_flag(Some("medium"), "claude-opus-4-6-thinking-low"), None);
         assert_eq!(effort_flag(Some("medium"), "gpt-oss-120b-medium"), None);
@@ -1654,6 +1707,12 @@ mod tests {
         let sessions = crate::history::reader::list_sessions_from(&db).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].model.as_deref(), Some("gemini-4-argon-high"));
+        assert_eq!(sessions[0].effort, None);
+
+        db.remember_session_model("agy", "s-agy-1", "gemini-4-hydrogen-xhigh", 2)
+            .unwrap();
+        let sessions = crate::history::reader::list_sessions_from(&db).unwrap();
+        assert_eq!(sessions[0].model.as_deref(), Some("gemini-4-hydrogen-xhigh"));
         assert_eq!(sessions[0].effort, None);
     }
 

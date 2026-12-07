@@ -15,7 +15,7 @@ pub fn parse_session_file(engine: &str, path: &Path) -> Result<ParsedSession, St
         return Ok(super::agy::parse_agy_session(path));
     }
     if engine == "opencode" {
-        return Ok(parse_opencode_session(path));
+        return parse_opencode_session(path);
     }
     let reader = open_line_reader(engine, path)?;
     collect_session(reader, &extractor_for(engine, ImageMode::Collect, None))
@@ -847,8 +847,21 @@ fn extract_cursor_line(value: &Value) -> LineRows {
         _ => return Vec::new(),
     };
     if role == "user" {
+        let mut out = Vec::new();
         let text = match value.pointer("/message/content") {
-            Some(Value::Array(parts)) => text_of_parts(parts, true, "\n"),
+            Some(Value::Array(parts)) => {
+                for part in parts {
+                    if type_str(part) == "tool_result" {
+                        out.push(LineRow {
+                            tool_call_id: tool_result_call_id(part),
+                            id_fallback: true,
+                            result: claude_tool_result_value(part, None),
+                            ..LineRow::new("__tool_result__", String::new(), None)
+                        });
+                    }
+                }
+                text_of_parts(parts, true, "\n")
+            }
             Some(Value::String(text)) => text.clone(),
             _ => String::new(),
         };
@@ -859,13 +872,13 @@ fn extract_cursor_line(value: &Value) -> LineRows {
             ),
             None => (text, Vec::new()),
         };
-        if display.trim().is_empty() && images.is_empty() {
-            return Vec::new();
+        if !display.trim().is_empty() || !images.is_empty() {
+            out.push(LineRow {
+                images,
+                ..LineRow::new("user", display, None)
+            });
         }
-        return vec![LineRow {
-            images,
-            ..LineRow::new("user", display, None)
-        }];
+        return out;
     }
 
     match value.pointer("/message/content") {
@@ -940,8 +953,15 @@ fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
             };
             match type_str(payload) {
                 "image_generation_call" => return codex_generated_rows(payload, images, ts, true),
+                "function_call" | "custom_tool_call" | "local_shell_call" | "web_search_call" => {
+                    return codex_tool_call_rows(payload, ts);
+                }
                 "function_call_output" | "custom_tool_call_output" => {
-                    return codex_generated_rows(payload, images, ts, false);
+                    let generated = codex_generated_rows(payload, images, ts.clone(), false);
+                    if !generated.is_empty() {
+                        return generated;
+                    }
+                    return codex_tool_output_rows(payload, ts);
                 }
                 _ => {}
             }
@@ -1020,6 +1040,182 @@ fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
         }
         _ => Vec::new(),
     }
+}
+
+const MAX_CODEX_TOOL_TEXT_BYTES: usize = 16 * 1024;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n…[truncated]", &s[..end])
+}
+
+fn bound_codex_value(value: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(truncate_utf8_bytes(s, MAX_CODEX_TOOL_TEXT_BYTES)),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), bound_codex_value(v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().take(64).map(bound_codex_value).collect()),
+        other => other.clone(),
+    }
+}
+
+fn codex_tool_call_rows(payload: &Value, ts: Option<String>) -> LineRows {
+    let kind = type_str(payload);
+    let call_id = payload
+        .get("call_id")
+        .or_else(|| payload.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    match kind {
+        "function_call" | "custom_tool_call" => {
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("tool")
+                .to_string();
+            let raw_input = payload.get("arguments").or_else(|| payload.get("input"));
+            let parsed_input = match raw_input {
+                Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+                    .ok()
+                    .unwrap_or_else(|| Value::String(truncate_utf8_bytes(s, MAX_CODEX_TOOL_TEXT_BYTES))),
+                Some(other) => other.clone(),
+                None => Value::Null,
+            };
+            let bounded = bound_codex_value(&parsed_input);
+            let path = crate::engine::tool_path_arg(&bounded);
+            let args = match &bounded {
+                Value::Null => None,
+                Value::String(s) if s.trim().is_empty() => None,
+                Value::String(s) => Some(serde_json::json!({ "input": s })),
+                other => crate::engine::parse_tool_args_value(other).or_else(|| Some(other.clone())),
+            };
+            let todos = crate::engine::parse_todo_args(&bounded);
+            vec![LineRow {
+                path,
+                args,
+                todos,
+                tool_call_id: call_id,
+                ..LineRow::new("tool", name, ts)
+            }]
+        }
+        "local_shell_call" => {
+            let action = payload.get("action");
+            let command = action
+                .and_then(|a| a.get("command"))
+                .and_then(|cmd| match cmd {
+                    Value::Array(parts) => {
+                        let joined = parts
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        (!joined.trim().is_empty()).then_some(joined)
+                    }
+                    Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                    _ => None,
+                });
+            let cwd = action
+                .and_then(|a| a.get("working_directory").or_else(|| a.get("cwd")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let mut obj = serde_json::Map::new();
+            if let Some(cmd) = command {
+                obj.insert(
+                    "command".into(),
+                    Value::String(truncate_utf8_bytes(&cmd, MAX_CODEX_TOOL_TEXT_BYTES)),
+                );
+            }
+            if let Some(dir) = cwd.as_ref() {
+                obj.insert("cwd".into(), Value::String(dir.clone()));
+            }
+            vec![LineRow {
+                path: cwd,
+                args: (!obj.is_empty()).then_some(Value::Object(obj)),
+                tool_call_id: call_id,
+                ..LineRow::new("tool", "shell".into(), ts)
+            }]
+        }
+        "web_search_call" => {
+            let query = payload
+                .pointer("/action/query")
+                .or_else(|| payload.get("query"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|q| truncate_utf8_bytes(q, 1024));
+            vec![LineRow {
+                args: query.map(|q| serde_json::json!({ "query": q })),
+                tool_call_id: call_id,
+                ..LineRow::new("tool", "web_search".into(), ts)
+            }]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn codex_tool_output_rows(payload: &Value, ts: Option<String>) -> LineRows {
+    let Some(call_id) = payload
+        .get("call_id")
+        .or_else(|| payload.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return Vec::new();
+    };
+    let Some(output) = payload.get("output") else {
+        return Vec::new();
+    };
+    let result = match output {
+        Value::String(s) if !s.trim().is_empty() => {
+            Some(Value::String(truncate_utf8_bytes(s, MAX_CODEX_TOOL_TEXT_BYTES)))
+        }
+        Value::Array(items) => {
+            let joined = items
+                .iter()
+                .filter_map(|item| {
+                    if matches!(type_str(item), "input_image" | "image" | "output_image") {
+                        return None;
+                    }
+                    item.get("text")
+                        .and_then(Value::as_str)
+                        .or_else(|| item.as_str())
+                        .filter(|t| !t.trim().is_empty())
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            (!joined.trim().is_empty())
+                .then(|| Value::String(truncate_utf8_bytes(&joined, MAX_CODEX_TOOL_TEXT_BYTES)))
+        }
+        Value::Object(obj) if !obj.is_empty() => Some(bound_codex_value(output)),
+        _ => None,
+    };
+    let Some(result) = result else {
+        return Vec::new();
+    };
+    vec![LineRow {
+        tool_call_id: Some(call_id),
+        // Never attach orphan Codex outputs to an unrelated tool call.
+        id_fallback: false,
+        result: Some(result),
+        ..LineRow::new("__tool_result__", String::new(), ts)
+    }]
 }
 
 fn codex_generated_rows(item: &Value, mode: ImageMode, ts: Option<String>, native: bool) -> LineRows {
@@ -1380,7 +1576,12 @@ fn extract_pi_family_line(value: &Value, images: ImageMode) -> LineRows {
         return Vec::new();
     };
     let role = message.get("role").and_then(Value::as_str).unwrap_or("");
-    let usage = message.get("usage").cloned();
+    let mut usage = message.get("usage").cloned();
+    if role == "assistant" {
+        if let Some(fields) = usage.as_mut().and_then(Value::as_object_mut) {
+            fields.insert("usage_scope".to_string(), Value::from("last_request"));
+        }
+    }
     let model = message
         .get("model")
         .and_then(Value::as_str)
@@ -1503,9 +1704,73 @@ fn tool_result_call_id(block: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+fn is_empty_tool_result(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Array(arr) => arr.is_empty(),
+        Value::Object(obj) => obj.is_empty(),
+        _ => false,
+    }
+}
+
+fn claude_tool_result_value(block: &Value, top_tool_use_result: Option<&Value>) -> Option<Value> {
+    let mut res = block
+        .get("content")
+        .filter(|v| !is_empty_tool_result(v))
+        .cloned()
+        .or_else(|| {
+            top_tool_use_result
+                .filter(|v| !is_empty_tool_result(v))
+                .cloned()
+        });
+    if block.get("is_error").and_then(Value::as_bool) == Some(true) {
+        res = match res {
+            Some(Value::Object(mut obj)) => {
+                obj.entry("is_error".to_string()).or_insert(Value::Bool(true));
+                Some(Value::Object(obj))
+            }
+            Some(other) => Some(other),
+            None => Some(serde_json::json!({ "is_error": true })),
+        };
+    }
+    res
+}
+
+fn claude_document_placeholder(block: &Value) -> String {
+    let title = block
+        .get("title")
+        .or_else(|| block.pointer("/source/title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let media_type = block
+        .pointer("/source/media_type")
+        .or_else(|| block.get("media_type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (title, media_type) {
+        (Some(t), Some(m)) => format!("[Document: {t} ({m})]"),
+        (Some(t), None) => format!("[Document: {t}]"),
+        (None, Some(m)) => format!("[Document ({m})]"),
+        (None, None) => "[Document]".to_string(),
+    }
+}
+
+fn is_claude_sidechain(value: &Value) -> bool {
+    match value.get("isSidechain").or_else(|| value.get("is_sidechain")) {
+        Some(Value::Bool(true)) => true,
+        Some(Value::String(s)) => s.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
 /// One claude content block; text accumulates, thinking/tool_use flush it.
+#[allow(clippy::too_many_arguments)]
 fn claude_block_rows(
     block: &Value,
+    top_tool_use_result: Option<&Value>,
     images: ImageMode,
     out: &mut LineRows,
     text: &mut String,
@@ -1523,13 +1788,25 @@ fn claude_block_rows(
                 out.push(LineRow::new("thinking", t.to_string(), ts.clone()));
             }
         }
-        Some("tool_use") => {
+        Some(kind @ ("tool_use" | "server_tool_use" | "mcp_tool_use")) => {
             claude_flush_text(out, text, role, ts, usage, model, effort);
-            let name = block
+            let raw_name = block
                 .get("name")
                 .and_then(Value::as_str)
-                .unwrap_or("tool")
-                .to_string();
+                .unwrap_or("tool");
+            let name = if kind == "mcp_tool_use" {
+                match block
+                    .get("server_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(server) if !raw_name.starts_with(server) => format!("{server}/{raw_name}"),
+                    _ => raw_name.to_string(),
+                }
+            } else {
+                raw_name.to_string()
+            };
             let input = block.get("input");
             out.push(LineRow {
                 path: input.and_then(crate::engine::tool_path_arg),
@@ -1542,7 +1819,7 @@ fn claude_block_rows(
             });
         }
         Some("tool_result") => {
-            let res = block.get("content").cloned();
+            let res = claude_tool_result_value(block, top_tool_use_result);
             out.push(LineRow {
                 tool_call_id: tool_result_call_id(block),
                 // Truncated or compacted transcripts can lack the matching
@@ -1551,6 +1828,21 @@ fn claude_block_rows(
                 result: res,
                 ..LineRow::new("__tool_result__", String::new(), ts.clone())
             });
+        }
+        Some("web_search_tool_result" | "mcp_tool_result") => {
+            let res = claude_tool_result_value(block, None);
+            out.push(LineRow {
+                tool_call_id: tool_result_call_id(block),
+                id_fallback: true,
+                result: res,
+                ..LineRow::new("__tool_result__", String::new(), ts.clone())
+            });
+        }
+        Some("document") => {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&claude_document_placeholder(block));
         }
         Some("image") => {
             if images == ImageMode::Collect {
@@ -1598,6 +1890,9 @@ fn is_claude_interrupt_marker(content: Option<&Value>) -> bool {
 }
 
 fn extract_claude_line(value: &Value, images: ImageMode) -> LineRows {
+    if is_claude_sidechain(value) {
+        return Vec::new();
+    }
     let line_type = type_str(value);
     if line_type == "system" {
         if value.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
@@ -1678,9 +1973,11 @@ fn extract_claude_line(value: &Value, images: ImageMode) -> LineRows {
             // where they actually happened relative to the text.
             let mut text = String::new();
             let mut collected: Vec<String> = Vec::new();
+            let top_tool_use_result = value.get("toolUseResult");
             for block in blocks {
                 claude_block_rows(
                     block,
+                    top_tool_use_result,
                     images,
                     &mut out,
                     &mut text,
@@ -1983,38 +2280,55 @@ const MAX_OPENCODE_PARTS_PER_MESSAGE: usize = 512;
 /// only keeps title/preview/count.
 const SCAN_OPENCODE_PART_BYTES: u64 = 256 * 1024;
 
-/// Read one small JSON file; `byte_cap` bounds the read (truncated JSON
-/// fails to parse and is skipped).
-fn read_json_file(path: &Path, byte_cap: Option<u64>) -> Option<Value> {
+fn read_json_file_strict(path: &Path, byte_cap: Option<u64>) -> Result<Value, String> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut buf = String::new();
     match byte_cap {
         Some(cap) => {
-            file.take(cap).read_to_string(&mut buf).ok()?;
+            file.take(cap)
+                .read_to_string(&mut buf)
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
         }
         None => {
-            file.read_to_string(&mut buf).ok()?;
+            file.read_to_string(&mut buf)
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
         }
     }
-    serde_json::from_str(&buf).ok()
+    serde_json::from_str(&buf).map_err(|e| format!("parse {}: {e}", path.display()))
 }
 
-/// Sorted `.json` entries of `dir`, capped.
-fn opencode_list_json(dir: &Path, cap: usize) -> Vec<PathBuf> {
+/// Read one small JSON file; `byte_cap` bounds the read (truncated JSON
+/// fails to parse and is skipped).
+fn read_json_file(path: &Path, byte_cap: Option<u64>) -> Option<Value> {
+    read_json_file_strict(path, byte_cap).ok()
+}
+
+/// Sorted `.json` entries of `dir`, capped. Missing directories return empty.
+fn opencode_list_json_strict(dir: &Path, cap: usize) -> Result<Vec<PathBuf>, String> {
     let mut paths: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                paths.push(path);
-            }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(paths),
+        Err(e) => return Err(format!("read_dir {}: {e}", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read_dir entry {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            paths.push(path);
         }
     }
     // msg_/prt_ ids are timestamp-prefixed, so name order is chronological.
     paths.sort();
     paths.truncate(cap);
-    paths
+    Ok(paths)
+}
+
+/// Sorted `.json` entries of `dir`, capped.
+fn opencode_list_json(dir: &Path, cap: usize) -> Vec<PathBuf> {
+    opencode_list_json_strict(dir, cap).unwrap_or_default()
 }
 
 /// Epoch-millis field as the string form `LineRow.ts` carries.
@@ -2027,55 +2341,81 @@ fn opencode_ts(value: &Value, keys: &[&str]) -> Option<String> {
 /// `step-finish` tokens → the claude-shaped usage object the context bar reads.
 fn opencode_usage(part: &Value) -> Option<Value> {
     let tokens = part.get("tokens")?;
-    let input = tokens.get("input").and_then(Value::as_i64).unwrap_or(0);
+    let input = tokens.get("input").and_then(Value::as_i64);
     let output = tokens.get("output").and_then(Value::as_i64).unwrap_or(0);
     let reasoning = tokens.get("reasoning").and_then(Value::as_i64).unwrap_or(0);
-    let cache_read = tokens
-        .get("cache")
-        .and_then(|c| c.get("read"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
+    let cache_read = tokens.pointer("/cache/read").and_then(Value::as_i64);
     let cache_write = tokens
         .get("cache")
         .and_then(|c| c.get("write"))
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    Some(serde_json::json!({
-        "input_tokens": input,
+    let mut usage = serde_json::json!({
         "output_tokens": output,
-        "cache_read_input_tokens": cache_read,
         "cache_creation_input_tokens": cache_write,
-        "total_tokens": input + output + reasoning,
-    }))
+        "total_tokens": input.unwrap_or(0) + output + reasoning,
+        "usage_scope": "last_request",
+    });
+    if let Some(input) = input {
+        usage["input_tokens"] = input.into();
+    }
+    if let Some(cache_read) = cache_read {
+        usage["cache_read_input_tokens"] = cache_read.into();
+    }
+    Some(usage)
 }
 
 /// Walk the storage tree behind one session-metadata file into extracted
-/// rows. `part_byte_cap` bounds per-part reads (scan mode); None reads fully
-/// (reader mode).
-fn opencode_rows(session_meta: &Path, images: ImageMode, part_byte_cap: Option<u64>) -> LineRows {
+/// rows. When `strict` is true, IO/JSON parse errors propagate instead of
+/// silently returning partial history; `part_byte_cap` bounds per-part reads
+/// in best-effort scan mode.
+fn opencode_rows_inner(
+    session_meta: &Path,
+    images: ImageMode,
+    part_byte_cap: Option<u64>,
+    strict: bool,
+) -> Result<LineRows, String> {
     let mut out = Vec::new();
+    if strict {
+        let _ = read_json_file_strict(session_meta, None)?;
+    }
     let Some(storage) = opencode_storage_root(session_meta) else {
-        return out;
+        return if strict {
+            Err(format!("invalid opencode storage layout: {}", session_meta.display()))
+        } else {
+            Ok(out)
+        };
     };
     let Some(session_id) = session_meta.file_stem().and_then(|s| s.to_str()) else {
-        return out;
+        return if strict {
+            Err(format!("invalid opencode session id: {}", session_meta.display()))
+        } else {
+            Ok(out)
+        };
     };
     let message_dir = storage.join("message").join(session_id);
     // Sort by time.created (name order only works while ids stay
     // timestamp-prefixed); stable fallback is the filename.
-    let mut messages: Vec<(i64, PathBuf, Value)> =
+    let message_paths = if strict {
+        opencode_list_json_strict(&message_dir, MAX_OPENCODE_MESSAGES)?
+    } else {
         opencode_list_json(&message_dir, MAX_OPENCODE_MESSAGES)
-            .into_iter()
-            .filter_map(|path| {
-                let value = read_json_file(&path, None)?;
-                let created = value
-                    .get("time")
-                    .and_then(|t| t.get("created"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(i64::MAX);
-                Some((created, path, value))
-            })
-            .collect();
+    };
+    let mut messages: Vec<(i64, PathBuf, Value)> = Vec::new();
+    for path in message_paths {
+        let value = if strict {
+            read_json_file_strict(&path, None)?
+        } else {
+            let Some(v) = read_json_file(&path, None) else { continue };
+            v
+        };
+        let created = value
+            .get("time")
+            .and_then(|t| t.get("created"))
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::MAX);
+        messages.push((created, path, value));
+    }
     messages.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     for (_, _, message) in messages {
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
@@ -2109,9 +2449,19 @@ fn opencode_rows(session_meta: &Path, images: ImageMode, part_byte_cap: Option<u
         // fold onto the *previous* message's assistant row).
         let mut pending_usage: Option<Value> = None;
         let part_dir = storage.join("part").join(message_id);
-        for part_path in opencode_list_json(&part_dir, MAX_OPENCODE_PARTS_PER_MESSAGE) {
-            let Some(part) = read_json_file(&part_path, part_byte_cap) else {
-                continue;
+        let part_paths = if strict {
+            opencode_list_json_strict(&part_dir, MAX_OPENCODE_PARTS_PER_MESSAGE)?
+        } else {
+            opencode_list_json(&part_dir, MAX_OPENCODE_PARTS_PER_MESSAGE)
+        };
+        for part_path in part_paths {
+            let part = if strict {
+                read_json_file_strict(&part_path, part_byte_cap)?
+            } else {
+                let Some(p) = read_json_file(&part_path, part_byte_cap) else {
+                    continue;
+                };
+                p
             };
             let part_ts = part
                 .get("time")
@@ -2211,20 +2561,23 @@ fn opencode_rows(session_meta: &Path, images: ImageMode, part_byte_cap: Option<u
             out.push(row);
         }
     }
-    out
+    Ok(out)
 }
 
-fn parse_opencode_session(path: &Path) -> ParsedSession {
-    fold_rows(opencode_rows(path, ImageMode::Collect, None))
+fn parse_opencode_session(path: &Path) -> Result<ParsedSession, String> {
+    opencode_rows_inner(path, ImageMode::Collect, None, true).map(fold_rows)
 }
 
 fn scan_opencode_summary(path: &Path) -> ScanSummary {
     let mut acc = ScanAcc::default();
-    for row in opencode_rows(
+    for row in opencode_rows_inner(
         path,
         ImageMode::SkipDataUrls,
         Some(SCAN_OPENCODE_PART_BYTES),
-    ) {
+        false,
+    )
+    .unwrap_or_default()
+    {
         acc.accept(row);
     }
     acc.finish()
@@ -2456,6 +2809,7 @@ mod tests {
             "timestamp": "2026-09-05T11:12:16.469Z",
             "message": {
                 "role": "assistant",
+                "usage": {"input": 20, "output": 8, "cacheRead": 80},
                 "content": [
                     {"type": "thinking", "thinking": "first thought", "thinkingSignature": "sig"},
                     {"type": "text", "text": "answer one"},
@@ -2477,6 +2831,7 @@ mod tests {
         );
         assert_eq!(rows[3].text, "answer two");
         assert_eq!(rows[3].path, None);
+        assert_eq!(rows[3].usage.as_ref().unwrap()["usage_scope"], "last_request");
     }
 
     /// Results pair with their call by id, not by arrival order: parallel tool
@@ -3808,12 +4163,21 @@ mod tests {
         assert_eq!(answer.duration_ms, Some(1000));
         // step-finish tokens fold onto the last assistant message.
         let usage = answer.usage.as_ref().expect("usage folded");
+        assert_eq!(usage["usage_scope"], "last_request");
         assert_eq!(usage.get("input_tokens").and_then(Value::as_i64), Some(10));
         assert_eq!(
             usage.get("cache_read_input_tokens").and_then(Value::as_i64),
             Some(1)
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cache_count_preserves_zero_and_omits_unreported_opencode_reads() {
+        let missing = opencode_usage(&serde_json::json!({"tokens":{"input":100,"output":5,"cache":{"read":null}}})).unwrap();
+        assert!(missing.get("cache_read_input_tokens").is_none());
+        let zero = opencode_usage(&serde_json::json!({"tokens":{"input":100,"output":5,"cache":{"read":0}}})).unwrap();
+        assert_eq!(zero["cache_read_input_tokens"], 0);
     }
 
     #[test]
@@ -3841,6 +4205,143 @@ mod tests {
             rows[0].usage.as_ref().and_then(|u| u.get("input_tokens")).and_then(Value::as_i64),
             Some(1_850)
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn claude_filters_sidechains_and_extracts_tool_use_result_fallback_server_mcp_and_documents() {
+        let lines = [
+            serde_json::json!({
+                "type": "user", "isSidechain": true,
+                "message": {"role": "user", "content": "subagent prompt"}
+            }),
+            serde_json::json!({
+                "type": "assistant", "isSidechain": "true",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "subagent answer"}]}
+            }),
+            serde_json::json!({
+                "type": "user",
+                "message": {"role": "user", "content": [
+                    {"type": "text", "text": "Review attached spec"},
+                    {"type": "document", "title": "design.pdf", "source": {"type": "base64", "media_type": "application/pdf", "data": "AAAA"}}
+                ]}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "src/lib.rs"}},
+                    {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "claude ultracode"}},
+                    {"type": "web_search_tool_result", "tool_use_id": "s1", "content": [{"title": "Docs"}]},
+                    {"type": "mcp_tool_use", "id": "m1", "server_name": "docs", "name": "lookup", "input": {"id": "42"}},
+                    {"type": "mcp_tool_result", "tool_use_id": "m1", "content": "found 42"}
+                ]}
+            }),
+            serde_json::json!({
+                "type": "user",
+                "toolUseResult": {"stderr": "permission denied"},
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": ""}
+                ]}
+            }),
+        ];
+        let parsed = parse_claude_lines(&lines);
+        assert_eq!(parsed.messages.len(), 4, "{:?}", parsed.messages);
+        assert_eq!(parsed.messages[0].role, "user");
+        assert!(parsed.messages[0].text.contains("[Document: design.pdf (application/pdf)]"));
+        assert_eq!(parsed.messages[1].text, "Read");
+        assert_eq!(
+            parsed.messages[1].result,
+            Some(serde_json::json!({"stderr": "permission denied", "is_error": true}))
+        );
+        assert_eq!(parsed.messages[2].text, "web_search");
+        assert_eq!(
+            parsed.messages[2].result,
+            Some(serde_json::json!([{"title": "Docs"}]))
+        );
+        assert_eq!(parsed.messages[3].text, "docs/lookup");
+        assert_eq!(parsed.messages[3].result, Some(serde_json::json!("found 42")));
+    }
+
+    #[test]
+    fn codex_extracts_tool_calls_and_pairs_non_image_outputs_with_bounds() {
+        let lines = [
+            serde_json::json!({
+                "type": "response_item", "timestamp": "2026-10-01T00:00:00Z",
+                "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "run checks"}]}
+            }),
+            serde_json::json!({
+                "type": "response_item", "timestamp": "2026-10-01T00:00:01Z",
+                "payload": {"type": "function_call", "call_id": "c1", "name": "read_file", "arguments": "{\"path\":\"src/main.rs\"}"}
+            }),
+            serde_json::json!({
+                "type": "response_item", "timestamp": "2026-10-01T00:00:02Z",
+                "payload": {"type": "local_shell_call", "call_id": "c2", "action": {"command": ["cargo", "test"], "working_directory": "/repo"}}
+            }),
+            serde_json::json!({
+                "type": "response_item", "timestamp": "2026-10-01T00:00:03Z",
+                "payload": {"type": "web_search_call", "call_id": "c3", "action": {"query": "rust tokio"}}
+            }),
+            serde_json::json!({
+                "type": "response_item", "timestamp": "2026-10-01T00:00:04Z",
+                "payload": {"type": "function_call_output", "call_id": "c1", "output": "fn main() {}"}
+            }),
+            serde_json::json!({
+                "type": "response_item", "timestamp": "2026-10-01T00:00:05Z",
+                "payload": {"type": "custom_tool_call_output", "call_id": "c2", "output": "ok".repeat(12_000)}
+            }),
+        ];
+        let text = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        let parsed = collect_session(
+            std::io::Cursor::new(text.as_bytes()),
+            &extractor_for("codex", ImageMode::Collect, None),
+        )
+        .unwrap();
+        assert_eq!(parsed.messages.len(), 4);
+        assert_eq!(parsed.messages[1].role, "tool");
+        assert_eq!(parsed.messages[1].text, "read_file");
+        assert_eq!(parsed.messages[1].path.as_deref(), Some("src/main.rs"));
+        assert_eq!(parsed.messages[1].result, Some(serde_json::json!("fn main() {}")));
+        assert_eq!(parsed.messages[2].text, "shell");
+        assert_eq!(parsed.messages[2].path.as_deref(), Some("/repo"));
+        let shell_out = parsed.messages[2].result.as_ref().unwrap().as_str().unwrap();
+        assert!(shell_out.ends_with("…[truncated]") && shell_out.len() < 17_000);
+        assert_eq!(parsed.messages[3].text, "web_search");
+    }
+
+    #[test]
+    fn cursor_extracts_user_tool_result_blocks_and_pairs_with_tool_use() {
+        let lines = [
+            serde_json::json!({"role": "user", "message": {"content": [{"type": "text", "text": "inspect"}]}}),
+            serde_json::json!({"role": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "cur_1", "name": "read_file", "input": {"path": "README.md"}}
+            ]}}),
+            serde_json::json!({"role": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "cur_1", "content": "# Hello Cursor"}
+            ]}}),
+        ];
+        let text = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        let parsed = collect_session(
+            std::io::Cursor::new(text.as_bytes()),
+            &extractor_for("cursor", ImageMode::Collect, None),
+        )
+        .unwrap();
+        assert_eq!(parsed.messages.len(), 2);
+        assert_eq!(parsed.messages[1].role, "tool");
+        assert_eq!(parsed.messages[1].result, Some(serde_json::json!("# Hello Cursor")));
+    }
+
+    #[test]
+    fn opencode_parse_propagates_storage_parse_and_missing_meta_errors() {
+        let (dir, meta) = opencode_fixture();
+        // Corrupt a part file -> parse_session_file must return Err instead of silent partial drop.
+        let bad_part = dir.join("storage/part/msg_1000/prt_01.json");
+        std::fs::write(&bad_part, "{not valid json").unwrap();
+        let err = parse_session_file("opencode", &meta).err().unwrap();
+        assert!(err.contains("parse"), "{err}");
+
+        // Missing session metadata file must also fail strictly.
+        let missing = dir.join("storage/session/proj1/ses_missing.json");
+        assert!(parse_session_file("opencode", &missing).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

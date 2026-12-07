@@ -1,4 +1,4 @@
-//! Restricted AGY observer sessions. No ordinary chat launch or history indexing.
+//! Restricted AGY side calls. No ordinary chat launch or history indexing.
 //! The CLI retains its internal finish/task bookkeeping and auxiliary title call.
 use super::{SideCallError, SideCallOutput, StructuredCall};
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,8 @@ use tokio::process::Command;
 use tokio::time::Instant;
 
 const AGENT: &str = "ccgui-notice";
+// Full Handoff maps contain at most 64,000 Unicode scalars plus bounded metadata.
+const MAX_HANDOFF_INPUT_BYTES: usize = 512 * 1024;
 mod staging;
 pub(crate) use staging::cleanup_orphans;
 pub(super) use staging::{before_spawn, spawned};
@@ -51,10 +53,44 @@ fn bin_fingerprint(bin: &str) -> Option<BinFingerprint> {
 
 pub(crate) fn configuration_fingerprint() -> Option<[u8;32]> {
     let context = context(None).ok()?;
+    fingerprint(&context)
+}
+
+fn fingerprint(context: &Context) -> Option<[u8; 32]> {
     let fp = bin_fingerprint(&context.bin)?;
     let environment = context.env.iter().collect::<std::collections::BTreeMap<_,_>>();
-    let bytes = serde_json::to_vec(&(&fp.path,fp.len,fp.modified,context.settings,environment)).ok()?;
+    let bytes = serde_json::to_vec(&(&fp.path,fp.len,fp.modified,&context.settings,environment)).ok()?;
     Some(Sha256::digest(bytes).into())
+}
+
+/// Pins the native subscription route for a bounded, isolated memory call.
+pub(crate) struct NativeMemoryCall {
+    context: Context,
+    fingerprint: [u8; 32],
+}
+
+impl NativeMemoryCall {
+    pub(crate) fn open() -> Result<Self, SideCallError> {
+        crate::config::ensure_engine_enabled("agy").map_err(|_| SideCallError::Unavailable)?;
+        let mut context = context(Some(crate::config::LOCAL_PROVIDER_ID))?;
+        context.settings.model_provider = Some("antigravity".into());
+        let fingerprint = fingerprint(&context).ok_or(SideCallError::Unavailable)?;
+        Ok(Self { context, fingerprint })
+    }
+
+    pub(crate) fn fingerprint(&self) -> String {
+        format!("{:x}", sha2::digest::Output::<Sha256>::from(self.fingerprint))
+    }
+
+    pub(crate) async fn run(self, call: StructuredCall<'_>) -> Result<SideCallOutput, SideCallError> {
+        if !valid_call(&call, 16 * 1024, 256) {
+            return Err(SideCallError::InvalidRequest);
+        }
+        if fingerprint(&self.context) != Some(self.fingerprint) {
+            return Err(SideCallError::Unavailable);
+        }
+        Box::pin(execute(self.context, call)).await
+    }
 }
 
 /// Cancellation closes the process job before this guard drops, but Windows
@@ -83,37 +119,49 @@ fn remove_staging(path: &Path) -> bool {
     staging::remove_payload_then_markers(path)
 }
 
-fn context(provider_id: Option<&str>) -> Result<Context, SideCallError> {
+fn read_native_settings(file: &Path) -> Result<NativeSettings, SideCallError> {
     let fail = || SideCallError::Unavailable;
-    let config = crate::config::read_config().map_err(|_| fail())?;
-    let section = config.section("agy").ok_or_else(fail)?;
+    match std::fs::metadata(file) {
+        Ok(metadata) if metadata.len() <= 256 * 1024 => {
+            let bytes = std::fs::read(file).map_err(|_| fail())?;
+            serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).map_err(|_| fail())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(NativeSettings::default()),
+        _ => Err(fail()),
+    }
+}
+
+fn context(provider_id: Option<&str>) -> Result<Context, SideCallError> {
+    let fail = |stage: &'static str| {
+        super::diagnostics::record(stage);
+        SideCallError::Unavailable
+    };
+    let config = crate::config::read_config().map_err(|_| fail("agy_config_read"))?;
+    let section = config.section("agy").ok_or_else(|| fail("agy_section_missing"))?;
     let selected = provider_id.or(section.current.as_deref()).unwrap_or("").trim();
-    if selected == crate::config::DISABLED_PROVIDER_ID { return Err(fail()); }
+    if selected == crate::config::DISABLED_PROVIDER_ID { return Err(fail("agy_disabled")); }
     let native = matches!(selected, "" | crate::config::LOCAL_PROVIDER_ID | crate::config::LEGACY_LOCAL_CONFIG_TOML_ID);
     let (settings, env) = if native {
         let file = crate::engine::agy::agy_home().join("settings.json");
-        let settings = match std::fs::metadata(&file) {
-            Ok(metadata) if metadata.len() <= 256 * 1024 => {
-                serde_json::from_slice::<NativeSettings>(&std::fs::read(file).map_err(|_| fail())?).map_err(|_| fail())?
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => NativeSettings::default(),
-            _ => return Err(fail()),
-        };
+        let settings = read_native_settings(&file).map_err(|_| fail("agy_native_settings"))?;
         if settings.model_provider.as_deref().is_some_and(|provider| !matches!(provider, "gemini" | "antigravity")) {
-            return Err(fail());
+            return Err(fail("agy_provider_unsupported"));
         }
         (settings, HashMap::new())
     } else {
-        let (_, provider) = crate::config::find_provider(section, selected).map_err(|_| fail())?.ok_or_else(fail)?;
-        let env = crate::provider_files::channel_env("agy", provider).map_err(|_| fail())?;
+        let (_, provider) = crate::config::find_provider(section, selected)
+            .map_err(|_| fail("agy_channel"))?
+            .ok_or_else(|| fail("agy_channel"))?;
+        let env = crate::provider_files::channel_env("agy", provider)
+            .map_err(|_| fail("agy_channel_env"))?;
         // Never fall back from an incomplete BYOK channel to the subscription.
         if env.get("GEMINI_API_KEY").is_none_or(|key| key.trim().is_empty())
             || env.get("GOOGLE_GEMINI_BASE_URL").is_none_or(|url| url.trim().is_empty()) {
-            return Err(fail());
+            return Err(fail("agy_byok_incomplete"));
         }
         (NativeSettings { model_provider: Some("gemini".into()) }, env)
     };
-    let settings_app = crate::settings::read_settings().map_err(|_| fail())?;
+    let settings_app = crate::settings::read_settings().map_err(|_| fail("agy_app_settings"))?;
     let bin = crate::engine::engine_bin(&settings_app, "agy");
     Ok(Context { bin, env, settings })
 }
@@ -150,8 +198,11 @@ fn stage(root: &Path, call: &StructuredCall<'_>, settings: &NativeSettings) -> R
 fn command(context: &Context, home: &Path) -> Command {
     let mut command = crate::engine::command_for_binary(&context.bin);
     command.envs(&context.env);
-    if context.settings.model_provider.as_deref() == Some("gemini") {
+    if matches!(context.settings.model_provider.as_deref(), Some("gemini" | "antigravity")) {
         for key in ["AGY_ADC_AUTH", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI"] { command.env_remove(key); }
+    }
+    if context.settings.model_provider.as_deref() == Some("antigravity") {
+        for key in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL"] { command.env_remove(key); }
     }
     isolate_homes(&mut command, home);
     command
@@ -182,44 +233,128 @@ fn version_result(stdout: &[u8]) -> Result<SideCallOutput, SideCallError> {
 }
 
 fn parse_result(stdout: &[u8]) -> Result<SideCallOutput, SideCallError> {
-    let text = std::str::from_utf8(stdout).map_err(|_| SideCallError::BadOutput)?;
+    let text = std::str::from_utf8(stdout).map_err(|_| {
+        super::diagnostics::record("agy_result_utf8");
+        SideCallError::BadOutput
+    })?;
     let mut initialized = false;
     let mut result = None;
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        let event: Value = serde_json::from_str(line).map_err(|_| SideCallError::BadOutput)?;
+        let event: Value = serde_json::from_str(line).map_err(|_| {
+            super::diagnostics::record("agy_result_json");
+            SideCallError::BadOutput
+        })?;
         match event.get("event").and_then(Value::as_str) {
             Some("init") => {
                 if initialized || event.pointer("/init/agent").and_then(Value::as_str) != Some(AGENT) {
+                    super::diagnostics::record("agy_init_agent");
                     return Err(SideCallError::Unavailable);
                 }
                 initialized = true;
             }
             Some("result") if initialized && result.is_none() => {
-                let payload = event.get("result").ok_or(SideCallError::BadOutput)?;
+                let payload = event.get("result").ok_or_else(|| {
+                    super::diagnostics::record("agy_result_missing");
+                    SideCallError::BadOutput
+                })?;
                 if payload.get("status").and_then(Value::as_str) != Some("SUCCESS")
-                    || payload.get("error").is_some_and(|value| !value.is_null()) {
+                    || payload.get("error").is_some_and(|value| !value.is_null())
+                {
+                    super::diagnostics::record("agy_result_error");
                     return Err(SideCallError::Failed);
                 }
+                let structured = payload
+                    .get("structured_output")
+                    .filter(|value| value.is_object())
+                    .cloned()
+                    .ok_or_else(|| {
+                        super::diagnostics::record("agy_structured_missing");
+                        SideCallError::BadOutput
+                    })?;
+                if serde_json::to_vec(&structured).map_or(true, |b| b.len() > super::MAX_OUTPUT) {
+                    super::diagnostics::record("final_text_limit");
+                    return Err(SideCallError::BadOutput);
+                }
                 result = Some(SideCallOutput {
-                    structured: payload.get("structured_output").filter(|value| value.is_object()).cloned().ok_or(SideCallError::BadOutput)?,
+                    structured,
                     usage: payload.get("usage").cloned(),
                 });
             }
             Some("step_update") if initialized && result.is_none() => {}
-            _ => return Err(SideCallError::BadOutput),
+            _ => {
+                super::diagnostics::record("agy_unexpected_event");
+                return Err(SideCallError::BadOutput);
+            }
         }
     }
-    result.ok_or(SideCallError::BadOutput)
+    result.ok_or_else(|| {
+        super::diagnostics::record("agy_result_incomplete");
+        SideCallError::BadOutput
+    })
+}
+
+fn valid_call(call: &StructuredCall<'_>, input_limit: usize, model_limit: usize) -> bool {
+    call.input.len() <= input_limit && call.system_prompt.len() <= 16 * 1024
+        && !call.model.is_empty() && call.model.len() <= model_limit && !call.model.starts_with('-')
+        && !call.model.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn valid_effort(model: &str, effort: &str, allow_empty: bool) -> bool {
+    if crate::engine::agy::model_has_no_effort(model) {
+        matches!(effort, "" | "low" | "medium" | "high")
+    } else if crate::engine::agy::model_encodes_effort(model) {
+        (allow_empty && effort.is_empty())
+            || model
+                .rsplit('-')
+                .next()
+                .is_some_and(|level| level.eq_ignore_ascii_case(effort))
+    } else {
+        (allow_empty && effort.is_empty())
+            || matches!(effort, "low" | "medium" | "high")
+            || (allow_empty && effort == "xhigh")
+    }
 }
 
 pub(crate) async fn structured(call: StructuredCall<'_>) -> Result<SideCallOutput, SideCallError> {
-    if call.input.len() > 16 * 1024 || call.system_prompt.len() > 16 * 1024
-        || call.model.is_empty() || call.model.len() > 256 || call.model.starts_with('-')
-        || call.model.chars().any(|c| c.is_control() || c.is_whitespace())
-        || !matches!(call.effort, "low" | "medium" | "high") {
-        return Err(SideCallError::Unavailable);
+    if let Some(limit) = super::bounded_timeout(call.timeout) {
+        super::diagnostics::deadline(limit);
+    }
+    super::diagnostics::active_phase("agy_validate");
+    if !valid_call(&call, 16 * 1024, 256) {
+        super::diagnostics::record("agy_invalid_request");
+        eprintln!("[side-call] agy invalid_request: call bounds or model syntax rejected");
+        return Err(SideCallError::InvalidRequest);
+    }
+    if !valid_effort(call.model, call.effort, false) {
+        super::diagnostics::record("agy_invalid_effort");
+        eprintln!("[side-call] agy invalid_request: effort rejected for model={}", call.model);
+        return Err(SideCallError::InvalidRequest);
     }
     let context = context(call.provider_id)?;
+    execute(context, call).await
+}
+
+pub(crate) async fn handoff(call: StructuredCall<'_>) -> Result<SideCallOutput, SideCallError> {
+    if let Some(limit) = super::bounded_timeout(call.timeout) {
+        super::diagnostics::deadline(limit);
+    }
+    super::diagnostics::active_phase("agy_validate");
+    let official = crate::config::LOCAL_PROVIDER_ID;
+    if !valid_call(&call, MAX_HANDOFF_INPUT_BYTES, 512)
+        || call.provider_id.is_some_and(|provider| provider != official)
+        || !valid_effort(call.model, call.effort, true)
+    {
+        super::diagnostics::record("agy_invalid_request");
+        return Err(SideCallError::InvalidRequest);
+    }
+    crate::config::ensure_engine_enabled("agy").map_err(|_| {
+        super::diagnostics::record("agy_disabled");
+        SideCallError::Unavailable
+    })?;
+    execute(context(Some(official))?, call).await
+}
+
+async fn execute(context: Context, call: StructuredCall<'_>) -> Result<SideCallOutput, SideCallError> {
     staging::cleanup_orphans();
     let root = std::env::temp_dir().join(format!("ccgui-observer-agy-{}", uuid::Uuid::new_v4()));
     execute_in(context, call, &root).await
@@ -276,14 +411,44 @@ async fn ensure_supported_version(
 }
 
 async fn execute_in(context: Context, call: StructuredCall<'_>, root: &Path) -> Result<SideCallOutput, SideCallError> {
-    let deadline = Instant::now() + call.timeout;
-    let _cleanup = staging::create(root)?;
-    let (home, cwd) = stage(&root, &call, &context.settings)?;
-    ensure_supported_version(&context, &home, &cwd, call.timeout).await?;
+    let deadline = super::bounded_timeout(call.timeout).map(|limit| Instant::now() + limit);
+    super::diagnostics::active_phase("agy_staging");
+    let _cleanup = staging::create(root).map_err(|e| {
+        super::diagnostics::record("agy_staging");
+        e
+    })?;
+    let (home, cwd) = stage(&root, &call, &context.settings).map_err(|e| {
+        super::diagnostics::record("agy_staging");
+        e
+    })?;
+    super::diagnostics::active_phase("agy_version_check");
+    ensure_supported_version(&context, &home, &cwd, call.timeout).await.map_err(|e| {
+        super::diagnostics::record("agy_version_check");
+        e
+    })?;
     let input = format!("{}\n", json!({"event":"user","message":{"content":call.input}}));
-    let remaining = deadline.checked_duration_since(Instant::now()).ok_or(SideCallError::Timeout)?;
+    let remaining = match deadline {
+        Some(deadline) => deadline.checked_duration_since(Instant::now()).ok_or_else(|| {
+            super::diagnostics::timed_out();
+            SideCallError::Timeout
+        })?,
+        None => super::NO_TIMEOUT,
+    };
     super::run_with_parser_in_home("agy", request_command(&context, &home, &call), &cwd, &input, remaining, parse_result, Some(&home)).await
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod handoff_effort_tests {
+    use super::valid_effort;
+
+    #[test]
+    fn handoff_accepts_xhigh_for_independent_effort_models_while_structured_stays_strict() {
+        assert!(valid_effort("gemini-custom", "xhigh", true));
+        assert!(valid_effort("gemini-custom", "", true));
+        assert!(!valid_effort("gemini-custom", "xhigh", false));
+        assert!(!valid_effort("gemini-custom", "bogus", true));
+    }
+}

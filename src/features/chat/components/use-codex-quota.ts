@@ -5,7 +5,20 @@ import { QUOTA_STALE_AGE, isNativeSubscriptionProvider, quotaReadFailed, validSu
 
 const EMPTY: CodexQuotaSnapshot = { status: "unavailable", windows: {}, errorCode: "not_loaded" };
 const STARTUP_RETRY_DELAY = 121_000; // Just beyond the native 120-second cooldown.
+const AUTO_REFRESH_AGE_SECONDS = 300; // Refresh on user focus/return once sample is >= 5 min old.
+const AUTO_REFRESH_MIN_GAP_MS = 120_000;
 const RETRYABLE_STARTUP_ERRORS = new Set(["auth_metadata_unavailable", "cli_unavailable", "query_failed", "query_timeout", "read_failed"]);
+const NON_AUTO_REFRESH_ERROR = /auth|provider|custom_channel|unsupported|protection_unavailable|cli_unavailable/;
+
+function needsFocusRefresh(snapshot: CodexQuotaSnapshot, now: number): boolean {
+  if (snapshot.errorCode && NON_AUTO_REFRESH_ERROR.test(snapshot.errorCode)) return false;
+  const validated = validSubscriptionQuotaSnapshot(snapshot, now);
+  if (validated.status === "unavailable" || validated.collectedAt === undefined) return false;
+  if (now - validated.collectedAt >= AUTO_REFRESH_AGE_SECONDS) return true;
+  return Object.values(validated.windows).some(
+    window => window?.resetsAt !== undefined && window.resetsAt <= now,
+  );
+}
 
 export function useCodexQuota(engine: string, providerId: string | undefined, workspacePath?: string) {
   const enabled = engine === "codex" && isNativeSubscriptionProvider(providerId) && !/^(wsl:|ssh:|\\\\wsl)/i.test(workspacePath ?? "");
@@ -13,7 +26,7 @@ export function useCodexQuota(engine: string, providerId: string | undefined, wo
   const currentRoute = useRef(route);
   currentRoute.current = route;
   const request = useRef<{ route: string; refresh: () => Promise<void> }>();
-  const [state, setState] = useState({ route, snapshot: EMPTY, loading: false });
+  const [state, setState] = useState({ route, enabled, snapshot: EMPTY, loading: false });
   const [now, setNow] = useState(() => Date.now() / 1000);
 
   useEffect(() => {
@@ -27,18 +40,33 @@ export function useCodexQuota(engine: string, providerId: string | undefined, wo
     let queuedStartupRetry = false;
     let startupRetryUsed = false;
     let startupRetryTimer: number | undefined;
+    let latestSnapshot: CodexQuotaSnapshot = EMPTY;
+    let lastActiveAttemptAt = 0;
     let unlisten: (() => void) | undefined;
     let unlistenConnected: (() => void) | undefined;
     const current = () => !disposed && currentRoute.current === route;
-    setState({ route, snapshot: EMPTY, loading: false });
-    if (!enabled) { request.current = undefined; return; }
+    const visible = () => document.visibilityState !== "hidden";
+    if (!enabled) {
+      request.current = undefined;
+      setState({ route, enabled: false, snapshot: EMPTY, loading: false });
+      return;
+    }
+    // Switching between local Codex conversations keeps the shared account snapshot
+    // visible without flashing blanks while confirming against the backend cache.
+    setState(previous => ({
+      route,
+      enabled: true,
+      snapshot: previous.enabled ? previous.snapshot : EMPTY,
+      loading: false,
+    }));
 
-    const read = async (cacheOnly = true, startup = false): Promise<void> => {
+    const read = async (cacheOnly = true, startup = false, silent = false): Promise<void> => {
       if (!current() || !subscribed) return;
       if (inFlight) { if (cacheOnly) queued = true; else if (startup) queuedStartupRetry = true; return; }
       inFlight = true;
       let retryStartup = false;
-      setState(previous => ({ ...previous, loading: true }));
+      if (!cacheOnly) lastActiveAttemptAt = Date.now();
+      if (!silent) setState(previous => ({ ...previous, loading: true }));
       try {
         const snapshot = await ipc.codexQuotaRead({ cacheOnly, force: !cacheOnly, providerId, workspacePath });
         // Restore first, then revalidate an old/partial initial sample without
@@ -59,12 +87,17 @@ export function useCodexQuota(engine: string, providerId: string | undefined, wo
           startupRetryTimer = undefined;
         }
         if (current()) {
+          latestSnapshot = snapshot;
           setNow(Date.now() / 1000);
-          setState({ route, snapshot, loading: true });
+          setState(previous => ({ route, enabled: true, snapshot, loading: !silent && previous.loading }));
         }
       } catch {
         retryStartup = startup && !cacheOnly;
-        if (current()) setState(previous => ({ route, snapshot: quotaReadFailed(previous.snapshot, EMPTY), loading: true }));
+        if (current()) setState(previous => {
+          const failed = quotaReadFailed(previous.snapshot, EMPTY);
+          latestSnapshot = failed;
+          return { route, enabled: true, snapshot: failed, loading: !silent && previous.loading };
+        });
       } finally {
         inFlight = false;
         if (current()) {
@@ -85,6 +118,17 @@ export function useCodexQuota(engine: string, providerId: string | undefined, wo
     };
     request.current = { route, refresh: () => read(false) };
     const refreshCache = () => { if (current()) { setNow(Date.now() / 1000); void read(); } };
+    const handleFocusOrVisible = async () => {
+      if (!current() || !visible()) return;
+      setNow(Date.now() / 1000);
+      await read(true);
+      if (!current() || !visible()) return;
+      const nowMs = Date.now();
+      const cooldownElapsed = lastActiveAttemptAt === 0 || nowMs - lastActiveAttemptAt >= AUTO_REFRESH_MIN_GAP_MS;
+      if (cooldownElapsed && needsFocusRefresh(latestSnapshot, nowMs / 1000)) {
+        void read(false, false, true);
+      }
+    };
     void listenTransportConnected(refreshCache).then(stop => {
       if (!current()) { stop(); return; }
       unlistenConnected = stop;
@@ -98,13 +142,15 @@ export function useCodexQuota(engine: string, providerId: string | undefined, wo
     }).catch(() => {
       if (current()) { subscribed = true; refreshCache(); }
     });
-    window.addEventListener("focus", refreshCache);
+    window.addEventListener("focus", handleFocusOrVisible);
+    document.addEventListener("visibilitychange", handleFocusOrVisible);
     const timer = window.setInterval(refreshCache, 60_000);
     return () => {
       disposed = true;
       unlisten?.();
       unlistenConnected?.();
-      window.removeEventListener("focus", refreshCache);
+      window.removeEventListener("focus", handleFocusOrVisible);
+      document.removeEventListener("visibilitychange", handleFocusOrVisible);
       window.clearInterval(timer);
       if (startupRetryTimer !== undefined) window.clearTimeout(startupRetryTimer);
       if (request.current?.route === route) request.current = undefined;

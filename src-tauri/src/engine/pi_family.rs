@@ -56,8 +56,6 @@ pub(crate) fn pi_compaction_usage(value: &Value) -> Option<Value> {
     let mut usage = serde_json::json!({
         "input_tokens": tokens,
         "output_tokens": 0,
-        "cache_read_input_tokens": 0,
-        "cache_creation_input_tokens": 0,
     });
     if let Some(window) = value
         .get("usage")
@@ -1139,6 +1137,7 @@ mod tests {
 
     fn plan_req(permission: Option<&str>) -> SendRequest {
         SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None,
             session_id: None,
@@ -1905,6 +1904,7 @@ mod tests {
     fn build_command_passes_effort_through() {
         let engine = omp();
         let req = SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None,
             session_id: None,
@@ -1943,6 +1943,7 @@ mod tests {
     fn build_command_injects_set_thinking_level_in_rpc_mode() {
         let engine = omp();
         let req = SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None,
             session_id: Some("s1".into()),
@@ -1993,6 +1994,7 @@ mod tests {
     fn omp_build_command_includes_bridge_extension() {
         let engine = omp();
         let req = SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None,
             session_id: None,
@@ -2024,6 +2026,7 @@ mod tests {
     fn build_command_maps_compact_prompt_to_rpc_compact_and_requires_session() {
         let engine = pi();
         let mut req = SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None,
             session_id: None,

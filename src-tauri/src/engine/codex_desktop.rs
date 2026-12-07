@@ -107,6 +107,7 @@ pub(super) fn held_elsewhere(error: &str, thread_id: &str) -> bool {
 /// What only this app's own launch can honor. Desktop takes a prompt and
 /// keeps its own settings, so these fail closed instead of being dropped.
 pub(super) fn unsupported(req: &SendRequest) -> Option<&'static str> {
+    if req.role_policy.is_some() { return Some(code::SETTINGS); }
     if !req.images.is_empty() {
         return Some(code::IMAGES);
     }
@@ -759,6 +760,7 @@ mod tests {
     #[test]
     fn settings_only_this_app_can_honor_are_refused() {
         let base = SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None,
             session_id: Some(THREAD.into()),

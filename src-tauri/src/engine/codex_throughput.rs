@@ -1,14 +1,48 @@
-//! Independent, bounded app-server telemetry with active-time (`model_ms`)
-//! subtraction of tool execution and parked user/approval waits.
+//! Turn telemetry using native output counts, measured tool execution and
+//! parked waits. Live text throughput uses its own observation window.
 use super::throughput_common::{
     breakdown_json, compute_breakdown, validate_complete_gate, IntervalTracker,
     StreamTokenEstimator, MAX_SAFE_INTEGER,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 const MAX_SEEDS: usize = 64;
+const MAX_ACTIVE_MODEL_ITEMS: usize = 256;
+const LIVE_BUCKET_MS: u64 = 100;
+const LIVE_MIN_SPAN_MS: u64 = 1000;
+const LIVE_MAX_GAP_MS: u64 = 2000;
+
+#[derive(Default)]
+struct LiveTextWindow {
+    first_ms: Option<u64>,
+    last_ms: u64,
+    buckets: u8,
+    estimator: StreamTokenEstimator,
+}
+
+impl LiveTextWindow {
+    fn push(&mut self, delta: &str, now_ms: u64) {
+        let first_ms = *self.first_ms.get_or_insert(now_ms);
+        let bucket = now_ms.saturating_sub(first_ms) / LIVE_BUCKET_MS;
+        // A first burst can contain text buffered before its arrival time.
+        if bucket > 0 {
+            if bucket > self.last_ms.saturating_sub(first_ms) / LIVE_BUCKET_MS {
+                self.buckets = self.buckets.saturating_add(1);
+            }
+            self.estimator.push_delta(delta);
+        }
+        self.last_ms = now_ms;
+    }
+
+    fn estimate(&self) -> Option<Value> {
+        let span = self.last_ms.saturating_sub(self.first_ms?);
+        (span >= LIVE_MIN_SPAN_MS && self.buckets >= 3)
+            .then(|| self.estimator.live_estimate_json(span as f64))
+            .flatten()
+    }
+}
 
 #[derive(Default)]
 pub(super) struct CodexThroughput {
@@ -27,7 +61,10 @@ pub(super) struct CodexThroughput {
     finished: bool,
     tools: IntervalTracker,
     waits: IntervalTracker,
-    estimator: StreamTokenEstimator,
+    model_items: HashSet<String>,
+    last_model_activity_ms: Option<u64>,
+    live_text: LiveTextWindow,
+    live_published: bool,
 }
 
 impl CodexThroughput {
@@ -86,10 +123,13 @@ impl CodexThroughput {
         }
     }
 
-    pub(super) fn park_wait(&mut self, id: &Value) {
+    pub(super) fn park_wait(&mut self, id: &Value) -> Option<Value> {
         if let Some(key) = request_id_key(id) {
-            self.park_wait_at(&key, self.elapsed());
+            let now_ms = self.elapsed();
+            self.park_wait_at(&key, now_ms);
+            return self.clear_live(now_ms);
         }
+        None
     }
 
     fn park_wait_at(&mut self, request_id: &str, now_ms: u64) {
@@ -161,9 +201,13 @@ impl CodexThroughput {
                 let prev_output = self.output();
                 self.usage(params);
                 let next_output = self.output();
-                if let Some(tokens) = next_output {
-                    self.estimator.clear_inflight();
-                    self.estimator.set_completed_tokens(tokens);
+                if next_output != prev_output || self.invalid {
+                    if next_output.is_some_and(|tokens| tokens > prev_output.unwrap_or(0)) {
+                        self.last_model_activity_ms = Some(now_ms);
+                    }
+                    if let Some(clear) = self.clear_live(now_ms) {
+                        return Some(clear);
+                    }
                 }
                 if next_output == prev_output && self.last_emit_ms.is_some() {
                     return None;
@@ -171,14 +215,23 @@ impl CodexThroughput {
             }
             "item/started" => {
                 if let Some(item) = params.get("item") {
-                    if is_non_model_item(item) {
-                        if let Some(id) = item
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
+                    let id = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty());
+                    if is_model_output_item(item) {
+                        self.last_model_activity_ms = Some(now_ms);
+                        if let Some(id) =
+                            id.filter(|_| self.model_items.len() < MAX_ACTIVE_MODEL_ITEMS)
                         {
+                            self.model_items.insert(id.to_string());
+                        }
+                    }
+                    if is_non_model_item(item) {
+                        if let Some(id) = id {
                             self.tools.open(id.to_string(), now_ms as f64);
                         }
+                        return self.clear_live(now_ms);
                     }
                 }
                 return None;
@@ -190,7 +243,22 @@ impl CodexThroughput {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
-                        self.tools.close(id, now_ms as f64);
+                        if is_model_output_item(item) {
+                            self.last_model_activity_ms = Some(now_ms);
+                            self.model_items.remove(id);
+                        } else {
+                            let overlapping_model_activity = if !self.model_items.is_empty() {
+                                Some(now_ms)
+                            } else {
+                                self.last_model_activity_ms
+                            };
+                            self.tools.close_measured(
+                                id,
+                                now_ms,
+                                count(item.get("durationMs")),
+                                overlapping_model_activity,
+                            );
+                        }
                     }
                 }
                 return None;
@@ -205,15 +273,27 @@ impl CodexThroughput {
                     .filter(|s| !s.is_empty())
                 {
                     self.waits.close_all(now_ms as f64);
-                    self.estimator.push_delta(delta);
-                    let active_b = self.running_breakdown(now_ms);
-                    if active_b.model_ms >= 500.0
-                        && self
+                    self.last_model_activity_ms = Some(now_ms);
+                    if matches!(method, "item/agentMessage/delta" | "item/plan/delta") {
+                        let stale = self.live_text.first_ms.is_some()
+                            && now_ms.saturating_sub(self.live_text.last_ms) > LIVE_MAX_GAP_MS;
+                        let clear = if stale { self.clear_live(now_ms) } else { None };
+                        self.live_text.push(delta, now_ms);
+                        if clear.is_some() {
+                            return clear;
+                        }
+                        if self
                             .last_emit_ms
                             .is_none_or(|previous| now_ms.saturating_sub(previous) >= 1000)
-                    {
-                        self.last_emit_ms = Some(now_ms);
-                        return Some(self.payload("running", now_ms, false));
+                        {
+                            if let Some(estimate) = self.live_text.estimate() {
+                                self.last_emit_ms = Some(now_ms);
+                                self.live_published = true;
+                                let mut sample = self.running_payload(now_ms);
+                                sample["liveEstimate"] = estimate;
+                                return Some(sample);
+                            }
+                        }
                     }
                 }
                 return None;
@@ -226,7 +306,7 @@ impl CodexThroughput {
                 let elapsed = count(turn.get("durationMs"))
                     .filter(|ms| *ms > 0)
                     .unwrap_or(now_ms);
-                return self.finish_at(partial, elapsed);
+                return self.finish_with_wall_time(partial, now_ms, elapsed);
             }
             _ => return None,
         }
@@ -235,7 +315,17 @@ impl CodexThroughput {
             .is_none_or(|previous| now_ms.saturating_sub(previous) >= 1000)
         {
             self.last_emit_ms = Some(now_ms);
-            Some(self.payload("running", now_ms, false))
+            Some(self.running_payload(now_ms))
+        } else {
+            None
+        }
+    }
+
+    fn clear_live(&mut self, now_ms: u64) -> Option<Value> {
+        self.live_text = LiveTextWindow::default();
+        if std::mem::take(&mut self.live_published) {
+            self.last_emit_ms = Some(now_ms);
+            Some(self.running_payload(now_ms))
         } else {
             None
         }
@@ -265,6 +355,15 @@ impl CodexThroughput {
     }
 
     fn finish_at(&mut self, partial: bool, wall_ms: u64) -> Option<Value> {
+        self.finish_with_wall_time(partial, wall_ms, wall_ms)
+    }
+
+    fn finish_with_wall_time(
+        &mut self,
+        partial: bool,
+        observed_ms: u64,
+        wall_ms: u64,
+    ) -> Option<Value> {
         if self.finished {
             return None;
         }
@@ -276,12 +375,12 @@ impl CodexThroughput {
                 "generationReason":"unavailable_timing","turnReason":"unsupported"}));
         }
         if partial {
-            self.tools.close_all(wall_ms as f64);
-            self.waits.close_all(wall_ms as f64);
+            self.waits.close_all(observed_ms as f64);
         }
         Some(self.payload(
             if partial { "partial" } else { "complete" },
             wall_ms,
+            self.terminal_breakdown(observed_ms, wall_ms),
             partial,
         ))
     }
@@ -293,28 +392,47 @@ impl CodexThroughput {
         self.total?.checked_sub(self.baseline?)
     }
 
-    fn running_breakdown(&self, wall_ms: u64) -> super::throughput_common::TimeBreakdown {
-        let tool_segs = self.tools.segments_at(wall_ms as f64);
+    fn running_payload(&self, wall_ms: u64) -> Value {
         let wait_segs = self.waits.segments_at(wall_ms as f64);
-        compute_breakdown(wall_ms as f64, 0.0, &tool_segs, &wait_segs)
-    }
-
-    fn terminal_breakdown(&self, wall_ms: u64) -> super::throughput_common::TimeBreakdown {
-        compute_breakdown(
+        let breakdown = compute_breakdown(
             wall_ms as f64,
             0.0,
             self.tools.closed_segments(),
-            self.waits.closed_segments(),
+            &wait_segs,
+        );
+        self.payload("running", wall_ms, breakdown, false)
+    }
+
+    fn terminal_breakdown(
+        &self,
+        observed_ms: u64,
+        wall_ms: u64,
+    ) -> super::throughput_common::TimeBreakdown {
+        // Native duration and local item receipts have different origins.
+        // Align them at completion before clipping and subtracting intervals.
+        let shift = wall_ms as f64 - observed_ms as f64;
+        let aligned = |intervals: &[(f64, f64)]| -> Vec<_> {
+            intervals
+                .iter()
+                .map(|&(start, end)| (start + shift, end + shift))
+                .collect()
+        };
+        compute_breakdown(
+            wall_ms as f64,
+            0.0,
+            &aligned(self.tools.closed_segments()),
+            &aligned(self.waits.closed_segments()),
         )
     }
 
-    fn payload(&self, status: &str, wall_ms: u64, partial: bool) -> Value {
+    fn payload(
+        &self,
+        status: &str,
+        wall_ms: u64,
+        breakdown: super::throughput_common::TimeBreakdown,
+        partial: bool,
+    ) -> Value {
         let output = self.output();
-        let breakdown = if status == "running" {
-            self.running_breakdown(wall_ms)
-        } else {
-            self.terminal_breakdown(wall_ms)
-        };
         let model_ms_u64 = breakdown.model_ms.round() as u64;
         let model_ms_opt = (model_ms_u64 > 0).then_some(breakdown.model_ms);
         let reason = if partial {
@@ -330,26 +448,19 @@ impl CodexThroughput {
         } else {
             validate_complete_gate(output, model_ms_opt)
         };
-        let live = if status == "running" {
-            self.estimator.live_estimate_json(breakdown.model_ms)
-        } else {
-            None
-        };
         let mut out = json!({
             "version": 1,
             "source": "codex_app_server",
             "status": status,
             "outputTokens": output,
             "elapsedMs": if model_ms_u64 > 0 { Some(model_ms_u64) } else { None },
+            "verifiedToolTiming": true,
             "generation": null,
             "generationReason": "unavailable_timing",
             "turnReason": if status == "running" { None } else { reason },
         });
         if let Some(b) = breakdown_json(breakdown) {
             out["breakdown"] = b;
-        }
-        if let Some(est) = live {
-            out["liveEstimate"] = est;
         }
         out
     }
@@ -368,6 +479,13 @@ fn is_non_model_item(item: &Value) -> bool {
                 | "collabAgentToolCall"
                 | "contextCompaction"
         )
+    )
+}
+
+fn is_model_output_item(item: &Value) -> bool {
+    matches!(
+        item.get("type").and_then(Value::as_str),
+        Some("agentMessage" | "reasoning" | "plan")
     )
 }
 
@@ -555,11 +673,11 @@ mod tests {
     fn tool_execution_and_parked_user_waits_are_subtracted_from_model_ms() {
         let mut t = tracker(true);
         t.observe_at("thread/tokenUsage/updated", &usage(40, 40), 1000);
-        // Parallel tool calls [1000, 4000] and [2000, 6000] => union 5000ms.
+        // Parallel tool calls [1100, 4000] and [2000, 6000] => union 4900ms.
         t.observe_at(
             "item/started",
             &json!({"threadId":"thread","turnId":"turn","item":{"id":"cmd_1","type":"commandExecution"}}),
-            1000,
+            1100,
         );
         t.observe_at(
             "item/started",
@@ -568,12 +686,12 @@ mod tests {
         );
         t.observe_at(
             "item/completed",
-            &json!({"threadId":"thread","turnId":"turn","item":{"id":"cmd_1","type":"commandExecution"}}),
+            &json!({"threadId":"thread","turnId":"turn","item":{"id":"cmd_1","type":"commandExecution","durationMs":2900}}),
             4000,
         );
         t.observe_at(
             "item/completed",
-            &json!({"threadId":"thread","turnId":"turn","item":{"id":"mcp_1","type":"mcpToolCall"}}),
+            &json!({"threadId":"thread","turnId":"turn","item":{"id":"mcp_1","type":"mcpToolCall","durationMs":4000}}),
             6000,
         );
         // Parked requestUserInput wait [7000, 17000] => 10000ms.
@@ -585,14 +703,147 @@ mod tests {
         );
         t.observe_at("thread/tokenUsage/updated", &usage(120, 80), 19000);
         let report = t.finish_at(false, 20000).unwrap();
-        // wall=20000, tool=5000, wait=10000 => model=5000ms!
+        // wall=20000, tool=4900, wait=10000 => model=5100ms.
         assert_eq!(report["outputTokens"], 120);
-        assert_eq!(report["elapsedMs"], 5000);
+        assert_eq!(report["elapsedMs"], 5100);
         assert_eq!(report["breakdown"]["wallMs"], 20000.0);
-        assert_eq!(report["breakdown"]["toolMs"], 5000.0);
+        assert_eq!(report["breakdown"]["toolMs"], 4900.0);
         assert_eq!(report["breakdown"]["waitMs"], 10000.0);
-        assert_eq!(report["breakdown"]["modelMs"], 5000.0);
+        assert_eq!(report["breakdown"]["modelMs"], 5100.0);
         assert!(report["turnReason"].is_null());
+    }
+
+    #[test]
+    fn deducts_native_tool_duration_without_lifecycle_or_overlapping_model_time() {
+        let mut t = tracker(true);
+        let item = |id: &str, duration: Option<u64>| {
+            json!({
+                "threadId":"thread","turnId":"turn","item":{"id":id,"type":"mcpToolCall","durationMs":duration}
+            })
+        };
+        t.observe_at("item/started", &item("measured", None), 50);
+        t.observe_at("item/completed", &item("measured", Some(100)), 1800);
+        t.observe_at("item/started", &item("missing", None), 1850);
+        t.observe_at("item/completed", &item("missing", None), 2700);
+        t.observe_at("item/started", &item("overlap", None), 2800);
+        t.observe_at(
+            "item/reasoning/textDelta",
+            &json!({"threadId":"thread","turnId":"turn","delta":"thinking"}),
+            3400,
+        );
+        t.observe_at("item/completed", &item("overlap", Some(600)), 3500);
+        t.observe_at("thread/tokenUsage/updated", &usage(770, 770), 3900);
+
+        let report = t
+            .observe_at(
+                "turn/completed",
+                &json!({
+                    "threadId":"thread","turn":{"id":"turn","status":"completed","durationMs":3000}
+                }),
+                4000,
+            )
+            .unwrap();
+        assert_eq!(report["verifiedToolTiming"], true);
+        assert_eq!(report["outputTokens"], 770);
+        assert_eq!(report["elapsedMs"], 2900);
+        assert_eq!(report["breakdown"]["toolMs"], 100.0);
+        assert_eq!(report["breakdown"]["wallMs"], 3000.0);
+    }
+
+    #[test]
+    fn native_duration_is_aligned_at_completion_before_clipping_local_intervals() {
+        let mut t = tracker(true);
+        t.observe_at(
+            "item/started",
+            &json!({"threadId":"thread","turnId":"turn",
+            "item":{"id":"cmd","type":"commandExecution"}}),
+            3500,
+        );
+        t.observe_at(
+            "item/completed",
+            &json!({"threadId":"thread","turnId":"turn",
+            "item":{"id":"cmd","type":"commandExecution","durationMs":350}}),
+            3900,
+        );
+        t.observe_at("thread/tokenUsage/updated", &usage(60, 60), 3950);
+        let report = t
+            .observe_at(
+                "turn/completed",
+                &json!({"threadId":"thread",
+            "turn":{"id":"turn","status":"completed","durationMs":2000}}),
+                4000,
+            )
+            .unwrap();
+        assert_eq!(report["breakdown"]["toolMs"], 350.0);
+        assert_eq!(report["elapsedMs"], 1650);
+    }
+
+    #[test]
+    fn preserves_time_spent_generating_during_two_background_tool_calls() {
+        let mut t = tracker(true);
+        let item = |id, kind, duration| {
+            json!({
+                "threadId":"thread","turnId":"turn","item":{"id":id,"type":kind,"durationMs":duration}
+            })
+        };
+        // A native usage boundary proves one overlap, even with hidden reasoning.
+        t.observe_at("item/started", &item("mcp", "mcpToolCall", None), 1000);
+        t.observe_at("thread/tokenUsage/updated", &usage(500, 500), 4000);
+        t.observe_at(
+            "item/completed",
+            &item("mcp", "mcpToolCall", Some(5000)),
+            6000,
+        );
+
+        // A reasoning item spans the entire second tool interval.
+        t.observe_at("item/started", &item("thinking", "reasoning", None), 6100);
+        t.observe_at(
+            "item/started",
+            &item("exec", "commandExecution", None),
+            6600,
+        );
+        t.observe_at(
+            "item/completed",
+            &item("exec", "commandExecution", Some(1500)),
+            8100,
+        );
+        t.observe_at("item/completed", &item("thinking", "reasoning", None), 9000);
+        t.observe_at("thread/tokenUsage/updated", &usage(1200, 700), 9200);
+        let report = t.finish_at(false, 10_000).unwrap();
+        assert_eq!(report["elapsedMs"], 10_000);
+        assert_eq!(report["breakdown"]["toolMs"], 0.0);
+    }
+
+    #[test]
+    fn live_text_uses_spread_out_visible_deltas_and_clears_at_request_boundaries() {
+        let mut t = tracker(true);
+        t.observe_at("thread/tokenUsage/updated", &usage(9000, 9000), 1200);
+        let text_at = |t: &mut CodexThroughput, delta: &str, at| {
+            t.observe_at(
+                "item/agentMessage/delta",
+                &json!({"threadId":"thread","turnId":"turn","delta":delta}),
+                at,
+            )
+        };
+        assert!(text_at(&mut t, &"中".repeat(1000), 3000).is_none());
+        assert!(text_at(&mut t, "中文", 3001).is_none());
+        let reasoning = json!({"threadId":"thread","turnId":"turn","delta":"推理摘要"});
+        assert!(t
+            .observe_at("item/reasoning/summaryTextDelta", &reasoning, 3500)
+            .is_none());
+        assert!(text_at(&mut t, "中文", 4000).is_none()); // only two arrival buckets
+        assert!(text_at(&mut t, "中文", 4120).is_none());
+        let sample = text_at(&mut t, "中文", 4250).unwrap();
+        assert_eq!(
+            sample["liveEstimate"],
+            json!({"outputTokens":6,"elapsedMs":1250.0,"estimated":true})
+        );
+        assert_eq!(sample["outputTokens"], 9000);
+        let clear = t
+            .observe_at("thread/tokenUsage/updated", &usage(9010, 10), 4300)
+            .unwrap();
+        assert!(clear.get("liveEstimate").is_none());
+        assert!(text_at(&mut t, "下一次", 4400).is_none());
     }
 
     #[test]

@@ -2,9 +2,25 @@
 import { describe, expect, it } from "vitest";
 import { en } from "@/i18n/en";
 import { zh } from "@/i18n/zh";
-import { PI_FAMILY_OAUTH_PROVIDERS } from "./piFamilyAuthCatalog";
+import {
+  PI_FAMILY_APIKEY_PROVIDERS,
+  PI_FAMILY_OAUTH_PROVIDERS,
+} from "./piFamilyAuthCatalog";
 
 describe("PI_FAMILY_OAUTH_PROVIDERS", () => {
+  it("includes Google AI Ultra only in Pi OAuth providers", () => {
+    const id = "google-ai-plan";
+    const provider = PI_FAMILY_OAUTH_PROVIDERS.pi.find((p) => p.id === id);
+
+    expect(provider).toMatchObject({
+      loginArg: id,
+      statusIds: [id],
+      descKey: "googleAiPlan",
+    });
+    expect(PI_FAMILY_OAUTH_PROVIDERS.omp.some((p) => p.id === id)).toBe(false);
+    expect(PI_FAMILY_APIKEY_PROVIDERS.some((p) => p.id === id)).toBe(false);
+  });
+
   it("includes google-antigravity in omp OAuth providers", () => {
     const antigravity = PI_FAMILY_OAUTH_PROVIDERS.omp.find(
       (p) => p.id === "google-antigravity",

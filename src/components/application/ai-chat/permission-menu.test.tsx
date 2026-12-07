@@ -28,9 +28,14 @@ it("uses AGY native-mode copy and cannot select manual even if incorrectly adver
     expect(onChange).not.toHaveBeenCalled();
     await act(async () => options[3].click());
     expect(onChange).toHaveBeenCalledWith("bypass");
-    await act(async () => root.render(<PermissionMenu engine="claude" supportsAutoReview />));
+    await act(async () => root.render(<PermissionMenu engine="claude" supportsAutoReview value="auto" locked onChange={onChange} />));
     expect(host.textContent).toContain("chat.permissionAutoReview");
     expect(host.textContent).not.toContain("permissionAgy");
+    expect(options[0].getAttribute("aria-checked")).toBe("true");
+    expect(options[3].getAttribute("aria-disabled")).toBe("true");
+    onChange.mockClear();
+    await act(async () => options[3].click());
+    expect(onChange).not.toHaveBeenCalled();
   } finally {
     await act(async () => root.unmount());
     host.remove();

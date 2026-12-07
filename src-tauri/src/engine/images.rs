@@ -156,7 +156,7 @@ mod tests {
     #[test]
     fn sweep_removes_temporary_root_files_and_preserves_durable_plugin_attachments() {
         let root = std::env::temp_dir().join(format!("ccgui-sweep-test-{}", uuid::Uuid::new_v4()));
-        let plugin_dir = root.join(PLUGIN_ATTACHMENTS_DIR_NAME).join("vesperix-workbench");
+        let plugin_dir = root.join(PLUGIN_ATTACHMENTS_DIR_NAME).join("fixture-workbench");
         std::fs::create_dir_all(&plugin_dir).expect("create plugin attachment dir");
 
         let temp_file = root.join("paste-temp-1.png");

@@ -85,10 +85,57 @@ fn write_cli(fixture: &TestHarness) -> PathBuf {
     let next = json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":" after 中文😀"}}});
     #[cfg(windows)]
     let (path, script) = (fixture.root().join("bin/claude.ps1"), format!(
-        "[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)\r\n[IO.File]::AppendAllText('launches.txt', 'launch' + [Environment]::NewLine)\r\n[IO.File]::WriteAllText('fake.pid', [string]$PID)\r\n$null = [Console]::In.ReadLine()\r\n[Console]::Out.WriteLine('{initial}')\r\n[Console]::Out.WriteLine('{delta}')\r\n[Console]::Out.Flush()\r\nwhile (!(Test-Path 'read-release')) {{ Start-Sleep -Milliseconds 10 }}\r\nwhile ($null -ne ($line = [Console]::In.ReadLine())) {{\r\n[IO.File]::AppendAllText('followups.txt', 'followup' + [Environment]::NewLine)\r\n[Console]::Out.WriteLine('{next}')\r\n[Console]::Out.Flush()\r\n}}\r\n"));
+        "[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)\r\n\
+         [IO.File]::AppendAllText('launches.txt', 'launch' + [Environment]::NewLine)\r\n\
+         [IO.File]::WriteAllText('fake.pid', [string]$PID)\r\n\
+         $null = [Console]::In.ReadLine()\r\n\
+         [Console]::Out.WriteLine('{initial}')\r\n\
+         [Console]::Out.WriteLine('{delta}')\r\n\
+         [Console]::Out.Flush()\r\n\
+         while (!(Test-Path 'read-release')) {{ Start-Sleep -Milliseconds 10 }}\r\n\
+         while ($null -ne ($line = [Console]::In.ReadLine())) {{\r\n\
+         if ($line.Length -lt 4096 -and $line.Contains('\"type\":\"control_request\"')) {{\r\n\
+         try {{\r\n\
+         $req = $line | ConvertFrom-Json\r\n\
+         if ($req.type -eq 'control_request' -and $req.request_id) {{\r\n\
+         if ($req.request.subtype -eq 'get_settings') {{\r\n\
+         $resp = @{{type='control_response';response=@{{subtype='success';request_id=$req.request_id;response=@{{applied=@{{ultracode=$false;ultracodeRequested=$false;ultracodeAvailable=$true}}}}}}}} | ConvertTo-Json -Compress -Depth 6\r\n\
+         }} else {{\r\n\
+         $resp = @{{type='control_response';response=@{{subtype='success';request_id=$req.request_id;response=@{{}}}}}} | ConvertTo-Json -Compress -Depth 5\r\n\
+         }}\r\n\
+         [Console]::Out.WriteLine($resp)\r\n\
+         [Console]::Out.Flush()\r\n\
+         }}\r\n\
+         }} catch {{}}\r\n\
+         continue\r\n\
+         }}\r\n\
+         [IO.File]::AppendAllText('followups.txt', 'followup' + [Environment]::NewLine)\r\n\
+         [Console]::Out.WriteLine('{next}')\r\n\
+         [Console]::Out.Flush()\r\n\
+         }}\r\n"));
     #[cfg(unix)]
     let (path, script) = (fixture.root().join("bin/claude"), format!(
-        "#!/bin/sh\nprintf 'launch\\n' >> launches.txt\nprintf '%s' $$ > fake.pid\nIFS= read -r initial\nprintf '%s\\n' '{initial}' '{delta}'\nwhile [ ! -f read-release ]; do sleep 0.01; done\nwhile IFS= read -r line; do\nprintf 'followup\\n' >> followups.txt\nprintf '%s\\n' '{next}'\ndone\n"));
+        "#!/bin/sh\n\
+         printf 'launch\\n' >> launches.txt\n\
+         printf '%s' $$ > fake.pid\n\
+         IFS= read -r initial\n\
+         printf '%s\\n' '{initial}' '{delta}'\n\
+         while [ ! -f read-release ]; do sleep 0.01; done\n\
+         while IFS= read -r line; do\n\
+         case \"$line\" in\n\
+         *'\"type\":\"control_request\"'*)\n\
+         rid=$(printf '%s' \"$line\" | sed -n 's/.*\"request_id\":\"\\([^\"]*\\)\".*/\\1/p')\n\
+         if [ -n \"$rid\" ]; then\n\
+         case \"$line\" in\n\
+         *'\"subtype\":\"get_settings\"'*) printf '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"%s\",\"response\":{{\"applied\":{{\"ultracode\":false,\"ultracodeRequested\":false,\"ultracodeAvailable\":true}}}}}}}}\\n' \"$rid\" ;;\n\
+         *) printf '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"%s\",\"response\":{{}}}}}}\\n' \"$rid\" ;;\n\
+         esac\n\
+         fi\n\
+         continue ;;\n\
+         esac\n\
+         printf 'followup\\n' >> followups.txt\n\
+         printf '%s\\n' '{next}'\n\
+         done\n"));
     #[cfg(windows)]
     let script = format!("\u{feff}{script}"); // Windows PowerShell 5 reads UTF-8 scripts with BOM.
     std::fs::write(&path, script).unwrap();
@@ -358,13 +405,16 @@ fn seed_managed_branch(db: &Db, root: &Path) {
         id: BRANCH.into(),
         parent_engine: "claude".into(),
         parent_session_id: "continuity-parent-session".into(),
+        parent_workspace_path: None,
         workspace_path: root.join("ws").to_string_lossy().into_owned(),
         engine: "claude".into(),
         session_id: Some(SESSION.into()),
         title: "Managed continuity fixture".into(),
         task: "fixture initial task".into(),
+        images: Vec::new(),
         model: None,
         effort: None,
+        provider_id: None,
         run_id: Some(RUN.into()),
         state: "starting".into(),
         created_at: 1,
@@ -377,6 +427,10 @@ fn seed_managed_branch(db: &Db, root: &Path) {
         error: None,
         cost_approval: None,
         delegation: None,
+        handoff_to: None,
+        handoff_from: None,
+        queued_sends: Vec::new(),
+        pending_questions: Vec::new(),
     };
     db.0.lock().execute(
         "INSERT INTO leader_branches(id,parent_engine,parent_session_id,workspace_path,engine,session_id,state,record_json,permission)
@@ -395,6 +449,8 @@ fn worker_continuity(managed: bool) {
     paths::ensure_dirs().unwrap();
     let db = Db::open_at(&paths::db_path()).unwrap();
     initialize_worker_schema(&db).unwrap();
+    db.0.lock().execute("INSERT INTO workspaces(id,path,name) VALUES('assigned',?1,'Offline fixture')",
+        [root.join("ws").to_str().unwrap()]).unwrap();
     if managed {
         seed_managed_branch(&db, &root);
     }

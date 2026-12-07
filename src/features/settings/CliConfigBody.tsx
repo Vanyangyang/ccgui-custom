@@ -15,6 +15,7 @@ import { CliImportMenu } from "./CliImportMenu";
 import { CliSyncBanner } from "./CliSyncBanner";
 import { DshHostSection } from "./DshHostSection";
 import { AgyByokSection } from "./AgyByokSection";
+import { ClaudeProfilesSection } from "./ClaudeProfilesSection";
 import { PiFamilyAuthSection } from "./PiFamilyAuthSection";
 import type { CliConfigState } from "./useCliConfig";
 
@@ -86,6 +87,7 @@ export function CliConfigBody({ cli }: { cli: CliConfigState }) {
         )}
         {engine === "dsh" && <DshHostSection />}
         {engine === "agy" && <AgyByokSection cli={cli} />}
+        {engine === "claude" && <ClaudeProfilesSection cli={cli} />}
 
         <div className="flex w-full flex-col gap-2">
           <div className="flex items-center justify-between gap-3">

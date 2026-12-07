@@ -1,42 +1,153 @@
 //! Pi's print transport with no session, tools or external resources.
 use super::{SideCallError, SideCallOutput, StructuredCall};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant as StdInstant};
 use tokio::time::Instant;
 
+const CATALOG_CACHE_TTL: Duration = Duration::from_secs(60);
+
+struct CachedPiCatalog {
+    key: [u8; 32],
+    fetched_at: StdInstant,
+    entries: Vec<(String, bool)>,
+}
+
+static PI_CATALOG_CACHE: LazyLock<Mutex<Option<CachedPiCatalog>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+fn pi_catalog_cache_key(context: &crate::engine::models::PiNamingContext) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"pi-side-call-catalog-v1");
+    hash.update((context.bin.len() as u64).to_le_bytes());
+    hash.update(context.bin.as_bytes());
+    let sorted: BTreeMap<_, _> = context.env.iter().collect();
+    hash.update((sorted.len() as u64).to_le_bytes());
+    for (k, v) in sorted {
+        hash.update((k.len() as u64).to_le_bytes());
+        hash.update(k.as_bytes());
+        hash.update((v.len() as u64).to_le_bytes());
+        hash.update(v.as_bytes());
+    }
+    hash.finalize().into()
+}
+
+fn lookup_cached_pi_catalog_in(
+    cache: &Mutex<Option<CachedPiCatalog>>,
+    key: &[u8; 32],
+    now: StdInstant,
+) -> Option<Vec<(String, bool)>> {
+    let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let cached = guard.as_ref()?;
+    if cached.key == *key && now.saturating_duration_since(cached.fetched_at) < CATALOG_CACHE_TTL {
+        Some(cached.entries.clone())
+    } else {
+        None
+    }
+}
+
+fn store_cached_pi_catalog_in(
+    cache: &Mutex<Option<CachedPiCatalog>>,
+    key: [u8; 32],
+    entries: Vec<(String, bool)>,
+    now: StdInstant,
+) {
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(CachedPiCatalog {
+        key,
+        fetched_at: now,
+        entries,
+    });
+}
+
+fn lookup_cached_pi_catalog(key: &[u8; 32], now: StdInstant) -> Option<Vec<(String, bool)>> {
+    lookup_cached_pi_catalog_in(&PI_CATALOG_CACHE, key, now)
+}
+
+fn store_cached_pi_catalog(key: [u8; 32], entries: Vec<(String, bool)>, now: StdInstant) {
+    store_cached_pi_catalog_in(&PI_CATALOG_CACHE, key, entries, now)
+}
+
 pub(super) async fn structured(call: StructuredCall<'_>) -> Result<SideCallOutput, SideCallError> {
-    // Include discovery in the naming budget. Dropping either subprocess
-    // future invokes the shared runner's process-tree guard.
-    tokio::time::timeout(call.timeout, structured_inner(call))
-        .await
-        .map_err(|_| SideCallError::Timeout)?
+    // Include discovery in the naming budget when bounded. Dropping either
+    // subprocess future invokes the shared runner's process-tree guard.
+    match super::bounded_timeout(call.timeout) {
+        Some(limit) => {
+            super::diagnostics::deadline(limit);
+            match tokio::time::timeout(limit, structured_inner(call)).await {
+                Ok(result) => result,
+                Err(_) => {
+                    super::diagnostics::timed_out();
+                    Err(SideCallError::Timeout)
+                }
+            }
+        }
+        None => structured_inner(call).await,
+    }
 }
 
 async fn structured_inner(call: StructuredCall<'_>) -> Result<SideCallOutput, SideCallError> {
-    let deadline = Instant::now() + call.timeout;
-    let context =
-        crate::engine::models::PiNamingContext::load_for(call.provider_id).map_err(|_| SideCallError::Unavailable)?;
-    let cwd =
-        crate::engine::models::pi_naming_directory().map_err(|_| SideCallError::Unavailable)?;
+    let deadline = super::bounded_timeout(call.timeout).map(|limit| Instant::now() + limit);
+    super::diagnostics::active_phase("pi_context");
+    let context = crate::engine::models::PiNamingContext::load_for(call.provider_id).map_err(|_| {
+        super::diagnostics::record("pi_context");
+        SideCallError::Unavailable
+    })?;
+    let cwd = crate::engine::models::pi_naming_directory().map_err(|_| {
+        super::diagnostics::record("pi_cwd");
+        SideCallError::Unavailable
+    })?;
     let _cleanup = super::StagedFiles(vec![cwd.clone()]);
-    let catalog =
-        crate::engine::models::pi_naming_catalog_for(&context, &cwd, remaining(deadline)?).await?;
+    let cache_key = pi_catalog_cache_key(&context);
+    let catalog = if let Some(cached) = lookup_cached_pi_catalog(&cache_key, StdInstant::now()) {
+        cached
+    } else {
+        super::diagnostics::active_phase("pi_catalog");
+        let catalog_timeout = match deadline {
+            Some(deadline) => remaining(deadline)?,
+            None => Duration::from_secs(30),
+        };
+        let probed = crate::engine::models::pi_naming_catalog_for(&context, &cwd, catalog_timeout)
+            .await
+            .map_err(|err| {
+                super::diagnostics::record("pi_catalog");
+                err
+            })?;
+        let entries: Vec<(String, bool)> = probed
+            .into_iter()
+            .map(|(model, supports_effort)| (model.id, supports_effort))
+            .collect();
+        if !entries.is_empty() {
+            store_cached_pi_catalog(cache_key, entries.clone(), StdInstant::now());
+        }
+        entries
+    };
     let chosen = if call.model.is_empty() {
         catalog.first()
     } else {
-        catalog.iter().find(|(model, _)| model.id == call.model)
+        catalog.iter().find(|(id, _)| id == call.model)
     }
-    .ok_or(SideCallError::Unavailable)?;
-    let command = isolated_command(&context.bin, &call, &chosen.0.id, chosen.1, &context.env)?;
+    .ok_or_else(|| {
+        super::diagnostics::record("pi_model_unavailable");
+        SideCallError::Unavailable
+    })?;
+    let command = isolated_command(&context.bin, &call, &chosen.0, chosen.1, &context.env)?;
     let input = format!(
         "{}\n\nReturn only one JSON object matching this schema:\n{}",
         call.input, call.json_schema,
     );
+    let call_timeout = match deadline {
+        Some(deadline) => remaining(deadline)?,
+        None => super::NO_TIMEOUT,
+    };
     super::run_with_parser(
         "pi",
         command,
         &cwd,
         &input,
-        remaining(deadline)?,
+        call_timeout,
         parse_result,
     )
     .await
@@ -61,7 +172,8 @@ fn isolated_command(
         effort,
         "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
     ) {
-        return Err(SideCallError::Unavailable);
+        super::diagnostics::record("pi_invalid_effort");
+        return Err(SideCallError::InvalidRequest);
     }
     let mut command = crate::engine::command_for_binary(bin);
     command.args([
@@ -170,8 +282,16 @@ fn parse_result(stdout: &[u8]) -> Result<SideCallOutput, SideCallError> {
             _ => return Err(SideCallError::BadOutput),
         }
     }
-    let structured: Value = serde_json::from_str(&output).map_err(|_| SideCallError::BadOutput)?;
+    if output.len() > super::MAX_OUTPUT {
+        super::diagnostics::record("final_text_limit");
+        return Err(SideCallError::BadOutput);
+    }
+    let structured: Value = serde_json::from_str(&output).map_err(|_| {
+        super::diagnostics::record("pi_result_json");
+        SideCallError::BadOutput
+    })?;
     if !structured.is_object() {
+        super::diagnostics::record("pi_result_object");
         return Err(SideCallError::BadOutput);
     }
     Ok(SideCallOutput {
@@ -381,8 +501,54 @@ mod tests {
             };
             assert!(matches!(
                 isolated_command("fixture-pi", &call, call.model, true, &Default::default()),
-                Err(SideCallError::Unavailable)
+                Err(SideCallError::InvalidRequest)
             ));
         }
+    }
+
+    #[test]
+    fn catalog_cache_reuses_identical_context_and_expires_after_ttl() {
+        let cache = Mutex::new(None);
+        let ctx_a = crate::engine::models::PiNamingContext {
+            bin: "pi".into(),
+            env: std::collections::HashMap::from([
+                ("OPENAI_API_KEY".into(), "key-a".into()),
+                ("PI_HOME".into(), "/tmp/a".into()),
+            ]),
+        };
+        let ctx_b = crate::engine::models::PiNamingContext {
+            bin: "pi".into(),
+            env: std::collections::HashMap::from([
+                ("PI_HOME".into(), "/tmp/a".into()),
+                ("OPENAI_API_KEY".into(), "key-a".into()),
+            ]),
+        };
+        let ctx_changed = crate::engine::models::PiNamingContext {
+            bin: "pi".into(),
+            env: std::collections::HashMap::from([
+                ("OPENAI_API_KEY".into(), "key-b".into()),
+                ("PI_HOME".into(), "/tmp/a".into()),
+            ]),
+        };
+        let key_a = pi_catalog_cache_key(&ctx_a);
+        let key_b = pi_catalog_cache_key(&ctx_b);
+        let key_changed = pi_catalog_cache_key(&ctx_changed);
+        assert_eq!(key_a, key_b);
+        assert_ne!(key_a, key_changed);
+
+        let t0 = StdInstant::now();
+        store_cached_pi_catalog_in(&cache, key_a, vec![("p/m".into(), true)], t0);
+        assert_eq!(
+            lookup_cached_pi_catalog_in(&cache, &key_b, t0 + Duration::from_secs(30)),
+            Some(vec![("p/m".into(), true)])
+        );
+        assert_eq!(
+            lookup_cached_pi_catalog_in(&cache, &key_changed, t0 + Duration::from_secs(30)),
+            None
+        );
+        assert_eq!(
+            lookup_cached_pi_catalog_in(&cache, &key_a, t0 + CATALOG_CACHE_TTL),
+            None
+        );
     }
 }

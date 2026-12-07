@@ -1,4 +1,6 @@
 import { supportsOmpFastMode, type OmpServiceTier } from "@/lib/omp-service-tier";
+import type { CodexServiceTier } from "@/lib/codex-service-tier";
+import type { ClaudeUltracodeState } from "@/lib/events";
 "use client";
 
 import { Fragment, useEffect, useRef, useState } from "react";
@@ -21,10 +23,15 @@ import { usePopoverState } from "@/utils/use-dismiss-on-outside-press";
 import { EFFORT_LABEL_KEYS, getDefaultEffort, getEffortLevels, normalizeEffortLevel, supportsEffort, type EffortLevel } from "./effort-levels";
 import { EngineFlyout, EngineModelPanel, type ChannelOption } from "./engine-model-panel";
 import { cursorTriggerLabel, useCursorModelPrefs } from "./cursor-model-picker";
-import type { CursorModel } from "./cursor-models";
-import { encodedModelEffort, modelBaseLabel } from "./model-effort";
+import type { CursorCatalogError, CursorModel } from "./cursor-models";
+import { AGY_ENCODED_EFFORT_LEVELS, encodedModelEffort, modelBaseLabel, modelHasNoEffort } from "./model-effort";
 
 export type { EffortLevel } from "./effort-levels";
+
+export interface ClaudeUltracodeRun {
+  applied?: ClaudeUltracodeState;
+  launchRequested?: boolean;
+}
 
 /**
  * Board UI → "ai_chat" dropdowns (nodes 4035:6313 / 4035:6925), adapted to
@@ -66,19 +73,39 @@ export interface ModelOption {
    *  when the catalog entry is missing. Two or more distinct providers turn
    *  the flyout list into labeled sections. */
   provider?: string;
+  supportsUltrafast?: boolean;
 }
 
 /** Hover-intent delay before a row hover opens its model flyout. */
 const HOVER_INTENT_MS = 200;
 
-type CliMenuOpenListener = () => void;
-const cliMenuOpenListeners = new Set<CliMenuOpenListener>();
+interface CliMenuOpenEntry {
+  scopeKey?: string;
+  open: () => void;
+}
+const cliMenuOpenListeners = new Set<CliMenuOpenEntry>();
 
-/** Programmatically open the active composer's CLI / provider / model picker panel. */
-export function requestCliMenuOpen(): void {
-  for (const listener of cliMenuOpenListeners) {
-    listener();
+/** Programmatically open the active (or scoped) composer's CLI / provider / model picker panel. */
+export function requestCliMenuOpen(scopeKey?: string): void {
+  if (scopeKey) {
+    let matched = false;
+    for (const entry of cliMenuOpenListeners) {
+      if (entry.scopeKey === scopeKey) {
+        matched = true;
+        entry.open();
+      }
+    }
+    if (matched) return;
   }
+  const entries = [...cliMenuOpenListeners];
+  if (entries.length === 0) return;
+  // Without an explicit scope in multi-pane mode, prefer the entry whose trigger is focused
+  // or fall back to the most recently registered active composer menu instead of opening every pane.
+  if (entries.length === 1) {
+    entries[0].open();
+    return;
+  }
+  entries[entries.length - 1].open();
 }
 
 /* -------------------------------------------------------------- engine row */
@@ -186,9 +213,10 @@ function CliMenuTrigger({
   model,
   effort,
   claudeUltracode,
+  claudeUltracodeStatus,
   ompServiceTier,
   codexServiceTier,
-  allowCodexFast = true,
+  allowCodexFast,
   modelId,
   isOpen,
   disabled,
@@ -202,8 +230,9 @@ function CliMenuTrigger({
   model: ModelOption | undefined;
   effort: EffortLevel;
   claudeUltracode?: boolean;
+  claudeUltracodeStatus?: string;
   ompServiceTier?: OmpServiceTier;
-  codexServiceTier?: OmpServiceTier;
+  codexServiceTier?: CodexServiceTier;
   allowCodexFast?: boolean;
   modelId: string;
   /** While open, lock the trigger's min-width so model picks don't shrink it
@@ -213,22 +242,29 @@ function CliMenuTrigger({
   selectionScope: "chat" | "task";
 }) {
   const { t } = useTranslation();
-  const showFast = selectionScope === "chat" && (
-    (engine === "omp" && supportsOmpFastMode(modelId) && ompServiceTier === "priority") ||
-    (engine === "codex" && allowCodexFast && codexServiceTier === "priority"));
+  const effectiveAllowCodexFast = allowCodexFast ?? (selectionScope !== "task");
+  const showFast =
+    (selectionScope === "chat" && engine === "omp" && supportsOmpFastMode(modelId) && ompServiceTier === "priority") ||
+    (engine === "codex" && effectiveAllowCodexFast && codexServiceTier === "priority");
+  const showUltrafast = engine === "codex" && effectiveAllowCodexFast &&
+    codexServiceTier === "ultrafast" && model?.supportsUltrafast;
   // Snapshot width on open; clear on close. Shorter model labels then can't
   // shrink the trigger mid-session and slide the popover.
   const lockedMinWidth = useLockedMinWidth(isOpen, triggerRef);
-  const hasEffort = supportsEffort(engine);
+  const hasEffort = supportsEffort(engine) && !modelHasNoEffort(engine, modelId);
   const encodedEffort = encodedModelEffort(engine, modelId);
   const displayEffort = encodedEffort ?? normalizeEffortLevel(engine, effort);
+  // A catalog-encoded tier can exceed the engine's independent effort choices.
+  const displayEffortLevels = encodedEffort ? AGY_ENCODED_EFFORT_LEVELS : getEffortLevels(engine);
   const modelLabel = model ? modelBaseLabel(engine, model) : undefined;
-  const showUltracode = selectionScope === "chat" && engine === "claude" && claudeUltracode;
+  const ultracodeLabel = selectionScope === "chat" && engine === "claude" && (claudeUltracodeStatus || claudeUltracode)
+    ? [t("chat.ultracode"), claudeUltracodeStatus].filter(Boolean).join(" ")
+    : undefined;
   return (
     <AriaButton
       ref={triggerRef}
       isDisabled={disabled}
-      aria-label={`${engineName}${modelLabel ? ` / ${modelLabel}` : ""}${hasEffort ? ` · ${t(EFFORT_LABEL_KEYS[displayEffort])}` : ""}${showUltracode ? ` · ${t("chat.ultracode")}` : ""}`}
+      aria-label={`${engineName}${modelLabel ? ` / ${modelLabel}` : ""}${hasEffort ? ` · ${t(EFFORT_LABEL_KEYS[displayEffort])}` : ""}${ultracodeLabel ? ` · ${ultracodeLabel}` : ""}${showUltrafast ? ` · ${t("chat.codexUltrafast")}` : ""}`}
       style={lockedMinWidth ? { minWidth: lockedMinWidth } : undefined}
       className="group flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
     >
@@ -250,7 +286,7 @@ function CliMenuTrigger({
             </span>
             {/* Reserve the widest localized level so the right-aligned popover stays put. */}
             <span className={cx("inline-grid shrink-0", !encodedEffort && "max-md:hidden")}>
-              {getEffortLevels(engine).map(level => (
+              {displayEffortLevels.map(level => (
                 <span key={level} aria-hidden={level !== displayEffort} className={cx("col-start-1 row-start-1", level !== displayEffort && "invisible")}>
                   {t(EFFORT_LABEL_KEYS[level])}
                 </span>
@@ -258,12 +294,14 @@ function CliMenuTrigger({
             </span>
           </>
         )}
-        {selectionScope === "chat" && ((engine === "omp" && supportsOmpFastMode(modelId)) || (engine === "codex" && allowCodexFast)) ? (
+        {showUltrafast ? (
+          <span className="shrink-0 text-text-primary">{t("chat.codexUltrafast")}</span>
+        ) : (selectionScope === "chat" && engine === "omp" && supportsOmpFastMode(modelId)) || (engine === "codex" && effectiveAllowCodexFast) ? (
           <span aria-hidden={!showFast} className={cx("w-7 shrink-0 text-center text-text-primary", !showFast && "invisible")}>Fast</span>
         ) : null}
-        {showUltracode && (
-          <span className="shrink-0 text-caption-1-medium text-text-primary max-md:hidden">
-            {t("chat.ultracode")}
+        {ultracodeLabel && (
+          <span className={cx("min-w-0 truncate text-caption-1-medium text-text-primary", !claudeUltracodeStatus && "max-md:hidden")} title={ultracodeLabel}>
+            {ultracodeLabel}
           </span>
         )}
       </span>
@@ -292,6 +330,7 @@ function EngineMenuBody({
   onPickModel,
   onEffortChange,
   claudeUltracode,
+  claudeUltracodeStatus,
   onClaudeUltracodeChange,
   channelsByEngine,
   selectedChannels,
@@ -299,11 +338,12 @@ function EngineMenuBody({
   ompServiceTier,
   onOmpServiceTierChange,
   codexServiceTier,
-  allowCodexFast = true,
+  allowCodexFast,
   onCodexServiceTierChange,
   onRefreshModels,
   loadingEngines,
   cursorModels,
+  cursorCatalogError,
   selectionScope = "chat",
 }: {
   options: MenuOption[];
@@ -326,19 +366,21 @@ function EngineMenuBody({
   onPickModel: (engine: string, id: string) => void;
   onEffortChange: (engine: string, level: EffortLevel) => void;
   claudeUltracode?: boolean;
+  claudeUltracodeStatus?: string;
   onClaudeUltracodeChange?: (enabled: boolean) => void;
   channelsByEngine?: Record<string, ChannelOption[]>;
   selectedChannels?: Record<string, string>;
   onPickChannel?: (engine: string, id: string) => void;
   ompServiceTier?: OmpServiceTier;
   onOmpServiceTierChange?: (tier: OmpServiceTier) => Promise<void>;
-  codexServiceTier?: OmpServiceTier;
+  codexServiceTier?: CodexServiceTier;
   allowCodexFast?: boolean;
-  onCodexServiceTierChange?: (tier: OmpServiceTier) => Promise<void>;
+  onCodexServiceTierChange?: (tier: CodexServiceTier) => Promise<void>;
   onRefreshModels?: () => void | Promise<void>;
   /** Engine ids whose catalog probe has not returned yet. */
   loadingEngines?: readonly string[];
   cursorModels?: CursorModel[];
+  cursorCatalogError?: CursorCatalogError | null;
   selectionScope?: "chat" | "task";
 }) {
   const flyoutOption = options.find((o) => o.id === openEngine);
@@ -384,6 +426,7 @@ function EngineMenuBody({
             onPickModel={onPickModel}
             onEffortChange={onEffortChange}
             claudeUltracode={claudeUltracode}
+            claudeUltracodeStatus={claudeUltracodeStatus}
             onClaudeUltracodeChange={onClaudeUltracodeChange}
             channels={channelsByEngine?.[flyoutOption.id]}
             selectedChannelId={selectedChannels?.[flyoutOption.id]}
@@ -396,6 +439,7 @@ function EngineMenuBody({
             onRefresh={onRefreshModels}
             loading={loadingEngines?.includes(flyoutOption.id)}
             cursorModels={flyoutOption.id === "cursor" ? cursorModels : undefined}
+            cursorCatalogError={flyoutOption.id === "cursor" ? cursorCatalogError : undefined}
           />
         )}
       </div>
@@ -415,6 +459,7 @@ function EngineModelDialog({
   onPickModel,
   onEffortChange,
   claudeUltracode,
+  claudeUltracodeStatus,
   onClaudeUltracodeChange,
   channelsByEngine,
   selectedChannels,
@@ -422,11 +467,12 @@ function EngineModelDialog({
   ompServiceTier,
   onOmpServiceTierChange,
   codexServiceTier,
-  allowCodexFast = true,
+  allowCodexFast,
   onCodexServiceTierChange,
   onRefreshModels,
   onClose,
   cursorModels,
+  cursorCatalogError,
   selectionScope = "chat",
 }: {
   /** Engine being configured; undefined when the dialog is closed. */
@@ -439,18 +485,20 @@ function EngineModelDialog({
   onPickModel: (engine: string, id: string) => void;
   onEffortChange: (engine: string, level: EffortLevel) => void;
   claudeUltracode?: boolean;
+  claudeUltracodeStatus?: string;
   onClaudeUltracodeChange?: (enabled: boolean) => void;
   channelsByEngine?: Record<string, ChannelOption[]>;
   selectedChannels?: Record<string, string>;
   onPickChannel?: (engine: string, id: string) => void;
   ompServiceTier?: OmpServiceTier;
   onOmpServiceTierChange?: (tier: OmpServiceTier) => Promise<void>;
-  codexServiceTier?: OmpServiceTier;
+  codexServiceTier?: CodexServiceTier;
   allowCodexFast?: boolean;
-  onCodexServiceTierChange?: (tier: OmpServiceTier) => Promise<void>;
+  onCodexServiceTierChange?: (tier: CodexServiceTier) => Promise<void>;
   onRefreshModels?: () => void | Promise<void>;
   onClose: () => void;
   cursorModels?: CursorModel[];
+  cursorCatalogError?: CursorCatalogError | null;
   selectionScope?: "chat" | "task";
 }) {
   const { t } = useTranslation();
@@ -472,6 +520,7 @@ function EngineModelDialog({
         onPickModel={onPickModel}
         onEffortChange={onEffortChange}
         claudeUltracode={claudeUltracode}
+        claudeUltracodeStatus={claudeUltracodeStatus}
         onClaudeUltracodeChange={onClaudeUltracodeChange}
         channels={option ? channelsByEngine?.[option.id] : undefined}
         selectedChannelId={option ? selectedChannels?.[option.id] : undefined}
@@ -484,6 +533,7 @@ function EngineModelDialog({
         onRefresh={onRefreshModels}
         onClose={onClose}
         cursorModels={option.id === "cursor" ? cursorModels : undefined}
+        cursorCatalogError={option.id === "cursor" ? cursorCatalogError : undefined}
       />
     </ModalShell>
   );
@@ -507,6 +557,7 @@ export function CliMenu({
   efforts,
   onEffortChange,
   claudeUltracode,
+  claudeUltracodeRun,
   onClaudeUltracodeChange,
   channelsByEngine,
   selectedChannels,
@@ -514,13 +565,15 @@ export function CliMenu({
   ompServiceTier,
   onOmpServiceTierChange,
   codexServiceTier,
-  allowCodexFast = true,
+  allowCodexFast,
   onCodexServiceTierChange,
   onRefreshModels,
   loadingEngines,
   cursorModels,
+  cursorCatalogError,
   selectionScope = "chat",
   disabled = false,
+  menuScopeKey,
 }: {
   options: MenuOption[];
   value: string;
@@ -535,24 +588,28 @@ export function CliMenu({
   onEffortChange: (engine: string, level: EffortLevel) => void;
   /** Claude's dynamic workflow setting, independent of reasoning effort. */
   claudeUltracode?: boolean;
+  claudeUltracodeRun?: ClaudeUltracodeRun;
   onClaudeUltracodeChange?: (enabled: boolean) => void;
   channelsByEngine?: Record<string, ChannelOption[]>;
   selectedChannels?: Record<string, string>;
   onChannelChange?: (engine: string, id: string) => void;
   ompServiceTier?: OmpServiceTier;
   onOmpServiceTierChange?: (tier: OmpServiceTier) => Promise<void>;
-  codexServiceTier?: OmpServiceTier;
+  codexServiceTier?: CodexServiceTier;
   allowCodexFast?: boolean;
-  onCodexServiceTierChange?: (tier: OmpServiceTier) => Promise<void>;
+  onCodexServiceTierChange?: (tier: CodexServiceTier) => Promise<void>;
   /** Re-probe provider configs and model catalogs (flyout refresh button). */
   onRefreshModels?: () => void | Promise<void>;
   /** Engine ids whose catalog probe has not returned yet (loading hint). */
   loadingEngines?: readonly string[];
   cursorModels?: CursorModel[];
+  cursorCatalogError?: CursorCatalogError | null;
   /** Task pickers keep selection local and omit chat-only workflow/speed controls. */
   selectionScope?: "chat" | "task";
   /** Locks selection and dismisses any open desktop or mobile panel. */
   disabled?: boolean;
+  /** Optional pane/session key so programmatic opens target only this split pane. */
+  menuScopeKey?: string;
 }) {
   const { t } = useTranslation();
   const { isOpen, triggerRef, popoverRef, close, setOpen } = usePopoverState();
@@ -575,6 +632,20 @@ export function CliMenu({
     : selectedModel;
   const engineName = CLI_DISPLAY_NAMES[value] ?? current?.label ?? value;
   const triggerEffort: EffortLevel = efforts[value] ?? getDefaultEffort(value);
+  let ultracodeStatus: string | undefined;
+  if (selectionScope === "chat" && value === "claude" && claudeUltracodeRun) {
+    const { applied, launchRequested } = claudeUltracodeRun;
+    const requested = applied?.requested ?? launchRequested;
+    const next = claudeUltracode ?? false;
+    const currentStatus = applied
+      ? t(applied.available === false ? "chat.ultracodeUnavailable" : applied.enabled ? "chat.ultracodeOn" : "chat.ultracodeOff")
+      : launchRequested === undefined
+        ? t("chat.ultracodeUnconfirmed")
+        : t(launchRequested ? "chat.ultracodeLaunchOn" : "chat.ultracodeLaunchOff");
+    ultracodeStatus = requested === next
+      ? currentStatus
+      : `${currentStatus} · ${t(next ? "chat.ultracodeNextOn" : "chat.ultracodeNextOff")}`;
+  }
 
   // Which engine's model flyout is open. Pre-opens on the active engine so
   // the current selection is visible the moment the menu opens.
@@ -599,21 +670,27 @@ export function CliMenu({
     if (!o) setQuery("");
   };
 
+  const openPanelRef = useRef<() => void>(() => {});
+  openPanelRef.current = () => {
+    if (selectionState.current.disabled) return;
+    clearHoverTimer();
+    if (setOpen(true)) {
+      setOpenEngine(value);
+      setQuery("");
+    }
+  };
+
   useEffect(() => {
     if (selectionScope !== "chat" || disabled) return;
-    const openPanel = () => {
-      if (selectionState.current.disabled) return;
-      clearHoverTimer();
-      if (setOpen(true)) {
-        setOpenEngine(value);
-        setQuery("");
-      }
+    const entry: CliMenuOpenEntry = {
+      scopeKey: menuScopeKey,
+      open: () => openPanelRef.current(),
     };
-    cliMenuOpenListeners.add(openPanel);
+    cliMenuOpenListeners.add(entry);
     return () => {
-      cliMenuOpenListeners.delete(openPanel);
+      cliMenuOpenListeners.delete(entry);
     };
-  });
+  }, [selectionScope, disabled, menuScopeKey]);
 
   useEffect(() => {
     if (!disabled) return;
@@ -729,6 +806,7 @@ export function CliMenu({
         model={triggerModel}
         effort={triggerEffort}
         claudeUltracode={claudeUltracode}
+        claudeUltracodeStatus={ultracodeStatus}
         ompServiceTier={ompServiceTier}
         allowCodexFast={allowCodexFast}
         codexServiceTier={codexServiceTier}
@@ -762,6 +840,7 @@ export function CliMenu({
             onPickModel={pickModel}
             onEffortChange={(engine, level) => { if (canSelect(engine)) onEffortChange(engine, level); }}
             claudeUltracode={claudeUltracode}
+            claudeUltracodeStatus={ultracodeStatus}
             onClaudeUltracodeChange={onClaudeUltracodeChange && ((enabled) => { if (canSelect("claude")) onClaudeUltracodeChange(enabled); })}
             channelsByEngine={channelsByEngine}
             selectedChannels={selectedChannels}
@@ -774,6 +853,7 @@ export function CliMenu({
             onRefreshModels={onRefreshModels}
             loadingEngines={loadingEngines}
             cursorModels={cursorModels}
+            cursorCatalogError={cursorCatalogError}
           />
         </AriaDialog>
       </AriaPopover>
@@ -790,6 +870,7 @@ export function CliMenu({
       onPickModel={pickModel}
       onEffortChange={(engine, level) => { if (canSelect(engine)) onEffortChange(engine, level); }}
       claudeUltracode={claudeUltracode}
+      claudeUltracodeStatus={ultracodeStatus}
       onClaudeUltracodeChange={onClaudeUltracodeChange && ((enabled) => { if (canSelect("claude")) onClaudeUltracodeChange(enabled); })}
       channelsByEngine={channelsByEngine}
       selectedChannels={selectedChannels}
@@ -802,6 +883,7 @@ export function CliMenu({
       onRefreshModels={onRefreshModels}
       onClose={() => setDialogEngine(null)}
       cursorModels={cursorModels}
+      cursorCatalogError={cursorCatalogError}
     />
     </>
   );

@@ -1,6 +1,120 @@
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
+pub(crate) const CLAUDE_BRANCH_ULTRACODE_KV_NS: &str = "$ccgui-claude-branch-ultracode";
+const SESSION_HANDOFF_LINEAGE_KV_NS: &str = "$ccgui-session-handoff-lineage-v1";
+const MAX_HANDOFF_LINEAGE_CHILDREN: usize = 64;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionHandoffLink {
+    pub session_id: String,
+    pub engine: String,
+    pub workspace_path: String,
+    pub title: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionHandoffLineage {
+    pub from: Option<SessionHandoffLink>,
+    pub to: Vec<SessionHandoffLink>,
+}
+
+fn read_session_provider(conn: &Connection, engine: &str, session_id: &str) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT provider_id FROM session_providers WHERE engine=?1 AND session_id=?2",
+        rusqlite::params![engine, session_id],
+        |row| row.get(0),
+    ).optional().map_err(|error| error.to_string())
+}
+
+pub(crate) fn read_session_claude_ultracode(conn: &Connection, session_id: &str) -> Result<Option<bool>, String> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return Ok(None);
+    }
+    let val: Option<i64> = conn
+        .query_row(
+            "SELECT ultracode FROM session_claude_options WHERE session_id=?1",
+            rusqlite::params![sid],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    Ok(val.map(|v| v != 0))
+}
+
+pub(crate) fn set_branch_claude_ultracode_tx(
+    conn: &Connection,
+    branch_id: &str,
+    enabled: Option<bool>,
+) -> Result<(), String> {
+    let key = format!("branch:{}", branch_id.trim());
+    match enabled {
+        Some(flag) => {
+            conn.execute(
+                "INSERT INTO plugin_kv(plugin_id, key, value) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(plugin_id, key) DO UPDATE SET value=excluded.value",
+                rusqlite::params![CLAUDE_BRANCH_ULTRACODE_KV_NS, key, if flag { "true" } else { "false" }],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        None => {
+            conn.execute(
+                "DELETE FROM plugin_kv WHERE plugin_id=?1 AND key=?2",
+                rusqlite::params![CLAUDE_BRANCH_ULTRACODE_KV_NS, key],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_branch_claude_ultracode(
+    conn: &Connection,
+    branch_id: &str,
+    session_id: Option<&str>,
+) -> Result<Option<bool>, String> {
+    let key = format!("branch:{}", branch_id.trim());
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM plugin_kv WHERE plugin_id=?1 AND key=?2",
+            rusqlite::params![CLAUDE_BRANCH_ULTRACODE_KV_NS, key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(raw) = raw {
+        match raw.trim() {
+            "true" | "1" => return Ok(Some(true)),
+            "false" | "0" => return Ok(Some(false)),
+            _ => {}
+        }
+    }
+    match session_id {
+        Some(sid) => read_session_claude_ultracode(conn, sid),
+        None => Ok(None),
+    }
+}
+
+fn lookup_session_title(conn: &Connection, engine: &str, session_id: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT COALESCE(NULLIF(custom_title, ''), NULLIF(title, '')) FROM sessions WHERE engine=?1 AND session_id=?2",
+        rusqlite::params![engine, session_id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .flatten()
+    .map(|s| s.trim().to_owned())
+    .filter(|s| !s.is_empty())
+}
+
+pub(crate) mod codex_session_service_tier;
 pub(crate) mod session_auxiliary;
 
 /// Folded into the scanner's stat signature so a schema/derivation change
@@ -245,6 +359,137 @@ impl Db {
         Ok(())
     }
 
+    pub fn session_claude_ultracode(&self, session_id: &str) -> Result<Option<bool>, String> {
+        read_session_claude_ultracode(&self.0.lock(), session_id)
+    }
+
+    pub fn record_session_handoff_lineage(
+        &self,
+        source_session_id: &str,
+        source_engine: &str,
+        source_workspace_path: &str,
+        source_title: &str,
+        target_session_id: &str,
+        target_engine: &str,
+        target_workspace_path: &str,
+        target_title: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        let src_sid = source_session_id.trim();
+        let dst_sid = target_session_id.trim();
+        if src_sid.is_empty() || dst_sid.is_empty() {
+            return Err("handoff lineage requires non-empty source and target session ids".into());
+        }
+        if src_sid == dst_sid {
+            return Err("handoff lineage source and target session ids must differ".into());
+        }
+        let mut conn = self.0.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let from_link = SessionHandoffLink {
+            session_id: src_sid.to_owned(),
+            engine: source_engine.trim().to_owned(),
+            workspace_path: source_workspace_path.trim().to_owned(),
+            title: source_title.trim().to_owned(),
+            created_at: now_ms,
+        };
+        let from_json = serde_json::to_string(&from_link).map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO plugin_kv(plugin_id, key, value) VALUES(?1, ?2, ?3)
+             ON CONFLICT(plugin_id, key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![SESSION_HANDOFF_LINEAGE_KV_NS, format!("from:{dst_sid}"), from_json],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let to_key = format!("to:{src_sid}");
+        let existing_raw: Option<String> = tx
+            .query_row(
+                "SELECT value FROM plugin_kv WHERE plugin_id=?1 AND key=?2",
+                rusqlite::params![SESSION_HANDOFF_LINEAGE_KV_NS, &to_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let mut children: Vec<SessionHandoffLink> = existing_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        children.retain(|item| item.session_id != dst_sid);
+        let resolved_target_title = target_title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| lookup_session_title(&tx, target_engine.trim(), dst_sid))
+            .unwrap_or_default();
+        children.push(SessionHandoffLink {
+            session_id: dst_sid.to_owned(),
+            engine: target_engine.trim().to_owned(),
+            workspace_path: target_workspace_path.trim().to_owned(),
+            title: resolved_target_title,
+            created_at: now_ms,
+        });
+        if children.len() > MAX_HANDOFF_LINEAGE_CHILDREN {
+            let drain_count = children.len() - MAX_HANDOFF_LINEAGE_CHILDREN;
+            children.drain(..drain_count);
+        }
+        let to_json = serde_json::to_string(&children).map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO plugin_kv(plugin_id, key, value) VALUES(?1, ?2, ?3)
+             ON CONFLICT(plugin_id, key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![SESSION_HANDOFF_LINEAGE_KV_NS, &to_key, to_json],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_session_handoff_lineage(&self, session_id: &str) -> Result<SessionHandoffLineage, String> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Ok(SessionHandoffLineage::default());
+        }
+        let conn = self.0.lock();
+        let from_raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM plugin_kv WHERE plugin_id=?1 AND key=?2",
+                rusqlite::params![SESSION_HANDOFF_LINEAGE_KV_NS, format!("from:{sid}")],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let mut from: Option<SessionHandoffLink> = from_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok());
+        if let Some(link) = from.as_mut() {
+            if link.title.trim().is_empty() {
+                if let Some(title) = lookup_session_title(&conn, &link.engine, &link.session_id) {
+                    link.title = title;
+                }
+            }
+        }
+        let to_raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM plugin_kv WHERE plugin_id=?1 AND key=?2",
+                rusqlite::params![SESSION_HANDOFF_LINEAGE_KV_NS, format!("to:{sid}")],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let mut to: Vec<SessionHandoffLink> = to_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        for link in &mut to {
+            if link.title.trim().is_empty() {
+                if let Some(title) = lookup_session_title(&conn, &link.engine, &link.session_id) {
+                    link.title = title;
+                }
+            }
+        }
+        Ok(SessionHandoffLineage { from, to })
+    }
+
     /// Remember the in-app channel a session ran. Spawn injects that channel's
     /// env onto the child and never rewrites the CLI's own files, so this row
     /// is what keeps two concurrent sessions of the same engine on different
@@ -257,14 +502,21 @@ impl Db {
         now: i64,
     ) -> Result<(), String> {
         let conn = self.0.lock();
-        conn.execute(
+        let changed = conn.execute(
             "INSERT INTO session_providers(engine, session_id, provider_id, updated_at)
              VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(engine, session_id) DO UPDATE SET provider_id=excluded.provider_id, updated_at=excluded.updated_at",
-            rusqlite::params![engine, session_id, provider_id, now],
+             ON CONFLICT(engine, session_id) DO UPDATE SET provider_id=excluded.provider_id, updated_at=excluded.updated_at
+             WHERE excluded.engine <> 'claude' OR session_providers.provider_id = excluded.provider_id
+                OR (substr(session_providers.provider_id, 1, length(?5)) <> ?5
+                    AND substr(excluded.provider_id, 1, length(?5)) <> ?5)",
+            rusqlite::params![engine, session_id, provider_id, now, crate::claude_profiles::PREFIX],
         )
         .map_err(|e| e.to_string())?;
-        Ok(())
+        if changed == 0 { Err("claude_profile_session_bound".into()) } else { Ok(()) }
+    }
+
+    pub(crate) fn session_provider(&self, engine: &str, session_id: &str) -> Result<Option<String>, String> {
+        read_session_provider(&self.0.lock(), engine, session_id)
     }
 
     /// Persist the authoritative workspace path for an AGY session in `meta`
@@ -311,7 +563,12 @@ impl Db {
 
     /// Collect authoritative `session_id -> workspace_path` mappings for AGY
     /// sessions from existing app state (lowest to highest precedence:
-    /// `usage_ledger`, `leader_branches`, `sessions`, explicit `meta` pin).
+    /// `usage_ledger`, `sessions`, active `leader_branches`, explicit `meta` pin).
+    ///
+    /// Active collaboration branches outrank `sessions` because `sessions` is a
+    /// derived scanner cache that can retain legacy parent-workspace attribution,
+    /// while `leader_branches.workspace_path` records the execution cwd enforced
+    /// by branch deletion and archive validation.
     pub fn agy_session_workspaces(&self) -> Result<std::collections::HashMap<String, String>, String> {
         let conn = self.0.lock();
         let mut out = std::collections::HashMap::new();
@@ -338,6 +595,11 @@ impl Db {
              ORDER BY id ASC",
         )?;
 
+        collect(
+            "SELECT session_id, workspace_path FROM sessions
+             WHERE engine='agy' AND workspace_path != ''",
+        )?;
+
         let has_leader_branches: bool = conn
             .query_row(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='leader_branches'",
@@ -350,15 +612,11 @@ impl Db {
         if has_leader_branches {
             collect(
                 "SELECT session_id, workspace_path FROM leader_branches
-                 WHERE engine='agy' AND session_id IS NOT NULL AND session_id != ''
+                 WHERE engine='agy' AND state != 'reclaimed'
+                   AND session_id IS NOT NULL AND session_id != ''
                    AND workspace_path != ''",
             )?;
         }
-
-        collect(
-            "SELECT session_id, workspace_path FROM sessions
-             WHERE engine='agy' AND workspace_path != ''",
-        )?;
 
         collect(
             "SELECT substr(key, 15), value FROM meta
@@ -1071,6 +1329,47 @@ mod tests {
     }
 
     #[test]
+    fn agy_workspace_active_leader_branch_overrides_stale_sessions_but_reclaimed_does_not() {
+        let db = Db::open_in_memory().unwrap();
+        crate::leader::ensure_schema(&db).unwrap();
+        {
+            let conn = db.0.lock();
+            conn.execute(
+                "INSERT INTO usage_ledger(ts,engine,session_id,workspace_path) VALUES(1,'agy','sid','/parent')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms) VALUES('agy','sid','/parent','/sid.db',1,2)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO leader_branches(id,parent_engine,parent_session_id,workspace_path,engine,session_id,state,record_json,permission) VALUES('branch','agy','parent','/parent/game','agy','sid','failed','{}','auto')",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(db.agy_session_workspaces().unwrap()["sid"], "/parent/game");
+        db.remember_agy_session_workspace("sid", "/native").unwrap();
+        assert_eq!(db.agy_session_workspaces().unwrap()["sid"], "/native");
+        {
+            let mut conn = db.0.lock();
+            let tx = conn.transaction().unwrap();
+            Db::forget_agy_session_workspace_tx(&tx, "sid").unwrap();
+            tx.execute("UPDATE leader_branches SET state='reclaimed' WHERE id='branch'", []).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(db.agy_session_workspaces().unwrap()["sid"], "/parent");
+        {
+            let conn = db.0.lock();
+            conn.execute("DELETE FROM sessions WHERE session_id='sid'", []).unwrap();
+            conn.execute("DELETE FROM usage_ledger WHERE session_id='sid'", []).unwrap();
+        }
+        assert!(!db.agy_session_workspaces().unwrap().contains_key("sid"));
+    }
+
+    #[test]
     fn auxiliary_kind_storage_keeps_v1_schema() {
         let db = Db::open_in_memory().unwrap();
         let conn = db.0.lock();
@@ -1505,5 +1804,52 @@ mod tests {
             db.plugin_kv_get("p2", "k").unwrap(),
             Some(serde_json::json!(true))
         );
+    }
+
+    #[test]
+    fn handoff_lineage_and_branch_ultracode_round_trip_without_ddl_changes() {
+        let db = Db::open_in_memory().unwrap();
+        db.remember_claude_ultracode("s-src", true, 10).unwrap();
+        assert_eq!(db.session_claude_ultracode("s-src").unwrap(), Some(true));
+        assert_eq!(db.session_claude_ultracode("s-missing").unwrap(), None);
+
+        {
+            let conn = db.0.lock();
+            assert_eq!(resolve_branch_claude_ultracode(&conn, "b1", Some("s-src")).unwrap(), Some(true));
+            set_branch_claude_ultracode_tx(&conn, "b1", Some(false)).unwrap();
+            assert_eq!(resolve_branch_claude_ultracode(&conn, "b1", Some("s-src")).unwrap(), Some(false));
+            set_branch_claude_ultracode_tx(&conn, "b1", None).unwrap();
+            assert_eq!(resolve_branch_claude_ultracode(&conn, "b1", Some("s-src")).unwrap(), Some(true));
+        }
+
+        db.record_session_handoff_lineage(
+            "s-src", "claude", "/ws/a", "Source Session",
+            "s-dst", "codex", "/ws/b", None, 1000,
+        )
+        .unwrap();
+        let src_lineage = db.get_session_handoff_lineage("s-src").unwrap();
+        assert!(src_lineage.from.is_none());
+        assert_eq!(src_lineage.to.len(), 1);
+        assert_eq!(src_lineage.to[0].session_id, "s-dst");
+        assert_eq!(src_lineage.to[0].engine, "codex");
+        assert_eq!(src_lineage.to[0].created_at, 1000);
+
+        let dst_lineage = db.get_session_handoff_lineage("s-dst").unwrap();
+        assert_eq!(dst_lineage.from.as_ref().unwrap().session_id, "s-src");
+        assert_eq!(dst_lineage.from.as_ref().unwrap().title, "Source Session");
+        assert!(dst_lineage.to.is_empty());
+
+        // Enrich target title dynamically once indexed into `sessions`.
+        db.0.lock().execute(
+            "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, title)
+             VALUES('codex', 's-dst', '/ws/b', '/f.jsonl', 1, 1, 'Indexed Target')",
+            [],
+        ).unwrap();
+        let enriched = db.get_session_handoff_lineage("s-src").unwrap();
+        assert_eq!(enriched.to[0].title, "Indexed Target");
+
+        assert!(db.record_session_handoff_lineage(
+            "same", "claude", "/ws", "T", "same", "claude", "/ws", None, 1
+        ).is_err());
     }
 }

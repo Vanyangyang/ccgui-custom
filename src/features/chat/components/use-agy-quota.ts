@@ -7,6 +7,35 @@ import { validAgyQuotaSnapshot } from "../agy-quota";
 
 const EMPTY: AgyQuotaSnapshot = { status: "unavailable", groups: [], errorCode: "not_loaded" };
 const READ_TIMEOUT_MS = 40_000;
+/** Auto-refresh visible sessions when the shared sample is >= 5 minutes old or a reset boundary passed. */
+const AUTO_REFRESH_AGE_SECONDS = 300;
+const AUTO_ATTEMPT_MIN_GAP_MS = 60_000;
+const SKIP_AUTO_ERRORS = new Set([
+  "auth_missing",
+  "auth_invalid",
+  "auth_expired",
+  "unsupported_auth_context",
+  "custom_channel",
+  "engine_disabled",
+  "workspace_unavailable",
+  "cli_unavailable",
+  "cli_version_unavailable",
+  "slash_unexpanded",
+  "probe_requires_manual",
+  "quota_forbidden",
+]);
+
+function needsAutoRefresh(snapshot: AgyQuotaSnapshot, now: number): boolean {
+  if (snapshot.errorCode && SKIP_AUTO_ERRORS.has(snapshot.errorCode)) return false;
+  const valid = validAgyQuotaSnapshot(snapshot, now);
+  if (valid.groups.length === 0) return true;
+  if (valid.collectedAt === undefined || now - valid.collectedAt >= AUTO_REFRESH_AGE_SECONDS) {
+    return true;
+  }
+  return valid.groups.some(group =>
+    Object.values(group.windows).some(window => window?.resetsAt !== undefined && window.resetsAt <= now),
+  );
+}
 
 export function useAgyQuota(engine: string, providerId: string | undefined, workspacePath?: string) {
   const enabled = engine === "agy" && isNativeSubscriptionProvider(providerId) && !/^(wsl:|ssh:|\\\\wsl)/i.test(workspacePath ?? "");
@@ -14,7 +43,7 @@ export function useAgyQuota(engine: string, providerId: string | undefined, work
   const currentRoute = useRef(route);
   currentRoute.current = route;
   const request = useRef<{ route: string; refresh: () => Promise<void> }>();
-  const [state, setState] = useState({ route, snapshot: EMPTY, loading: false });
+  const [state, setState] = useState({ route, enabled, snapshot: EMPTY, loading: false });
   const [now, setNow] = useState(() => Date.now() / 1000);
   useEffect(() => {
     let disposed = false, subscribed = false;
@@ -22,16 +51,31 @@ export function useAgyQuota(engine: string, providerId: string | undefined, work
     let pending: Promise<void> | undefined;
     let pendingCacheOnly = true;
     let pendingManual = false;
-    let hasQuota = false;
+    let latestSnapshot: AgyQuotaSnapshot = EMPTY;
+    let lastAutoAttemptAt = 0;
     let queued: "cache" | "active" | "manual" | undefined;
     let unlisten: (() => void) | undefined;
     let configTimer: number | undefined;
     let readTimer: number | undefined;
     const current = () => !disposed && currentRoute.current === route;
     const visible = () => document.visibilityState !== "hidden";
-    setState({ route, snapshot: EMPTY, loading: false });
-    if (!enabled) { request.current = undefined; return; }
-    // Native events read cache; visible lifecycle activity reads the quota API.
+    if (!enabled) {
+      request.current = undefined;
+      setState({ route, enabled: false, snapshot: EMPTY, loading: false });
+      return;
+    }
+    // Switching between local AGY conversations keeps the shared account snapshot
+    // visible without flashing blanks while confirming against the backend cache.
+    setState(previous => ({
+      route,
+      enabled: true,
+      snapshot: previous.enabled ? previous.snapshot : EMPTY,
+      loading: false,
+    }));
+    // Startup reads the shared account cache and bootstraps once when uncached.
+    // Subsequent visible focus/visibility/minute checks stay cache-only unless
+    // the shared snapshot is >= 5 minutes old or a reset window just elapsed.
+    // Clicking refresh performs a manual CLI read; native events stay cache-only.
     const read = (cacheOnly = true, manual = false): Promise<void> => {
       if (!current() || !subscribed || (!cacheOnly && !visible())) return Promise.resolve();
       if (pending) {
@@ -45,6 +89,7 @@ export function useAgyQuota(engine: string, providerId: string | undefined, work
       const startedGeneration = generation;
       pendingCacheOnly = cacheOnly;
       pendingManual = manual;
+      if (!cacheOnly && !manual) lastAutoAttemptAt = Date.now();
       if (manual) setState(previous => ({ ...previous, loading: true }));
       pending = (async () => {
         try {
@@ -56,12 +101,18 @@ export function useAgyQuota(engine: string, providerId: string | undefined, work
           ]);
           const snapshot = result;
           if (current() && generation === startedGeneration) {
-            hasQuota = validAgyQuotaSnapshot(snapshot).groups.length > 0;
+            latestSnapshot = snapshot;
             setNow(Date.now() / 1000);
-            setState({ route, snapshot, loading: false });
+            setState({ route, enabled: true, snapshot, loading: false });
           }
         } catch {
-          if (current() && generation === startedGeneration) setState(previous => ({ route, snapshot: quotaReadFailed(previous.snapshot, EMPTY), loading: false }));
+          if (current() && generation === startedGeneration) {
+            setState(previous => {
+              const failed = quotaReadFailed(previous.snapshot, EMPTY);
+              latestSnapshot = failed;
+              return { route, enabled: true, snapshot: failed, loading: false };
+            });
+          }
         } finally {
           window.clearTimeout(readTimer);
           pending = undefined;
@@ -78,34 +129,53 @@ export function useAgyQuota(engine: string, providerId: string | undefined, work
     };
     request.current = { route, refresh: () => read(false, true) };
     const cacheChanged = () => { if (current()) { setNow(Date.now() / 1000); void read(true); } };
-    const refreshVisible = () => { if (visible()) { setNow(Date.now() / 1000); void read(false); } };
-    const bootstrap = async () => {
+    const checkFreshness = async () => {
+      if (!current()) return;
+      setNow(Date.now() / 1000);
       await read(true);
-      if (current() && visible() && !hasQuota) void read(false);
+      if (!current() || !visible()) return;
+      const nowMs = Date.now();
+      const canAutoAttempt = lastAutoAttemptAt === 0 || nowMs - lastAutoAttemptAt >= AUTO_ATTEMPT_MIN_GAP_MS;
+      if (canAutoAttempt && needsAutoRefresh(latestSnapshot, nowMs / 1000)) {
+        void read(false);
+      }
+    };
+    const handleVisibilityOrFocus = () => {
+      if (!current() || !visible()) return;
+      void checkFreshness();
+    };
+    const handlePoll = () => {
+      if (!current()) return;
+      if (visible()) void checkFreshness();
+      else cacheChanged();
     };
     const configChanged = () => {
       generation++;
-      setState({ route, snapshot: EMPTY, loading: false });
+      latestSnapshot = EMPTY;
+      lastAutoAttemptAt = 0;
+      setState({ route, enabled: true, snapshot: EMPTY, loading: false });
       window.clearTimeout(configTimer);
       configTimer = window.setTimeout(() => {
+        if (!current()) return;
         if (pending && visible()) { if (queued !== "manual") queued = "active"; }
-        else refreshVisible();
+        else if (visible()) void checkFreshness();
+        else void read(true);
       }, 250);
     };
     void listenAgyQuotaChanged(cacheChanged).then(stop => {
       if (!current()) { stop(); return; }
-      unlisten = stop; subscribed = true; void bootstrap();
-    }).catch(() => { if (current()) { subscribed = true; void bootstrap(); } });
-    const pollTimer = window.setInterval(refreshVisible, 60_000);
-    window.addEventListener("focus", refreshVisible);
-    document.addEventListener("visibilitychange", refreshVisible);
+      unlisten = stop; subscribed = true; void checkFreshness();
+    }).catch(() => { if (current()) { subscribed = true; void checkFreshness(); } });
+    const pollTimer = window.setInterval(handlePoll, 60_000);
+    window.addEventListener("focus", handleVisibilityOrFocus);
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
     window.addEventListener(CLI_CONFIG_CHANGED_EVENT, configChanged);
     return () => {
       disposed = true; unlisten?.();
       window.clearTimeout(configTimer); window.clearTimeout(readTimer);
       window.clearInterval(pollTimer);
-      window.removeEventListener("focus", refreshVisible);
-      document.removeEventListener("visibilitychange", refreshVisible);
+      window.removeEventListener("focus", handleVisibilityOrFocus);
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
       window.removeEventListener(CLI_CONFIG_CHANGED_EVENT, configChanged);
       if (request.current?.route === route) request.current = undefined;
     };
@@ -124,4 +194,3 @@ export function useAgyQuota(engine: string, providerId: string | undefined, work
   const refresh = useCallback(async () => { if (request.current?.route === currentRoute.current) await request.current.refresh(); }, []);
   return { enabled, snapshot, now, loading: enabled && state.route === route && state.loading, refresh };
 }
-

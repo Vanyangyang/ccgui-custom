@@ -3,7 +3,7 @@
  *
  * 1. 赠金余额与账户额度 (agyByokBalance)：
  *    - 引导用户登录自己的 Google 账号并选择结算账号；未连接或无真实数据时不展示固定余额。
- *    - 只读查询 Antigravity 额度 API，支持遵循 UI 规范的转圈→对号刷新反馈。
+ *    - 通过官方 Antigravity CLI 只读命令（/usage、/credits）查询额度，支持遵循 UI 规范的转圈→对号刷新反馈。
  * 2. BYOK 挂载识别与模型接入 (agyByokMount)：
  *    - 自动识别本机 Vertex AI 接入配置与本机密钥文件状态（仅展示路径提示与状态点，绝不读取或回显真实密钥）。
  *    - 支持一键将 Vertex / BYOK 模型挂载到 AGY 聊天模型选择器，并可在「沿用 API 命名」与「自定义显示名称」之间切换。
@@ -31,6 +31,7 @@ import {
   type AppSettings,
   type OfficialConfigFile,
 } from "@/lib/ipc";
+import { listenAgyQuotaChanged } from "@/lib/events";
 import { openExternal } from "@/lib/platform";
 import { agyQuotaErrorKey } from "@/features/chat/agy-quota";
 import { cx } from "@/utils/cx";
@@ -138,8 +139,24 @@ export function AgyByokSection({ cli }: { cli: CliConfigState }) {
     const onConfigChanged = () => {
       void loadState(false);
     };
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    if (typeof listenAgyQuotaChanged === "function") {
+      void listenAgyQuotaChanged(() => {
+        if (!disposed) void loadState(false);
+      })
+        .then((stop) => {
+          if (disposed) stop();
+          else unlisten = stop;
+        })
+        .catch(() => {});
+    }
     window.addEventListener(CLI_CONFIG_CHANGED_EVENT, onConfigChanged);
-    return () => window.removeEventListener(CLI_CONFIG_CHANGED_EVENT, onConfigChanged);
+    return () => {
+      disposed = true;
+      unlisten?.();
+      window.removeEventListener(CLI_CONFIG_CHANGED_EVENT, onConfigChanged);
+    };
   }, [loadState]);
 
   const refreshFeedback = useActionFeedback({ spin: true });

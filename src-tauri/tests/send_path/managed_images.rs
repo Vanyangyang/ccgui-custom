@@ -90,7 +90,7 @@ async fn native_handoff_and_approval_send_captured_images_once() {
         .unwrap();
         conn.execute("INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms) VALUES('claude','image-parent',?1,'fixture',0,0)", [&workspace]).unwrap();
     }
-    install_recording_coordinator(state.inner());
+    install_recording_coordinator(&app);
     let caller = ccgui_next_lib::leader::Caller {
         run_id: "image-parent-run".into(),
         engine: "claude".into(),

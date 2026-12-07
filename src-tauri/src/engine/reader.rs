@@ -2,20 +2,22 @@
 //! event dispatch core, and settle/cleanup path for engine process runs.
 
 use super::codex_usage;
-use super::events::{EngineEvent, NativeTask};
+use super::events::{ClaudeUltracodeState, EngineEvent, NativeTask};
 #[cfg(test)]
 use super::grok;
 #[cfg(windows)]
 use super::job;
 use super::plan_review;
-use super::registry::{kill_process_group, ProcessRegistry};
+#[cfg(unix)]
+use super::registry::kill_process_group;
+use super::registry::ProcessRegistry;
 use super::Engine;
 use crate::event_sink;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 #[cfg(test)]
 use tokio::process::Command;
 use tokio::process::{Child, ChildStderr, ChildStdout};
@@ -104,17 +106,53 @@ pub(crate) fn spawn_stderr_capture(stderr: ChildStderr) -> Arc<Mutex<String>> {
     let buf = Arc::new(Mutex::new(String::new()));
     let target = Arc::clone(&buf);
     tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => ring_push(&target, &line),
-            }
-        }
+        capture_stderr(stderr, &target).await;
     });
     buf
+}
+
+async fn capture_stderr(mut stderr: impl tokio::io::AsyncRead + Unpin, target: &Arc<Mutex<String>>) {
+    // A read never depends on a newline. Only an incomplete UTF-8 suffix
+    // (at most three bytes) survives into the next fixed-size read.
+    let mut bytes = [0u8; 4096 + 3];
+    let mut pending = 0;
+    loop {
+        let count = match stderr.read(&mut bytes[pending..pending + 4096]).await {
+            Ok(0) | Err(_) => break,
+            Ok(count) => count,
+        };
+        let end = pending + count;
+        let mut start = 0;
+        while start < end {
+            match std::str::from_utf8(&bytes[start..end]) {
+                Ok(text) => {
+                    ring_push(target, text);
+                    start = end;
+                }
+                Err(error) => {
+                    let valid_end = start + error.valid_up_to();
+                    // The prefix was validated above; no lossy conversion of
+                    // a split CJK/emoji sequence is needed.
+                    ring_push(
+                        target,
+                        std::str::from_utf8(&bytes[start..valid_end]).unwrap(),
+                    );
+                    start = valid_end;
+                    if let Some(invalid_len) = error.error_len() {
+                        ring_push(target, "\u{fffd}");
+                        start += invalid_len;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        pending = end - start;
+        bytes.copy_within(start..end, 0);
+    }
+    if pending > 0 {
+        ring_push(target, "\u{fffd}");
+    }
 }
 // ==================== stderr redaction ====================
 
@@ -224,7 +262,10 @@ pub(crate) struct TurnState {
     source_run_id: Option<String>,
     /// When the current turn reported Done; arms the linger check.
     done_at: Option<Instant>,
-    tasks: Vec<NativeTask>,
+    pub(crate) tasks: Vec<NativeTask>,
+    claude_ultracode: Option<ClaudeUltracodeState>,
+    claude_ultracode_locked_by_role: bool,
+    last_ultracode_probe: Option<Instant>,
     expects_native_settle: bool,
     /// The run has reported native session-state activity at least once.
     /// Sticky (unlike `expects_native_settle`, which Done clears): it tells the
@@ -253,6 +294,9 @@ impl TurnState {
             source_run_id: None,
             done_at: None,
             tasks: Vec::new(),
+            claude_ultracode: None,
+            claude_ultracode_locked_by_role: false,
+            last_ultracode_probe: None,
             expects_native_settle: false,
             native_lifecycle_seen: false,
         }
@@ -402,9 +446,36 @@ pub(crate) fn expire_parked_plans(core: &TurnCore, state: &mut TurnState, key: &
 }
 
 impl TurnCore {
-    fn settle_tasks(&self, state: &mut TurnState, status: &str) {
+    fn read_claude_ultracode(&self, state: &mut TurnState, force: bool) {
+        const ULTRACODE_PROBE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+        if self.engine_id != "claude" || super::sidechat::is_side_run_id(&self.run_id) {
+            return;
+        }
+        if !force
+            && state
+                .last_ultracode_probe
+                .is_some_and(|at| at.elapsed() < ULTRACODE_PROBE_MIN_INTERVAL)
+        {
+            return;
+        }
+        state.last_ultracode_probe = Some(Instant::now());
+        if let Some(entry) = self.registry.get_live(&self.run_id) {
+            // An optional read cannot hold up stdout or interrupt an input frame.
+            tokio::spawn(async move {
+                let _ = entry.write_frame(&super::claude::ultracode_settings_frame()).await;
+            });
+        }
+    }
+
+    fn settle_tasks(&self, state: &mut TurnState, status: &str, preserve_ambient: bool) {
         let mut changed = false;
         for task in &mut state.tasks {
+            // Legacy/unknown AGY versions can leave daemon jobs alive on close.
+            // The ACP driver settles confirmed 1.5.10+ closes before Done;
+            // explicit Stop still settles every unfinished task here.
+            if preserve_ambient && task.ambient == Some(true) {
+                continue;
+            }
             if matches!(task.status.as_str(), "running" | "paused") {
                 task.status = status.to_string();
                 changed = true;
@@ -447,6 +518,9 @@ impl TurnCore {
         state.gen_ms = 0;
         if let Some(session) = state.native_session_id.clone() {
             state.push(&self.sink, &id, &self.engine_id, "session", Value::String(session));
+        }
+        if let Some(mode) = state.claude_ultracode {
+            state.push(&self.sink, &id, &self.engine_id, "claude_ultracode", serde_json::json!(mode));
         }
     }
 
@@ -536,6 +610,11 @@ impl TurnCore {
         crate::auto_title::origin::adopt_session(&self.run_id, &self.engine_id, id);
         crate::assistant_notices::completion_outbox::adopt_session(&self.run_id, &self.engine_id, id);
         if let Some(db) = &self.db {
+            if self.engine_id == "agy" {
+                if let Some(workspace) = crate::mcp::run_workspace(&self.run_id, &self.engine_id) {
+                    let _ = db.remember_agy_session_workspace(id, &workspace);
+                }
+            }
             match crate::throughput_stats::bind_session(db, &self.engine_id, &self.run_id, id) {
                 Ok(true) => self.sink.emit_throughput_changed(),
                 Ok(false) => {},
@@ -702,10 +781,10 @@ impl TurnCore {
             }
             EngineEvent::Error(error) => {
                 crate::leader::reject_first_root_binding(&self.run_id);
-                self.settle_tasks(state, "unknown");
+                self.settle_tasks(state, "unknown", false);
                 state.gen_end();
                 state.saw_error = true;
-                crate::mcp::mark_run_ended(&self.run_id);
+                crate::mcp::mark_run_ended_with_sink(&self.run_id, Some(&self.sink));
                 state.push(
                     &self.sink,
                     &run_id,
@@ -1019,14 +1098,26 @@ impl TurnCore {
                     Value::String(effort),
                 );
             }
+            EngineEvent::ReadClaudeUltracode => self.read_claude_ultracode(state, false),
+            EngineEvent::ClaudeUltracode(mut mode) => {
+                if state.claude_ultracode_locked_by_role && !mode.enabled {
+                    mode.requested = Some(true);
+                    mode.available = Some(false);
+                }
+                if state.claude_ultracode != Some(mode) {
+                    state.claude_ultracode = Some(mode);
+                    state.push(&self.sink, &run_id, &self.engine_id, "claude_ultracode", serde_json::json!(mode));
+                }
+            }
             EngineEvent::McpServers { servers, tools } => {
                 // Not a chat event: the MCP settings page reads this snapshot
-                // (workspace-scoped, timestamped) instead of the stream.
-                crate::mcp::record_from_run(
+                // ((engine, workspace)-scoped, timestamped) instead of the stream.
+                crate::mcp::record_from_run_with_sink(
                     &self.run_id,
                     state.native_session_id.as_deref(),
                     servers,
                     tools,
+                    Some(&self.sink),
                 );
             }
             EngineEvent::Tasks(tasks) => {
@@ -1052,6 +1143,12 @@ impl TurnCore {
                 state.push(&self.sink, &run_id, &self.engine_id, "activity", serde_json::json!({ "state": activity }));
             }
             EngineEvent::TurnComplete { usage, interrupted } => {
+                // A native slash command can change the active mode between
+                // turns while this process remains alive for background work.
+                // Refresh only after the process has confirmed this read.
+                if state.claude_ultracode.is_some() {
+                    self.read_claude_ultracode(state, true);
+                }
                 if let (Some(db), Some(sid)) = (&self.db, state.native_session_id.as_deref()) {
                     crate::history::reader::refresh_session_prompt_cache(db, &self.engine_id, sid);
                 }
@@ -1062,6 +1159,11 @@ impl TurnCore {
                     data["interrupted"] = Value::Bool(true);
                 }
                 state.push_with_gen_ms(&self.sink, &run_id, &self.engine_id, "turn_complete", data, gen_ms);
+                match self.engine_id.as_str() {
+                    "agy" => crate::agy_quota::schedule_post_turn_refresh(),
+                    "codex" => crate::codex_quota::schedule_post_turn_refresh(),
+                    _ => {}
+                }
             }
             EngineEvent::Done { session_id, usage } => {
                 // A final result can be the first identity announcement. A
@@ -1092,7 +1194,7 @@ impl TurnCore {
                         crate::history::reader::refresh_session_prompt_cache(db, &self.engine_id, sid);
                     }
                 }
-                self.settle_tasks(state, "unknown");
+                self.settle_tasks(state, "unknown", self.engine_id == "agy");
                 // Done is the native run's settle: only an Activity seen after
                 // it can make a later exit unsettled. Left set, a CLI that
                 // outlives LINGER_GRACE (continuation resets saw_done) would
@@ -1101,7 +1203,7 @@ impl TurnCore {
                 let gen_ms = state.take_gen_ms();
                 state.saw_done = true;
                 state.done_at = Some(Instant::now());
-                crate::mcp::mark_run_ended(&self.run_id);
+                crate::mcp::mark_run_ended_with_sink(&self.run_id, Some(&self.sink));
                 // The turn is over: EOF the interactive stdin so the CLI
                 // exits instead of waiting for a next message forever.
                 self.registry.close_stdin(&self.run_id);
@@ -1113,6 +1215,11 @@ impl TurnCore {
                     serde_json::json!({ "usage": usage }),
                     gen_ms,
                 );
+                match self.engine_id.as_str() {
+                    "agy" => crate::agy_quota::schedule_post_turn_refresh(),
+                    "codex" => crate::codex_quota::schedule_post_turn_refresh(),
+                    _ => {}
+                }
             }
         }
     }
@@ -1334,14 +1441,28 @@ pub(crate) async fn read_line_capped(
 }
 /// Read NDJSON stdout until EOF, dispatch events, then settle the turn:
 /// registry cleanup, temp-file cleanup, and the terminal done/error event.
+#[cfg(test)]
 pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
+    run_reader_with_startup(stdout, ctx, Vec::new(), false).await
+}
+
+pub(crate) async fn run_reader_with_startup(
+    stdout: ChildStdout,
+    ctx: RunContext,
+    startup_events: Vec<EngineEvent>,
+    lock_claude_ultracode_by_role: bool,
+) {
     let mut state = TurnState::new(ctx.preassigned_session_id.clone());
     state.request_started_at = ctx.request_started_at;
+    state.claude_ultracode_locked_by_role = lock_claude_ultracode_by_role;
     if let Some(model) = ctx.initial_model.clone() {
         ctx.dispatch_event(&mut state, EngineEvent::Model(model));
     }
     if let Some(effort) = ctx.initial_effort.clone() {
         ctx.dispatch_event(&mut state, EngineEvent::Effort(effort));
+    }
+    for event in startup_events {
+        ctx.dispatch_event(&mut state, event);
     }
     // codex reports usage into its own session log instead of the stdout
     // stream (the stream only carries it with `turn.completed`), so a long
@@ -1563,7 +1684,7 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
     let killed = ctx.killed.load(std::sync::atomic::Ordering::SeqCst);
     finish_child_telemetry(ctx.engine_impl.as_ref(), &ctx.core, &mut state, killed || failed);
     let unfinished_tasks = state.tasks.iter().any(|task| matches!(task.status.as_str(), "running" | "paused") && task.ambient != Some(true));
-    ctx.core.settle_tasks(&mut state, if killed { "stopped" } else { "unknown" });
+    ctx.core.settle_tasks(&mut state, if killed { "stopped" } else { "unknown" }, false);
     let run_id = ctx.core.current_run_id(&state);
     if ctx.core.engine_id == "agy" && (!killed || state.saw_error) {
         for warning in agy_stderr_warnings(&stderr_text) {
@@ -1687,6 +1808,95 @@ mod staging_tests {
     use super::*;
     use crate::engine::ChildEntry;
     use std::collections::HashMap;
+
+    async fn capture_stderr_one_byte_at_a_time(bytes: Vec<u8>) -> String {
+        let (mut writer, reader) = tokio::io::duplex(1);
+        let buf = Arc::new(Mutex::new(String::new()));
+        let target = Arc::clone(&buf);
+        let capture = tokio::spawn(async move { capture_stderr(reader, &target).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            writer.write_all(&bytes).await.unwrap();
+            drop(writer);
+            capture.await.unwrap();
+        })
+        .await
+        .unwrap();
+        let tail = buf.lock().unwrap().clone();
+        tail
+    }
+
+    #[tokio::test]
+    async fn stderr_capture_preserves_split_unicode_and_replaces_invalid_sequences() {
+        let text = "中文🙂".repeat(1000);
+        let tail = capture_stderr_one_byte_at_a_time(text.as_bytes().to_vec()).await;
+        let mut start = text.len() - 4096;
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        assert_eq!(tail, text[start..]);
+        let tail = capture_stderr_one_byte_at_a_time(b"a\xff\xe4\xb8\xad\xf0\x9f".to_vec()).await;
+        assert_eq!(tail, "a\u{fffd}中\u{fffd}");
+    }
+
+    #[tokio::test]
+    async fn stderr_capture_preserves_agy_structured_diagnostics() {
+        let text = b"startup\nAGY_ERROR: {\"code\":429,\"retryable\":false,\"error_id\":\"quota-1\",\"message\":\"bearer private-token\"}\n";
+        let tail = capture_stderr_one_byte_at_a_time(text.to_vec()).await;
+        assert_eq!(tail.as_bytes(), text);
+        let diagnostic = agy_stderr_diagnostic(&tail).unwrap();
+        let value: Value =
+            serde_json::from_str(diagnostic.strip_prefix("AGY_ERROR: ").unwrap()).unwrap();
+        assert_eq!(value["code"], 429);
+        assert_eq!(value["retryable"], false);
+        assert_eq!(value["error_id"], "quota-1");
+        assert!(!diagnostic.contains("private-token"));
+    }
+
+    #[tokio::test]
+    async fn stderr_capture_drains_invalid_bytes_and_large_unterminated_output() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let buf = Arc::new(Mutex::new(String::new()));
+        let target = Arc::clone(&buf);
+        let capture = tokio::spawn(async move { capture_stderr(reader, &target).await });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            writer.write_all(b"\xff\n").await.unwrap();
+            for _ in 0..256 {
+                writer.write_all(&[b'x'; 4096]).await.unwrap();
+            }
+            writer.write_all(b"END-MARKER").await.unwrap();
+            drop(writer);
+            capture.await.unwrap();
+        })
+        .await;
+        assert!(result.is_ok(), "stderr must keep draining");
+        let tail = buf.lock().unwrap();
+        assert_eq!(tail.len(), 4096);
+        assert!(tail.ends_with("END-MARKER"));
+    }
+
+    #[tokio::test]
+    async fn stderr_capture_publishes_without_waiting_for_newline_or_eof() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let buf = Arc::new(Mutex::new(String::new()));
+        let target = Arc::clone(&buf);
+        let capture = tokio::spawn(async move { capture_stderr(reader, &target).await });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for _ in 0..256 {
+                writer.write_all(&[b'x'; 4096]).await.unwrap();
+                assert!(buf.lock().unwrap().len() <= 4096);
+            }
+            loop {
+                if buf.lock().unwrap().len() == 4096 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        drop(writer);
+        capture.await.unwrap();
+        assert!(result.is_ok(), "unterminated stderr must be published before EOF");
+    }
 
     #[test]
     fn agy_structured_stderr_keeps_failure_metadata_and_redacts_secrets() {
@@ -2564,6 +2774,139 @@ mod plan_dispatch_tests {
                 .unwrap()
                 .contains("could not be persisted"),
             "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn adopt_session_id_remembers_agy_workspace_for_child_runs_but_not_side_runs() {
+        let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
+        let registry = Arc::new(ProcessRegistry::default());
+        let collector = Arc::new(Collector::default());
+        let mk_entry = |run_id: &str, pid: u32| ChildEntry {
+            child: None,
+            pid,
+            run_id: run_id.into(),
+            killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reader_abort: Arc::new(std::sync::OnceLock::new()),
+            stdin: None,
+            questions: Arc::new(Mutex::new(HashMap::new())),
+            plans: Arc::new(Mutex::new(HashMap::new())),
+            native_tasks: Default::default(),
+            codex_control: None,
+        };
+
+        let agy_run = format!("run-agy-ws-{}", uuid::Uuid::new_v4());
+        registry.insert(agy_run.clone(), mk_entry(&agy_run, 5101));
+        crate::mcp::register_run_for_engine(&agy_run, "agy", "G:/proj/game");
+        let agy_core = TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::clone(&registry),
+            engine_id: "agy".into(),
+            run_id: agy_run.clone(),
+            db: Some(Arc::clone(&db)),
+        };
+        let mut agy_state = TurnState::new(None);
+        agy_core.dispatch_event(&mut agy_state, EngineEvent::SessionId("agy-print-sid".into()));
+        crate::mcp::mark_run_ended(&agy_run);
+        assert_eq!(
+            db.agy_session_workspaces().unwrap().get("agy-print-sid").map(String::as_str),
+            Some("G:/proj/game"),
+        );
+
+        let claude_run = format!("run-claude-ws-{}", uuid::Uuid::new_v4());
+        registry.insert(claude_run.clone(), mk_entry(&claude_run, 5102));
+        crate::mcp::register_run_for_engine(&claude_run, "claude", "G:/proj/game");
+        let claude_core = TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::clone(&registry),
+            engine_id: "claude".into(),
+            run_id: claude_run.clone(),
+            db: Some(Arc::clone(&db)),
+        };
+        let mut claude_state = TurnState::new(None);
+        claude_core.dispatch_event(&mut claude_state, EngineEvent::SessionId("claude-sid".into()));
+        crate::mcp::mark_run_ended(&claude_run);
+        assert!(!db.agy_session_workspaces().unwrap().contains_key("claude-sid"));
+
+        let side_run = format!("{}agy-ws-{}", crate::engine::sidechat::SIDECHAT_RUN_PREFIX, uuid::Uuid::new_v4());
+        assert!(crate::engine::sidechat::is_side_run_id(&side_run));
+        registry.insert(side_run.clone(), mk_entry(&side_run, 5103));
+        crate::engine::sidechat::begin_run(
+            &side_run,
+            crate::engine::sidechat::SideSessionOwner {
+                engine: "agy".into(),
+                workspace_path: "G:/proj/game".into(),
+                parent_session_id: None,
+            },
+            Some(Arc::clone(&db)),
+            true,
+        )
+        .unwrap();
+        crate::mcp::register_run_for_engine(&side_run, "agy", "G:/proj/game");
+        let side_core = TurnCore {
+            sink: event_sink::EventSink::new(collector),
+            registry,
+            engine_id: "agy".into(),
+            run_id: side_run.clone(),
+            db: Some(Arc::clone(&db)),
+        };
+        let mut side_state = TurnState::new(None);
+        side_core.dispatch_event(&mut side_state, EngineEvent::SessionId("side-agy-sid".into()));
+        crate::engine::sidechat::abort_run(&side_run);
+        crate::engine::sidechat::unregister_hidden_session("agy", "side-agy-sid", Some(&db));
+        crate::mcp::mark_run_ended(&side_run);
+        assert_eq!(side_state.native_session_id.as_deref(), Some("side-agy-sid"));
+        assert!(!db.agy_session_workspaces().unwrap().contains_key("side-agy-sid"));
+    }
+
+    #[tokio::test]
+    async fn role_locked_ultracode_preserves_requested_unavailable_and_throttles_probes() {
+        let collector = Arc::new(Collector::default());
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "claude".into(),
+            run_id: "role-ultracode-test".into(),
+            db: None,
+        };
+        let mut state = TurnState::new(Some("sess-role".into()));
+        state.claude_ultracode_locked_by_role = true;
+
+        // First probe records timestamp; an immediate second non-forced probe
+        // within the throttle window does not advance it.
+        core.dispatch_event(&mut state, EngineEvent::ReadClaudeUltracode);
+        let first_probe = state.last_ultracode_probe.expect("initial probe recorded");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        core.dispatch_event(&mut state, EngineEvent::ReadClaudeUltracode);
+        assert_eq!(state.last_ultracode_probe, Some(first_probe));
+
+        // Subsequent CLI get_settings reporting enabled=false must keep
+        // requested=true, available=false under role isolation.
+        core.dispatch_event(
+            &mut state,
+            EngineEvent::ClaudeUltracode(ClaudeUltracodeState {
+                enabled: false,
+                requested: Some(false),
+                available: Some(true),
+            }),
+        );
+        core.sink.flush();
+        assert_eq!(
+            state.claude_ultracode,
+            Some(ClaudeUltracodeState {
+                enabled: false,
+                requested: Some(true),
+                available: Some(false),
+            })
+        );
+        let emitted = collector.0.lock().unwrap();
+        let mode = emitted
+            .iter()
+            .find(|e| e["kind"] == "claude_ultracode")
+            .expect("claude_ultracode event emitted");
+        assert_eq!(
+            mode["data"],
+            serde_json::json!({"enabled": false, "requested": true, "available": false})
         );
     }
 }

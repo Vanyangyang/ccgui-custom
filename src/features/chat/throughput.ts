@@ -26,6 +26,7 @@ export interface ThroughputSample {
   turnReason?: TurnExclusionReason | null;
   model?: string | null;
   breakdown?: ThroughputBreakdown | null;
+  verifiedToolTiming?: true;
   /** Ephemeral 1Hz streaming estimate while running; never persisted to ledger or summary. */
   liveEstimate?: ThroughputLiveEstimate | null;
 }
@@ -124,6 +125,7 @@ export function parseThroughput(value: unknown): ThroughputSample | null {
     turnReason: typeof raw.turnReason === "string" && TURN_EXCLUSION_REASONS.includes(raw.turnReason as TurnExclusionReason) ? raw.turnReason as TurnExclusionReason : null,
     ...(model ? { model } : {}),
     ...(breakdown ? { breakdown } : {}),
+    ...(raw.verifiedToolTiming === true ? { verifiedToolTiming: true } : {}),
     ...(liveEstimate ? { liveEstimate } : {}),
   };
 }
@@ -135,6 +137,7 @@ function rate(count: number, milliseconds: number): number | null {
 
 export function averageTps(sample: ThroughputSample | null | undefined): number | null {
   if (!sample || sample.status === "partial" || sample.turnReason != null) return null;
+  if (sample.source === "codex_app_server" && !sample.verifiedToolTiming && (sample.breakdown?.toolMs ?? 0) > 0) return null;
   if (!tokens(sample.outputTokens) || sample.outputTokens <= 0 || !duration(sample.elapsedMs)) return null;
   const minWindow = sample.status === "running" ? MIN_RUNNING_WINDOW_MS : MIN_COMPLETE_WINDOW_MS;
   if (sample.elapsedMs < minWindow) return null;
@@ -144,12 +147,14 @@ export function averageTps(sample: ThroughputSample | null | undefined): number 
 
 export function liveEstimateTps(sample: ThroughputSample | null | undefined): number | null {
   if (!sample || sample.status !== "running") return null;
+  const codex = sample.source === "codex_app_server";
+  if (codex && !sample.verifiedToolTiming) return null;
   const est = parseLiveEstimate(sample.liveEstimate);
   if (est && est.outputTokens > 0 && est.elapsedMs >= MIN_RUNNING_WINDOW_MS) {
     const computed = rate(est.outputTokens, est.elapsedMs);
     if (computed !== null && computed <= MAX_PLAUSIBLE_TPS) return computed;
   }
-  return averageTps(sample);
+  return codex ? null : averageTps(sample);
 }
 
 export function endToEndTps(sample: ThroughputSample | null | undefined): number | null {

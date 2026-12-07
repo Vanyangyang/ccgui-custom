@@ -1,4 +1,5 @@
 //! Sidechat-only Codex process configuration. Never writes native config files.
+use crate::engine::codex_config::CodexConfig;
 use serde_json::{json, Value};
 use tokio::process::Command;
 
@@ -45,10 +46,9 @@ pub(super) fn configure(command: &mut Command) {
 }
 
 pub(super) fn disable_mcp(command: &mut Command, response: &Value) -> Result<(), String> {
-    let config = response
-        .get("config")
-        .ok_or("Missing Codex sidechat configuration")?;
-    if let Some(servers) = config.get("mcp_servers").filter(|v| !v.is_null()) {
+    let config =
+        CodexConfig::from_read_response(response, "Missing Codex sidechat configuration")?;
+    if let Some(servers) = config.mcp_servers_raw().filter(|v| !v.is_null()) {
         for name in servers
             .as_object()
             .ok_or("Invalid Codex MCP configuration")?
@@ -70,34 +70,22 @@ pub(super) fn disable_mcp(command: &mut Command, response: &Value) -> Result<(),
 }
 
 pub(super) fn validate_config(response: &Value) -> Result<(), String> {
-    let config = response
-        .get("config")
-        .ok_or("Missing Codex sidechat configuration")?;
-    for feature in DISABLED_FEATURES {
-        let setting = config
-            .get("features")
-            .and_then(|features| features.get(*feature));
-        let disabled = setting == Some(&json!(false))
-            || (*feature == "code_mode"
-                && setting.and_then(|value| value.get("enabled")) == Some(&json!(false)));
-        if !disabled {
-            return Err(format!(
-                "Codex Sidechat cannot verify features.{feature}=false"
-            ));
-        }
-    }
-    for (key, expected) in [
-        ("notify", json!([])),
-        ("allow_login_shell", json!(false)),
-        ("sandbox_mode", json!("read-only")),
-        ("approval_policy", json!("never")),
-        ("web_search", json!("disabled")),
-    ] {
-        if config.get(key) != Some(&expected) {
-            return Err(format!("Codex Sidechat cannot verify {key}"));
-        }
-    }
-    if let Some(servers) = config.get("mcp_servers").filter(|v| !v.is_null()) {
+    let config =
+        CodexConfig::from_read_response(response, "Missing Codex sidechat configuration")?;
+    config.require_features_disabled(DISABLED_FEATURES, |feature| {
+        format!("Codex Sidechat cannot verify features.{feature}=false")
+    })?;
+    config.require_settings(
+        &[
+            ("notify", json!([])),
+            ("allow_login_shell", json!(false)),
+            ("sandbox_mode", json!("read-only")),
+            ("approval_policy", json!("never")),
+            ("web_search", json!("disabled")),
+        ],
+        |key| format!("Codex Sidechat cannot verify {key}"),
+    )?;
+    if let Some(servers) = config.mcp_servers_raw().filter(|v| !v.is_null()) {
         if servers
             .as_object()
             .ok_or("Invalid Codex MCP configuration")?
@@ -191,6 +179,20 @@ mod tests {
         value["config"]["features"]["shell_tool"] = Value::Null;
         assert!(validate_config(&value).is_err());
         assert!(validate_config(&json!({})).is_err());
+    }
+    #[test]
+    fn handles_object_feature_shapes_and_fails_closed() {
+        let mut value = config();
+        value["config"]["features"]["hooks"] = json!({"enabled":false});
+        value["config"]["features"]["shell_tool"] = json!({"enabled":false,"profile":"off"});
+        assert!(validate_config(&value).is_ok());
+        for feature in ["code_mode", "hooks", "shell_tool"] {
+            for invalid in [json!({"enabled":true}), json!({})] {
+                let mut value = config();
+                value["config"]["features"][feature] = invalid;
+                assert!(validate_config(&value).is_err(), "{feature}");
+            }
+        }
     }
     #[test]
     fn validates_mcp_names_and_rejects_weaker_sandbox() {

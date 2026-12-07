@@ -34,7 +34,10 @@ pub(super) fn restrict_read_only(built: &mut BuiltCommand) -> Result<(), String>
     let args: Vec<_> = built.command.as_std().get_args().map(|a| a.to_os_string()).collect();
     let overlays: Vec<_> = args.windows(2).filter(|pair| pair[0] == "--settings").map(|pair| pair[1].clone()).collect();
     if overlays.is_empty() {
-        built.command.args(["--settings", "{\"disableAllHooks\":true,\"apiKeyHelper\":\"\",\"ultracode\":false}"]);
+        built.command.args([
+            "--settings",
+            "{\"disableAllHooks\":true,\"apiKeyHelper\":\"\",\"ultracode\":false,\"workflowKeywordTriggerEnabled\":false}",
+        ]);
         return Ok(());
     }
     if overlays.len() != 1 { return Err("Read-only Claude requires one host settings overlay".into()); }
@@ -46,6 +49,7 @@ pub(super) fn restrict_read_only(built: &mut BuiltCommand) -> Result<(), String>
     object.insert("disableAllHooks".into(), Value::Bool(true));
     object.insert("apiKeyHelper".into(), Value::String(String::new()));
     object.insert("ultracode".into(), Value::Bool(false));
+    object.insert("workflowKeywordTriggerEnabled".into(), Value::Bool(false));
     std::fs::write(&path, serde_json::to_vec(&value).map_err(|_| "Cannot serialize host settings overlay")?)
         .map_err(|_| "Cannot restrict host settings overlay")?;
     Ok(())
@@ -118,6 +122,21 @@ fn apply_in(
     }
     if let Some(enabled) = req.claude_ultracode {
         extra.insert("ultracode".into(), Value::Bool(enabled));
+        if !enabled {
+            extra.insert("workflowKeywordTriggerEnabled".into(), Value::Bool(false));
+        } else if req.role_policy.is_none()
+            && req.allowed_tools.is_none()
+            && super::Engine::resolve_permission(
+                &super::claude::ClaudeEngine::new(),
+                req.permission.as_deref(),
+            ) == "auto"
+            && !built.command.as_std().get_args().any(|arg| arg == "Workflow")
+        {
+            // Custom-channel launches clear build_req.claude_ultracode so only
+            // this staged overlay passes --settings; pre-approve Workflow here
+            // in auto mode to match native runs.
+            built.command.args(["--allowedTools", "Workflow"]);
+        }
     }
     stage_with(
         built, provider, &overlay_env, req.model.as_deref(),
@@ -257,6 +276,7 @@ mod tests {
         assert_eq!(value["disableAllHooks"], true);
         assert_eq!(value["apiKeyHelper"], "");
         assert_eq!(value["ultracode"], false);
+        assert_eq!(value["workflowKeywordTriggerEnabled"], false);
 
         let directory = std::env::temp_dir().join(format!("ccgui-readonly-overlay-{}", uuid::Uuid::new_v4()));
         let mut custom = built();
@@ -267,6 +287,8 @@ mod tests {
         let value: Value = serde_json::from_slice(&std::fs::read(&custom.cleanup_files[0]).unwrap()).unwrap();
         assert_eq!(value["disableAllHooks"], true);
         assert_eq!(value["apiKeyHelper"], "");
+        assert_eq!(value["ultracode"], false);
+        assert_eq!(value["workflowKeywordTriggerEnabled"], false);
         assert_eq!(value["model"], "chosen-model");
         assert_eq!(value["env"]["ANTHROPIC_BASE_URL"], "https://channel.invalid");
         super::super::cleanup_staged_files(&custom.cleanup_files);
@@ -290,6 +312,7 @@ mod tests {
         let mut env = crate::provider_files::channel_env("claude", &provider).unwrap();
         env.insert("CLAUDE_CODE_EFFORT_LEVEL".into(), "low".into());
         let mut req = SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None, session_id: None, workspace: directory.clone(),
             prompt: "test".into(), images: vec![], model: Some("selected-model".into()),
@@ -318,6 +341,14 @@ mod tests {
             let path = &built.cleanup_files[0];
             let overlay: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
             assert_eq!(overlay.get("ultracode").and_then(Value::as_bool), enabled);
+            assert_eq!(
+                overlay.get("workflowKeywordTriggerEnabled").and_then(Value::as_bool),
+                (enabled == Some(false)).then_some(false)
+            );
+            assert_eq!(
+                args.iter().any(|arg| *arg == "Workflow"),
+                enabled == Some(true)
+            );
             assert_eq!(overlay["env"]["ANTHROPIC_BASE_URL"], "https://channel.invalid");
             assert_eq!(overlay["env"]["ANTHROPIC_AUTH_TOKEN"], "test-key");
             assert_eq!(overlay["env"]["ANTHROPIC_API_KEY"], "");

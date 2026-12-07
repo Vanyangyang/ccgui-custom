@@ -25,7 +25,8 @@ use super::{parse_session_file, parse_ts_ms_str};
 
 /// Bump when index derivation changes (what text is indexed, tokenizer) so
 /// every session re-indexes exactly once on upgrade.
-const INDEX_VERSION: &str = "1";
+/// Version 2 re-indexes AGY assistant replies previously dropped by >100 protobuf field truncation.
+const INDEX_VERSION: &str = "2";
 
 /// Stamp written when a session's file cannot be parsed. Bound to
 /// INDEX_VERSION, so an index-format upgrade retries every failure once;
@@ -147,12 +148,84 @@ fn pending_count(db: &crate::db::Db) -> Result<i64, String> {
     .map_err(|e| e.to_string())
 }
 
+fn pending_count_filtered(
+    db: &crate::db::Db,
+    denied: &crate::workspace_engine_access::DeniedSet,
+    placements: &std::collections::HashMap<(String, String), String>,
+) -> Result<i64, String> {
+    if denied.is_empty() {
+        return pending_count(db);
+    }
+    let conn = db.0.lock();
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT s.engine, s.session_id, s.workspace_path {PENDING_FROM}"
+        ))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(rusqlite::params![INDEX_VERSION, failed_version()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut count = 0i64;
+    for row in rows {
+        let (eng, sid, ws) = row.map_err(|e| e.to_string())?;
+        let sidebar = placements.get(&(eng.clone(), sid.clone())).map(String::as_str);
+        if !denied.denies_session_identity(&eng, &sid, &ws, sidebar) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 /// Messages currently in the content index: the corpus a query runs
 /// against, reported next to the search duration.
 fn message_count(db: &crate::db::Db) -> Result<i64, String> {
     let conn = db.0.lock();
     conn.query_row("SELECT COUNT(*) FROM session_messages", [], |r| r.get(0))
         .map_err(|e| e.to_string())
+}
+
+fn message_count_filtered(
+    db: &crate::db::Db,
+    denied: &crate::workspace_engine_access::DeniedSet,
+    placements: &std::collections::HashMap<(String, String), String>,
+) -> Result<i64, String> {
+    if denied.is_empty() {
+        return message_count(db);
+    }
+    let conn = db.0.lock();
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.engine, m.session_id, s.workspace_path, COUNT(*)
+             FROM session_messages m
+             JOIN sessions s ON s.engine = m.engine AND s.session_id = m.session_id
+             GROUP BY m.engine, m.session_id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut total = 0i64;
+    for row in rows {
+        let (eng, sid, ws, count) = row.map_err(|e| e.to_string())?;
+        let sidebar = placements.get(&(eng.clone(), sid.clone())).map(String::as_str);
+        if !denied.denies_session_identity(&eng, &sid, &ws, sidebar) {
+            total += count;
+        }
+    }
+    Ok(total)
 }
 
 /// Write the fts_state row shared by the success and failure paths.
@@ -686,6 +759,65 @@ fn id_search(db: &crate::db::Db, token: &str, limit: u32) -> Result<Vec<RawHit>,
     Ok(rows)
 }
 
+fn workspace_matches_filter(actual: &str, filter: &str) -> bool {
+    let norm = |s: &str| {
+        let trimmed = s.trim().replace('\\', "/");
+        let stripped = trimmed.trim_end_matches('/');
+        if cfg!(windows) {
+            stripped.to_ascii_lowercase()
+        } else {
+            stripped.to_string()
+        }
+    };
+    norm(actual) == norm(filter)
+}
+
+fn filter_hits(
+    db: &crate::db::Db,
+    raw: Vec<RawHit>,
+    engine: Option<&str>,
+    workspace_path: Option<&str>,
+    exclude_archived: bool,
+) -> Result<Vec<RawHit>, String> {
+    if engine.is_none() && workspace_path.is_none() && !exclude_archived {
+        return Ok(raw);
+    }
+    let archived: std::collections::HashSet<(String, String)> = if exclude_archived {
+        let conn = db.0.lock();
+        let has_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_archives')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if has_table {
+            let mut stmt = conn
+                .prepare("SELECT engine, session_id FROM session_archives")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<std::collections::HashSet<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            rows
+        } else {
+            std::collections::HashSet::new()
+        }
+    } else {
+        std::collections::HashSet::new()
+    };
+    Ok(raw
+        .into_iter()
+        .filter(|hit| {
+            engine.is_none_or(|e| hit.engine == e)
+                && workspace_path.is_none_or(|w| workspace_matches_filter(&hit.workspace_path, w))
+                && (!exclude_archived
+                    || !archived.contains(&(hit.engine.clone(), hit.session_id.clone())))
+        })
+        .collect())
+}
+
 /// Blocking search body (spawn_blocking in the command): FTS with bm25 +
 /// snippet() for 3+-char tokens, LIKE with a Rust-side snippet otherwise.
 /// Order is fixed: bm25 relevance (recency as the tie-break) on the FTS
@@ -696,17 +828,70 @@ pub fn search(
     limit: Option<u32>,
     offset: Option<u32>,
 ) -> Result<MessageSearchPage, String> {
+    search_filtered(db, query, None, None, false, limit, offset)
+}
+
+pub fn search_filtered(
+    db: &crate::db::Db,
+    query: &str,
+    engine: Option<&str>,
+    workspace_path: Option<&str>,
+    exclude_archived: bool,
+    limit: Option<u32>,
+    offset: Option<u32>,
+) -> Result<MessageSearchPage, String> {
+    let empty = crate::workspace_engine_access::DeniedSet::default();
+    search_filtered_with_denied(
+        db,
+        query,
+        engine,
+        workspace_path,
+        exclude_archived,
+        limit,
+        offset,
+        &empty,
+    )
+}
+
+pub(crate) fn search_filtered_with_denied(
+    db: &crate::db::Db,
+    query: &str,
+    engine: Option<&str>,
+    workspace_path: Option<&str>,
+    exclude_archived: bool,
+    limit: Option<u32>,
+    offset: Option<u32>,
+    denied: &crate::workspace_engine_access::DeniedSet,
+) -> Result<MessageSearchPage, String> {
     let trimmed = query.trim();
     let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let offset = offset.unwrap_or(0);
+    let has_denied = !denied.is_empty();
+    let placements = if has_denied {
+        let conn = db.0.lock();
+        denied.load_sidebar_placements(&conn)
+    } else {
+        std::collections::HashMap::new()
+    };
+    let filtered = engine.is_some() || workspace_path.is_some() || exclude_archived || has_denied;
+    // Fetch an over-sampled window when post-filtering by engine/workspace/archive
+    // so pagination stays accurate without duplicating the FTS5 CTE queries.
+    let fetch_limit = if filtered {
+        (limit.saturating_add(offset)).saturating_mul(6).clamp(limit, 400)
+    } else {
+        limit
+    };
+    let fetch_offset = if filtered { 0 } else { offset };
     // Reporting, not searching: the corpus count happens before the elapsed
     // clock starts (same for the pending count after it stops).
-    let total_messages = message_count(db)?;
-    if trimmed.is_empty() {
+    let total_messages = message_count_filtered(db, denied, &placements)?;
+    if trimmed.is_empty()
+        || (has_denied && workspace_path.is_some_and(|w| denied.denies_path(w)))
+    {
         return Ok(MessageSearchPage {
             hits: vec![],
             has_more: false,
-            pending: pending_count(db)?,
+            pending: pending_count_filtered(db, denied, &placements)?,
             elapsed_us: 0,
             total_messages,
         });
@@ -714,9 +899,9 @@ pub fn search(
     let started = std::time::Instant::now();
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
     let needles: Vec<Vec<char>> = tokens.iter().map(|t| lower_chars(t)).collect();
-    let mut raw = if offset == 0 {
+    let mut raw = if fetch_offset == 0 {
         if let Some(id_token) = is_session_id_query(&tokens) {
-            id_search(db, id_token, limit)?
+            id_search(db, id_token, fetch_limit)?
         } else {
             Vec::new()
         }
@@ -724,10 +909,10 @@ pub fn search(
         Vec::new()
     };
     let content_raw = if fts_safe(&tokens) {
-        fts_search(db, &tokens, limit, offset)?
+        fts_search(db, &tokens, fetch_limit, fetch_offset)?
     } else {
         // Short tokens have no ranking signal; recency is the honest order.
-        like_search(db, &tokens, limit, offset)?
+        like_search(db, &tokens, fetch_limit, fetch_offset)?
     };
     for hit in content_raw {
         if !raw
@@ -737,6 +922,23 @@ pub fn search(
             raw.push(hit);
         }
     }
+    let raw = if filtered {
+        filter_hits(db, raw, engine, workspace_path, exclude_archived)?
+            .into_iter()
+            .filter(|hit| {
+                if !has_denied {
+                    return true;
+                }
+                let sidebar = placements
+                    .get(&(hit.engine.clone(), hit.session_id.clone()))
+                    .map(String::as_str);
+                !denied.denies_session_identity(&hit.engine, &hit.session_id, &hit.workspace_path, sidebar)
+            })
+            .skip(offset as usize)
+            .collect::<Vec<_>>()
+    } else {
+        raw
+    };
     let has_more = raw.len() as u32 > limit;
     let hits = raw
         .into_iter()
@@ -764,7 +966,7 @@ pub fn search(
     Ok(MessageSearchPage {
         hits,
         has_more,
-        pending: pending_count(db)?,
+        pending: pending_count_filtered(db, denied, &placements)?,
         elapsed_us,
         total_messages,
     })

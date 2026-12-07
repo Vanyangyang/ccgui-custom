@@ -169,6 +169,81 @@ fn named_hook_toggle_checks_version_and_preserves_other_configuration() {
     std::fs::remove_dir(root).unwrap();
 }
 
+#[test]
+fn named_hook_bom_inventory_and_toggles_preserve_commands_and_raw_versions() {
+    let root = std::env::temp_dir().join(format!("ccgui-hook-bom-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join(".agents")).unwrap();
+    let path = root.join(".agents/hooks.json");
+    let command = r#"type "C:\my dir\deny.json""#;
+    let expected = json!({"guard": {
+        "enabled": true,
+        "PreToolUse": [{"type": "command", "command": command}],
+        "unknown": {"keep": "原文"}
+    }, "unknown": {"nested": [1, true]}});
+    for with_bom in [false, true] {
+        let mut raw = if with_bom { UTF8_BOM.to_vec() } else { Vec::new() };
+        raw.extend(serde_json::to_vec(&expected).unwrap());
+        std::fs::write(&path, &raw).unwrap();
+        assert_eq!(read_json(&path).unwrap(), Some(expected.clone()));
+        let mut entries = Vec::new();
+        let mut warnings = Vec::new();
+        add_json(path.clone(), "agy", "project", true, &mut entries, &mut warnings);
+        assert!(warnings.is_empty());
+        assert_eq!(entries.len(), 1);
+        let initial_version = format!("{:x}", Sha256::digest(&raw));
+        assert_eq!(entries[0].toggle.as_ref().unwrap().version, initial_version);
+        if with_bom {
+            let normalized_version = format!("{:x}", Sha256::digest(&raw[UTF8_BOM.len()..]));
+            assert!(set_named_enabled(&path, &root, "guard", &normalized_version, false).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), raw);
+        }
+        for enabled in [false, true] {
+            let version = format!("{:x}", Sha256::digest(std::fs::read(&path).unwrap()));
+            set_named_enabled(&path, &root, "guard", &version, enabled).unwrap();
+            let changed = std::fs::read(&path).unwrap();
+            assert_eq!(changed.starts_with(UTF8_BOM), with_bom);
+            let value = read_json(&path).unwrap().unwrap();
+            let mut expected = expected.clone();
+            expected["guard"]["enabled"] = json!(enabled);
+            assert_eq!(value, expected);
+            assert_eq!(value["guard"]["PreToolUse"][0]["command"], command);
+            assert!(set_named_enabled(&path, &root, "guard", &initial_version, !enabled).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), changed);
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(root.join(".agents")).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn invalid_hook_json_is_rejected_without_changing_bytes() {
+    let root = std::env::temp_dir().join(format!("ccgui-hook-invalid-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("hooks.json");
+    for raw in [
+        b"\xef\xbb\xbf{\"guard\":".as_slice(),
+        b"\xef\xbb\xbf{\"guard\":\"\xff\"}".as_slice(),
+        b"\xff\xfe{\0}\0".as_slice(),
+    ] {
+        std::fs::write(&path, raw).unwrap();
+        assert!(read_json(&path).is_err());
+        let mut entries = Vec::new();
+        let mut warnings = Vec::new();
+        add_json(path.clone(), "agy", "project", true, &mut entries, &mut warnings);
+        assert!(entries.is_empty());
+        assert_eq!(warnings, vec!["config_unreadable"]);
+        let version = format!("{:x}", Sha256::digest(raw));
+        assert_eq!(
+            set_named_enabled(&path, &root, "guard", &version, false).unwrap_err(),
+            "Invalid hook configuration"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+    }
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
 #[tokio::test]
 #[ignore = "explicit read-only inspection of the installed Codex CLI and its plugin declarations"]
 async fn live_codex_inventory_includes_disabled_plugin_declarations() {

@@ -152,6 +152,9 @@ pub enum EngineEvent {
     Model(String),
     /// Reasoning effort level requested at launch, then the level the engine actually reported.
     Effort(String),
+    /// Ask the live Claude process for its applied mode. Internal to the reader.
+    ReadClaudeUltracode,
+    ClaudeUltracode(ClaudeUltracodeState),
     /// MCP servers the CLI reported as loaded for this session (claude
     /// `system/init`): `(name, status)` pairs plus the session's tool names
     /// (used to attribute `mcp__<server>__<tool>` tools back to their server).
@@ -182,6 +185,32 @@ pub enum EngineEvent {
     },
 }
 
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct ClaudeUltracodeState {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowTaskStats {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_phases: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_phase: Option<u32>,
+    pub total_agents: u32,
+    pub completed_agents: u32,
+    pub failed_agents: u32,
+    pub running_agents: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limited: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_name: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeTask {
@@ -200,6 +229,19 @@ pub struct NativeTask {
     /// Native housekeeping/watchers that the CLI excludes from activity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ambient: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_progress_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_stats: Option<WorkflowTaskStats>,
+}
+
+pub(crate) fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(9_007_199_254_740_991) as u64)
+        .unwrap_or(0)
 }
 /// One todo entry carried to the frontend.
 #[derive(Debug, Clone, Serialize)]

@@ -32,6 +32,8 @@ fn catalog(id: &str, authoritative: bool) -> EngineCatalog {
         models: vec![model(id, "Fixture")],
         authoritative,
         remote: false,
+        codex_fast_models: Vec::new(),
+        codex_ultrafast_models: Vec::new(),
     }
 }
 

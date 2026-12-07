@@ -149,14 +149,19 @@ fn schema(version: u64) -> Value {
     }
     schema
 }
-pub(crate) fn request_body(input: &Value) -> Value {
+pub(crate) fn extraction_contract(input: &Value) -> (String, Value) {
     let version = input["formatVersion"].as_u64().unwrap_or(1);
     let prompt = if version == 2 {
         format!("{PROMPT}{RELATION_PROMPT}")
     } else {
         PROMPT.into()
     };
-    json!({"systemInstruction":{"parts":[{"text":prompt}]},"contents":[{"role":"user","parts":[{"text":input.to_string()}]}],"generationConfig":{"candidateCount":1,"maxOutputTokens":8192,"thinkingConfig":{"thinkingLevel":"MEDIUM"},"responseMimeType":"application/json","responseSchema":schema(version)}})
+    (prompt, schema(version))
+}
+
+pub(crate) fn request_body(input: &Value) -> Value {
+    let (prompt, schema) = extraction_contract(input);
+    json!({"systemInstruction":{"parts":[{"text":prompt}]},"contents":[{"role":"user","parts":[{"text":input.to_string()}]}],"generationConfig":{"candidateCount":1,"maxOutputTokens":8192,"thinkingConfig":{"thinkingLevel":"MEDIUM"},"responseMimeType":"application/json","responseSchema":schema}})
 }
 pub(crate) fn classify_status(status: u16, retry: Option<&str>) -> Result<(), CallFailure> {
     let now = std::time::SystemTime::now()

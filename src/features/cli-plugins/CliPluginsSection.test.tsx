@@ -3,15 +3,19 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CliPluginEntry, CliPluginsInventory } from "./types";
+import { en } from "@/i18n/en";
+import { zh } from "@/i18n/zh";
 
-const state = vi.hoisted(() => ({ workspace: "/first" as string | null }));
+const state = vi.hoisted(() => ({ workspace: "/first" as string | null, language: "en" }));
 vi.mock("@/features/chat/store", () => ({
   useChatStore: (selector: (state: unknown) => unknown) => selector({ active: { workspacePath: state.workspace } }),
 }));
 vi.mock("@/lib/transport", () => ({ invoke: vi.fn(), listen: vi.fn(async () => () => {}) }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({
   t: (key: string, params?: Record<string, unknown>) => key === "cliPlugins.message.dynamicMcp"
-    ? "Translated dynamic MCP notice" : typeof params?.defaultValue === "string" ? params.defaultValue : params ? `${key} ${Object.values(params).join(" ")}` : key,
+    ? "Translated dynamic MCP notice" : key === "cliPlugins.agyDisabledByOrg"
+      ? (state.language === "zh" ? zh : en).cliPlugins.agyDisabledByOrg
+      : typeof params?.defaultValue === "string" ? params.defaultValue : params ? `${key} ${Object.values(params).join(" ")}` : key,
 }) }));
 vi.mock("@/components/dialogs", () => ({ ConfirmDialog: ({ message, onConfirm, onCancel }: {
   message: string; onConfirm: () => void; onCancel: () => void;
@@ -52,6 +56,7 @@ describe("CLI native plugin settings", () => {
   beforeEach(() => {
     vi.resetAllMocks();
     state.workspace = "/first";
+    state.language = "en";
     host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
@@ -175,6 +180,33 @@ describe("CLI native plugin settings", () => {
     expect(host.textContent).not.toContain("cliPlugins.success");
     expect(host.querySelectorAll("li")).toHaveLength(1);
     expect([...host.querySelectorAll("button")].find((item) => item.textContent === "cliPlugins.disable")?.disabled).toBe(true);
+  });
+
+  it.each([
+    ["en", "enable"], ["zh", "enable"], ["en", "install"], ["zh", "install"],
+  ])("localizes AGY organization-policy %s %s errors", async (language, action) => {
+    state.language = language;
+    vi.mocked(invoke).mockResolvedValueOnce(inventory())
+      .mockResolvedValueOnce(inventory({ engine: "agy", entries: [plugin({ enabled: false })], installScopes: ["user"] }))
+      .mockRejectedValueOnce(action === "install" ? new Error("agy_plugins_disabled_by_org") : "agy_plugins_disabled_by_org");
+    await render();
+    await select("agy");
+    if (action === "install") {
+      await act(async () => {
+        const input = host.querySelector("input")!;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "same-id");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    }
+    await click(`cliPlugins.${action}`);
+    expect(invoke).toHaveBeenLastCalledWith("cli_plugins_action", { request: {
+      engine: "agy", workspace: "/first", action, pluginId: "same-id", scope: "user",
+    } });
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain(language === "zh"
+      ? "组织策略已禁用 Antigravity 插件，安装和启用不可用。请联系管理员。"
+      : "Your organization has disabled Antigravity plugins. Installation and enabling are unavailable. Contact your administrator.");
+    expect(host.querySelector('[role="alert"]')?.textContent).not.toContain("agy_plugins_disabled_by_org");
+    expect(host.textContent).not.toContain("cliPlugins.success");
   });
 
   it("translates backend notices and exposes only backend allowed installation scopes", async () => {

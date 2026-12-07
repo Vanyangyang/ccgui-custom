@@ -1,4 +1,61 @@
 use super::{alias_table_catalog, promote_default, AliasFields, EngineModel};
+use std::collections::HashSet;
+
+pub(super) fn parse_cli_major(output: &str) -> Option<u32> {
+    output.lines().find_map(|line| {
+        let version = line.trim().strip_prefix("grok ")?.split_whitespace().next()?;
+        version.split_once('.')?.0.parse().ok()
+    })
+}
+
+pub(super) fn parse_live_models(output: &str) -> Result<Vec<EngineModel>, String> {
+    if output.lines().any(|line| line.trim() == "You are not authenticated.") {
+        return Err("grok_auth_required: Sign in with grok login before refreshing models".into());
+    }
+    let (header, rows) = output
+        .split_once("Available models:")
+        .ok_or("Grok Build model catalog is unavailable")?;
+    let default = header.lines().find_map(|line| line.trim().strip_prefix("Default model: "));
+    let mut seen = HashSet::new();
+    let mut models = rows
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            let text = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* "))?;
+            let id = text.strip_suffix(" (default)").unwrap_or(text).trim();
+            if !id.starts_with(|c: char| c.is_ascii_alphanumeric())
+                || !id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c))
+                || !seen.insert(id)
+            {
+                return None;
+            }
+            Some(EngineModel {
+                id: id.to_owned(),
+                name: None,
+                description: None,
+                provider: "grok".to_owned(),
+                context_window: None,
+            })
+        })
+        .collect::<Vec<_>>();
+    if models.is_empty() {
+        return Err("Grok Build model catalog is empty".into());
+    }
+    promote_default(&mut models, default);
+    Ok(models)
+}
+
+pub(super) fn merge_live_models(mut models: Vec<EngineModel>, local: Vec<EngineModel>) -> Vec<EngineModel> {
+    for entry in local {
+        if let Some(listed) = models.iter_mut().find(|model| model.id == entry.id) {
+            listed.name = entry.name;
+            listed.context_window = entry.context_window;
+        } else {
+            models.push(entry);
+        }
+    }
+    models
+}
 
 /// Grok's local catalog: the `[model."<alias>"]` tables in
 /// $GROK_HOME/config.toml — id = alias, which is exactly what `grok -m`
@@ -55,6 +112,32 @@ pub fn parse_grok_config_models(content: &str) -> Vec<EngineModel> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_grok_build_versions_without_matching_legacy_cursor() {
+        assert_eq!(parse_cli_major("grok 2.0.5 (d7d7ffad0170, public 1.0.96) [unified]"), Some(2));
+        assert_eq!(parse_cli_major("grok 1.0.96 (d7d7ffad0170)"), Some(1));
+        assert_eq!(parse_cli_major("2026.11.22-e9042b2"), None);
+    }
+
+    #[test]
+    fn signed_in_catalog_preserves_selectors_and_the_cli_default() {
+        let models = parse_live_models(concat!(
+            "You are logged in with cursor.com.\r\n\r\nDefault model: grok-4.6\r\n",
+            "\r\nAvailable models:\r\n  - default\r\n  - grok-4.7\r\n",
+            "  * grok-4.6 (default)\r\n  - composer-2.5\r\n  - claude-opus-5-5\r\n",
+            "  - grok-4.7\r\n  - not a model selector\r\n"
+        )).unwrap();
+        let ids = models.iter().map(|model| model.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, ["grok-4.6", "default", "grok-4.7", "composer-2.5", "claude-opus-5-5"]);
+    }
+
+    #[test]
+    fn unauthenticated_fallback_model_does_not_become_the_catalog() {
+        let output = "You are not authenticated.\n\nDefault model: grok-4.6\n\nAvailable models:\n  * grok-4.6 (default)\n";
+        assert!(parse_live_models(output).unwrap_err().starts_with("grok_auth_required:"));
+        assert!(parse_live_models("Available models:\n").is_err());
+    }
 
     #[test]
     fn grok_config_models_default_first_then_sorted() {

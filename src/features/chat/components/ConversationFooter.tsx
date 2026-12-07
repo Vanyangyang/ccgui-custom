@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
+import ArchiveRestore from "lucide-react/dist/esm/icons/archive-restore";
+import X from "lucide-react/dist/esm/icons/x";
 import {
   Composer,
   StatusBar,
@@ -9,7 +11,7 @@ import {
 import { MessageQueue } from "@/components/application/ai-chat/message-queue";
 import { engineSupportsCompact } from "@/components/application/ai-chat/app-commands";
 import type { ContextSegment } from "@/components/application/agent-limits/agent-limits-card";
-import type { BranchInfo, Workspace } from "@/lib/ipc";
+import type { BranchInfo, SessionMeta, Workspace } from "@/lib/ipc";
 import type { ActiveSession, QueuedMessage, QueueMoveDirection } from "../store";
 import { useChatStore } from "../store";
 import { ImageLightbox } from "@/components/base/image-lightbox";
@@ -25,18 +27,20 @@ import { BtwOverlayCard } from "@/features/sidechat/BtwOverlayCard";
 import { HandoffOverlayCard } from "./HandoffOverlayCard";
 import { CrossSessionQueue } from "./CrossSessionQueue";
 import { SessionSendCostApproval } from "./CrossSessionCostApproval";
+import { ChildPendingQuestionsBar } from "@/features/leader/components/ChildPendingQuestionsBar";
+import { CollaborationDispatchCards } from "@/features/leader/CollaborationDispatchCards";
 import { ComposerSlotExtras } from "@/features/plugins/boundary/composer-slot-extras";
 import { COMPOSER_DRAFT_TOPIC, pluginBus } from "@/features/plugins/runtime/events";
 import { cursorContextOccupancyKnown, selectCursorContext } from "../usage";
-import { USAGE_PART_LABEL_KEYS, usageBreakdown } from "./usage-breakdown";
+import { CONTEXT_CATEGORY_LABEL_KEYS, USAGE_PART_LABEL_KEYS, usageBreakdown } from "./usage-breakdown";
 import { CONVERSATION_FILE_DROP_SELECTOR, useComposerFileDrop } from "./use-composer-file-drop";
 import { useClaudeContextWindow } from "./use-claude-context-window";
 import { useCodexContextWindow } from "./use-codex-context-window";
 import { CodexContextWindowEditor } from "./CodexContextWindowEditor";
 import { contextDisplayMax } from "../claude-context-window";
 import { ContextWindowEditor } from "./ContextWindowEditor";
-import { useClaudeQuota } from "./use-claude-quota";
-import { ClaudeQuotaStatus } from "./ClaudeQuotaStatus";
+
+import { ClaudeQuotaControl } from "./ClaudeQuotaStatus";
 import { useCodexQuota } from "./use-codex-quota";
 import { CodexQuotaStatus } from "./CodexQuotaStatus";
 import { ThroughputStatus } from "./ThroughputStatus";
@@ -44,8 +48,6 @@ import { AgyQuotaControl } from "./AgyQuotaStatus";
 import { CursorQuotaStatus } from "./CursorQuotaStatus";
 import { useCursorQuota } from "./use-cursor-quota";
 import { selectAgyContext } from "./agy-context";
-import { useAgyContextWindow } from "./use-agy-context-window";
-import { AgyContextWindowEditor } from "./AgyContextWindowEditor";
 import type { ThroughputState } from "../throughput";
 import { InlineAside } from "@/features/assistant-notices/InlineAside";
 import { chatHostVisible, subscribeChatHostPresence } from "@/features/assistant-notices/host-presence";
@@ -56,6 +58,16 @@ import { cacheWindowText, getPromptCacheHeatRatio, promptCacheForEngine, support
 /** Path → trailing name (folder or file) for status-bar and chip labels.
  *  Both separators: workspace/attachment paths are native — backslashes on
  *  Windows — matching fileName in features/files/store. */
+function contextCategorySegments(
+  categories: ReadonlyArray<{ id: string; tokens: number }>,
+  translate: (key: string) => string,
+): ContextSegment[] {
+  return categories.map((category) => {
+    const key = CONTEXT_CATEGORY_LABEL_KEYS[category.id];
+    return { label: key ? translate(key) : category.id, tokens: category.tokens };
+  });
+}
+
 function baseName(path: string): string {
   const trimmed = path.replace(/[/\\]+$/, "");
   const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
@@ -135,7 +147,7 @@ function AttachmentChips({
 }) {
   if (images.length === 0) return null;
   return (
-    <div className="mx-auto w-full max-w-3xl">
+    <div className="conversation-composer-slot mx-auto w-full">
       <div className="flex flex-wrap gap-1.5">
         {images.map((path) => (
           <AttachmentChip
@@ -154,11 +166,12 @@ function AttachmentChips({
 /** Active session's run status; renders idle placeholders with no session. */
 function ActiveRunStatus({ active }: { active: ActiveSession | null }) {
   return (
-    <div className="mx-auto w-full max-w-3xl">
+    <div className="conversation-composer-slot mx-auto w-full">
       <RunStatusStrip
         sessionKey={active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : ""}
         engine={active?.engine ?? ""}
         workspacePath={active?.workspacePath ?? ""}
+        sessionId={active?.sessionId ?? null}
       />
     </div>
   );
@@ -217,24 +230,26 @@ function FooterComposer({
   const key = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "";
   const draft = useChatStore((s) => s.drafts[key] ?? "");
   return (
-    <Composer
-      className="mx-auto max-w-3xl"
-      value={draft}
-      onValueChange={onDraftChange}
-      onSubmit={onSubmit}
-      onQueue={onQueue}
-      sendShortcut={sendShortcut === "cmdEnter" ? "cmdEnter" : "enter"}
-      onStop={onStop}
-      streaming={streaming}
-      disabled={!active || noEnabledEngines || (!draft.trim() && images.length === 0)}
-      inputRef={composerInputRef}
-      addMenu={<>{addMenu}<ComposerSlotExtras slot="addMenu" /></>}
-      cliMenu={<>{cliMenu}<ComposerSlotExtras slot="cliMenu" /></>}
-      permissionMenu={<>{permissionMenu}<ComposerSlotExtras slot="permissionMenu" /></>}
-      onPasteImages={supportsImages ? onPasteImages : undefined}
-      workspacePath={active?.workspacePath}
-      sessionKey={active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : undefined}
-    />
+    <div className="conversation-composer-slot mx-auto w-full">
+      <Composer
+        value={draft}
+        onValueChange={onDraftChange}
+        onSubmit={onSubmit}
+        onQueue={onQueue}
+        sendShortcut={sendShortcut === "cmdEnter" ? "cmdEnter" : "enter"}
+        onStop={onStop}
+        streaming={streaming}
+        disabled={!active || noEnabledEngines || (!draft.trim() && images.length === 0)}
+        inputRef={composerInputRef}
+        addMenu={<>{addMenu}<ComposerSlotExtras slot="addMenu" /></>}
+        cliMenu={<>{cliMenu}<ComposerSlotExtras slot="cliMenu" /></>}
+        permissionMenu={<>{permissionMenu}<ComposerSlotExtras slot="permissionMenu" /></>}
+        onPasteImages={supportsImages ? onPasteImages : undefined}
+        workspacePath={active?.workspacePath}
+        engine={active?.engine}
+        sessionKey={active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : undefined}
+      />
+    </div>
   );
 }
 
@@ -288,7 +303,7 @@ function FooterStatusBar({
   // and the card never disagree.
   const activeEngine = useChatStore((s) => s.activeEngine);
   const displayEngine = active?.engine ?? activeEngine;
-  const quota = useClaudeQuota(displayEngine, providerId, active?.workspacePath);
+  const claudeQuotaEnabled = displayEngine === "claude" && !/^(wsl:|ssh:|\\wsl)/i.test(active?.workspacePath ?? "");
   const codexQuota = useCodexQuota(displayEngine, providerId, active?.workspacePath);
   const cursorQuota = useCursorQuota(displayEngine);
   const { window: autoCompactWindow, block: contextWindowBlock, refresh: refreshContextWindow, save: saveContextWindow } = useClaudeContextWindow(displayEngine);
@@ -306,29 +321,15 @@ function FooterStatusBar({
   const cursorOccupancyKnown = cursorContext?.occupancyKnown
     || (displayEngine === "cursor" && cursorContextOccupancyKnown(sessionUsage, displayMax));
   const cursorBillingOnly = displayEngine === "cursor" && usage !== null && !cursorOccupancyKnown;
-  const cursorSegments = useMemo(() => {
-    if (!cursorContext?.occupancyKnown) return undefined;
-    const labels: Record<string, string> = {
-      system_prompt: t("chat.cursorContextPartSystem"),
-      tools: t("chat.cursorContextPartTools"),
-      rules: t("chat.cursorContextPartRules"),
-      skills: t("chat.cursorContextPartSkills"),
-      mcp: t("chat.cursorContextPartMcp"),
-      subagents: t("chat.cursorContextPartSubagents"),
-      summarized_conversation: t("chat.cursorContextPartSummary"),
-      conversation: t("chat.cursorContextPartConversation"),
-      uncategorized: t("chat.cursorContextPartOther"),
-    };
-    return cursorContext.categories.map((category) => ({
-      label: labels[category.id] ?? category.id,
-      tokens: category.tokens,
-    }));
-  }, [cursorContext, t]);
-  const agyContextWindow = useAgyContextWindow(displayEngine);
-  const agyContext = useMemo(() => displayEngine === "agy" ? selectAgyContext(sessionUsage, agyContextWindow.window, contextMaxKnown ? contextMax : undefined) : undefined, [displayEngine, sessionUsage, agyContextWindow.window, contextMax, contextMaxKnown]);
+  const cursorSegments = useMemo(
+    () => cursorContext?.occupancyKnown ? contextCategorySegments(cursorContext.categories, (key) => t(key)) : undefined,
+    [cursorContext, t],
+  );
+  const agyContext = useMemo(() => displayEngine === "agy" ? selectAgyContext(sessionUsage, contextMaxKnown ? contextMax : undefined) : undefined, [displayEngine, sessionUsage, contextMax, contextMaxKnown]);
   const contextSegments: ContextSegment[] | undefined = useMemo(
-    () =>
-      (agyContext?.parts ?? usage?.parts)?.map((p) => ({
+    () => agyContext?.categories
+      ? contextCategorySegments(agyContext.categories, (key) => t(key))
+      : (agyContext?.parts ?? usage?.parts)?.map((p) => ({
         label: t(USAGE_PART_LABEL_KEYS[p.kind]),
         tokens: p.tokens,
       })),
@@ -367,13 +368,13 @@ function FooterStatusBar({
     if (!active || refreshing) return;
     setRefreshing(true);
     try {
-      await Promise.all([refreshSessionUsage(sessionKeyValue), refreshContextWindow(), codexContextWindow.refresh(), agyContextWindow.refresh()]);
+      await Promise.all([refreshSessionUsage(sessionKeyValue), refreshContextWindow(), codexContextWindow.refresh()]);
     } finally {
       // No minimum-visible-busy delay here: the refresh button's feedback
       // finishes the spin lap (and checks) on its own.
       setRefreshing(false);
     }
-  }, [active, refreshing, refreshSessionUsage, refreshContextWindow, codexContextWindow.refresh, agyContextWindow.refresh, sessionKeyValue]);
+  }, [active, refreshing, refreshSessionUsage, refreshContextWindow, codexContextWindow.refresh, sessionKeyValue]);
 
   const visibleWorkspaces = useMemo(
     () => {
@@ -420,7 +421,7 @@ function FooterStatusBar({
   }, [active, activeMeta, streaming, sessionKeyValue]);
 
   return (
-    <div className="mx-auto w-full max-w-3xl">
+    <div className="conversation-composer-slot mx-auto w-full">
       <StatusBar
         branch={branch}
         branches={branches}
@@ -441,16 +442,14 @@ function FooterStatusBar({
         autoCompactWindow={autoCompactWindow}
         modelContextMax={agyContext ? agyContext.reportedMax : autoCompactWindow && contextMaxKnown ? contextMax : undefined}
         contextSegments={cursorSegments ?? (cursorBillingOnly ? [] : contextSegments)}
-        onContextOpen={() => { void refreshContextWindow(); void codexContextWindow.refresh(); void agyContextWindow.refresh(); }}
-        quotaStatus={quota.enabled ? <ClaudeQuotaStatus snapshot={quota.snapshot} now={quota.now} loading={quota.loading} refresh={quota.refresh} /> : codexQuota.enabled ? <CodexQuotaStatus snapshot={codexQuota.snapshot} now={codexQuota.now} loading={codexQuota.loading} refresh={codexQuota.refresh} /> : displayEngine === "agy" ? <AgyQuotaControl engine={displayEngine} workspacePath={active?.workspacePath} model={model} /> : cursorQuota.enabled ? <CursorQuotaStatus snapshot={cursorQuota.snapshot} now={cursorQuota.now} loading={cursorQuota.loading} refresh={cursorQuota.refresh} /> : undefined}
+        onContextOpen={() => { void refreshContextWindow(); void codexContextWindow.refresh(); }}
+        quotaStatus={claudeQuotaEnabled ? <ClaudeQuotaControl providerId={providerId} workspacePath={active?.workspacePath} /> : codexQuota.enabled ? <CodexQuotaStatus snapshot={codexQuota.snapshot} now={codexQuota.now} loading={codexQuota.loading} refresh={codexQuota.refresh} /> : displayEngine === "agy" ? <AgyQuotaControl engine={displayEngine} workspacePath={active?.workspacePath} model={model} /> : cursorQuota.enabled ? <CursorQuotaStatus snapshot={cursorQuota.snapshot} now={cursorQuota.now} loading={cursorQuota.loading} refresh={cursorQuota.refresh} /> : undefined}
         throughputStatus={active ? <ThroughputStatus key={sessionKeyValue} throughput={throughput} scope={{engine: active.engine, sessionId: active.sessionId ?? undefined, workspacePath: active.workspacePath}} /> : undefined}
         contextSettings={displayEngine === "claude" ? <ContextWindowEditor
           window={autoCompactWindow} modelWindow={contextMax} block={contextWindowBlock} onSave={saveContextWindow}
         /> : displayEngine === "codex" ? <CodexContextWindowEditor
           key={JSON.stringify([displayEngine, providerId, active?.workspacePath])}
           settings={codexContextWindow.settings} reportedWindow={contextMaxKnown ? contextMax : undefined} onSave={codexContextWindow.save}
-        /> : displayEngine === "agy" ? <AgyContextWindowEditor
-          window={agyContextWindow.window} reportedWindow={agyContext?.reportedMax} onSave={agyContextWindow.save}
         /> : undefined}
         onCompactContext={handleCompact}
         onRefreshUsage={handleRefresh}
@@ -481,6 +480,106 @@ function AttachmentLightbox({
   if (!zoom) return null;
   return <ImageLightbox src={zoom.src} name={zoom.name} onClose={onClose}
     annotation={target ? { onSubmit: (boxes) => submitImageAnnotation(target, { ...zoom, includeOriginal: false }, boxes, t) } : undefined} />;
+}
+
+/** Undoable notice shown briefly after a handoff send archives the source session. */
+function HandoffArchiveUndoBanner({ workspacePath }: { workspacePath: string }) {
+  const { t } = useTranslation();
+  const pending = useHandoffStore((s) => (workspacePath ? s.byWorkspace[workspacePath] : undefined));
+  const archivedSessionKeys = useChatStore((s) => s.archivedSessionKeys);
+  const restoreSession = useChatStore((s) => s.restoreSession);
+  const [undoTarget, setUndoTarget] = useState<{
+    meta: SessionMeta;
+    title: string;
+    key: string;
+  } | null>(null);
+  const lastCandidateRef = useRef<{
+    id: string;
+    workspacePath: string;
+    archiveSourceOnSend: boolean;
+    meta?: SessionMeta;
+    title: string;
+    key: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setUndoTarget(null);
+    lastCandidateRef.current = null;
+  }, [workspacePath]);
+
+  useEffect(() => {
+    if (pending) {
+      const meta =
+        pending.sourceMeta ??
+        useChatStore
+          .getState()
+          .sessions.find(
+            (item) =>
+              item.engine === pending.sourceEngine &&
+              item.sessionId === pending.sourceSessionId &&
+              item.workspacePath === pending.workspacePath,
+          );
+      lastCandidateRef.current = {
+        id: pending.id,
+        workspacePath,
+        archiveSourceOnSend: pending.archiveSourceOnSend && !pending.sourceArchived,
+        meta,
+        title: pending.sourceTitle,
+        key: sessionKey(pending.sourceEngine, pending.sourceSessionId, pending.workspacePath),
+      };
+      return;
+    }
+    const candidate = lastCandidateRef.current;
+    if (
+      candidate &&
+      candidate.workspacePath === workspacePath &&
+      candidate.archiveSourceOnSend &&
+      candidate.meta &&
+      archivedSessionKeys[candidate.key]
+    ) {
+      setUndoTarget({ meta: candidate.meta, title: candidate.title, key: candidate.key });
+      lastCandidateRef.current = null;
+    }
+  }, [pending, workspacePath, archivedSessionKeys]);
+
+  if (!undoTarget || !archivedSessionKeys[undoTarget.key]) return null;
+
+  return (
+    <div className="mx-auto w-full max-w-3xl">
+      <div
+        role="status"
+        data-testid="handoff-archive-undo-banner"
+        className="flex items-center justify-between gap-2 rounded-lg border border-border-button-default bg-background-secondary-default px-3 py-1.5 text-caption-1-regular text-text-secondary"
+      >
+        <span className="min-w-0 truncate">
+          {t("chat.handoffSourceArchivedUndoBanner", { title: undoTarget.title })}
+        </span>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="handoff-archive-undo-btn"
+            onClick={() => {
+              const target = undoTarget;
+              setUndoTarget(null);
+              void restoreSession(target.meta);
+            }}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border-button-default bg-background-primary-default px-2 py-0.5 text-caption-1-medium text-text-primary transition-colors duration-150 hover:bg-background-secondary-hover"
+          >
+            <ArchiveRestore className="size-3" aria-hidden />
+            <span>{t("chat.handoffRestoreSource")}</span>
+          </button>
+          <button
+            type="button"
+            aria-label={t("common.close")}
+            onClick={() => setUndoTarget(null)}
+            className="grid size-6 cursor-pointer place-items-center rounded-md text-text-tertiary hover:bg-background-primary-hover hover:text-text-primary"
+          >
+            <X className="size-3.5" aria-hidden />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 /** Bottom column of the conversation: the message queue, error banners,
@@ -520,6 +619,8 @@ export function ConversationFooter({
   contextMax,
   contextMaxKnown = true,
   model,
+  effort,
+  claudeUltracode,
   providerId,
   branch,
   branches,
@@ -565,6 +666,8 @@ export function ConversationFooter({
   contextMax: number;
   contextMaxKnown?: boolean;
   model?: string;
+  effort?: string;
+  claudeUltracode?: boolean;
   providerId?: string;
   branch: string | undefined;
   branches: BranchInfo[] | undefined;
@@ -602,11 +705,7 @@ export function ConversationFooter({
   return (
     <>
       {dropHint && hintHost ? createPortal(dropHint, hintHost) : null}
-      <div
-        ref={dropRef}
-        className="relative flex w-full flex-col gap-2.5 bg-background-primary-default px-4 pt-2.5 pb-2"
-      >
-        {dropHint && !hintHost ? dropHint : null}
+      <div data-conversation-rail="" className="conversation-rail">
         <MessageQueue
           queue={queue}
           onRemove={onRemoveQueued}
@@ -615,22 +714,42 @@ export function ConversationFooter({
           sendNowLabel={streaming && onQueue ? t("chat.steer") : undefined}
           sendNowTitle={streaming && onQueue ? t("chat.steerTooltip") : undefined}
           onClear={onClearQueued}
+          workspacePath={active?.workspacePath}
+          engine={active?.engine}
           className="mx-auto w-full max-w-3xl"
         />
+        <ChildPendingQuestionsBar active={active} className="mx-auto w-full max-w-3xl" />
+        <CollaborationDispatchCards active={active} className="mx-auto w-full max-w-3xl" />
         <CrossSessionQueue active={active} className="mx-auto w-full max-w-3xl" />
         <SessionSendCostApproval active={active} className="mx-auto w-full max-w-3xl" />
-        <ErrorBanner message={imageError} onDismiss={onDismissImageError} />
-        <ErrorBanner message={branchError} onDismiss={onDismissBranchError} />
+        <BtwOverlayCard
+          sessionKey={active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : ""}
+        />
+      </div>
+      <div
+        ref={dropRef}
+        data-conversation-footer=""
+        className="conversation-footer relative flex w-full flex-col gap-2.5 bg-transparent px-4 pt-2.5 pb-2"
+      >
+        {dropHint && !hintHost ? dropHint : null}
+        <ErrorBanner
+          message={imageError}
+          onDismiss={onDismissImageError}
+          className="mx-auto w-full max-w-3xl"
+        />
+        <ErrorBanner
+          message={branchError}
+          onDismiss={onDismissBranchError}
+          className="mx-auto w-full max-w-3xl"
+        />
         <AttachmentChips
           images={images}
           previews={previews}
           onRemoveImage={onRemoveImage}
           onZoomImage={setZoomImage}
         />
-        <BtwOverlayCard
-          sessionKey={active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : ""}
-        />
-        <HandoffOverlayCard active={active} model={model} />
+        <HandoffOverlayCard active={active} model={model} effort={effort} claudeUltracode={claudeUltracode} />
+        {active?.workspacePath && <HandoffArchiveUndoBanner workspacePath={active.workspacePath} />}
         <ConversationAside active={active} />
         <ActiveRunStatus active={active} />
 

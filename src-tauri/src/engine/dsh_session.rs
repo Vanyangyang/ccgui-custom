@@ -1179,6 +1179,7 @@ mod tests {
             db: None,
         };
         let req = SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None,
             session_id: None,
@@ -1267,6 +1268,7 @@ mod tests {
                     db: None,
                 };
                 let req = SendRequest {
+                    role_policy: None,
                     claude_ultracode: None,
                     host_instructions: None,
                     session_id,

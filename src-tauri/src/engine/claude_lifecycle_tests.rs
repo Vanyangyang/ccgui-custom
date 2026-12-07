@@ -201,6 +201,15 @@ fn native_cli_fixture() {
             let Ok(line) = line else {
                 break;
             };
+            if let Ok(frame) = serde_json::from_str::<Value>(&line) {
+                if frame["type"] == "control_request" && frame["request"]["subtype"] == "get_settings" {
+                    emit(json!({"type":"control_response","response":{
+                        "subtype":"success","request_id":frame["request_id"],
+                        "response":{"applied":{"ultracode":true,"ultracodeRequested":true,"ultracodeAvailable":true}}
+                    }}));
+                    continue;
+                }
+            }
             let _ = tx.send(Some(line));
         }
         let _ = tx.send(None);
@@ -225,6 +234,9 @@ fn native_cli_fixture() {
     }
     let mut background = command.spawn().unwrap();
     std::fs::write(dir.join("background-pid"), background.id().to_string()).unwrap();
+    if matches!(mode.as_str(), "followup" | "interrupt") {
+        system("init", json!({}));
+    }
     system("session_state_changed", json!({"state":"running"}));
     if mode == "crash-run" {
         // A native run is open but no task is tracked: only the run-level
@@ -572,6 +584,7 @@ async fn exercise(mode: &str) -> Vec<Value> {
             "set an explicitly authorized authenticated Claude binary for this opt-in test",
         );
         let mut req = SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None, session_id: None, workspace: dir.clone(), images: vec![],
             model: None, effort: None, service_tier: None, permission: Some("auto".into()),
@@ -1286,6 +1299,9 @@ fn turn_tokens(events: &[Value]) -> Vec<u64> {
 #[tokio::test]
 async fn follow_up_is_answered_live_while_background_work_runs_and_the_run_ends_once() {
     let events = exercise("followup").await;
+    let applied: Vec<_> = events.iter().filter(|event| event["kind"] == "claude_ultracode").collect();
+    assert_eq!(applied.len(), 1, "settings reads within the same run should publish one unchanged mode");
+    assert_eq!(applied[0]["data"], json!({"enabled":true,"requested":true,"available":true}));
     assert_eq!(
         flow(&events),
         [
@@ -1361,4 +1377,67 @@ async fn interrupt_ends_only_the_reply_and_background_work_still_finishes_the_ru
         .any(|e| e["kind"] == "delta" && e["data"] == PARTIAL_REPLY));
     let tasks = events.iter().rev().find(|e| e["kind"] == "tasks").unwrap();
     assert_eq!(tasks["data"]["tasks"][0]["status"], "completed");
+}
+
+#[tokio::test]
+async fn local_workflow_task_progress_streams_workflow_stats_end_to_end() {
+    let collector = Arc::new(Capture::default());
+    let core = TurnCore {
+        sink: EventSink::new(collector.clone()),
+        registry: Arc::new(ProcessRegistry::default()),
+        engine_id: "claude".into(),
+        run_id: "wf-run".into(),
+        db: None,
+    };
+    let mut state = TurnState::new(Some("wf-session".into()));
+    let engine = ClaudeEngine::new();
+    let lines = [
+        json!({"type":"system","subtype":"session_state_changed","state":"running"}),
+        json!({
+            "type":"system","subtype":"task_started","task_id":"wf-e2e",
+            "task_type":"local_workflow","workflow_name":"Ship Fix",
+            "description":"Ship Fix","is_backgrounded":true
+        }),
+        json!({
+            "type":"system","subtype":"task_progress","task_id":"wf-e2e",
+            "task_type":"local_workflow","workflow_name":"Ship Fix",
+            "workflow_progress":[
+                {"type":"workflow_phase","index":1,"title":"Build","state":"running"},
+                {"type":"workflow_agent","index":1,"label":"worker-1","state":"done","phaseIndex":1},
+                {"type":"workflow_agent","index":2,"label":"worker-2","state":"running","phaseIndex":1}
+            ]
+        }),
+        json!({
+            "type":"system","subtype":"task_notification","task_id":"wf-e2e",
+            "task_type":"local_workflow","status":"completed","summary":"Workflow finished"
+        }),
+        json!({"type":"result","subtype":"success","is_error":false,"usage":{"output_tokens":4}}),
+        json!({"type":"system","subtype":"session_state_changed","state":"idle"}),
+    ];
+    for line in &lines {
+        let mut parsed = Vec::new();
+        engine.parse_line(&line.to_string(), &mut parsed);
+        for event in parsed {
+            core.dispatch_event(&mut state, event);
+        }
+    }
+    core.sink.flush();
+    let events = collector.0.lock().unwrap().clone();
+    let task_events: Vec<&Value> = events.iter().filter(|e| e["kind"] == "tasks").collect();
+    assert!(task_events.len() >= 3, "{task_events:#?}");
+    let running_wf = task_events
+        .iter()
+        .find_map(|e| {
+            e["data"]["tasks"].as_array()?.iter().find(|t| {
+                t["id"] == "wf-e2e" && t["workflowStats"]["runningAgents"] == 1
+            })
+        })
+        .expect("workflow_stats must stream on task_progress");
+    assert_eq!(running_wf["kind"], "local_workflow");
+    assert_eq!(running_wf["workflowStats"]["totalPhases"], 1);
+    assert_eq!(running_wf["workflowStats"]["currentPhase"], 1);
+    assert_eq!(running_wf["workflowStats"]["totalAgents"], 2);
+    assert_eq!(running_wf["workflowStats"]["completedAgents"], 1);
+    assert_eq!(running_wf["workflowStats"]["workflowName"], "Ship Fix");
+    assert!(running_wf["progress"].as_str().unwrap_or("").contains("1/2 agents"));
 }

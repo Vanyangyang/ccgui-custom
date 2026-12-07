@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Button as AriaButton, Dialog, DialogTrigger, Popover } from "react-aria-components";
 import { Button } from "@/components/base/buttons/button";
@@ -9,7 +9,8 @@ import { useDismissOnOutsidePress, useTriggerToggle } from "@/utils/use-dismiss-
 import { QUOTA_CREDITS_MAX_AGE, compactQuotaReset, quotaResetCountdown, validSubscriptionQuotaSnapshot } from "../subscription-quota";
 import { QuotaFact, QuotaMeter } from "./quota-meter";
 
-export function SubscriptionQuotaStatus({ engine = "claude", snapshot, loading, refresh, now = Date.now() / 1000 }: {
+export function SubscriptionQuotaStatus({ engine = "claude", snapshot, loading, refresh, now = Date.now() / 1000, accountSelector }: {
+  accountSelector?: ReactNode;
   engine?: "claude" | "codex";
   snapshot?: ClaudeQuotaSnapshot | CodexQuotaSnapshot;
   loading: boolean;
@@ -87,6 +88,7 @@ export function SubscriptionQuotaStatus({ engine = "claude", snapshot, loading, 
     <Popover ref={popoverRef} isNonModal placement="top end" offset={8}
       className="w-72 max-w-[calc(100vw-2rem)] origin-bottom-right rounded-xl border border-border-button-default bg-background-primary-default p-3 shadow-dropdown outline-none transition duration-150 ease-out data-[entering]:scale-95 data-[entering]:opacity-0 data-[exiting]:scale-95 data-[exiting]:opacity-0 motion-reduce:transition-none">
       <Dialog aria-label={t(engine === "codex" ? "chat.codexQuotaDetails" : "chat.quotaDetails")} className="flex flex-col gap-3 outline-none">
+        {accountSelector}
         <div className="flex flex-col gap-2">
           <h3 className="text-body-2-medium text-text-secondary">{plan}</h3>
           {(showAccount || showPlan) && <dl className="flex flex-col gap-1 text-caption-1-regular">

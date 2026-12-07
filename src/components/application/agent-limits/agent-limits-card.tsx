@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState, type ComponentType } from "react";
+import { useTranslation } from "react-i18next";
 import ChevronDown from "lucide-react/dist/esm/icons/chevron-down";
 import ArrowRight from "lucide-react/dist/esm/icons/arrow-right";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
@@ -382,6 +383,7 @@ function ContextActions({
 }) {
   // Refresh mirrors the git panel's refresh: spin while the usage re-fetch
   // runs, check when it comes back.
+  const { t } = useTranslation();
   const refreshFeedback = useRunningFeedback(refreshing);
   if (!onCompact && !onRefresh) return null;
   return (
@@ -395,8 +397,8 @@ function ContextActions({
           busy={compacting}
           onClick={onCompact}
           tooltip={text.compactContextTooltip ?? text.compactContext}
-          label={text.compactContext ?? "压缩上下文"}
-          busyLabel={text.compacting ?? "压缩中…"}
+          label={text.compactContext ?? t("chat.compactContext")}
+          busyLabel={text.compacting ?? t("chat.compacting")}
           icon={Minimize2}
           busyIconClassName="animate-pulse"
         />
@@ -409,8 +411,8 @@ function ContextActions({
           busy={refreshing}
           onClick={onRefresh}
           tooltip={text.refreshUsageTooltip ?? text.refreshUsage}
-          label={text.refreshUsage ?? "刷新用量"}
-          busyLabel={text.refreshing ?? "刷新中…"}
+          label={text.refreshUsage ?? t("chat.refreshUsage")}
+          busyLabel={text.refreshing ?? t("chat.refreshing")}
           icon={RefreshCw}
           feedback={refreshFeedback}
         />

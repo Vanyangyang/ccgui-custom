@@ -117,6 +117,7 @@ pub(crate) struct Binding {
     auth_identity: Option<String>,
     provider: Option<String>,
     pub home: PathBuf,
+    pub run_dir: PathBuf,
     pub workspace: PathBuf,
 }
 
@@ -330,6 +331,38 @@ fn strip_display_model_options(config: &mut Value) {
     }
 }
 
+/// Only isolate a workspace when it actually contains a project-level
+/// `.codex/config.toml` above it (stopping at `user_home` or `home`). Ordinary
+/// workspaces share one account-wide quota cache and cooldown.
+fn stamp_workspace_configs(
+    stamp: &mut String,
+    home: &Path,
+    user_home: Option<&Path>,
+    workspace: &Path,
+) -> Result<bool, &'static str> {
+    let global_config = home.join("config.toml");
+    let mut has_override = false;
+    for ancestor in workspace.ancestors() {
+        if ancestor == home || user_home.is_some_and(|uh| ancestor == uh) {
+            break;
+        }
+        let config = ancestor.join(".codex/config.toml");
+        if config == global_config {
+            continue;
+        }
+        match std::fs::metadata(&config) {
+            Ok(meta) if meta.is_file() => {
+                has_override = true;
+                stamp.push_str("|ws:");
+                stamp_config(stamp, &config)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("auth_metadata_unavailable"),
+        }
+    }
+    Ok(has_override)
+}
+
 pub(crate) fn binding(
     provider: Option<&str>,
     workspace: Option<&Path>,
@@ -364,30 +397,38 @@ pub(crate) fn binding(
         return Err("unsupported_auth_context");
     }
     let workspace = std::fs::canonicalize(workspace).map_err(|_| "unsupported_auth_context")?;
-    let mut stamp = format!("{}|{}|", home.display(), workspace.display());
+    let canonical_home = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+    let user_home = crate::development_profile::home()
+        .or_else(dirs::home_dir)
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+    let mut stamp = format!("{}|", home.display());
     let mut legacy_stamp = stamp.clone();
     let (legacy_auth, auth_identity) = stamp_file(&mut stamp, &home.join("auth.json"))?;
     legacy_stamp.push_str(&legacy_auth);
     let mut config_stamp = String::new();
     stamp_config(&mut config_stamp, &home.join("config.toml"))?;
-    // Project config can override the native account route. Include all ancestors
-    // so changing/removing an identity-relevant override invalidates old snapshots immediately.
-    for ancestor in workspace.ancestors() {
-        let config = ancestor.join(".codex/config.toml");
-        if config != home.join("config.toml") {
-            stamp_config(&mut config_stamp, &config)?;
-        }
-    }
+    let has_workspace_override = stamp_workspace_configs(
+        &mut config_stamp,
+        &canonical_home,
+        user_home.as_deref(),
+        &workspace,
+    )?;
     stamp.push_str(&config_stamp);
     legacy_stamp.push_str(&config_stamp);
     let stamp = format!("{:x}", Sha256::digest(stamp.as_bytes()));
     let legacy_stamp = format!("{:x}", Sha256::digest(legacy_stamp.as_bytes()));
+    let run_dir = if has_workspace_override {
+        workspace.clone()
+    } else {
+        home.clone()
+    };
     Ok(Binding {
         legacy_stamp: (legacy_stamp != stamp).then_some(legacy_stamp),
         auth_identity,
         stamp,
         provider: provider.map(str::to_owned),
         home,
+        run_dir,
         workspace,
     })
 }
@@ -565,6 +606,7 @@ pub struct CodexQuotaState {
     persistence_loaded: std::sync::atomic::AtomicBool,
     persistence_dirty: std::sync::atomic::AtomicBool,
     persistence_warned: std::sync::atomic::AtomicBool,
+    post_turn_scheduled: std::sync::atomic::AtomicBool,
 }
 pub static STATE: LazyLock<Arc<CodexQuotaState>> =
     LazyLock::new(|| Arc::new(CodexQuotaState {
@@ -1046,6 +1088,120 @@ pub(crate) fn ingest_worker_observation(payload: &Value) {
     STATE.ingest_worker_payload(payload, Binding::current);
 }
 
+fn non_retryable_post_turn_error(code: &str) -> bool {
+    matches!(
+        code,
+        "auth_changed"
+            | "auth_metadata_unavailable"
+            | "provider_auth_unavailable"
+            | "custom_channel"
+            | "unsupported_auth_context"
+            | "cli_unavailable"
+            | "protection_unavailable"
+    )
+}
+
+fn recently_observed(stamp: &str, within_secs: u64) -> bool {
+    let now = now_seconds();
+    STATE
+        .cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(stamp)
+        .and_then(|entry| entry.snapshot.as_ref())
+        .and_then(|snapshot| snapshot.collected_at)
+        .is_some_and(|at| at <= now && now.saturating_sub(at) < within_secs)
+}
+
+/// Fallback refresh of the shared local Codex quota after any Codex turn finishes.
+/// Official conversations usually push `account/rateLimits/updated` directly; if a
+/// recent push already arrived (< 20s), this skips spawning an extra app-server.
+/// Multiple turns inside the 120s cooldown coalesce into a single trailing refresh.
+pub(crate) fn schedule_post_turn_refresh() {
+    if cfg!(test) {
+        return;
+    }
+    let has_listener = STATE
+        .changed
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_some();
+    if !has_listener {
+        return;
+    }
+    let Ok(bound) = binding(Some(crate::config::LOCAL_PROVIDER_ID), None) else {
+        return;
+    };
+    if recently_observed(&bound.stamp, 20) {
+        return;
+    }
+    let delay = {
+        let cache = STATE.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = cache.get(&bound.stamp) {
+            if entry
+                .snapshot
+                .as_ref()
+                .and_then(|snap| snap.error_code)
+                .is_some_and(non_retryable_post_turn_error)
+            {
+                return;
+            }
+            entry
+                .last_attempt
+                .and_then(|at| COOLDOWN.checked_sub(at.elapsed()))
+                .unwrap_or(Duration::ZERO)
+        } else {
+            Duration::ZERO
+        }
+    };
+    if STATE
+        .post_turn_scheduled
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let state = Arc::clone(&STATE);
+    tauri::async_runtime::spawn(async move {
+        struct ResetFlag(Arc<CodexQuotaState>);
+        impl Drop for ResetFlag {
+            fn drop(&mut self) {
+                self.0
+                    .post_turn_scheduled
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _reset = ResetFlag(Arc::clone(&state));
+        if !delay.is_zero() {
+            tokio::time::sleep(delay + Duration::from_secs(1)).await;
+        } else {
+            // Wait briefly for a trailing `account/rateLimits/updated` notification.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        let Ok(current) = binding(Some(crate::config::LOCAL_PROVIDER_ID), None) else {
+            return;
+        };
+        if recently_observed(&current.stamp, 20) {
+            return;
+        }
+        state.register_binding(&current);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(29),
+            state.read_bound(
+                &current.stamp,
+                crate::engine::codex_app::read_account_quota(&current),
+                || current.status(),
+            ),
+        )
+        .await;
+    });
+}
+
 #[tauri::command]
 pub async fn codex_quota_read(
     state: tauri::State<'_, Arc<CodexQuotaState>>,
@@ -1499,8 +1655,58 @@ mod tests {
             auth_identity: Some(format!("{:x}", Sha256::digest(b"fixture-account"))),
             provider: None,
             home: PathBuf::from("fixture-home"),
+            run_dir: PathBuf::from("fixture-workspace"),
             workspace: PathBuf::from("fixture-workspace"),
         }
+    }
+
+    #[test]
+    fn clean_workspaces_share_one_stamp_while_project_config_isolates() {
+        let scratch =
+            std::env::temp_dir().join(format!("ccgui-codex-quota-{}", uuid::Uuid::new_v4()));
+        let home = scratch.join(".codex");
+        let ws_a = scratch.join("project-a");
+        let ws_b = scratch.join("project-b");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        std::fs::write(home.join("config.toml"), "model = 'gpt-6.2-sol'\n").unwrap();
+
+        let stamp_for = |ws: &Path| {
+            let mut out = String::new();
+            let has_override =
+                stamp_workspace_configs(&mut out, &home, Some(&scratch), ws).unwrap();
+            (out, has_override)
+        };
+
+        let (a_stamp, a_override) = stamp_for(&ws_a);
+        let (b_stamp, b_override) = stamp_for(&ws_b);
+        let (home_stamp, home_override) = stamp_for(&home);
+        assert!(!a_override && !b_override && !home_override);
+        assert_eq!(a_stamp, b_stamp, "ordinary workspaces must share one codex account stamp");
+        assert_eq!(a_stamp, home_stamp, "settings view and ordinary workspaces must share one stamp");
+
+        // Adding a project-level `.codex/config.toml` isolates only that workspace.
+        std::fs::create_dir_all(ws_a.join(".codex")).unwrap();
+        std::fs::write(
+            ws_a.join(".codex/config.toml"),
+            "forced_chatgpt_workspace_id = 'org-special'\n",
+        )
+        .unwrap();
+        let (ws_a_isolated, ws_a_override) = stamp_for(&ws_a);
+        assert!(ws_a_override);
+        assert_ne!(ws_a_isolated, stamp_for(&ws_b).0);
+
+        // Non-official provider override in a project config fails closed.
+        std::fs::create_dir_all(ws_b.join(".codex")).unwrap();
+        std::fs::write(ws_b.join(".codex/config.toml"), "model_provider = 'relay'\n").unwrap();
+        let mut rejected = String::new();
+        assert_eq!(
+            stamp_workspace_configs(&mut rejected, &home, Some(&scratch), &ws_b),
+            Err("provider_auth_unavailable")
+        );
+
+        std::fs::remove_dir_all(&scratch).unwrap();
     }
 
     #[test]

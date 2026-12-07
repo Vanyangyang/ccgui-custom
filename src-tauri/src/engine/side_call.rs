@@ -20,15 +20,33 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 mod codex;
 mod agy;
 pub(crate) use agy::structured as agy_structured;
+pub(crate) use agy::handoff as agy_handoff;
 pub(crate) use agy::configuration_fingerprint as agy_configuration_fingerprint;
+pub(crate) use agy::NativeMemoryCall as AgyNativeMemoryCall;
 pub(crate) use agy::cleanup_orphans as cleanup_agy_observer_orphans;
 pub(crate) mod diagnostics;
 mod pi;
 
-/// Stdout cap: a structured answer is a few hundred bytes; anything far past
-/// that is not an answer worth parsing.
+/// Final structured answer cap: keep extracted structured payloads bounded.
 const MAX_OUTPUT: usize = 256 * 1024;
+/// Streaming protocol wire buffer cap (aligned with Codex SSE 8 MiB budget) so
+/// long stream-json / thinking / init envelopes never falsely truncate a valid answer.
+const MAX_STREAM_OUTPUT: usize = 8 * 1024 * 1024;
 const MAX_STDERR: usize = 64 * 1024;
+/// Sentinel value for side calls that run without a wall-clock or idle timeout
+/// (e.g. session `/handoff` distillation, which is explicitly cancellable by the user).
+pub(crate) const NO_TIMEOUT: Duration = Duration::MAX;
+
+pub(crate) fn is_unbounded_timeout(timeout: Duration) -> bool {
+    timeout == NO_TIMEOUT
+}
+
+pub(crate) fn bounded_timeout(timeout: Duration) -> Option<Duration> {
+    (!is_unbounded_timeout(timeout)).then_some(timeout)
+}
+
+/// Bound silent stalls on subprocess stdout for bounded side calls.
+const STDOUT_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Lives outside the runner's await so aborting the caller removes its own
 /// channel credentials just as a normal return does.
@@ -83,10 +101,23 @@ pub(crate) fn model_supports_effort(model: &str) -> bool {
     false
 }
 
-fn effective_effort<'a>(call: &'a StructuredCall<'_>, model: Option<&str>) -> Option<&'a str> {
-    model
-        .filter(|m| model_supports_effort(m))
-        .map(|_| super::claude::normalize_effort(call.effort.trim()).unwrap_or("low"))
+fn effective_effort<'a>(
+    call: &'a StructuredCall<'_>,
+    model: Option<&str>,
+) -> Result<Option<&'a str>, SideCallError> {
+    if !model.is_some_and(model_supports_effort) {
+        return Ok(None);
+    }
+    let trimmed = call.effort.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    super::claude::normalize_effort(trimmed)
+        .map(Some)
+        .map_err(|_| {
+            diagnostics::record("claude_invalid_effort");
+            SideCallError::InvalidRequest
+        })
 }
 
 #[derive(Debug)]
@@ -101,6 +132,8 @@ pub(crate) struct SideCallOutput {
 /// never logged: stderr may echo prompt content or channel credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SideCallError {
+    /// Deterministic caller/parameter contract violation (model, effort, payload bounds).
+    InvalidRequest,
     /// The selected source is disabled, unsupported or cannot resolve routing/auth.
     Unavailable,
     Timeout,
@@ -112,7 +145,48 @@ pub(crate) enum SideCallError {
 pub(crate) async fn claude_structured(
     call: StructuredCall<'_>,
 ) -> Result<SideCallOutput, SideCallError> {
-    let (built, cwd) = build(&call)?;
+    if let Some(limit) = bounded_timeout(call.timeout) {
+        diagnostics::deadline(limit);
+    }
+    diagnostics::active_phase("claude_prepare");
+    let selected = crate::claude_profiles::explicit_provider(call.provider_id.map(str::to_owned))
+        .map_err(|_| {
+            diagnostics::record("claude_profile_resolve");
+            SideCallError::Unavailable
+        })?;
+    let profile = crate::claude_profiles::find(&selected).map_err(|_| {
+        diagnostics::record("claude_profile_lookup");
+        SideCallError::Unavailable
+    })?;
+    let is_managed_profile = profile.is_some();
+    let (mut built, cwd) = build(
+        &StructuredCall {
+            provider_id: Some(&selected),
+            ..call
+        },
+        is_managed_profile,
+    )?;
+    if let Some(profile) = profile {
+        diagnostics::active_phase("claude_profile_verify");
+        let bin = built.command.as_std().get_program().to_string_lossy().into_owned();
+        let route = async {
+            crate::claude_profiles::configure(&mut built.command, &profile, &cwd)?;
+            crate::claude_profiles::verify_send(&profile, &cwd, &bin).await
+        }
+        .await;
+        if route.is_err() {
+            diagnostics::record("claude_profile_verify");
+            super::cleanup_staged_files(&built.cleanup_files);
+            return Err(SideCallError::Unavailable);
+        }
+        return tokio::select! {
+            result = run_built(built, &cwd, call.input, call.timeout) => result,
+            () = crate::claude_profiles::wait_for_proxy_loss() => {
+                diagnostics::record("claude_proxy_lost");
+                Err(SideCallError::Unavailable)
+            }
+        };
+    }
     run_built(built, &cwd, call.input, call.timeout).await
 }
 
@@ -120,7 +194,8 @@ pub(crate) async fn structured(
     engine: &str,
     call: StructuredCall<'_>,
 ) -> Result<SideCallOutput, SideCallError> {
-    tokio::time::timeout(call.timeout, async {
+    let limit = bounded_timeout(call.timeout);
+    let fut = async move {
         match engine {
             "claude" => claude_structured(call).await,
             "codex" if call.model.is_empty() => {
@@ -132,7 +207,11 @@ pub(crate) async fn structured(
             "pi" => pi::structured(call).await,
             _ => Err(SideCallError::Unavailable),
         }
-    }).await.map_err(|_| SideCallError::Timeout)?
+    };
+    match limit {
+        Some(limit) => tokio::time::timeout(limit, fut).await.map_err(|_| SideCallError::Timeout)?,
+        None => fut.await,
+    }
 }
 
 async fn run_built(
@@ -145,23 +224,27 @@ async fn run_built(
     run(built.command, cwd, input, timeout).await
 }
 
-fn build(call: &StructuredCall<'_>) -> Result<(BuiltCommand, std::path::PathBuf), SideCallError> {
-    let unavailable = |stage: &str, error: String| {
+fn build(
+    call: &StructuredCall<'_>,
+    managed_profile: bool,
+) -> Result<(BuiltCommand, std::path::PathBuf), SideCallError> {
+    let unavailable = |stage: &'static str, error: String| {
+        diagnostics::record(stage);
         eprintln!("[side-call] claude {stage}: {error}");
         SideCallError::Unavailable
     };
-    crate::config::ensure_engine_enabled("claude").map_err(|e| unavailable("disabled", e))?;
-    let provider =
-        crate::config::resolve_provider("claude", call.provider_id).map_err(|e| unavailable("channel", e))?;
+    crate::config::ensure_engine_enabled("claude").map_err(|e| unavailable("claude_disabled", e))?;
+    let provider = crate::config::resolve_provider("claude", call.provider_id)
+        .map_err(|e| unavailable("claude_channel", e))?;
     let mut channel_env = provider
         .as_ref()
         .map(|p| crate::provider_files::channel_env("claude", p))
         .transpose()
-        .map_err(|e| unavailable("channel env", e))?
+        .map_err(|e| unavailable("claude_channel_env", e))?
         .unwrap_or_default();
     let settings = crate::settings::read_settings().unwrap_or_default();
     let bin = super::engine_bin(&settings, "claude");
-    let (command, model) = channel_command(&bin, call, provider.as_ref(), &mut channel_env);
+    let (command, model) = channel_command_for(&bin, call, provider.as_ref(), &mut channel_env, managed_profile)?;
     let mut built = BuiltCommand {
         command,
         stdin_payload: None,
@@ -172,6 +255,8 @@ fn build(call: &StructuredCall<'_>) -> Result<(BuiltCommand, std::path::PathBuf)
     };
     let mut host_settings = Map::new();
     host_settings.insert("disableAllHooks".into(), Value::Bool(true));
+    host_settings.insert("ultracode".into(), Value::Bool(false));
+    host_settings.insert("workflowKeywordTriggerEnabled".into(), Value::Bool(false));
     match provider.as_ref() {
         Some(provider) => claude_channel::apply_side_call(
             &mut built,
@@ -182,7 +267,7 @@ fn build(call: &StructuredCall<'_>) -> Result<(BuiltCommand, std::path::PathBuf)
         )
         .map_err(|e| {
             super::cleanup_staged_files(&built.cleanup_files);
-            unavailable("channel overlay", e)
+            unavailable("claude_channel_overlay", e)
         })?,
         None => {
             built
@@ -196,35 +281,65 @@ fn build(call: &StructuredCall<'_>) -> Result<(BuiltCommand, std::path::PathBuf)
     let cwd = crate::paths::app_home().join("side-call");
     std::fs::create_dir_all(&cwd).map_err(|e| {
         super::cleanup_staged_files(&built.cleanup_files);
-        unavailable("cwd", e.to_string())
+        unavailable("claude_cwd", e.to_string())
     })?;
     Ok((built, cwd))
 }
 
+#[cfg(test)]
 fn channel_command(
     bin: &str,
     call: &StructuredCall<'_>,
     provider: Option<&Value>,
     channel_env: &mut HashMap<String, String>,
 ) -> (tokio::process::Command, Option<String>) {
-    let model = resolve_model(call.model, provider, channel_env);
+    channel_command_for(bin, call, provider, channel_env, false).expect("valid test effort")
+}
+
+fn channel_command_for(
+    bin: &str,
+    call: &StructuredCall<'_>,
+    provider: Option<&Value>,
+    channel_env: &mut HashMap<String, String>,
+    managed_profile: bool,
+) -> Result<(tokio::process::Command, Option<String>), SideCallError> {
+    let model = if managed_profile && provider.is_none() {
+        // Managed Claude accounts use their own CLAUDE_CONFIG_DIR; do not remap
+        // aliases through the default ~/.claude/settings.json.
+        let trimmed = call.model.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    } else {
+        resolve_model(call.model, provider, channel_env)
+    };
+    let effort = effective_effort(call, model.as_deref())?;
     // The process and staged settings must agree. Unsupported models must
     // not inherit the parent's or channel's effort override.
     channel_env.remove("CLAUDE_CODE_EFFORT_LEVEL");
-    if let Some(effort) = effective_effort(call, model.as_deref()) {
+    if let Some(effort) = effort {
         channel_env.insert("CLAUDE_CODE_EFFORT_LEVEL".into(), effort.into());
     }
-    let mut command = isolated_command(bin, call, model.as_deref());
+    let mut command = isolated_command_with_effort(bin, call, model.as_deref(), effort);
     for (key, value) in channel_env.iter() {
         command.env(key, value);
     }
-    (command, model)
+    Ok((command, model))
 }
 
+#[cfg(test)]
 fn isolated_command(
     bin: &str,
     call: &StructuredCall<'_>,
     model: Option<&str>,
+) -> tokio::process::Command {
+    let effort = effective_effort(call, model).expect("valid test effort");
+    isolated_command_with_effort(bin, call, model, effort)
+}
+
+fn isolated_command_with_effort(
+    bin: &str,
+    call: &StructuredCall<'_>,
+    model: Option<&str>,
+    effort: Option<&str>,
 ) -> tokio::process::Command {
     let mut command = command_for_binary(bin);
     command.env("CLAUDE_CODE_ENTRYPOINT", "ccgui");
@@ -248,7 +363,7 @@ fn isolated_command(
         command.arg("--model").arg(model);
     }
     command.env_remove("CLAUDE_CODE_EFFORT_LEVEL");
-    if let Some(effort) = effective_effort(call, model) {
+    if let Some(effort) = effort {
         command.arg("--effort").arg(effort);
         command.env("CLAUDE_CODE_EFFORT_LEVEL", effort);
     }
@@ -299,24 +414,65 @@ impl Drop for ProcessGuard {
     }
 }
 
-async fn read_capped(
+async fn read_stdout_bounded(
     mut pipe: impl AsyncRead + Unpin,
     cap: usize,
+    idle_timeout: Option<Duration>,
 ) -> Result<Vec<u8>, SideCallError> {
     let mut collected = Vec::new();
     let mut chunk = [0u8; 8192];
+    diagnostics::body_started();
     loop {
-        let read = pipe
-            .read(&mut chunk)
-            .await
-            .map_err(|_| SideCallError::Failed)?;
+        diagnostics::active_phase("stdout_wait");
+        let read_result = match idle_timeout {
+            Some(idle) => match tokio::time::timeout(idle, pipe.read(&mut chunk)).await {
+                Ok(res) => res,
+                Err(_) => {
+                    diagnostics::record("stdout_idle_timeout");
+                    return Err(SideCallError::Timeout);
+                }
+            },
+            None => pipe.read(&mut chunk).await,
+        };
+        let read = match read_result {
+            Ok(n) => n,
+            Err(_) => {
+                diagnostics::record("stdout_read");
+                return Err(SideCallError::Failed);
+            }
+        };
         if read == 0 {
             return Ok(collected);
         }
+        diagnostics::received_bytes(read);
         if read > cap - collected.len() {
+            diagnostics::record("stdout_limit");
             return Err(SideCallError::BadOutput);
         }
         collected.extend_from_slice(&chunk[..read]);
+    }
+}
+
+/// Retain the first `retain_cap` bytes of stderr for diagnostics and keep draining
+/// to EOF so chatty CLI warnings never deadlock or kill an otherwise healthy call.
+async fn drain_stderr_bounded(
+    mut pipe: impl AsyncRead + Unpin,
+    retain_cap: usize,
+) -> Result<(Vec<u8>, usize), SideCallError> {
+    let mut retained = Vec::new();
+    let mut total = 0usize;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = match pipe.read(&mut chunk).await {
+            Ok(0) => return Ok((retained, total)),
+            Ok(n) => n,
+            Err(_) => return Ok((retained, total)),
+        };
+        total = total.saturating_add(read);
+        if retained.len() < retain_cap {
+            let take = (retain_cap - retained.len()).min(read);
+            retained.extend_from_slice(&chunk[..take]);
+        }
     }
 }
 
@@ -367,7 +523,12 @@ pub(super) async fn run_with_parser_in_home(
         agy::isolate_homes(&mut command, home);
         agy::before_spawn(home)?;
     }
+    if let Some(limit) = bounded_timeout(timeout) {
+        diagnostics::deadline(limit);
+    }
+    diagnostics::active_phase("cli_spawn");
     let child = command.spawn().map_err(|e| {
+        diagnostics::record("cli_spawn");
         eprintln!("[side-call] {engine} spawn failed: {e}");
         SideCallError::Unavailable
     })?;
@@ -380,34 +541,47 @@ pub(super) async fn run_with_parser_in_home(
         #[cfg(not(windows))]
         agy::spawned(home, process.child.id())?;
     }
-    let mut stdin = process.child.stdin.take().ok_or(SideCallError::Failed)?;
-    let stdout = process.child.stdout.take().ok_or(SideCallError::Failed)?;
-    let stderr = process.child.stderr.take().ok_or(SideCallError::Failed)?;
-    let collected = tokio::time::timeout(timeout, async {
+    let mut stdin = process.child.stdin.take().ok_or_else(|| {
+        diagnostics::record("cli_stdio");
+        SideCallError::Failed
+    })?;
+    let stdout = process.child.stdout.take().ok_or_else(|| {
+        diagnostics::record("cli_stdio");
+        SideCallError::Failed
+    })?;
+    let stderr = process.child.stderr.take().ok_or_else(|| {
+        diagnostics::record("cli_stdio");
+        SideCallError::Failed
+    })?;
+    let idle_timeout = bounded_timeout(timeout).map(|_| STDOUT_IDLE_TIMEOUT);
+    let run_io = async {
         // Poll writes and both readers together: a CLI can emit diagnostics
         // before accepting stdin, and neither pipe may fill and deadlock it.
         tokio::try_join!(
             async {
-                stdin
-                    .write_all(input.as_bytes())
-                    .await
-                    .map_err(|_| SideCallError::Failed)?;
+                diagnostics::active_phase("stdin_write");
+                stdin.write_all(input.as_bytes()).await.map_err(|_| {
+                    diagnostics::record("stdin_write");
+                    SideCallError::Failed
+                })?;
                 drop(stdin);
                 Ok::<(), SideCallError>(())
             },
-            read_capped(stdout, MAX_OUTPUT),
-            read_capped(stderr, MAX_STDERR),
+            read_stdout_bounded(stdout, MAX_STREAM_OUTPUT, idle_timeout),
+            drain_stderr_bounded(stderr, MAX_STDERR),
             async {
-                process
-                    .child
-                    .wait()
-                    .await
-                    .map_err(|_| SideCallError::Failed)
+                process.child.wait().await.map_err(|_| {
+                    diagnostics::record("cli_wait");
+                    SideCallError::Failed
+                })
             },
         )
-    })
-    .await;
-    let (_, stdout, stderr, status) = match collected {
+    };
+    let collected = match bounded_timeout(timeout) {
+        Some(limit) => tokio::time::timeout(limit, run_io).await,
+        None => Ok(run_io.await),
+    };
+    let (_, stdout, (_stderr_sample, stderr_total), status) = match collected {
         Ok(Ok(output)) => output,
         error => {
             process.stop();
@@ -415,26 +589,30 @@ pub(super) async fn run_with_parser_in_home(
             // the caller aborts during this final wait as well.
             let _ = tokio::time::timeout(Duration::from_secs(2), process.child.wait()).await;
             return Err(match error {
-                Err(_) => SideCallError::Timeout,
+                Err(_) => {
+                    diagnostics::timed_out();
+                    SideCallError::Timeout
+                }
                 Ok(Err(error)) => error,
                 Ok(Ok(_)) => unreachable!(),
             });
         }
     };
     if !status.success() {
+        diagnostics::record("cli_exit_nonzero");
         eprintln!(
-            "[side-call] {engine} exited {status} (stderr {} bytes)",
-            stderr.len()
+            "[side-call] {engine} exited {status} (stderr {stderr_total} bytes)"
         );
         return Err(SideCallError::Failed);
     }
+    diagnostics::active_phase("parse_result");
     let parsed = parse(&stdout);
     if parsed.is_err() {
+        diagnostics::record("parse_result");
         // Exit status and the stderr length only: stderr may quote the prompt.
         eprintln!(
-            "[side-call] {engine} exited {} without a structured result (stderr {} bytes)",
-            status,
-            stderr.len()
+            "[side-call] {engine} exited {} without a structured result (stderr {stderr_total} bytes)",
+            status
         );
     }
     parsed
@@ -460,6 +638,10 @@ fn parse_result(stdout: &[u8]) -> Result<SideCallOutput, SideCallError> {
         .filter(|v| v.is_object())
         .cloned()
         .ok_or(SideCallError::BadOutput)?;
+    if serde_json::to_vec(&structured).map_or(true, |bytes| bytes.len() > MAX_OUTPUT) {
+        diagnostics::record("final_text_limit");
+        return Err(SideCallError::BadOutput);
+    }
     Ok(SideCallOutput {
         structured,
         usage: value.get("usage").cloned(),
@@ -505,32 +687,48 @@ pub(crate) fn cleanup_cursor_side_call_workspace(cursor_home: &Path, workspace: 
 struct CursorSideCallCleanup {
     cursor_home: PathBuf,
     workspace: PathBuf,
+    remove_workspace_dir: bool,
 }
 
 impl Drop for CursorSideCallCleanup {
     fn drop(&mut self) {
         cleanup_cursor_side_call_workspace(&self.cursor_home, &self.workspace);
+        if self.remove_workspace_dir {
+            let _ = std::fs::remove_dir_all(&self.workspace);
+        }
     }
 }
 
 /// One-shot Cursor CLI text call (`cursor-agent -p --output-format stream-json --mode ask`)
-/// running in `<app_home>/side-call`. Any session created by Cursor CLI is immediately
-/// removed from `~/.cursor/chats` and `~/.cursor/projects` upon completion or drop.
+/// running in an isolated per-call `<app_home>/side-call/cursor-<uuid>` directory so
+/// concurrent calls never delete each other's Cursor project state.
 pub(crate) async fn cursor_text_call(
     model: &str,
     input: &str,
     timeout: Duration,
 ) -> Result<String, SideCallError> {
+    if let Some(limit) = bounded_timeout(timeout) {
+        diagnostics::deadline(limit);
+    }
+    diagnostics::active_phase("cursor_prepare");
     let settings = crate::settings::read_settings().unwrap_or_default();
-    super::cursor::ensure_model_selected(&settings, Some(model))
-        .map_err(|_| SideCallError::Unavailable)?;
+    super::cursor::ensure_model_selected(&settings, Some(model)).map_err(|_| {
+        diagnostics::record("cursor_model_unavailable");
+        SideCallError::Unavailable
+    })?;
     let bin = super::engine_bin(&settings, "cursor");
-    let cwd = crate::paths::app_home().join("side-call");
-    std::fs::create_dir_all(&cwd).map_err(|_| SideCallError::Unavailable)?;
+    let cwd = crate::paths::app_home()
+        .join("side-call")
+        .join(format!("cursor-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&cwd).map_err(|_| {
+        diagnostics::record("cursor_workspace_create");
+        SideCallError::Unavailable
+    })?;
     let cursor_home = super::cursor::cursor_home();
     let _cleanup_guard = CursorSideCallCleanup {
         cursor_home,
         workspace: cwd.clone(),
+        remove_workspace_dir: true,
     };
     let command = cursor_text_command(&bin, model, &cwd);
     let output = run_with_parser(
@@ -549,7 +747,10 @@ pub(crate) async fn cursor_text_call(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .ok_or(SideCallError::BadOutput)
+        .ok_or_else(|| {
+            diagnostics::record("cursor_empty_result");
+            SideCallError::BadOutput
+        })
 }
 
 fn cursor_text_command(bin: &str, model: &str, cwd: &Path) -> tokio::process::Command {
@@ -660,7 +861,14 @@ pub(crate) fn parse_cursor_text_result_in(
             (!trimmed.is_empty()).then(|| trimmed.to_string())
         })
         .filter(|_| saw_success || !assistant_chunks.trim().is_empty())
-        .ok_or(SideCallError::BadOutput)?;
+        .ok_or_else(|| {
+            diagnostics::record("cursor_bad_output");
+            SideCallError::BadOutput
+        })?;
+    if final_text.len() > MAX_OUTPUT {
+        diagnostics::record("final_text_limit");
+        return Err(SideCallError::BadOutput);
+    }
 
     Ok(SideCallOutput {
         structured: serde_json::json!({ "text": final_text }),
@@ -843,7 +1051,7 @@ mod tests {
         std::io::stdin().read_to_string(&mut input).unwrap();
         if matches!(
             mode.as_str(),
-            "hang" | "oversized_stdout" | "oversized_stderr"
+            "hang" | "oversized_stdout"
         ) {
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             command
@@ -868,16 +1076,26 @@ mod tests {
             }
             if mode == "oversized_stdout" {
                 std::io::stdout()
-                    .write_all(&vec![b'x'; MAX_OUTPUT + 1])
+                    .write_all(&vec![b'x'; MAX_STREAM_OUTPUT + 1])
                     .unwrap();
                 std::io::stdout().flush().unwrap();
-            } else if mode == "oversized_stderr" {
-                std::io::stderr()
-                    .write_all(&vec![b'x'; MAX_STDERR + 1])
-                    .unwrap();
-                std::io::stderr().flush().unwrap();
             }
             std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        if mode == "oversized_stderr" {
+            std::io::stderr()
+                .write_all(&vec![b'w'; MAX_STDERR * 2 + 17])
+                .unwrap();
+            std::io::stderr().flush().unwrap();
+            println!(
+                "\n{}",
+                serde_json::json!({
+                    "type": "result", "subtype": "success", "is_error": false,
+                    "structured_output": { "action": "keep", "title": "chatty-stderr" }
+                })
+            );
+            std::io::stdout().flush().unwrap();
             return;
         }
         if mode == "success" || mode == "nonzero" {
@@ -1020,17 +1238,92 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_stdout_and_stderr_stop_the_tree_before_the_timeout() {
-        for mode in ["oversized_stdout", "oversized_stderr"] {
-            let dir = FixtureDir::new();
-            let (built, staged, unrelated) = dir.built(mode);
-            let result = run_built(built, &dir.0, "fixture", Duration::from_secs(10)).await;
-            assert_eq!(result.unwrap_err(), SideCallError::BadOutput);
-            let pids = wait_for_tree(&dir.0).await;
-            assert_tree_stopped(&pids).await;
-            assert!(!staged.exists());
-            assert!(unrelated.exists());
+    async fn oversized_stdout_stops_the_tree_and_chatty_stderr_still_succeeds() {
+        let dir = FixtureDir::new();
+        let (built, staged, unrelated) = dir.built("oversized_stdout");
+        let result = run_built(built, &dir.0, "fixture", Duration::from_secs(10)).await;
+        assert_eq!(result.unwrap_err(), SideCallError::BadOutput);
+        let pids = wait_for_tree(&dir.0).await;
+        assert_tree_stopped(&pids).await;
+        assert!(!staged.exists());
+        assert!(unrelated.exists());
+
+        let dir = FixtureDir::new();
+        let (built, staged, unrelated) = dir.built("oversized_stderr");
+        let result = run_built(built, &dir.0, "fixture", Duration::from_secs(10))
+            .await
+            .expect("stderr over 64 KiB must keep draining without killing the call");
+        assert_eq!(result.structured["title"], "chatty-stderr");
+        assert!(!staged.exists());
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn claude_side_call_rejects_unsupported_effort_instead_of_rewriting_to_low() {
+        let schema = serde_json::json!({"type": "object"});
+        for bad in ["none", "off", "minimal", "bogus"] {
+            let call = StructuredCall {
+                provider_id: None,
+                system_prompt: "prompt",
+                input: "input",
+                json_schema: &schema,
+                model: "opus",
+                effort: bad,
+                timeout: Duration::from_secs(5),
+            };
+            assert_eq!(
+                effective_effort(&call, Some("claude-opus-5-5")).unwrap_err(),
+                SideCallError::InvalidRequest,
+                "effort={bad}"
+            );
         }
+        let empty = StructuredCall {
+            provider_id: None,
+            system_prompt: "prompt",
+            input: "input",
+            json_schema: &schema,
+            model: "opus",
+            effort: "",
+            timeout: Duration::from_secs(5),
+        };
+        assert_eq!(effective_effort(&empty, Some("claude-opus-5-5")).unwrap(), None);
+    }
+
+    #[test]
+    fn claude_managed_profile_skips_default_native_alias_remap() {
+        let schema = serde_json::json!({"type": "object"});
+        let call = StructuredCall {
+            provider_id: Some("claude_profile_work"),
+            system_prompt: "prompt",
+            input: "input",
+            json_schema: &schema,
+            model: "sonnet",
+            effort: "medium",
+            timeout: Duration::from_secs(5),
+        };
+        let mut env = HashMap::new();
+        let (cmd, model) = channel_command_for("fixture-claude", &call, None, &mut env, true).unwrap();
+        assert_eq!(model.as_deref(), Some("sonnet"));
+        let args: Vec<_> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.windows(2).any(|w| w == ["--model", "sonnet"]));
+    }
+
+    #[tokio::test]
+    async fn read_stdout_bounded_times_out_on_idle_pipe_and_accepts_large_wire_payload() {
+        let (tx, rx) = tokio::io::duplex(64);
+        let err = read_stdout_bounded(rx, MAX_STREAM_OUTPUT, Some(Duration::from_millis(40)))
+            .await
+            .unwrap_err();
+        assert_eq!(err, SideCallError::Timeout);
+        drop(tx);
+
+        // Large wire payload (>256 KiB, <8 MiB) succeeds at pipe layer.
+        let large = vec![b' '; MAX_OUTPUT + 4096];
+        let mut cursor = std::io::Cursor::new(large.clone());
+        let read = read_stdout_bounded(&mut cursor, MAX_STREAM_OUTPUT, Some(Duration::from_secs(1)))
+            .await
+            .unwrap();
+        assert_eq!(read.len(), large.len());
     }
 
     #[tokio::test]
@@ -1121,5 +1414,21 @@ mod tests {
         assert!(!cursor_home.join("projects").join(&slug).exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unbounded_timeout_skips_stdout_idle_cutoff() {
+        assert!(is_unbounded_timeout(NO_TIMEOUT));
+        assert!(bounded_timeout(NO_TIMEOUT).is_none());
+        assert_eq!(bounded_timeout(Duration::from_secs(30)), Some(Duration::from_secs(30)));
+
+        let (mut writer, reader) = tokio::io::duplex(256);
+        let producer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(900)).await;
+            let _ = writer.write_all(b"delayed-ok").await;
+        });
+        let collected = read_stdout_bounded(reader, 1024, None).await.unwrap();
+        producer.await.unwrap();
+        assert_eq!(collected, b"delayed-ok");
     }
 }

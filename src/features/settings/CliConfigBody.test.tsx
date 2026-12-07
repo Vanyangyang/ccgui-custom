@@ -11,6 +11,7 @@ const CURRENCY_AMOUNT_RE = /\$\d[\d,]*\.\d{2}/;
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
+    claudeProfileDiscover: vi.fn(async () => ({ candidates: [] })),
     // The bin-path / custom-models rows read AppSettings on mount.
     getAppSettings: vi.fn(() => Promise.resolve({ customModels: {}, customModelLabels: {} })),
     updateAppSettings: vi.fn(() => Promise.resolve()),

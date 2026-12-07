@@ -15,6 +15,36 @@ const MAX_COUNT: u64 = MAX_SAFE_INTEGER;
 /// back-to-back synchronous test calls from observing a zero post-ready window.
 const MIN_STARTUP_STRIP_MS: f64 = 20.0;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CacheHitSummary {
+    pub requests: usize,
+    pub first_input: u64,
+    pub first_cached: u64,
+    pub subsequent_requests: usize,
+    pub subsequent_input: u64,
+    pub subsequent_cached: u64,
+}
+
+impl CacheHitSummary {
+    pub(super) fn first_hit_pct(&self) -> f64 {
+        let denom = self.first_input.saturating_add(self.first_cached);
+        if denom == 0 {
+            0.0
+        } else {
+            (self.first_cached as f64) * 100.0 / (denom as f64)
+        }
+    }
+
+    pub(super) fn subsequent_hit_pct(&self) -> f64 {
+        let denom = self.subsequent_input.saturating_add(self.subsequent_cached);
+        if denom == 0 {
+            0.0
+        } else {
+            (self.subsequent_cached as f64) * 100.0 / (denom as f64)
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct AgyThroughput {
     started: Option<Instant>,
@@ -287,12 +317,15 @@ impl AgyThroughput {
         let mut input = 0u64;
         let mut output = 0u64;
         let mut cache = 0u64;
+        let mut cache_complete = true;
         let mut thinking = 0u64;
         let mut saw_thinking = false;
         for (_, usage) in self.steps.values() {
             input = input.checked_add(count(usage, "input_tokens")?)?;
             output = output.checked_add(count(usage, "output_tokens")?)?;
-            cache = cache.checked_add(count(usage, "cached_input_tokens").unwrap_or(0))?;
+            let cache_count = count(usage, "cached_input_tokens");
+            cache_complete &= cache_count.is_some();
+            cache = cache.checked_add(cache_count.unwrap_or(0))?;
             if let Some(t) = count(usage, "thinking_tokens") {
                 thinking = thinking.checked_add(t)?;
                 if t > 0 {
@@ -309,10 +342,13 @@ impl AgyThroughput {
         let mut out = json!({
             "input_tokens": input,
             "output_tokens": output,
-            "cached_input_tokens": cache,
-            "cache_read_input_tokens": cache,
             "total_tokens": total,
+            "cache_counts_complete": cache_complete,
         });
+        if cache_complete || cache > 0 {
+            out["cached_input_tokens"] = json!(cache);
+            out["cache_read_input_tokens"] = json!(cache);
+        }
         if saw_thinking {
             out["thinking_tokens"] = json!(thinking);
             out["reasoning_output_tokens"] = json!(thinking);
@@ -419,11 +455,51 @@ impl AgyThroughput {
         usage
     }
 
+    pub(super) fn cache_hit_summary(&self) -> Option<CacheHitSummary> {
+        let mut iter = self.steps.values().filter_map(|(_, usage)| {
+            let input = count(usage, "input_tokens")?;
+            let cached = count(usage, "cached_input_tokens").unwrap_or(0);
+            Some((input, cached))
+        });
+        let (first_input, first_cached) = iter.next()?;
+        let mut subsequent_requests = 0usize;
+        let mut subsequent_input = 0u64;
+        let mut subsequent_cached = 0u64;
+        for (input, cached) in iter {
+            subsequent_requests += 1;
+            subsequent_input = subsequent_input.saturating_add(input);
+            subsequent_cached = subsequent_cached.saturating_add(cached);
+        }
+        Some(CacheHitSummary {
+            requests: 1 + subsequent_requests,
+            first_input,
+            first_cached,
+            subsequent_requests,
+            subsequent_input,
+            subsequent_cached,
+        })
+    }
+
     pub(super) fn finish(&mut self, partial: bool, now: Instant) -> Option<Value> {
         if self.ended {
             return None;
         }
         self.ended = true;
+        #[cfg(not(test))]
+        if let Some(cache) = self.cache_hit_summary() {
+            eprintln!(
+                "[perf] agy_cache requests={} first_in={} first_cached={} first_hit_pct={:.1} sub_reqs={} sub_in={} sub_cached={} sub_hit_pct={:.1} partial={}",
+                cache.requests,
+                cache.first_input,
+                cache.first_cached,
+                cache.first_hit_pct(),
+                cache.subsequent_requests,
+                cache.subsequent_input,
+                cache.subsequent_cached,
+                cache.subsequent_hit_pct(),
+                partial,
+            );
+        }
         let wall_ms = self.offset_ms(now);
         if partial {
             self.tools.close_all(wall_ms);
@@ -519,6 +595,20 @@ mod tests {
         assert!(tracker
             .finish(false, now + Duration::from_secs(8))
             .is_none());
+    }
+
+    #[test]
+    fn cache_count_marks_a_missing_agy_step_without_discarding_known_tokens() {
+        let (mut tracker, now) = tracker();
+        boundary(&mut tracker, 10, now);
+        tracker.step(&step(11, "agent_response", 20), Some("root"), now);
+        let mut missing_cache = step(12, "checkpoint", 2);
+        missing_cache["usage"].as_object_mut().unwrap().remove("cache_read_tokens");
+        tracker.step(&missing_cache, Some("root"), now);
+        let usage = tracker.usage(None);
+        assert_eq!(usage["cache_read_input_tokens"], 60);
+        assert_eq!(usage["output_tokens"], 22);
+        assert_eq!(usage["cache_counts_complete"], false);
     }
 
     #[test]
@@ -808,5 +898,41 @@ mod tests {
             tracker.step(&step(1, "agent_response", 20), Some("root"), now);
             assert_eq!(tracker.usage(None)["context_usage"]["output_tokens"], 30);
         }
+    }
+
+    #[test]
+    fn cache_hit_summary_separates_first_and_subsequent_requests() {
+        let (mut tracker, now) = tracker();
+        boundary(&mut tracker, 0, now);
+        // Request 1: 400 uncached + 600 cached = 60.0%
+        tracker.step(
+            &json!({"step_type":"agent_response","step_index":1,"state":"DONE",
+                "usage":{"input_tokens":400,"output_tokens":50,"cache_read_tokens":600,"total_tokens":450}}),
+            Some("root"),
+            now,
+        );
+        // Request 2: 100 uncached + 900 cached
+        tracker.step(
+            &json!({"step_type":"agent_response","step_index":2,"state":"DONE",
+                "usage":{"input_tokens":100,"output_tokens":30,"cache_read_tokens":900,"total_tokens":130}}),
+            Some("root"),
+            now,
+        );
+        // Request 3: 100 uncached + 900 cached -> subsequent = 200 in, 1800 cached = 90.0%
+        tracker.step(
+            &json!({"step_type":"agent_response","step_index":3,"state":"DONE",
+                "usage":{"input_tokens":100,"output_tokens":20,"cache_read_tokens":900,"total_tokens":120}}),
+            Some("root"),
+            now,
+        );
+        let summary = tracker.cache_hit_summary().expect("cache hit summary");
+        assert_eq!(summary.requests, 3);
+        assert_eq!(summary.first_input, 400);
+        assert_eq!(summary.first_cached, 600);
+        assert!((summary.first_hit_pct() - 60.0).abs() < 0.01);
+        assert_eq!(summary.subsequent_requests, 2);
+        assert_eq!(summary.subsequent_input, 200);
+        assert_eq!(summary.subsequent_cached, 1800);
+        assert!((summary.subsequent_hit_pct() - 90.0).abs() < 0.01);
     }
 }

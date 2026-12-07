@@ -15,6 +15,7 @@ const sample: ThroughputSample = {
   generation: { outputTokens: 100, elapsedMs: 2000 },
   generationReason: null,
   model: "gpt-5.4",
+  verifiedToolTiming: true,
   breakdown: { modelMs: 10_000, toolMs: 5_000, waitMs: 2_000, startupMs: 3_000, wallMs: 20_000 },
 };
 
@@ -30,6 +31,7 @@ describe("composer throughput status", () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
   const render = async (value?: ThroughputSample) => {
@@ -46,12 +48,12 @@ describe("composer throughput status", () => {
     await render(sample);
     expect(container.textContent).toBe("Turn 10 tok/s");
     expect(container.querySelector("button")?.getAttribute("aria-label")).toContain("Turn complete");
-    expect(container.querySelector("button span")?.getAttribute("title")).toContain("active model inference time");
+    expect(container.querySelector("button span")?.getAttribute("title")).toContain("confirmed tool execution");
     const dialog = await open();
     expect(dialog.textContent).not.toContain("49.5");
     expect(dialog.textContent).not.toContain("model generation speed is unavailable");
     expect(dialog.textContent).not.toContain("Observed stream rate");
-    expect(dialog.textContent).toContain("Model 10.0s · Tools 5.0s · Wait 2.0s · Startup 3.0s · Wall 20.0s");
+    expect(dialog.textContent).toContain("Remaining turn time 10.0s · Tools 5.0s · Wait 2.0s · Startup 3.0s · Wall 20.0s");
     expect(dialog.textContent).toContain("End-to-end turn rate");
     expect(dialog.textContent).toContain("5 tok/s");
     expect(dialog.textContent).toContain("Source: Codex · gpt-5.4");
@@ -61,6 +63,7 @@ describe("composer throughput status", () => {
     for (const value of [
       undefined,
       { ...sample, status: "partial" as const },
+      { ...sample, verifiedToolTiming: undefined },
       { ...sample, outputTokens: 0 },
       { ...sample, elapsedMs: 800 },
       { ...sample, outputTokens: 25_000, elapsedMs: 1_000 },
@@ -72,6 +75,44 @@ describe("composer throughput status", () => {
       expect(container.textContent).toBe("");
       expect(container.querySelector("button")).toBeNull();
     }
+  });
+
+  it("prefers recent Codex text estimates and falls back to the latest native count after expiry", async () => {
+    vi.useFakeTimers();
+    const running = {
+      ...sample, status: "running" as const,
+      liveEstimate: { outputTokens: 54, elapsedMs: 1500, estimated: true as const },
+    };
+    await render({ ...running, verifiedToolTiming: undefined });
+    expect(container.textContent).toBe("");
+    await render(running);
+    expect(container.textContent).toBe("Text est. ~36 tok/s");
+    await act(async () => vi.advanceTimersByTime(2000));
+    expect(container.textContent).toBe("Turn est. ~10 tok/s");
+    await render({ ...running, liveEstimate: undefined });
+    expect(container.textContent).toBe("Turn est. ~10 tok/s");
+    await render({ ...running, liveEstimate: undefined, outputTokens: null });
+    expect(container.textContent).toBe("");
+  });
+
+  it("displays and updates native Codex rates from real worker sample shapes without text windows", async () => {
+    await i18n.changeLanguage("zh");
+    const running: ThroughputSample = {
+      ...sample, model: "gpt-6.2-sol", status: "running",
+      outputTokens: 350, elapsedMs: 6243,
+      breakdown: { modelMs: 6243, toolMs: 0, waitMs: 0, startupMs: 0, wallMs: 6243 },
+    };
+    await render(running);
+    expect(container.textContent).toBe("本轮暂计 ~56 tok/s");
+    const later = { ...running, outputTokens: 4985, elapsedMs: 39839,
+      breakdown: { modelMs: 39839, toolMs: 4391, waitMs: 0, startupMs: 0, wallMs: 44230 } };
+    await render(later);
+    expect(container.textContent).toBe("本轮暂计 ~125 tok/s");
+    const dialog = await open();
+    expect(dialog.textContent).toContain("本轮吞吐~125 tok/s");
+    expect(dialog.textContent).toContain("随原生用量报告更新");
+    await render({ ...later, status: "complete" });
+    expect(container.textContent).toBe("本轮 125 tok/s");
   });
 
   it("shows completed Claude response observations even if the turn later fails", async () => {

@@ -185,7 +185,8 @@ mod isolation_tests {
         assert_eq!(view.last_usage.as_ref().unwrap()["usage_scope"], "last_request");
         assert_eq!(
             view.turn_throughput,
-            Some(json!({ "output_tokens": 17, "elapsed_ms": 1000 }))
+            Some(json!({ "output_tokens": 17, "elapsed_ms": 1000, "verified_tool_timing": true,
+                "wall_ms": 1000.0, "tool_ms": 0.0, "wait_ms": 0.0, "startup_ms": 0.0 }))
         );
         let events = flushed(&core, &emitter);
         let text: Vec<_> = events.iter().filter(|(kind, _)| kind == "delta").map(|(_, data)| data.clone()).collect();
@@ -221,7 +222,8 @@ mod isolation_tests {
         assert_eq!(view.last_usage.as_ref().unwrap()["usage_scope"], "last_request");
         assert_eq!(
             view.turn_throughput,
-            Some(json!({ "output_tokens": 17, "elapsed_ms": 1000 }))
+            Some(json!({ "output_tokens": 17, "elapsed_ms": 1000, "verified_tool_timing": true,
+                "wall_ms": 1000.0, "tool_ms": 0.0, "wait_ms": 0.0, "startup_ms": 0.0 }))
         );
         let events = flushed(&core, &emitter);
         assert!(events.iter().any(|(kind, data)| kind == "delta" && data == "fast parent"));
@@ -275,7 +277,8 @@ mod isolation_tests {
         assert_eq!(done_usage["output_tokens"], json!(90));
         assert_eq!(
             done_usage["turn_throughput"],
-            json!({ "output_tokens": 6000, "elapsed_ms": 300_000 })
+            json!({ "output_tokens": 6000, "elapsed_ms": 300_000, "verified_tool_timing": true,
+                "wall_ms": 300_000.0, "tool_ms": 0.0, "wait_ms": 0.0, "startup_ms": 0.0 })
         );
 
         // 【Codex缺基线回归】恢复会话缺少基线时不附加 turn_throughput，避免伪造整轮效率。

@@ -10,6 +10,20 @@ export const USAGE_PART_LABEL_KEYS: Record<UsagePartKind, string> = {
   total: "chat.usageTokens",
 };
 
+/** Native context category ids shared by Cursor's conversation state and AGY's
+ *  ContextWindowMetadata breakdown; unknown ids fall back to the raw id. */
+export const CONTEXT_CATEGORY_LABEL_KEYS: Readonly<Record<string, string>> = {
+  system_prompt: "chat.cursorContextPartSystem",
+  tools: "chat.cursorContextPartTools",
+  rules: "chat.cursorContextPartRules",
+  skills: "chat.cursorContextPartSkills",
+  mcp: "chat.cursorContextPartMcp",
+  subagents: "chat.cursorContextPartSubagents",
+  summarized_conversation: "chat.cursorContextPartSummary",
+  conversation: "chat.cursorContextPartConversation",
+  uncategorized: "chat.cursorContextPartOther",
+};
+
 export interface UsageBreakdown {
   pct: number;
   parts: { kind: UsagePartKind; tokens: number }[];

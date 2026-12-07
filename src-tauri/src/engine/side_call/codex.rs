@@ -13,18 +13,44 @@ use super::{ProcessGuard, SideCallError, SideCallOutput, StructuredCall, MAX_OUT
 use crate::engine::{command_for_binary, SendRequest};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 const OPENAI_BASE: &str = "https://api.openai.com/v1";
 const CHATGPT_BASE: &str = "https://chatgpt.com/backend-api/codex";
 const MAX_CONFIG: usize = 1024 * 1024;
+const PREPARED_ROUTE_TTL: Duration = Duration::from_secs(90);
 // Reasoning and token events repeat metadata/text on the wire. The transport
 // budget must not use the much smaller final structured-answer budget.
 const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SSE_FRAME_BYTES: usize = 2 * 1024 * 1024;
+const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+
+fn is_handoff_schema(schema: &Value) -> bool {
+    let props = schema.get("properties").and_then(Value::as_object);
+    props.is_some_and(|p| p.contains_key("summary") && !p.contains_key("title") && !p.contains_key("action"))
+}
+
+fn call_originator(call: &StructuredCall<'_>) -> &'static str {
+    if is_handoff_schema(call.json_schema) {
+        "ccgui_handoff"
+    } else {
+        "ccgui_auto_title"
+    }
+}
+
+fn call_schema_name(call: &StructuredCall<'_>) -> &'static str {
+    if is_handoff_schema(call.json_schema) {
+        "session_handoff"
+    } else {
+        "session_title"
+    }
+}
 
 #[derive(PartialEq)]
 struct Route {
@@ -39,6 +65,173 @@ struct AuthSnapshot {
     token: String,
     user_agent: String,
     workspace_routing: Option<Value>,
+    oauth: Option<VerifiedOauth>,
+}
+
+struct VerifiedOauth {
+    account: String,
+    fedramp: bool,
+    file_hash: [u8; 32],
+}
+
+struct CachedPreparedRoute {
+    pre_key: [u8; 32],
+    auth_hash: Option<[u8; 32]>,
+    verified_at: Instant,
+    base: String,
+    headers: HeaderMap,
+}
+
+static PREPARED_ROUTE_CACHE: LazyLock<Mutex<Option<CachedPreparedRoute>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(bytes);
+    hash.finalize().into()
+}
+
+// This read only enables caching; it is not the authoritative auth check.
+// Missing/unreadable bytes must bypass reuse instead of failing before the CLI
+// and the strict OAuth snapshot validation have had a chance to run.
+async fn optional_auth_file_hash(
+    read: impl std::future::Future<Output = Result<Option<String>, SideCallError>>,
+) -> Option<[u8; 32]> {
+    read.await
+        .ok()
+        .flatten()
+        .map(|text| sha256_bytes(text.as_bytes()))
+}
+
+fn hash_len_bytes(hash: &mut Sha256, bytes: &[u8]) {
+    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
+fn preparation_pre_key(
+    home: &Path,
+    bin: &str,
+    native_text: &str,
+    config: &toml::Table,
+    explicit_env: &HashMap<String, String>,
+    needs_auth: bool,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<[u8; 32], SideCallError> {
+    let mut hash = Sha256::new();
+    hash_len_bytes(&mut hash, b"codex-prepared-route-v1");
+    hash_len_bytes(&mut hash, home.as_os_str().as_encoded_bytes());
+    hash_len_bytes(&mut hash, bin.as_bytes());
+    hash_len_bytes(&mut hash, native_text.as_bytes());
+    let config_bytes = serde_json::to_vec(config).map_err(|_| SideCallError::Unavailable)?;
+    hash_len_bytes(&mut hash, &config_bytes);
+    let mut sorted_env: Vec<_> = explicit_env.iter().collect();
+    sorted_env.sort_by(|a, b| a.0.cmp(b.0));
+    hash.update((sorted_env.len() as u64).to_le_bytes());
+    for (key, value) in sorted_env {
+        hash_len_bytes(&mut hash, key.as_bytes());
+        hash_len_bytes(&mut hash, value.as_bytes());
+    }
+    let mut route_env_keys = vec![
+        "OPENAI_API_KEY".to_owned(),
+        "OPENAI_BASE_URL".to_owned(),
+        "OPENAI_ORGANIZATION".to_owned(),
+        "OPENAI_PROJECT".to_owned(),
+    ];
+    if let Ok((_, Some(provider))) = selected_provider(config) {
+        if let Some(env_key) = optional_str(provider, "env_key")? {
+            route_env_keys.push(env_key.to_owned());
+        }
+        if let Some(env_headers) = provider
+            .get("env_http_headers")
+            .and_then(toml::Value::as_table)
+        {
+            for value in env_headers.values() {
+                if let Some(name) = value.as_str() {
+                    route_env_keys.push(name.to_owned());
+                }
+            }
+        }
+    }
+    route_env_keys.sort();
+    route_env_keys.dedup();
+    hash.update((route_env_keys.len() as u64).to_le_bytes());
+    for key in route_env_keys {
+        hash_len_bytes(&mut hash, key.as_bytes());
+        match env_lookup(&key) {
+            Some(value) => {
+                hash.update([1]);
+                hash_len_bytes(&mut hash, value.as_bytes());
+            }
+            None => hash.update([0]),
+        }
+    }
+    hash.update([u8::from(needs_auth)]);
+    Ok(hash.finalize().into())
+}
+
+fn lookup_prepared_route_in(
+    cache: &Mutex<Option<CachedPreparedRoute>>,
+    pre_key: &[u8; 32],
+    auth_hash: Option<[u8; 32]>,
+    now: Instant,
+) -> Option<(String, HeaderMap)> {
+    let mut guard = cache.lock().ok()?;
+    let entry = guard.as_ref()?;
+    if now.saturating_duration_since(entry.verified_at) >= PREPARED_ROUTE_TTL {
+        *guard = None;
+        return None;
+    }
+    if &entry.pre_key != pre_key || entry.auth_hash != auth_hash {
+        return None;
+    }
+    Some((entry.base.clone(), entry.headers.clone()))
+}
+
+fn store_prepared_route_in(
+    cache: &Mutex<Option<CachedPreparedRoute>>,
+    pre_key: [u8; 32],
+    auth_hash: Option<[u8; 32]>,
+    now: Instant,
+    base: &str,
+    headers: &HeaderMap,
+) {
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedPreparedRoute {
+            pre_key,
+            auth_hash,
+            verified_at: now,
+            base: base.to_owned(),
+            headers: headers.clone(),
+        });
+    }
+}
+
+fn invalidate_prepared_route_in(cache: &Mutex<Option<CachedPreparedRoute>>) {
+    if let Ok(mut guard) = cache.lock() {
+        *guard = None;
+    }
+}
+
+fn lookup_prepared_route(
+    pre_key: &[u8; 32],
+    auth_hash: Option<[u8; 32]>,
+    now: Instant,
+) -> Option<(String, HeaderMap)> {
+    lookup_prepared_route_in(&PREPARED_ROUTE_CACHE, pre_key, auth_hash, now)
+}
+
+fn store_prepared_route(
+    pre_key: [u8; 32],
+    auth_hash: Option<[u8; 32]>,
+    now: Instant,
+    base: &str,
+    headers: &HeaderMap,
+) {
+    store_prepared_route_in(&PREPARED_ROUTE_CACHE, pre_key, auth_hash, now, base, headers);
+}
+
+fn invalidate_prepared_route() {
+    invalidate_prepared_route_in(&PREPARED_ROUTE_CACHE);
 }
 
 fn traced<T>(stage: &'static str, result: Result<T, SideCallError>) -> Result<T, SideCallError> {
@@ -62,13 +255,18 @@ async fn completion_deadline<T>(
     timeout: std::time::Duration,
     operation: impl std::future::Future<Output = Result<T, SideCallError>>,
 ) -> Result<T, SideCallError> {
-    super::diagnostics::deadline(timeout);
-    let result = match tokio::time::timeout(timeout, operation).await {
-        Ok(result) => result,
-        Err(_) => {
-            super::diagnostics::timed_out();
-            Err(SideCallError::Timeout)
+    let result = match super::bounded_timeout(timeout) {
+        Some(limit) => {
+            super::diagnostics::deadline(limit);
+            match tokio::time::timeout(limit, operation).await {
+                Ok(result) => result,
+                Err(_) => {
+                    super::diagnostics::timed_out();
+                    Err(SideCallError::Timeout)
+                }
+            }
         }
+        None => operation.await,
     };
     traced("completion", result)
 }
@@ -110,30 +308,44 @@ fn serialized_preparation<'a, T: 'a>(
 
 async fn prepare(call: &StructuredCall<'_>) -> Result<(String, HeaderMap), SideCallError> {
     super::diagnostics::active_phase("configuration");
-    crate::config::ensure_engine_enabled("codex").map_err(|_| SideCallError::Unavailable)?;
-    let provider = crate::config::resolve_provider("codex", call.provider_id)
-        .map_err(|_| SideCallError::Unavailable)?;
-    let channel_env = provider
-        .as_ref()
-        .map(|provider| crate::provider_files::channel_env("codex", provider))
-        .transpose()
-        .map_err(|_| SideCallError::Unavailable)?
-        .unwrap_or_default();
+    let originator = call_originator(call);
+    traced(
+        "codex_disabled",
+        crate::config::ensure_engine_enabled("codex").map_err(|_| SideCallError::Unavailable),
+    )?;
+    let provider = traced(
+        "codex_channel",
+        crate::config::resolve_provider("codex", call.provider_id)
+            .map_err(|_| SideCallError::Unavailable),
+    )?;
+    let channel_env = traced(
+        "codex_channel_env",
+        provider
+            .as_ref()
+            .map(|provider| crate::provider_files::channel_env("codex", provider))
+            .transpose()
+            .map_err(|_| SideCallError::Unavailable),
+    )?
+    .unwrap_or_default();
     let home = crate::engine::codex_home();
-    let native_text = read_optional(&home.join("config.toml"))
-        .await?
+    let native_text = traced("codex_config_read", read_optional(&home.join("config.toml")).await)?
         .unwrap_or_default();
-    let mut config: toml::Table =
-        toml::from_str(&native_text).map_err(|_| SideCallError::Unavailable)?;
+    let mut config: toml::Table = traced(
+        "codex_config_parse",
+        toml::from_str(&native_text).map_err(|_| SideCallError::Unavailable),
+    )?;
     // This small transport cannot reproduce profiles, include layers or managed
     // configuration. Refuse them rather than guess which endpoint owns a key.
     if ["profile", "include", "config_files", "managed_config"]
         .iter()
         .any(|key| config.contains_key(*key))
     {
-        return Err(SideCallError::Unavailable);
+        return traced("codex_profile_unsupported", Err(SideCallError::Unavailable));
     }
-    let settings = crate::settings::read_settings().map_err(|_| SideCallError::Unavailable)?;
+    let settings = traced(
+        "codex_settings_read",
+        crate::settings::read_settings().map_err(|_| SideCallError::Unavailable),
+    )?;
     let bin = crate::engine::engine_bin(&settings, "codex");
     let mut command = command_for_binary(&bin);
     command.arg("app-server");
@@ -145,6 +357,7 @@ async fn prepare(call: &StructuredCall<'_>) -> Result<(String, HeaderMap), SideC
         // Use the actual channel contract, including flat-provider selection,
         // OPENAI_API_KEY precedence and literal-header relocation into env.
         let req = SendRequest {
+            role_policy: None,
             host_instructions: None,
             session_id: None,
             workspace: home.clone(),
@@ -160,32 +373,74 @@ async fn prepare(call: &StructuredCall<'_>) -> Result<(String, HeaderMap), SideC
             computer_use: None,
             allowed_tools: None,
         };
-        crate::engine::codex::apply_channel(&mut command, provider, &channel_env, &req)
-            .map_err(|_| SideCallError::Unavailable)?;
+        traced(
+            "codex_apply_channel",
+            crate::engine::codex::apply_channel(&mut command, provider, &channel_env, &req)
+                .map_err(|_| SideCallError::Unavailable),
+        )?;
     }
     crate::engine::codex_provider_env::apply(&mut command).await;
-    let explicit_env = routing_snapshot(&command, &mut config)?;
-    let route = resolve_route(&config, |key| {
-        explicit_env
-            .get(key)
-            .cloned()
-            .or_else(|| std::env::var(key).ok())
-    })?;
+    let explicit_env = traced("codex_routing_snapshot", routing_snapshot(&command, &mut config))?;
+    let route = traced(
+        "codex_route_resolve",
+        resolve_route(&config, |key| {
+            explicit_env
+                .get(key)
+                .cloned()
+                .or_else(|| std::env::var(key).ok())
+        }),
+    )?;
+    let needs_auth = route.key.is_none() && route.requires_auth;
+    if needs_auth
+        && config
+            .get("cli_auth_credentials_store")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|store| store != "file")
+    {
+        return traced(
+            "codex_credentials_store_unsupported",
+            Err(SideCallError::Unavailable),
+        );
+    }
+    let pre_key = traced(
+        "codex_pre_key",
+        preparation_pre_key(
+            &home,
+            &bin,
+            &native_text,
+            &config,
+            &explicit_env,
+            needs_auth,
+            |key| std::env::var(key).ok(),
+        ),
+    )?;
+    let pre_auth_hash = if needs_auth {
+        optional_auth_file_hash(read_optional(&home.join("auth.json"))).await
+    } else {
+        None
+    };
+    if !needs_auth || pre_auth_hash.is_some() {
+        if let Some((base, mut headers)) = lookup_prepared_route(&pre_key, pre_auth_hash, Instant::now()) {
+            if headers.contains_key("originator")
+                && matches!(
+                    headers.get("originator").and_then(|v| v.to_str().ok()),
+                    Some("ccgui_auto_title" | "ccgui_handoff")
+                )
+            {
+                headers.insert("originator", HeaderValue::from_static(originator));
+            }
+            return Ok((base, headers));
+        }
+    }
     // Every path, including explicit channel keys, checks the stock CLI's
     // managed effective config before a credential can reach HTTP.
     super::diagnostics::active_phase("auth_snapshot");
     let auth = traced(
         "auth_snapshot",
-        stock_snapshot(
-            command,
-            &home,
-            &config,
-            &explicit_env,
-            route.key.is_none() && route.requires_auth,
-        )
-        .await,
+        stock_snapshot(command, &home, &config, &explicit_env, needs_auth, originator).await,
     )?;
     super::diagnostics::active_phase("configuration");
+    let mut cache_auth_hash = None;
     let (base, headers) = if let Some(key) = route.key {
         let mut headers = route.headers;
         set_bearer(&mut headers, &key)?;
@@ -201,54 +456,65 @@ async fn prepare(call: &StructuredCall<'_>) -> Result<(String, HeaderMap), SideC
             .and_then(toml::Value::as_str)
             .is_some_and(|store| store != "file")
         {
-            return Err(SideCallError::Unavailable);
+            return traced(
+                "codex_credentials_store_unsupported",
+                Err(SideCallError::Unavailable),
+            );
         }
         // Ask the stock auth manager which identity wins. Reading an old
         // OPENAI_API_KEY field alone can bypass a selected ChatGPT identity.
-        let auth = auth.ok_or(SideCallError::Unavailable)?;
+        let auth = traced("codex_auth_missing", auth.ok_or(SideCallError::Unavailable))?;
         let mut headers = route.headers;
         if !headers.contains_key("user-agent") {
             insert_header(&mut headers, "user-agent", &auth.user_agent)?;
         }
         if !headers.contains_key("originator") {
-            headers.insert("originator", HeaderValue::from_static("ccgui_auto_title"));
+            headers.insert("originator", HeaderValue::from_static(originator));
         }
         if auth.mode == "apikey" {
             set_bearer(&mut headers, &auth.token)?;
+            // The RPC key has no verified file snapshot. Do not bind it to a
+            // later file hash and accidentally cache old headers as new auth.
             (route.base.unwrap_or_else(|| OPENAI_BASE.into()), headers)
         } else {
-            let latest = read_optional(&home.join("auth.json"))
-                .await?
-                .ok_or(SideCallError::Unavailable)?;
-            let latest: Value =
-                serde_json::from_str(&latest).map_err(|_| SideCallError::Unavailable)?;
-            ensure_file_oauth(&config, &latest)?;
-            let (account, fedramp) = oauth_metadata(&latest, &auth.token)?;
+            let oauth = traced("oauth_snapshot", auth.oauth.ok_or(SideCallError::Unavailable))?;
+            let account = oauth.account.as_str();
             set_bearer(&mut headers, &auth.token)?;
             headers.insert(
                 "chatgpt-account-id",
                 HeaderValue::from_str(account).map_err(|_| SideCallError::Unavailable)?,
             );
-            if fedramp {
+            if oauth.fedramp {
                 headers.insert("x-openai-fedramp", HeaderValue::from_static("true"));
             }
-            let base = oauth_route(
-                route.base.as_deref(),
-                auth.workspace_routing
-                    .as_ref()
-                    .ok_or(SideCallError::Unavailable)?,
-                account,
-                &mut headers,
+            let base = traced(
+                "codex_oauth_route",
+                oauth_route(
+                    route.base.as_deref(),
+                    auth.workspace_routing
+                        .as_ref()
+                        .ok_or(SideCallError::Unavailable)?,
+                    account,
+                    &mut headers,
+                ),
             )?;
+            cache_auth_hash = Some(oauth.file_hash);
             (base, headers)
         }
     };
+    if !needs_auth || cache_auth_hash.is_some() {
+        store_prepared_route(pre_key, cache_auth_hash, Instant::now(), &base, &headers);
+    }
     Ok((base, headers))
 }
 
 #[cfg(test)]
 #[path = "codex_concurrency_tests.rs"]
 mod concurrency_tests;
+
+#[cfg(test)]
+#[path = "codex_auth_snapshot_tests.rs"]
+mod auth_snapshot_tests;
 
 fn routing_snapshot(
     command: &tokio::process::Command,
@@ -714,6 +980,7 @@ async fn stock_snapshot(
     candidate: &toml::Table,
     explicit_env: &HashMap<String, String>,
     needs_auth: bool,
+    originator: &str,
 ) -> Result<Option<AuthSnapshot>, SideCallError> {
     // These are process-only overrides; user auth storage remains owned by
     // Codex. No thread/start, turn/start or chat registry is involved.
@@ -747,57 +1014,174 @@ async fn stock_snapshot(
     let mut stdin = guard.child.stdin.take().ok_or(SideCallError::Failed)?;
     let mut stdout = BufReader::new(guard.child.stdout.take().ok_or(SideCallError::Failed)?);
     let stderr = guard.child.stderr.take().ok_or(SideCallError::Failed)?;
-    let result = tokio::select! {
-        result = async {
-            // workspaceRouting is experimental in this version; stable schema
-            // exports omit it. Opt in only to read the auth owner's route.
-            traced("rpc_initialize_write", rpc_write(&mut stdin, json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"ccgui_auto_title","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}})).await)?;
-            let initialized = traced("rpc_initialize", rpc_reply(&mut stdout, 1).await)?;
-            let user_agent = initialized.get("userAgent").and_then(Value::as_str).ok_or(SideCallError::Unavailable)?;
-            traced("rpc_initialized_write", rpc_write(&mut stdin, json!({"method":"initialized","params":{}})).await)?;
-            traced("rpc_config_read_write", rpc_write(&mut stdin, json!({"id":2,"method":"config/read","params":{"includeLayers":false}})).await)?;
-            let effective = traced("rpc_config_read", rpc_reply(&mut stdout, 2).await)?;
-            traced("routing_config", validate_effective_routing(candidate, &effective, |key| explicit_env.get(key).cloned().or_else(|| std::env::var(key).ok())))?;
-            if !needs_auth { return Ok(None); }
-            traced("rpc_auth_status_write", rpc_write(&mut stdin, json!({"id":3,"method":"getAuthStatus","params":{"includeToken":true,"refreshToken":true}})).await)?;
-            let auth = traced("rpc_auth_status", rpc_reply(&mut stdout, 3).await)?;
-            let mode = auth.get("authMethod").and_then(Value::as_str).ok_or(SideCallError::Unavailable)?;
-            if !matches!(mode, "apikey" | "chatgpt") {
-                return Err(SideCallError::Unavailable);
-            }
-            let token = auth.get("authToken").and_then(Value::as_str).filter(|token| !token.is_empty()).ok_or(SideCallError::Unavailable)?;
-            let workspace_routing = if mode == "chatgpt" {
-                traced("rpc_account_read_write", rpc_write(&mut stdin, json!({"id":4,"method":"account/read","params":{"refreshToken":false}})).await)?;
-                let account = traced("rpc_account_read", rpc_reply(&mut stdout, 4).await)?;
-                if account.pointer("/account/type").and_then(Value::as_str) != Some("chatgpt") { return Err(SideCallError::Unavailable); }
-                Some(account.get("workspaceRouting").filter(|routing| routing.is_object()).cloned().ok_or(SideCallError::Unavailable)?)
-            } else { None };
-            Ok(Some(AuthSnapshot { mode: mode.to_owned(), token: token.to_owned(), user_agent: user_agent.to_owned(), workspace_routing }))
-        } => result,
-        _ = drain_stderr(stderr) => Err(SideCallError::Failed),
-    };
+    // Drain stderr continuously in the background without racing against the RPC:
+    // an early stderr EOF or >64 KiB of warnings must never abort a healthy auth handshake.
+    let stderr_drain = tokio::spawn(drain_stderr(stderr));
+    let result = async {
+        // workspaceRouting is experimental in this version; stable schema
+        // exports omit it. Opt in only to read the auth owner's route.
+        traced("rpc_initialize_write", rpc_write(&mut stdin, json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":originator,"version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}})).await)?;
+        let initialized = traced("rpc_initialize", rpc_reply(&mut stdout, 1).await)?;
+        let user_agent = initialized.get("userAgent").and_then(Value::as_str).ok_or(SideCallError::Unavailable)?;
+        traced("rpc_initialized_write", rpc_write(&mut stdin, json!({"method":"initialized","params":{}})).await)?;
+        traced("rpc_config_read_write", rpc_write(&mut stdin, json!({"id":2,"method":"config/read","params":{"includeLayers":false}})).await)?;
+        let effective = traced("rpc_config_read", rpc_reply(&mut stdout, 2).await)?;
+        traced("routing_config", validate_effective_routing(candidate, &effective, |key| explicit_env.get(key).cloned().or_else(|| std::env::var(key).ok())))?;
+        if !needs_auth { return Ok(None); }
+        let route = resolve_route(candidate, |key| explicit_env.get(key).cloned().or_else(|| std::env::var(key).ok()))?;
+        read_stock_auth(&mut stdin, &mut stdout, candidate, route.base.as_deref(), user_agent, || async {
+            read_optional(&home.join("auth.json")).await?.ok_or(SideCallError::Unavailable)
+        }).await.map(Some)
+    }
+    .await;
     guard.stop();
+    stderr_drain.abort();
     // Drop is the abort backstop. The enclosing total timeout includes reaping.
     let _ = guard.child.wait().await;
     result
 }
 
+// Keep RPC identity, routing and file metadata in one verified snapshot while
+// the auth owner is alive. An external refresh may rotate the file between RPCs;
+// only a same-account token mismatch permits one non-refreshing reread.
+async fn read_stock_auth<W, R, F, Fut>(
+    stdin: &mut W,
+    stdout: &mut BufReader<R>,
+    config: &toml::Table,
+    base: Option<&str>,
+    user_agent: &str,
+    mut read_file: F,
+) -> Result<AuthSnapshot, SideCallError>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<String, SideCallError>>,
+{
+    let mut account_anchor: Option<String> = None;
+    for attempt in 0..2u64 {
+        let auth_id = 3 + attempt * 2;
+        let account_id = auth_id + 1;
+        super::diagnostics::active_phase("rpc_auth_status");
+        traced(
+            "rpc_auth_status_write",
+            rpc_write(stdin, json!({
+                "id": auth_id,
+                "method": "getAuthStatus",
+                "params": {"includeToken": true, "refreshToken": attempt == 0}
+            })).await,
+        )?;
+        let auth = traced("rpc_auth_status", rpc_reply(stdout, auth_id).await)?;
+        let mode = traced(
+            "auth_mode",
+            auth.get("authMethod")
+                .and_then(Value::as_str)
+                .filter(|mode| *mode == "chatgpt" || (attempt == 0 && *mode == "apikey"))
+                .ok_or(SideCallError::Unavailable),
+        )?;
+        let token = traced(
+            "auth_token",
+            auth.get("authToken")
+                .and_then(Value::as_str)
+                .filter(|token| !token.is_empty())
+                .ok_or(SideCallError::Unavailable),
+        )?;
+        if mode == "apikey" {
+            return Ok(AuthSnapshot {
+                mode: mode.into(),
+                token: token.into(),
+                user_agent: user_agent.into(),
+                workspace_routing: None,
+                oauth: None,
+            });
+        }
+        super::diagnostics::active_phase("rpc_account_read");
+        traced(
+            "rpc_account_read_write",
+            rpc_write(stdin, json!({
+                "id": account_id,
+                "method": "account/read",
+                "params": {"refreshToken": false}
+            })).await,
+        )?;
+        let account = traced("rpc_account_read", rpc_reply(stdout, account_id).await)?;
+        traced(
+            "oauth_account_type",
+            if account.pointer("/account/type").and_then(Value::as_str) == Some("chatgpt") {
+                Ok(())
+            } else {
+                Err(SideCallError::Unavailable)
+            },
+        )?;
+        let routing = traced(
+            "oauth_routing",
+            account.get("workspaceRouting")
+                .filter(|routing| routing.is_object())
+                .ok_or(SideCallError::Unavailable),
+        )?;
+        let selected = traced(
+            "oauth_account",
+            routing.get("chatgptAccountId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty() && id.trim() == *id)
+                .ok_or(SideCallError::Unavailable),
+        )?;
+        if account_anchor.as_deref().is_some_and(|anchor| anchor != selected) {
+            return traced("oauth_account_changed", Err(SideCallError::Unavailable));
+        }
+        account_anchor.get_or_insert_with(|| selected.to_owned());
+        super::diagnostics::active_phase("oauth_file_read");
+        let text = traced("oauth_file_read", read_file().await)?;
+        let file: Value = traced(
+            "oauth_file_json",
+            serde_json::from_str(&text).map_err(|_| SideCallError::Unavailable),
+        )?;
+        traced("oauth_file_identity", ensure_file_oauth(config, &file))?;
+        let file_token = file.pointer("/tokens/access_token")
+            .and_then(Value::as_str)
+            .ok_or(SideCallError::Unavailable)?;
+        // Validate all metadata and routing even on mismatch: a malformed or
+        // changed identity must never become a reason to retry authentication.
+        let (file_account, fedramp) = traced(
+            "oauth_file_metadata",
+            oauth_metadata(&file, file_token),
+        )?;
+        if file_account != selected {
+            return traced("oauth_account_changed", Err(SideCallError::Unavailable));
+        }
+        traced(
+            "oauth_routing",
+            oauth_route(base, routing, file_account, &mut HeaderMap::new()),
+        )?;
+        if file_token == token {
+            return Ok(AuthSnapshot {
+                mode: mode.into(),
+                token: token.into(),
+                user_agent: user_agent.into(),
+                workspace_routing: Some(routing.clone()),
+                oauth: Some(VerifiedOauth {
+                    account: file_account.into(),
+                    fedramp,
+                    file_hash: sha256_bytes(text.as_bytes()),
+                }),
+            });
+        }
+        // Do not record a recoverable mismatch as the call's first failure.
+    }
+    traced("oauth_token_mismatch", Err(SideCallError::Unavailable))
+}
+
 async fn drain_stderr(mut pipe: impl AsyncRead + Unpin) {
     let mut bytes = [0u8; 4096];
-    let mut total = 0usize;
     while let Ok(count) = pipe.read(&mut bytes).await {
         if count == 0 {
-            break;
-        }
-        total += count;
-        if total > super::MAX_STDERR {
             break;
         }
     }
 }
 
 async fn rpc_write(
-    pipe: &mut tokio::process::ChildStdin,
+    pipe: &mut (impl AsyncWrite + Unpin),
     value: Value,
 ) -> Result<(), SideCallError> {
     let mut bytes = serde_json::to_vec(&value).map_err(|_| SideCallError::Failed)?;
@@ -809,7 +1193,7 @@ async fn rpc_write(
 }
 
 async fn rpc_reply(
-    pipe: &mut BufReader<tokio::process::ChildStdout>,
+    pipe: &mut BufReader<impl AsyncRead + Unpin>,
     id: u64,
 ) -> Result<Value, SideCallError> {
     let mut total = 0usize;
@@ -867,14 +1251,14 @@ fn request_body(call: &StructuredCall<'_>) -> Result<Value, SideCallError> {
             "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
         )
     {
-        return Err(SideCallError::Unavailable);
+        return Err(SideCallError::InvalidRequest);
     }
     Ok(json!({
         "model":call.model,"instructions":call.system_prompt,
         "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":call.input}]}],
         "tools":[],"tool_choice":"auto","parallel_tool_calls":false,
         "reasoning":{"effort":call.effort},"store":false,"stream":true,"include":[],
-        "text":{"format":{"type":"json_schema","strict":true,"name":"session_title","schema":call.json_schema}}
+        "text":{"format":{"type":"json_schema","strict":true,"name":call_schema_name(call),"schema":call.json_schema}}
     }))
 }
 
@@ -904,10 +1288,14 @@ async fn complete_http(
     )?;
     super::diagnostics::record_http_status(response.status().as_u16());
     if !response.status().is_success() {
+        let status_code = response.status().as_u16();
+        if matches!(status_code, 401 | 403) {
+            invalidate_prepared_route();
+        }
         super::diagnostics::record("http_status");
         eprintln!(
             "[side-call] codex stage=http_status error=Failed status={}",
-            response.status().as_u16()
+            status_code
         );
         return Err(SideCallError::Failed);
     }
@@ -948,12 +1336,21 @@ async fn complete_http(
     let mut total = 0usize;
     let mut prefix_checked = false;
     super::diagnostics::body_started();
+    let idle_timeout = super::bounded_timeout(call.timeout).map(|_| SSE_IDLE_TIMEOUT);
     loop {
         super::diagnostics::active_phase(if sse { "http_stream_wait" } else { "http_json_body_wait" });
-        let Some(chunk) = traced(
-            "http_stream_read",
-            response.chunk().await.map_err(|_| SideCallError::Failed),
-        )? else { break; };
+        let next_chunk = match idle_timeout {
+            Some(idle) => match tokio::time::timeout(idle, response.chunk()).await {
+                Ok(chunk) => chunk,
+                Err(_) => return traced("http_stream_idle_timeout", Err(SideCallError::Timeout)),
+            },
+            None => response.chunk().await,
+        };
+        let chunk = match next_chunk {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(_) => return traced("http_stream_read", Err(SideCallError::Failed)),
+        };
         super::diagnostics::received_bytes(chunk.len());
         total = total
             .checked_add(chunk.len())
@@ -1346,11 +1743,11 @@ mod tests {
             let body = request_body(&selected)?;
             assert_eq!(body["model"], "gpt-6.1-sol");
             assert_eq!(body["reasoning"]["effort"], "max");
-            tokio::time::sleep(Duration::from_secs(61)).await;
+            tokio::time::sleep(Duration::from_secs(720)).await;
             let terminal = json!({"type":"response.completed", "response":completed(r#"{"summary":"保留完整摘要和待验证事项。"}"#)});
             SseState::default().frame(&format!("data: {terminal}"))?.ok_or(SideCallError::BadOutput)
         }).await.unwrap();
-        assert_eq!(started.elapsed(), Duration::from_secs(61));
+        assert_eq!(started.elapsed(), Duration::from_secs(720));
         assert_eq!(output.structured["summary"], "保留完整摘要和待验证事项。");
     }
 
@@ -1988,6 +2385,7 @@ mod tests {
             command.env(key, value);
         }
         let request = SendRequest {
+            role_policy: None,
             host_instructions: None,
             session_id: None,
             workspace: "fixture".into(),
@@ -2095,6 +2493,7 @@ mod tests {
                 &candidate,
                 &env,
                 false,
+                "ccgui_auto_title",
             ),
         )
         .await
@@ -2143,7 +2542,8 @@ mod tests {
                 &std::env::temp_dir(),
                 &candidate,
                 &env,
-                false
+                false,
+                "ccgui_auto_title",
             )
         )
         .await
@@ -2211,5 +2611,135 @@ mod tests {
             validate_effective_routing(&candidate, &json!({"config":null}), |_| None),
             Err(SideCallError::Unavailable)
         );
+    }
+
+    #[test]
+    fn prepared_route_cache_reuses_identical_inputs_and_invalidates_on_change_expiry_or_401() {
+        let cache = Mutex::new(None);
+        let config: toml::Table = toml::from_str(
+            "model_provider='relay'\n[model_providers.relay]\nname='Fixture'\nbase_url='https://fixture.example/v1'\nenv_key='FIXTURE_KEY'\nwire_api='responses'",
+        )
+        .unwrap();
+        let explicit_env = HashMap::from([("CODEX_HOME".to_owned(), "/tmp/codex-a".to_owned())]);
+        let pre_key = preparation_pre_key(
+            Path::new("/tmp/codex-a"),
+            "codex",
+            "",
+            &config,
+            &explicit_env,
+            true,
+            |key| match key {
+                "FIXTURE_KEY" => Some("secret-1".to_owned()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        let auth_a = Some(sha256_bytes(br#"{"tokens":{"access_token":"a"}}"#));
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", HeaderValue::from_static("Bearer test"));
+        let t0 = Instant::now();
+
+        store_prepared_route_in(
+            &cache,
+            pre_key,
+            auth_a,
+            t0,
+            "https://fixture.example/v1",
+            &headers,
+        );
+        assert!(
+            lookup_prepared_route_in(&cache, &pre_key, auth_a, t0 + Duration::from_secs(30))
+                .is_some()
+        );
+
+        let auth_b = Some(sha256_bytes(br#"{"tokens":{"access_token":"b"}}"#));
+        assert!(
+            lookup_prepared_route_in(&cache, &pre_key, auth_b, t0 + Duration::from_secs(30))
+                .is_none()
+        );
+
+        let changed_env_key = preparation_pre_key(
+            Path::new("/tmp/codex-a"),
+            "codex",
+            "",
+            &config,
+            &explicit_env,
+            true,
+            |key| match key {
+                "FIXTURE_KEY" => Some("secret-2".to_owned()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_ne!(changed_env_key, pre_key);
+        assert!(
+            lookup_prepared_route_in(
+                &cache,
+                &changed_env_key,
+                auth_a,
+                t0 + Duration::from_secs(30)
+            )
+            .is_none()
+        );
+
+        assert!(
+            lookup_prepared_route_in(&cache, &pre_key, auth_a, t0 + PREPARED_ROUTE_TTL).is_none()
+        );
+
+        store_prepared_route_in(
+            &cache,
+            pre_key,
+            auth_a,
+            t0,
+            "https://fixture.example/v1",
+            &headers,
+        );
+        invalidate_prepared_route_in(&cache);
+        assert!(
+            lookup_prepared_route_in(&cache, &pre_key, auth_a, t0 + Duration::from_secs(1))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn originator_and_schema_name_distinguish_handoff_from_auto_title() {
+        let handoff_schema = serde_json::json!({
+            "type": "object",
+            "properties": { "summary": { "type": "string" } },
+            "required": ["summary"]
+        });
+        let title_schema = serde_json::json!({
+            "type": "object",
+            "properties": { "title": { "type": "string" } },
+            "required": ["title"]
+        });
+        fn make_call<'a>(schema: &'a Value) -> StructuredCall<'a> {
+            StructuredCall {
+                provider_id: None,
+                system_prompt: "sys",
+                input: "in",
+                json_schema: schema,
+                model: "gpt-5.4",
+                effort: "low",
+                timeout: Duration::from_secs(5),
+            }
+        }
+        let handoff = make_call(&handoff_schema);
+        let title = make_call(&title_schema);
+        assert_eq!(call_originator(&handoff), "ccgui_handoff");
+        assert_eq!(call_schema_name(&handoff), "session_handoff");
+        assert_eq!(call_originator(&title), "ccgui_auto_title");
+        assert_eq!(call_schema_name(&title), "session_title");
+    }
+
+    #[tokio::test]
+    async fn drain_stderr_consumes_large_stderr_to_eof_without_aborting_early() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let drainer = tokio::spawn(drain_stderr(reader));
+        let payload = vec![b'x'; 256 * 1024];
+        writer.write_all(&payload).await.unwrap();
+        writer.shutdown().await.unwrap();
+        drainer.await.unwrap();
     }
 }

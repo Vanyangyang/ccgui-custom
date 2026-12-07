@@ -15,7 +15,8 @@ use std::sync::Arc;
 pub(super) static SCAN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// Bump when title derivation changes so unchanged files still re-title.
-const TITLE_VERSION: &str = "15";
+const TITLE_VERSION: &str = "17";
+const AGY_SUBAGENT_KIND: &str = "agy_subagent";
 
 /// Titles matching these prefixes were derived before envelope stripping
 /// existed; one migration pass re-derives them even when files are unchanged.
@@ -51,6 +52,21 @@ struct Candidate {
     known_id: Option<String>,
     /// Workspace attribution without reading the file (filename-keyed engines).
     known_workspace: Option<String>,
+    agy_subagent: Option<bool>,
+}
+
+struct IndexedFile {
+    signature: (i64, i64),
+    workspace_path: String,
+    agy_subagent: bool,
+}
+
+impl Candidate {
+    fn matches_index(&self, sig: (i64, i64), indexed: &IndexedFile) -> bool {
+        sig == indexed.signature
+            && self.known_workspace.as_ref().is_none_or(|ws| ws == &indexed.workspace_path)
+            && self.agy_subagent.is_none_or(|subagent| subagent == indexed.agy_subagent)
+    }
 }
 
 /// The scan only ever needs the
@@ -118,6 +134,7 @@ fn gather_candidates(
                     path: file.file_path,
                     known_id: Some(file.session_id),
                     known_workspace: Some(file.workspace_path),
+                    agy_subagent: None,
                 });
             }
         }
@@ -132,6 +149,7 @@ fn gather_candidates(
                 path: file.file_path,
                 known_id: Some(file.session_id),
                 known_workspace: Some(file.workspace_path),
+                agy_subagent: file.agy_subagent,
             });
         }
     }
@@ -149,6 +167,7 @@ fn gather_candidates(
                     path,
                     known_id: None,
                     known_workspace: None,
+                    agy_subagent: None,
                 });
             }
         }
@@ -178,6 +197,7 @@ pub(crate) fn index_side_session(
             let (id, cwd) = identify_head("codex", &path)?;
             (id == session_id && Path::new(&cwd) == workspace).then_some(super::SessionFile {
                 engine: "codex", session_id: id, workspace_path: cwd, file_path: path,
+                agy_subagent: None,
             })
         })
     } else {
@@ -198,7 +218,10 @@ pub(crate) fn index_side_session(
     }.ok_or_else(|| format!("Sidechat history not found: {engine}/{session_id}"))?;
     let (size, mtime_ms) = stat_signature(&file.file_path)
         .ok_or_else(|| format!("Cannot read Sidechat history: {engine}/{session_id}"))?;
-    let summary = scan_summary_file(engine, &file.file_path)?;
+    let mut summary = scan_summary_file(engine, &file.file_path)?;
+    if file.agy_subagent == Some(true) {
+        summary.auxiliary_kind = Some(AGY_SUBAGENT_KIND.into());
+    }
     // Summary readers intentionally tolerate malformed native records. An
     // empty/invalid transcript must not become a successful but blank tab.
     if summary.message_count == 0 {
@@ -219,7 +242,7 @@ pub(crate) fn index_side_session(
     upsert_rows(db, &[row], None)
 }
 
-/// Stat every candidate and fold (path, workspace, size, mtime) into one signature.
+/// Fold file stats and discovery metadata into one signature.
 fn stat_all(workspaces: &[String], candidates: &[Candidate]) -> (Vec<Option<(i64, i64)>>, String) {
     let mut signature_hasher = Sha256::new();
     signature_hasher.update(format!("v{}|", crate::db::CACHE_VERSION).as_bytes());
@@ -248,6 +271,10 @@ fn stat_all(workspaces: &[String], candidates: &[Candidate]) -> (Vec<Option<(i64
             }
             signature_hasher.update(size.to_le_bytes());
             signature_hasher.update(mtime_ms.to_le_bytes());
+            // AGY can publish the parent relation after writing the conversation file.
+            if let Some(subagent) = cand.agy_subagent {
+                signature_hasher.update([u8::from(subagent)]);
+            }
         }
         stats.push(sig);
     }
@@ -287,6 +314,7 @@ fn tier1_gate(db: &crate::db::Db, signature: String) -> Result<Option<Tier1>, St
     // also rebuilds Cursor classification in KV, including version 9 caches.
     // Version 11 derives provider cache evidence from Claude/Codex transcripts.
     // Version 12 adds AGY request-based advisory windows and observed hits.
+    // Version 17 re-derives AGY message_count/preview after fixing >100 protobuf field truncation.
     let retitle_pending = title_version.as_deref() != Some(TITLE_VERSION)
         && conn
             .query_row(
@@ -315,30 +343,44 @@ fn prefetch_stat_keys(
     retitle_pending: bool,
 ) -> Result<
     (
-        std::collections::HashMap<String, (i64, i64, String)>,
+        std::collections::HashMap<String, IndexedFile>,
         std::collections::HashSet<String>,
     ),
     String,
 > {
     let conn = db.0.lock();
     let mut stmt = conn
-        .prepare("SELECT file_path, file_size, file_mtime_ms, workspace_path FROM sessions")
+        .prepare(
+            "SELECT s.file_path, s.file_size, s.file_mtime_ms, s.workspace_path,
+                    COALESCE(a.value = ?2, 0)
+             FROM sessions s
+             LEFT JOIN plugin_kv a ON s.engine='agy' AND a.plugin_id=?1
+                                  AND a.key='agy:' || s.session_id",
+        )
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })
+        .query_map(
+            rusqlite::params![
+                crate::db::session_auxiliary::NAMESPACE,
+                serde_json::json!(AGY_SUBAGENT_KIND).to_string(),
+            ],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    IndexedFile {
+                        signature: (r.get(1)?, r.get(2)?),
+                        workspace_path: r.get(3)?,
+                        agy_subagent: r.get(4)?,
+                    },
+                ))
+            },
+        )
         .map_err(|e| e.to_string())?;
     let mut stats = std::collections::HashMap::new();
     for row in rows {
         match row {
-            Ok((path, size, mtime, workspace_path)) => {
-                stats.insert(path, (size, mtime, workspace_path));
+            Ok((path, indexed)) => {
+                stats.insert(path, indexed);
             }
             Err(e) => eprintln!("[scanner] skipping undecodable session stat row: {e}"),
         }
@@ -380,19 +422,14 @@ struct PreparedUpsert {
 fn prepare_candidate(
     cand: &Candidate,
     sig: (i64, i64),
-    stat_keys: &std::collections::HashMap<String, (i64, i64, String)>,
+    stat_keys: &std::collections::HashMap<String, IndexedFile>,
     stale_paths: &std::collections::HashSet<String>,
     workspaces: &[String],
 ) -> Option<PreparedUpsert> {
     let (size, mtime_ms) = sig;
     let path_str = cand.path.to_string_lossy().to_string();
-    // Unchanged on disk (stat key + workspace match) and not pending re-title: reuse.
-    let stat_matches = stat_keys.get(&path_str).is_some_and(|(s, m, existing_ws)| {
-        *s == size
-            && *m == mtime_ms
-            && cand.known_workspace.as_deref().is_none_or(|ws| ws == existing_ws)
-    });
-    if stat_matches && !stale_paths.contains(&path_str) {
+    let indexed = stat_keys.get(&path_str);
+    if indexed.is_some_and(|file| cand.matches_index(sig, file)) && !stale_paths.contains(&path_str) {
         return None;
     }
     // Identify the session (peek only for head-keyed engines).
@@ -415,7 +452,13 @@ fn prepare_candidate(
     if crate::engine::sidechat::is_hidden_session(cand.engine, &session_id) {
         return None;
     }
-    let summary = scan_summary_file(cand.engine, &cand.path).ok()?;
+    let mut summary = scan_summary_file(cand.engine, &cand.path).ok()?;
+    // A missing or temporarily unavailable AGY index cannot disprove a known relation.
+    let agy_subagent = cand.agy_subagent
+        .unwrap_or_else(|| indexed.is_some_and(|file| file.agy_subagent));
+    if agy_subagent {
+        summary.auxiliary_kind = Some(AGY_SUBAGENT_KIND.into());
+    }
     Some(PreparedUpsert {
         engine: cand.engine,
         session_id,
@@ -558,9 +601,38 @@ fn prune_stale_sessions(db: &crate::db::Db) -> Result<bool, String> {
 /// Phase B (one lock, one transaction): upsert every prepared row, then
 /// record the signature that makes the next scan a short-circuit.
 fn upsert_rows(db: &crate::db::Db, rows: &[PreparedUpsert], tier1: Option<&Tier1>) -> Result<(), String> {
+    let profiles = if rows.iter().any(|row| row.engine == "claude") {
+        crate::claude_profiles::directories()
+    } else {
+        Vec::new()
+    };
     let mut conn = db.0.lock();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     for row in rows {
+        if row.engine == "claude" && !profiles.is_empty() {
+            let candidate = Path::new(&row.path_str);
+            let owner = profiles.iter().find(|profile| {
+                let projects = profile.directory.join("projects");
+                candidate.starts_with(&projects)
+                    && dunce::canonicalize(candidate).is_ok_and(|path| path.starts_with(projects))
+            });
+            if let Some(owner) = owner {
+                let inserted = tx.execute(
+                    "INSERT INTO session_providers(engine, session_id, provider_id, updated_at)
+                     VALUES('claude', ?1, ?2, ?3) ON CONFLICT(engine, session_id) DO NOTHING",
+                    rusqlite::params![row.session_id, owner.id, row.mtime_ms],
+                ).map_err(|e| e.to_string())?;
+                if inserted == 0 {
+                    let provider: String = tx.query_row(
+                        "SELECT provider_id FROM session_providers WHERE engine='claude' AND session_id=?1",
+                        [&row.session_id], |row| row.get(0),
+                    ).map_err(|e| e.to_string())?;
+                    if provider != owner.id {
+                        continue;
+                    }
+                }
+            }
+        }
         if row.summary.auxiliary_kind.is_some() {
             tx.execute(
                 "UPDATE session_auto_titles SET title=NULL WHERE engine=?1 AND session_id=?2 AND title=?3",
@@ -684,10 +756,9 @@ fn scan_inner(
         match prepare_candidate(cand, *sig, &stat_keys, &stale_paths, &workspaces) {
             Some(row) => rows.push(row),
             None => {
-                if stat_keys.get(&cand.path.to_string_lossy().to_string()).is_some_and(|(size, mtime, ws)| {
-                    (*size, *mtime) == *sig
-                        && cand.known_workspace.as_deref().is_none_or(|known| known == ws)
-                }) {
+                if stat_keys.get(cand.path.to_string_lossy().as_ref())
+                    .is_some_and(|file| cand.matches_index(*sig, file))
+                {
                     reused += 1;
                 }
             }
@@ -764,7 +835,7 @@ pub(crate) mod tests {
         let path = home.join("session.jsonl");
         std::fs::write(&path, "{\"role\":\"user\",\"message\":{\"content\":\"hello\"}}\n{\"role\":\"assistant\",\"message\":{\"content\":\"response\"}}").unwrap();
         let db = crate::db::Db::open_in_memory().unwrap();
-        let candidate = Candidate { engine: "cursor", path: path.clone(), known_id: Some("cache".into()), known_workspace: Some("/ws".into()) };
+        let candidate = Candidate { engine: "cursor", path: path.clone(), known_id: Some("cache".into()), known_workspace: Some("/ws".into()), agy_subagent: None };
         let (stats, stale) = prefetch_stat_keys(&db, true)?;
         let row = prepare_candidate(&candidate, stat_signature(&path).unwrap(), &stats, &stale, &["/ws".into()]).unwrap();
         assert!(row.summary.prompt_cache.is_none());
@@ -803,7 +874,7 @@ pub(crate) mod tests {
         }
         let tier = tier1_gate(&db, "same".into())?.expect("unchanged Claude file needs cache backfill");
         let (stats, stale) = prefetch_stat_keys(&db, tier.retitle_pending)?;
-        let candidate = Candidate { engine: "claude", path: path.clone(), known_id: Some("cache".into()), known_workspace: Some("/ws".into()) };
+        let candidate = Candidate { engine: "claude", path: path.clone(), known_id: Some("cache".into()), known_workspace: Some("/ws".into()), agy_subagent: None };
         let row = prepare_candidate(&candidate, sig, &stats, &stale, &["/ws".into()]).unwrap();
         upsert_rows(&db, &[row], Some(&tier))?;
         let rows = super::super::reader::list_sessions_from(&db)?;
@@ -820,7 +891,7 @@ pub(crate) mod tests {
 
     #[test]
     fn cursor_auxiliary_migration_reparses_unchanged_files_and_preserves_user_state() -> Result<(), String> {
-        for (old_version, kind) in [("8", "cursor_do"), ("9", "cursor_do"), ("14", "cursor_cce")] {
+        for (old_version, kind) in [("8", "cursor_do"), ("9", "cursor_do"), ("14", "cursor_cce"), ("15", "cursor_cce")] {
         let home = scratch_dir("cursor-auxiliary-migration");
         std::fs::create_dir_all(&home).unwrap();
         let path = home.join("session.jsonl");
@@ -839,7 +910,7 @@ pub(crate) mod tests {
         let tier = tier1_gate(&db, "same".into())?.expect("old Cursor cache must migrate despite unchanged stats");
         let (stats, stale) = prefetch_stat_keys(&db, tier.retitle_pending)?;
         assert!(stale.contains(&path_str));
-        let candidate = Candidate { engine: "cursor", path: path.clone(), known_id: Some("aux".into()), known_workspace: Some("/ws".into()) };
+        let candidate = Candidate { engine: "cursor", path: path.clone(), known_id: Some("aux".into()), known_workspace: Some("/ws".into()), agy_subagent: None };
         let row = prepare_candidate(&candidate, sig, &stats, &stale, &["/ws".into()]).unwrap();
         upsert_rows(&db, &[row], Some(&tier))?;
         {
@@ -944,7 +1015,7 @@ pub(crate) mod tests {
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::create_dir_all(agy_home.join("conversations")).unwrap();
-        let sid = format!("native-acp-{}", uuid::Uuid::new_v4());
+        let sid = uuid::Uuid::new_v4().to_string();
         let session = agy_home.join(format!("conversations/{sid}.db"));
         let conn = rusqlite::Connection::open(&session).unwrap();
         conn.execute_batch("CREATE TABLE steps(idx INTEGER, step_type INTEGER, step_payload BLOB)").unwrap();
@@ -956,6 +1027,72 @@ pub(crate) mod tests {
         test(&db, &workspace, &session, &sid);
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn agy_subagent_summary_changes_reclassify_unchanged_history() {
+        with_unindexed_agy(|db, _, session, sid| {
+            let summary_path = session.parent().unwrap().parent().unwrap().join("conversation_summaries.db");
+            let summaries = rusqlite::Connection::open(summary_path).unwrap();
+            summaries.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY, workspace_uris TEXT,
+                    title TEXT, preview TEXT, step_count INTEGER
+                )",
+            ).unwrap();
+            summaries.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, '[]', '', '', 1)", [sid],
+            ).unwrap();
+            let classification = || {
+                super::super::reader::list_sessions_from(db).unwrap().into_iter()
+                    .find(|row| row.session_id == sid).unwrap().auxiliary_kind
+            };
+            let before = stat_signature(session);
+            assert_eq!(scan_with(db, || {}).unwrap().reparsed, 1);
+            assert_eq!(classification(), None);
+            db.0.lock().execute(
+                "UPDATE sessions SET pinned=1, custom_title='Saved title' WHERE session_id=?1", [sid],
+            ).unwrap();
+
+            summaries.execute_batch(
+                "ALTER TABLE conversation_summaries ADD COLUMN parent_conversation_id TEXT;
+                 ALTER TABLE conversation_summaries ADD COLUMN nesting_depth INTEGER;
+                 ALTER TABLE conversation_summaries ADD COLUMN agent_name TEXT;",
+            ).unwrap();
+            let set_parent = |parent: &str, depth, agent: &str| {
+                summaries.execute(
+                    "UPDATE conversation_summaries SET parent_conversation_id=?1,nesting_depth=?2,agent_name=?3 WHERE conversation_id=?4",
+                    rusqlite::params![parent, depth, agent, sid],
+                ).unwrap();
+                assert_eq!(stat_signature(session), before);
+                scan_with(db, || {}).unwrap();
+            };
+            let parent = uuid::Uuid::new_v4().to_string();
+            for (parent, depth, agent) in [
+                (sid, 1, "image-generator"), ("invalid", 1, "image-generator"),
+                (parent.as_str(), 0, "image-generator"), (parent.as_str(), 1, ""),
+            ] {
+                set_parent(parent, depth, agent);
+                assert_eq!(classification(), None);
+            }
+            set_parent(&parent, 1, "image-generator");
+            assert_eq!(classification().as_deref(), Some("agy_subagent"));
+            assert_eq!(scan_with(db, || {}).unwrap().reparsed, 0);
+            let row = super::super::reader::list_sessions_from(db).unwrap().into_iter()
+                .find(|row| row.session_id == sid).unwrap();
+            assert!(row.pinned);
+            assert_eq!(row.custom_title.as_deref(), Some("Saved title"));
+
+            summaries.execute("UPDATE conversation_summaries SET nesting_depth=NULL", []).unwrap();
+            db.0.lock().execute(
+                "UPDATE sessions SET file_mtime_ms=0 WHERE session_id=?1", [sid],
+            ).unwrap();
+            assert_eq!(scan_with(db, || {}).unwrap().reparsed, 1);
+            assert_eq!(classification().as_deref(), Some("agy_subagent"));
+
+            set_parent("", 0, "");
+            assert_eq!(classification(), None);
+        });
     }
 
     #[test]
@@ -976,6 +1113,63 @@ pub(crate) mod tests {
             assert_eq!(report.reparsed, 1, "both global and per-file stat gates must notice workspace changes");
             assert_eq!(stored(), workspace.to_string_lossy());
             assert_eq!(stat_signature(session), Some(before));
+            assert_eq!(scan_with(db, || {}).unwrap().reparsed, 0);
+        });
+    }
+
+    #[test]
+    fn agy_leader_branch_reindexes_stale_parent_workspace_without_mtime_changes() {
+        with_unindexed_agy(|db, parent, session, sid| {
+            let game = parent.join("game");
+            std::fs::create_dir_all(&game).unwrap();
+            crate::leader::ensure_schema(db).unwrap();
+            let before = stat_signature(session).unwrap();
+            {
+                let mut conn = db.0.lock();
+                let tx = conn.transaction().unwrap();
+                tx.execute(
+                    "INSERT INTO workspaces(id,path,name) VALUES('child-game',?1,'game')",
+                    [game.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+                // Simulate a pre-pin cross-workspace AGY collaboration branch whose
+                // native chat was misattributed to the parent workspace by an older scan.
+                crate::db::Db::forget_agy_session_workspace_tx(&tx, sid).unwrap();
+                tx.execute(
+                    "INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms)
+                     VALUES('agy',?1,?2,?3,?4,?5)",
+                    rusqlite::params![
+                        sid,
+                        parent.to_string_lossy().as_ref(),
+                        session.to_string_lossy().as_ref(),
+                        before.0,
+                        before.1
+                    ],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO leader_branches(id,parent_engine,parent_session_id,workspace_path,engine,session_id,state,record_json,permission)
+                     VALUES('branch-1','agy','parent-sid',?1,'agy',?2,'failed','{}','auto')",
+                    rusqlite::params![game.to_string_lossy().as_ref(), sid],
+                )
+                .unwrap();
+                tx.commit().unwrap();
+            }
+            let stored = || {
+                db.0.lock()
+                    .query_row(
+                        "SELECT workspace_path FROM sessions WHERE engine='agy' AND session_id=?1",
+                        [sid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .unwrap()
+            };
+            assert!(!crate::leader::same_workspace(&stored(), game.to_string_lossy().as_ref()));
+
+            let report = scan_with(db, || {}).unwrap();
+            assert_eq!(report.reparsed, 1, "active leader branch workspace must heal stale parent attribution");
+            assert_eq!(stat_signature(session), Some(before));
+            assert!(crate::leader::same_workspace(&stored(), game.to_string_lossy().as_ref()));
             assert_eq!(scan_with(db, || {}).unwrap().reparsed, 0);
         });
     }

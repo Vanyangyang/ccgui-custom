@@ -10,17 +10,53 @@ use serde_json::Value;
 /// `codex exec` answers every question itself.
 pub struct CodexEngine;
 
+pub(crate) fn valid_service_tier(tier: &str) -> bool {
+    matches!(tier, "default" | "priority" | "ultrafast")
+}
+
+/// The app offers Ultrafast based on the native CLI catalog. Custom channels
+/// keep their own config because that catalog doesn't describe their access.
+pub(crate) fn configured_service_tier(tier: Option<&str>, custom_channel: bool) -> Option<String> {
+    tier.filter(|tier| !custom_channel || *tier != "ultrafast")
+        .map(str::to_owned)
+}
+
 /// Apply after trusted child admission and all channel overrides, before spawn.
-/// A child must not inherit Fast from the app, CLI config, or a resumed thread.
-/// Keep the request in sync so thread/start and thread/resume restate the tier.
+/// Managed Codex collaboration sessions default to `"default"` instead of
+/// inheriting the global preference, while honoring an explicit session/task
+/// tier (`priority` or `ultrafast` when supported by native channel).
 pub(super) fn apply_child_service_tier(
+    db: &crate::db::Db,
     command: &mut tokio::process::Command,
     req: &mut SendRequest,
     run_id: &str,
+    explicit_override: Option<&str>,
+    custom_channel: bool,
 ) {
-    if crate::leader::is_managed_child(run_id) {
-        req.service_tier = Some("default".into());
-        command.arg("-c").arg("service_tier=\"default\"");
+    if !crate::leader::is_managed_child(run_id) {
+        return;
+    }
+    let stored = {
+        let branch_id = crate::leader::managed_child_branch_id(run_id);
+        let conn = db.0.lock();
+        crate::db::codex_session_service_tier::resolve_child(
+            &conn,
+            branch_id.as_deref(),
+            req.session_id.as_deref(),
+        )
+        .ok()
+        .flatten()
+    };
+    let effective = explicit_override
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .or(stored)
+        .and_then(|tier| configured_service_tier(Some(&tier), custom_channel))
+        .unwrap_or_else(|| "default".into());
+    if req.service_tier.as_deref() != Some(effective.as_str()) {
+        req.service_tier = Some(effective.clone());
+        command.arg("-c").arg(format!("service_tier=\"{effective}\""));
     }
 }
 
@@ -45,7 +81,7 @@ fn toml_string(value: &str) -> String {
     out
 }
 
-/// Mount the app's computer-use driver on this one launch. codex discovers
+/// Mount Cua Driver on this one launch. Codex discovers
 /// MCP servers from `config.toml`, but `-c key=value` overrides (dotted path,
 /// TOML-parsed value) apply to this process only: no file is written, so a
 /// crash cannot strand our driver inside the user's config and there is
@@ -55,46 +91,28 @@ fn toml_string(value: &str) -> String {
 /// `-c` overrides from the last position they appear in, so a top-level one is
 /// silently dropped as soon as any other override (effort, service tier,
 /// channel) follows the subcommand.
-fn apply_computer_use(
-    cmd: &mut tokio::process::Command,
-    req: &SendRequest,
-) -> Result<(), String> {
+fn apply_computer_use(cmd: &mut tokio::process::Command, req: &SendRequest) {
     if req.computer_use != Some(true) {
-        return Ok(());
+        return;
     }
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("resolve own exe for computer use: {e}"))?;
+    let command = crate::computer_use::mcp_command();
     let name = crate::computer_use::MCP_SERVER_NAME;
-    let mut overrides = vec![
+    let overrides = [
+        format!("mcp_servers.{name}.enabled=true"),
+        format!("mcp_servers.{name}.required=true"),
         format!(
             "mcp_servers.{name}.command={}",
-            toml_string(&exe.to_string_lossy())
+            toml_string(&command)
         ),
         format!(
             "mcp_servers.{name}.args=[{}]",
-            crate::paths::service_args("--computer-use-mcp")
+            crate::computer_use::DRIVER_ARGS
                 .iter().map(|arg| toml_string(arg)).collect::<Vec<_>>().join(",")
         ),
     ];
-    // Overlay control channel: the child reports action targets so the main
-    // app's virtual cursor can follow (absent in tests).
-    if let (Some(base), Some(token)) = (
-        crate::cu_overlay::control_base(),
-        crate::cu_overlay::control_token(),
-    ) {
-        overrides.push(format!(
-            "mcp_servers.{name}.env.CCGUI_CU_CONTROL={}",
-            toml_string(&base)
-        ));
-        overrides.push(format!(
-            "mcp_servers.{name}.env.CCGUI_CU_TOKEN={}",
-            toml_string(&token)
-        ));
-    }
     for value in overrides {
         cmd.arg("-c").arg(value);
     }
-    Ok(())
 }
 
 /// Add only this desktop run's private MCP capability, without replacing any
@@ -115,6 +133,8 @@ pub(super) fn apply_host_chat(
     let name = crate::host_chat::MCP_SERVER_NAME;
     cmd.arg("-c").arg(format!("mcp_servers.{name}.command={}", toml_string(command)));
     cmd.arg("-c").arg(format!("mcp_servers.{name}.args=[{}]", args.join(",")));
+    // Ensure Codex MCP tool timeout exceeds task_wait's 120s maximum wait window.
+    cmd.arg("-c").arg(format!("mcp_servers.{name}.tool_timeout_sec=180"));
     for key in ["CCGUI_HOST_CHAT_URL", "CCGUI_HOST_CHAT_TOKEN"] {
         let value = env.get(key).and_then(Value::as_str)
             .ok_or("Missing host chat MCP environment value")?;
@@ -294,8 +314,7 @@ impl Engine for CodexEngine {
     }
 
     /// The command the driver spawns. Model/effort/provider flags land on it
-    /// from [`apply_channel`] like any child; only the switch that enables the
-    /// question tool has to be here.
+    /// from [`apply_channel`] like any child.
     fn host_command(&self, req: &SendRequest, bin: &str) -> Result<BuiltCommand, String> {
         self.host_command_with_host_chat(req, bin, None)
     }
@@ -306,26 +325,21 @@ impl Engine for CodexEngine {
         bin: &str,
         host_chat_server: Option<&Value>,
     ) -> Result<BuiltCommand, String> {
-        if host_chat_server.is_some() && (req.allowed_tools.is_some() || super::codex_read_only::requested(req)) {
+        if host_chat_server.is_some() && req.role_policy.is_none() && (req.allowed_tools.is_some() || super::codex_read_only::requested(req)) {
             return Err("Constrained Codex runs cannot mount the host chat bridge".into());
         }
         let mut cmd = command_for_binary(bin);
         cmd.arg("app-server");
-        // Without this the model never asks: it emits a plain agent message
-        // (plus a sleep item) instead of a client request.
-        cmd.arg("--enable");
-        cmd.arg("default_mode_request_user_input");
-        if super::codex_auto_review::enabled(req.permission.as_deref()) {
+        if req.role_policy.is_none() && super::codex_auto_review::enabled(req.permission.as_deref()) {
             super::codex_auto_review::configure(&mut cmd);
         }
         // Overrides follow the subcommand together with the ones added below
         // and by apply_channel; see apply_computer_use.
-        apply_computer_use(&mut cmd, req)?;
+        apply_computer_use(&mut cmd, req);
         apply_host_chat(&mut cmd, host_chat_server)?;
-        // Fast mode is Codex's service_tier=priority. Set the process default;
-        // the driver also restates explicit tiers when starting/resuming threads.
+        // The driver also restates explicit tiers when starting/resuming threads.
         if let Some(tier) = req.service_tier.as_deref() {
-            if !matches!(tier, "default" | "priority") {
+            if !valid_service_tier(tier) {
                 return Err("Invalid Codex service tier".to_string());
             }
             cmd.arg("-c");
@@ -395,9 +409,8 @@ impl Engine for CodexEngine {
         if req.permission.as_deref() == Some("plan") {
             return Err("Codex plan approval runs on the local app-server transport; the exec/WSL fallback cannot honor it".into());
         }
-        // This path only serves a remote (WSL) workspace, and the injected
-        // driver is the local app's own binary: the distro cannot run it.
-        // Refuse before spawning instead of mounting a server that dies.
+        // This path serves remote (WSL) workspaces without access to the
+        // host's local Cua Driver. Refuse before spawning the engine.
         if req.computer_use == Some(true) {
             return Err("操作电脑不支持远程工作区(WSL):注入的是本机驱动".into());
         }
@@ -446,10 +459,9 @@ impl Engine for CodexEngine {
             cmd.arg("-c");
             cmd.arg(format!("model_reasoning_effort=\"{effort}\""));
         }
-        // Fast mode is Codex's service_tier=priority (same id the desktop app
-        // uses). Explicit default opts out; None leaves the CLI's config alone.
+        // Explicit default opts out. None leaves the CLI's config alone.
         if let Some(tier) = req.service_tier.as_deref() {
-            if !matches!(tier, "default" | "priority") {
+            if !valid_service_tier(tier) {
                 return Err("Invalid Codex service tier".to_string());
             }
             cmd.arg("-c");
@@ -608,12 +620,14 @@ fn error_message(value: &Value) -> String {
         .to_string()
 }
 
+#[cfg(test)]
 const UNSUPPORTED_EXEC_MESSAGE: &str = "当前 codex CLI 版本过旧，不支持 codex exec --json 调用方式（v1.0.0 起本应用改用此方式调用 codex）。请升级后重试：npm i -g @openai/codex@latest";
 
 /// Probe outcomes cached per (bin, resuming) pair: re-probing every send
 /// would add a full CLI startup (hundreds of ms through a Windows .cmd
 /// shim) to each message. Only successes are cached — a cached failure
 /// would keep blocking a user who already upgraded until an app restart.
+#[cfg(test)]
 static PREFLIGHT_CACHE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, ()>>,
 > = std::sync::LazyLock::new(Default::default);
@@ -624,6 +638,7 @@ static PREFLIGHT_CACHE: std::sync::LazyLock<
 /// "codex exited with status exit code: 1" banner. Probe flakes (spawn
 /// failure, timeout, non-zero help exit) never block the send — the real
 /// spawn surfaces its own error then.
+#[cfg(test)]
 pub(crate) async fn check_exec_support(bin: &str, resuming: bool) -> Result<(), String> {
     let key = format!("{bin}\u{0}{resuming}");
     if let Ok(cache) = PREFLIGHT_CACHE.lock() {
@@ -648,6 +663,7 @@ pub(crate) async fn check_exec_support(bin: &str, resuming: bool) -> Result<(), 
 /// `exec --help` output (stdout+stderr), or None on spawn failure/timeout/
 /// non-zero exit. Verified live: current CLIs render `--json` under Options
 /// and `resume` under Commands.
+#[cfg(test)]
 async fn run_help_probe(bin: &str) -> Option<String> {
     let mut cmd = command_for_binary(bin);
     cmd.args(["exec", "--help"]);
@@ -674,6 +690,7 @@ async fn run_help_probe(bin: &str) -> Option<String> {
 
 /// `--json` is the hard requirement of the exec transport; continuing a
 /// session additionally needs the `resume` subcommand.
+#[cfg(test)]
 fn exec_help_supported(help: &str, resuming: bool) -> bool {
     help.contains("--json") && (!resuming || help.contains("resume"))
 }
@@ -696,6 +713,7 @@ mod tests {
 
     fn base_req() -> SendRequest {
         SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None,
             session_id: None,
@@ -739,6 +757,10 @@ mod tests {
 
     #[test]
     fn computer_use_mounts_the_local_driver_through_config_overrides() {
+        #[cfg(feature = "test-harness")]
+        let (_fixture, driver) = crate::computer_use::test_driver_fixture();
+        #[cfg(not(feature = "test-harness"))]
+        let driver = crate::computer_use::mcp_command();
         let mut req = base_req();
         req.computer_use = Some(true);
         let built = CodexEngine.host_command(&req, "fake-bin").unwrap();
@@ -771,15 +793,31 @@ mod tests {
         let command = mounted("command")
             .and_then(toml::Value::as_str)
             .unwrap_or_else(|| panic!("driver not mounted: {args:?}"));
-        assert!(!command.is_empty());
+        assert_eq!(command, driver);
         assert_eq!(
             mounted("args").and_then(toml::Value::as_array),
-            Some(&vec![toml::Value::from("--computer-use-mcp")])
+            Some(&vec![toml::Value::from("mcp")])
         );
         assert_overrides_follow_subcommand(&args);
         // Off by default: no driver on an ordinary turn.
         let off = CodexEngine.host_command(&base_req(), "fake-bin").unwrap();
         assert!(overrides(&off.command).get("mcp_servers").is_none());
+    }
+
+    #[test]
+    fn host_command_leaves_default_mode_request_user_input_to_codex() {
+        for permission in [None, Some("bypass"), Some("manual"), Some("plan")] {
+            let mut req = base_req();
+            req.permission = permission.map(str::to_string);
+            let built = CodexEngine.host_command(&req, "fake-bin").unwrap();
+            let args: Vec<_> = built.command.as_std().get_args().collect();
+            assert!(
+                args.iter().all(|arg| {
+                    !arg.to_string_lossy().contains("default_mode_request_user_input")
+                }),
+                "{permission:?}: {args:?}"
+            );
+        }
     }
 
     /// Codex keeps only the overrides from the last position `-c` appears in:
@@ -982,6 +1020,19 @@ mod tests {
     }
 
     #[test]
+    fn ultrafast_passes_through_app_server_and_exec_resume() {
+        let mut req = base_req();
+        req.model = Some("gpt-6.2-sol".into());
+        req.session_id = Some(uuid::Uuid::new_v4().to_string());
+        req.service_tier = configured_service_tier(Some("ultrafast"), false);
+        let app = CodexEngine.host_command(&req, "codex").unwrap();
+        assert!(app.command.as_std().get_args().any(|arg| arg == "service_tier=\"ultrafast\""));
+        assert!(argv(&req).iter().any(|arg| arg == "service_tier=\"ultrafast\""));
+        assert_eq!(configured_service_tier(Some("ultrafast"), true), None);
+        assert_eq!(configured_service_tier(Some("priority"), true).as_deref(), Some("priority"));
+    }
+
+    #[test]
     fn max_effort_is_not_clamped_to_xhigh() {
         let mut req = base_req();
         req.effort = Some("max".into());
@@ -1093,5 +1144,33 @@ mod tests {
         assert!(check_exec_support("/nonexistent/codex-bin-xyz", true)
             .await
             .is_ok());
+    }
+
+    #[test]
+    fn apply_host_chat_sets_mcp_tool_timeout_above_task_wait_max() {
+        let mut cmd = tokio::process::Command::new("codex");
+        let server = serde_json::json!({
+            "command": "ccgui-bin",
+            "args": ["host-chat-mcp"],
+            "env": {
+                "CCGUI_HOST_CHAT_URL": "http://127.0.0.1:41234",
+                "CCGUI_HOST_CHAT_TOKEN": "test-token",
+            }
+        });
+        apply_host_chat(&mut cmd, Some(&server)).unwrap();
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        let expected = format!(
+            "mcp_servers.{}.tool_timeout_sec=180",
+            crate::host_chat::MCP_SERVER_NAME
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-c" && pair[1] == expected),
+            "expected -c {expected} in {args:?}"
+        );
     }
 }

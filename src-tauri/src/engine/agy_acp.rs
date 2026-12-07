@@ -5,22 +5,39 @@
 //! - Main local GUI chats run inside ephemeral per-turn `--task-worker` child
 //!   processes (`worker_host::start`). A daemon owned only by a `task-worker`
 //!   would exit at the end of every turn, losing the ~5s warm-process win.
-//! - Hosting the warm `AgyAcpState` pool in the Desktop `AppState` and
-//!   exposing an authenticated `127.0.0.1` loopback bridge (`agy-acp-broker.json`)
+//! - Hosting the warm `AgyAcpState` pool in an independent broker service and
+//!   exposing an authenticated `127.0.0.1` loopback bridge (`agy-acp-service.json`)
 //!   lets every `task-worker` turn AND in-process `/btw` Sidechat turn share
 //!   warm `agy acp --stdio` workers (`~40-320ms` turn setup) without altering
 //!   the `task-worker` wire contract (`SCHEMA_CONTRACT_V4_HASH`).
 //! - Each checked-out worker is leased exclusively for one turn with its own
 //!   private `slot_dir` (`AGENTS.md` + `host-chat.json`), preserving strict
 //!   per-run `CCGUI_HOST_CHAT_TOKEN` isolation and fresh host rules.
+//! - Desktop generations only hold a service lease. Replacing the GUI neither
+//!   closes ACP pipes nor drops the jobs that own active ACP process trees.
 
 #[path = "agy_acp_driver.rs"]
 mod driver;
+#[path = "agy_acp_context.rs"]
+mod context;
+#[path = "agy_acp_support.rs"]
+mod support;
+#[path = "agy_acp_subagent.rs"]
+mod subagent;
+#[path = "agy_acp_continuation.rs"]
+mod continuation;
+#[path = "agy_acp_outcome.rs"]
+mod outcome;
+#[path = "agy_acp_service.rs"]
+pub(crate) mod service;
 #[cfg(test)]
 #[path = "agy_acp_tests.rs"]
 mod tests;
 
 pub(super) use driver::run_acp_turn;
+pub(crate) use support::{
+    answer_frame, is_internal_wakeup_prompt, send_run_frame, AGY_BG_TASK_WAKEUP_PROMPT,
+};
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -43,12 +60,40 @@ use super::{command_for_binary, hide_console, kill_process_group, LineRead, MAX_
 
 const MAX_IDLE_WORKERS: usize = 3;
 const BROKER_PROTOCOL: u32 = 2;
-const BROKER_FILE_REL: &str = "runtime/agy-acp-broker.json";
+// Keep independent ownership separate from older desktop-owned brokers. A
+// rollback to an old GUI must not overwrite or remove this service's manifest.
+const BROKER_FILE_REL: &str = "runtime/agy-acp-service.json";
 const SLOTS_DIR_NAME: &str = "agy-acp-slots";
 const LEASE_DONE_SENTINEL: &str = "__ccgui_agy_lease_done";
 const LEASE_RELEASED_ACK: &str = "__ccgui_agy_lease_released";
 const POST_KILL_WAIT: Duration = Duration::from_millis(300);
 const MAX_AUTH_START_ATTEMPTS: u32 = 2;
+
+/// Only stable, numeric CLI releases opt into versioned lifecycle behavior.
+/// Unknown versions (including prereleases) retain the conservative legacy path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(super) struct AgyAcpVersion(u64, u64, u64);
+
+impl AgyAcpVersion {
+    fn parse(raw: &str) -> Option<Self> {
+        let mut parts = raw.split('.');
+        let mut number = || {
+            let part = parts.next()?;
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit())
+                || (part.len() > 1 && part.starts_with('0')) {
+                return None;
+            }
+            part.parse::<u64>().ok()
+        };
+        let version = Self(number()?, number()?, number()?);
+        if parts.next().is_some() { return None; }
+        Some(version)
+    }
+
+    pub(super) fn close_stops_background_tasks(self) -> bool {
+        self >= Self(1, 5, 10)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +101,8 @@ pub(super) struct WorkerProfileKey {
     pub bin: String,
     #[serde(default)]
     pub workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_mcp_fingerprint: Option<String>,
     pub has_host_chat: bool,
     pub self_update_only: bool,
     pub allows_self_update: bool,
@@ -106,6 +153,14 @@ struct CheckoutResponse {
     mcp_servers: Vec<Value>,
     #[serde(default)]
     cold_start_ms: f64,
+    // Older broker owners do not advertise this optimization.
+    #[serde(default)]
+    supports_session_resume: bool,
+    #[serde(default)]
+    supports_system_prompt_append: bool,
+    // Omitted by older v2 brokers; never infer a version from client-side CLI discovery.
+    #[serde(default)]
+    agent_version: Option<AgyAcpVersion>,
 }
 
 pub(super) struct AcpWorker {
@@ -122,12 +177,16 @@ pub(super) struct AcpWorker {
     pub(super) line_buf: Vec<u8>,
     pub(super) next_id: u64,
     pub(super) stderr_buf: Arc<Mutex<String>>,
+    pub(super) supports_session_resume: bool,
+    pub(super) supports_system_prompt_append: bool,
+    pub(super) agent_version: Option<AgyAcpVersion>,
     #[cfg(windows)]
     _tree_guard: Option<Arc<super::job::KillOnCloseJob>>,
 }
 
 struct BrokerRuntime {
     manifest_path: PathBuf,
+    token: String,
     accept_task: tokio::task::JoinHandle<()>,
 }
 
@@ -136,11 +195,13 @@ struct PoolInner {
     shutting_down: bool,
     idle: Vec<AcpWorker>,
     broker: Option<BrokerRuntime>,
+    desktop_lease: Option<TcpStream>,
 }
 
 pub struct AgyAcpState {
     inner: Mutex<PoolInner>,
     active_turns: Arc<AtomicUsize>,
+    host_leases: Arc<AtomicUsize>,
     is_broker_host: AtomicBool,
     custom_root: Option<PathBuf>,
     auth_fingerprint_reader: Arc<dyn Fn(&WorkerProfileKey) -> Option<String> + Send + Sync>,
@@ -151,6 +212,7 @@ impl Default for AgyAcpState {
         Self {
             inner: Mutex::new(PoolInner::default()),
             active_turns: Arc::new(AtomicUsize::new(0)),
+            host_leases: Arc::new(AtomicUsize::new(0)),
             is_broker_host: AtomicBool::new(false),
             custom_root: None,
             auth_fingerprint_reader: Arc::new(native_worker_auth_fingerprint),
@@ -179,6 +241,7 @@ impl AgyAcpState {
         Self {
             inner: Mutex::new(PoolInner::default()),
             active_turns: Arc::new(AtomicUsize::new(0)),
+            host_leases: Arc::new(AtomicUsize::new(0)),
             is_broker_host: AtomicBool::new(false),
             custom_root: Some(root),
             // Isolated ACP fixtures must never inspect the real user's login.
@@ -200,10 +263,16 @@ impl AgyAcpState {
         self.active_turns.load(Ordering::SeqCst) > 0
     }
 
-    /// Start the authenticated loopback listener in the Desktop host so
+    fn acquire_use(&self, counter: &Arc<AtomicUsize>) -> Result<ActiveTurnCounter, String> {
+        let pool = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if pool.shutting_down { return Err("AGY ACP service is shutting down".into()); }
+        Ok(ActiveTurnCounter::acquire(counter))
+    }
+
+    /// Start the authenticated loopback listener in its independent service so
     /// per-turn `--task-worker` processes share warm `agy acp` workers.
     /// Does not spawn `agy` eagerly; workers start on the first AGY turn.
-    pub async fn start_desktop_broker(self: &Arc<Self>) -> Result<u16, String> {
+    async fn start_broker(self: &Arc<Self>) -> Result<u16, String> {
         let base = self.base_home();
         std::fs::create_dir_all(&base)
             .map_err(|e| format!("create agy broker profile dir: {e}"))?;
@@ -229,15 +298,15 @@ impl AgyAcpState {
         );
         let manifest = BrokerManifest {
             protocol: BROKER_PROTOCOL,
-            profile,
+            profile: profile.clone(),
             pid,
             process_start_time,
             executable,
             port,
             token: token.clone(),
         };
-        let manifest_path = runtime_dir.join("agy-acp-broker.json");
-        let pending_path = manifest_path.with_extension("pending");
+        let manifest_path = profile.join(BROKER_FILE_REL);
+        let pending_path = manifest_path.with_extension(format!("{}.pending", uuid::Uuid::new_v4()));
         let bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
         let mut file =
             crate::task_worker::private_file(&pending_path).map_err(|e| e.message)?;
@@ -249,11 +318,12 @@ impl AgyAcpState {
             .map_err(|e| format!("publish agy broker manifest: {e}"))?;
 
         let state = Arc::clone(self);
+        let listener_token = token.clone();
         let accept_task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let _ = stream.set_nodelay(true);
                 let peer_state = Arc::clone(&state);
-                let expected_token = token.clone();
+                let expected_token = listener_token.clone();
                 tokio::spawn(async move {
                     handle_broker_client(peer_state, stream, expected_token).await;
                 });
@@ -263,25 +333,29 @@ impl AgyAcpState {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(old) = guard.broker.replace(BrokerRuntime {
             manifest_path,
+            token,
             accept_task,
         }) {
             old.accept_task.abort();
-            let _ = std::fs::remove_file(old.manifest_path);
+            remove_owned_broker_manifest(&old);
         }
         self.is_broker_host.store(true, Ordering::SeqCst);
         Ok(port)
     }
 
     pub fn kill_spawned(&self) {
-        let (broker, workers) = {
+        let (broker, workers, desktop_lease) = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             guard.shutting_down = true;
             self.is_broker_host.store(false, Ordering::SeqCst);
-            (guard.broker.take(), std::mem::take(&mut guard.idle))
+            (guard.broker.take(), std::mem::take(&mut guard.idle), guard.desktop_lease.take())
         };
+        // An independent broker owns its own pipes and jobs. Releasing the
+        // desktop lease leaves active turns and the next GUI's lease intact.
+        drop(desktop_lease);
         if let Some(broker) = broker {
             broker.accept_task.abort();
-            let _ = std::fs::remove_file(broker.manifest_path);
+            remove_owned_broker_manifest(&broker);
         }
         for mut worker in workers {
             kill_worker_sync(&mut worker);
@@ -294,7 +368,7 @@ impl AgyAcpState {
         host_instructions: &str,
         host_chat: Option<&HostChatEndpoint>,
     ) -> Result<(AcpWorker, ActiveTurnCounter, String, Vec<Value>, f64), String> {
-        let active_guard = ActiveTurnCounter::acquire(&self.active_turns);
+        let active_guard = self.acquire_use(&self.active_turns)?;
         let checkout_started = Instant::now();
         let mut started_process = false;
         for _ in 0..MAX_AUTH_START_ATTEMPTS {
@@ -315,7 +389,8 @@ impl AgyAcpState {
                     ).await?
                 }
             };
-            if let Err(err) = prepare_worker_slot(&mut worker, host_instructions, host_chat) {
+            let legacy_rules = if worker.supports_system_prompt_append { "" } else { host_instructions };
+            if let Err(err) = prepare_worker_slot(&mut worker, legacy_rules, host_chat) {
                 teardown_worker(&mut worker).await;
                 return Err(err);
             }
@@ -371,7 +446,7 @@ impl AgyAcpState {
         profile: &WorkerProfileKey,
         host_instructions: &str,
         host_chat: Option<&HostChatEndpoint>,
-    ) -> Result<Option<(TcpStream, Vec<u8>, String, Vec<Value>, f64)>, String> {
+    ) -> Result<Option<(TcpStream, Vec<u8>, String, Vec<Value>, f64, bool, Option<AgyAcpVersion>, bool)>, String> {
         if self.is_broker_host.load(Ordering::SeqCst) {
             return Ok(None);
         }
@@ -428,6 +503,9 @@ impl AgyAcpState {
             plugin_root,
             resp.mcp_servers,
             resp.cold_start_ms,
+            resp.supports_session_resume,
+            resp.agent_version,
+            resp.supports_system_prompt_append,
         )))
     }
 }
@@ -510,6 +588,18 @@ fn read_live_broker_manifest(base_home: &Path) -> Option<BrokerManifest> {
     Some(manifest)
 }
 
+fn remove_owned_broker_manifest(broker: &BrokerRuntime) {
+    // A late shutdown must never unlink another generation's publication.
+    let owned = std::fs::read(&broker.manifest_path).ok()
+        .and_then(|bytes| serde_json::from_slice::<BrokerManifest>(&bytes).ok())
+        .is_some_and(|manifest| manifest.pid == std::process::id() && manifest.token == broker.token);
+    if owned { let _ = std::fs::remove_file(&broker.manifest_path); }
+}
+
+pub(crate) fn live_broker_executable(base_home: &Path) -> Option<PathBuf> {
+    read_live_broker_manifest(base_home).map(|manifest| manifest.executable)
+}
+
 async fn handle_broker_client(
     state: Arc<AgyAcpState>,
     stream: TcpStream,
@@ -527,6 +617,20 @@ async fn handle_broker_client(
         Ok(Ok(LineRead::Line(bytes))) => bytes,
         _ => return,
     };
+    if let Ok(lease) = serde_json::from_slice::<service::HostLeaseRequest>(&first) {
+        if lease.token == expected_token && lease.host_lease {
+            let Ok(_lease) = state.acquire_use(&state.host_leases) else { return; };
+            let ready = json!({"protocol": BROKER_PROTOCOL, "pid": std::process::id(), "hostLease": true});
+            if let Ok(bytes) = encode_ndjson(&ready) {
+                if write_half.write_all(&bytes).await.is_ok() && write_half.flush().await.is_ok() {
+                    // EOF follows GUI exit, including abrupt exit. No heartbeats
+                    // or frontend timer is needed to preserve an active service.
+                    let _ = read_ndjson_line(&mut client_reader, &mut client_buf).await;
+                }
+            }
+        }
+        return;
+    }
     let Ok(req) = serde_json::from_slice::<CheckoutRequest>(&first) else {
         return;
     };
@@ -545,6 +649,9 @@ async fn handle_broker_client(
                 slot_plugin_root: None,
                 mcp_servers: Vec::new(),
                 cold_start_ms: 0.0,
+                supports_session_resume: false,
+                supports_system_prompt_append: false,
+                agent_version: None,
             };
             if let Ok(val) = serde_json::to_value(&reply) {
                 if let Ok(bytes) = encode_ndjson(&val) {
@@ -562,6 +669,9 @@ async fn handle_broker_client(
         slot_plugin_root: Some(plugin_root),
         mcp_servers,
         cold_start_ms,
+        supports_session_resume: worker.supports_session_resume,
+        supports_system_prompt_append: worker.supports_system_prompt_append,
+        agent_version: worker.agent_version,
     };
     let Ok(reply_val) = serde_json::to_value(&reply) else {
         state.release_local(worker, false).await;
@@ -661,6 +771,18 @@ async fn spawn_and_initialize_worker(
     for (k, v) in &profile.env_pairs {
         command.env(k, v);
     }
+    if let Some((_, mode)) = profile.env_pairs.iter().find(|(key, _)| key == super::role_policy::AGY_ROLE_ENV) {
+        let source = profile.env_pairs.iter().find(|(key, _)| key == super::role_policy::AGY_SOURCE_ENV)
+            .map(|(_, path)| PathBuf::from(path)).ok_or("Missing native AGY role source")?;
+        let private_home = slot_dir.join("role-home");
+        if let Err(error) = super::role_policy::stage_agy_home(&private_home, &source, mode == "workspace") {
+            super::cleanup_staged_files(std::slice::from_ref(&slot_dir));
+            return Err(error);
+        }
+        command.env("HOME", &private_home).env("USERPROFILE", &private_home);
+        command.env_remove("GEMINI_DIR");
+        command.arg("--sandbox");
+    }
     if profile.leader_child {
         command.env("CCGUI_LEADER_MANAGED_CHILD", "1");
     } else {
@@ -723,6 +845,9 @@ async fn spawn_and_initialize_worker(
         line_buf: Vec::new(),
         next_id: 1,
         stderr_buf: super::spawn_stderr_capture(stderr),
+        supports_session_resume: false,
+        supports_system_prompt_append: false,
+        agent_version: None,
         #[cfg(windows)]
         _tree_guard: tree_guard,
     };
@@ -732,7 +857,7 @@ async fn spawn_and_initialize_worker(
         "initialize",
         json!({
             "protocolVersion": 1,
-            "clientCapabilities": {},
+            "clientCapabilities": support::client_capabilities(),
             "clientInfo": {
                 "name": "ccgui",
                 "version": env!("CARGO_PKG_VERSION"),
@@ -773,11 +898,22 @@ async fn spawn_and_initialize_worker(
             let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
                 continue;
             };
-            if let AcpLine::Response { id, error, .. } = parse_acp_line(&val) {
+            if let AcpLine::Response { id, result, error } = parse_acp_line(&val) {
                 if id.as_u64() == Some(1) {
                     if let Some(err) = error {
                         return Err(format!("agy acp initialize failed: {}", err.message));
                     }
+                    worker.supports_session_resume = result.as_ref()
+                        .and_then(|value| value.pointer("/agentCapabilities/sessionCapabilities/resume"))
+                        .is_some_and(|capability| capability.is_object() || capability == true);
+                    worker.supports_system_prompt_append = result.as_ref()
+                        .and_then(|value| value.pointer("/agentCapabilities/_meta/antigravity/systemPrompt/append"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    worker.agent_version = result.as_ref()
+                        .and_then(|value| value.pointer("/agentInfo/version"))
+                        .and_then(Value::as_str)
+                        .and_then(AgyAcpVersion::parse);
                     return Ok(());
                 }
             }
@@ -939,6 +1075,39 @@ pub(super) async fn finish_remote_lease<R: AsyncBufRead + Unpin, W: AsyncWrite +
     })
     .await;
     Ok(())
+}
+
+/// Half-close only the client write side. Both legacy and current v2 brokers
+/// retire an unclean lease on EOF, then close their write side *after* dropping
+/// the worker and its process-tree guard. Never send the healthy-lease sentinel
+/// for a cancelled/failed turn: older resident brokers would put it back in pool.
+pub(super) async fn retire_remote_lease<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    line_buf: &mut Vec<u8>,
+    writer: &mut W,
+) -> Result<(), String> {
+    // Prompt cancellation can already spend 2.5s settling. Finish before the
+    // registry's 10s reader-abort backstop so an unconfirmed cleanup is visible.
+    retire_remote_lease_with_timeout(reader, line_buf, writer, Duration::from_secs(6)).await
+}
+
+async fn retire_remote_lease_with_timeout<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    line_buf: &mut Vec<u8>,
+    writer: &mut W,
+    timeout: Duration,
+) -> Result<(), String> {
+    tokio::time::timeout(timeout, async {
+        writer.shutdown().await.map_err(|e| format!("close ACP lease input: {e}"))?;
+        loop {
+            match read_ndjson_line(reader, line_buf).await {
+                Ok(LineRead::Eof) => return Ok(()),
+                Ok(LineRead::Line(_)) => {}, // Drain late replies without reviving the turn.
+                Ok(LineRead::TooLong) => return Err("oversized ACP retirement frame".into()),
+                Err(e) => return Err(format!("read ACP retirement: {e}")),
+            }
+        }
+    }).await.map_err(|_| "ACP broker did not finish retiring the worker in time".to_string())?
 }
 
 #[allow(dead_code)]

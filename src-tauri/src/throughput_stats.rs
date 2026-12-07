@@ -242,6 +242,9 @@ pub(crate) fn record_terminal(
             if let Some(b) = sample.get("breakdown").filter(|v| v.is_object()) {
                 meta.insert("breakdown".into(), b.clone());
             }
+            if engine == "codex" && sample["verifiedToolTiming"].as_bool() == Some(true) {
+                meta.insert("verifiedToolTiming".into(), Value::Bool(true));
+            }
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
@@ -315,12 +318,12 @@ impl Bucket {
     }
 }
 
-fn parse_kv_meta(raw: Option<&str>) -> (Option<String>, bool) {
+fn parse_kv_meta(raw: Option<&str>) -> (Option<String>, bool, bool) {
     let Some(raw) = raw else {
-        return (None, false);
+        return (None, false, false);
     };
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
-        return (None, false);
+        return (None, false, false);
     };
     let model = val
         .get("model")
@@ -331,7 +334,9 @@ fn parse_kv_meta(raw: Option<&str>) -> (Option<String>, bool) {
     let status = val.get("status").and_then(Value::as_str);
     let reason = val.get("reason").and_then(Value::as_str);
     let interrupted = status == Some("partial") || reason == Some("interrupted");
-    (model, interrupted)
+    let unverified_tool_time = val["verifiedToolTiming"].as_bool() != Some(true)
+        && val.pointer("/breakdown/toolMs").and_then(Value::as_f64).is_some_and(|ms| ms > 0.0);
+    (model, interrupted, unverified_tool_time)
 }
 
 pub(crate) fn read(
@@ -385,9 +390,9 @@ pub(crate) fn read(
     for item in rows {
         let (row_engine, row_session, completed_raw, tokens_raw, elapsed, kv_raw, sm_model) =
             item?;
-        let completed = completed_raw == 1;
         let tokens = u64::try_from(tokens_raw).unwrap_or(0);
-        let (kv_model, interrupted) = parse_kv_meta(kv_raw.as_deref());
+        let (kv_model, interrupted, unverified_tool_time) = parse_kv_meta(kv_raw.as_deref());
+        let completed = completed_raw == 1 && !(row_engine == "codex" && unverified_tool_time);
         let effective_model = kv_model.or_else(|| {
             sm_model
                 .as_deref()
@@ -587,6 +592,34 @@ mod tests {
             }
         );
         assert_eq!(stats.session, Totals::default());
+    }
+
+    #[test]
+    fn excludes_legacy_codex_tool_deductions_without_rewriting_stored_rows() {
+        let db = db();
+        let mut terminal = json!({
+            "version": 1, "source": "codex_app_server", "status": "complete",
+            "outputTokens": 14178, "elapsedMs": 39346, "model": "gpt-6.2-sol",
+            "breakdown": {"wallMs": 211880, "modelMs": 39346, "toolMs": 172534}
+        });
+        record_terminal(&db, "codex", "old", "old", 1, Some("s"), &terminal).unwrap();
+        terminal["verifiedToolTiming"] = json!(true);
+        terminal["elapsedMs"] = json!(134652);
+        terminal["breakdown"]["modelMs"] = json!(134652);
+        terminal["breakdown"]["toolMs"] = json!(77228);
+        record_terminal(&db, "codex", "new", "new", 1, Some("s"), &terminal).unwrap();
+        let stats = read(&db, Some("codex"), Some("s")).unwrap();
+        assert_eq!(stats.session.completed_turns, 1);
+        assert_eq!(stats.session.excluded_turns, 1);
+        assert_eq!(stats.session.output_tokens, 14178);
+        assert_eq!(stats.session.elapsed_ms, 134652.0);
+        assert_eq!(stats.by_model["gpt-6.2-sol"], stats.session);
+        let old_is_intact = db.0.lock().query_row(
+            "SELECT completed = 1 AND output_tokens = 14178 AND elapsed_ms = 39346
+             FROM throughput_turns WHERE run_id = 'old'",
+            [], |row| row.get::<_, bool>(0),
+        ).unwrap();
+        assert!(old_is_intact);
     }
 
     #[test]

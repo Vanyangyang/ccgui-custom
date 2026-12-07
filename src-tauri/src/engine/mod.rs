@@ -17,6 +17,7 @@ pub mod cursor_picker;
 pub(crate) mod cursor_context;
 pub(crate) mod codex_app;
 mod codex_auto_review;
+mod codex_config;
 mod codex_control;
 mod codex_throughput;
 mod throughput_common;
@@ -24,6 +25,7 @@ mod codex_desktop;
 pub(crate) mod codex_provider_env;
 mod codex_read_only;
 mod host_instructions;
+mod role_policy;
 mod plugin_instructions;
 mod codex_usage;
 pub mod dsh;
@@ -59,7 +61,7 @@ pub(crate) use resolve::command_for_binary;
 
 // Event types and tool-call/todo payload helpers (events.rs).
 pub(crate) use events::{
-    assistant_message, parse_todo_args, parse_todo_result, parse_tool_args_value, push_session_id,
+    assistant_message, now_epoch_ms, parse_todo_args, parse_todo_result, parse_tool_args_value, push_session_id,
     safe_prompt_arg, tool_call_message, tool_call_patch, tool_path_arg, tool_result_patch,
 };
 pub use events::{EngineEvent, TodoItem, TodosPayload};
@@ -70,9 +72,12 @@ pub(crate) use registry::{kill_process_group, next_virtual_pid};
 pub use registry::{ChildEntry, ProcessRegistry};
 // Stdout reader / per-turn streaming plumbing (reader.rs).
 pub use reader::sweep_staging_dirs;
+#[cfg(test)]
+pub(crate) use reader::run_reader;
 pub(crate) use reader::{
-    cleanup_staged_files, read_line_capped, run_reader, spawn_stderr_capture, spawn_stdin_writer,
-    LineRead, RunContext, TurnCore, TurnState, VirtualRunGuard, MAX_LINE_BYTES,
+    cleanup_staged_files, read_line_capped, run_reader_with_startup,
+    spawn_stderr_capture, spawn_stdin_writer, LineRead, RunContext, TurnCore, TurnState,
+    VirtualRunGuard, MAX_LINE_BYTES,
 };
 
 use crate::event_sink;
@@ -140,6 +145,8 @@ mod completion_capture_tests;
 
 #[derive(Clone)]
 pub struct SendRequest {
+    /// Host-derived role; never accepted from IPC or serialized worker input.
+    pub(crate) role_policy: Option<role_policy::NativeRolePolicy>,
     /// Host-owned, per-turn collaboration guidance. None leaves native
     /// instructions untouched; an empty value clears a previous Leader role.
     pub host_instructions: Option<String>,
@@ -168,13 +175,22 @@ pub struct SendRequest {
     /// Session-scoped channel id. Official / empty injects nothing; spawn
     /// falls back to the engine's `current` when this is None.
     pub provider_id: Option<String>,
-    /// Computer use: expose the app's screenshot/input driver to the agent
-    /// as an MCP server (see computer_use.rs). Engines without an
-    /// MCP-config launch flag ignore it.
+    /// Computer use: mount the local Cua Driver through the engine's MCP config.
     pub computer_use: Option<bool>,
     /// 逐次调用的工具白名单（任务工作台只读节点）：引擎必须真正把它兑现
     /// 为运行时约束，否则 prepare_launch 直接拒绝——不允许用节点名假装。
     pub allowed_tools: Option<Vec<String>>,
+}
+impl SendRequest {
+    /// Build an ordinary request. Only authenticated host admission can attach
+    /// collaboration authority; embedders and examples cannot supply a role.
+    pub fn new(workspace: PathBuf, prompt: String) -> Self {
+        Self { role_policy: None, host_instructions: None, session_id: None,
+            workspace, prompt, images: Vec::new(), model: None, effort: None,
+            claude_ultracode: None, service_tier: None, permission: None,
+            additional_dirs: Vec::new(), provider_id: None, computer_use: None,
+            allowed_tools: None }
+    }
 }
 pub struct BuiltCommand {
     pub command: Command,
@@ -595,21 +611,42 @@ fn ensure_plan_approval(
 
 /// Resolved launch parameters for one send: request, binary, built command.
 struct Launch {
+    claude_profile: Option<crate::claude_profiles::ClaudeProfile>,
     req: SendRequest,
     bin: String,
     built: BuiltCommand,
     engine_impl: Box<dyn Engine>,
+    custom_channel: bool,
 }
+pub(crate) use codex::valid_service_tier as valid_codex_service_tier;
+
 fn validate_codex_service_tier_override(engine: &str, tier: Option<&str>) -> Result<(), String> {
     match tier {
         None => Ok(()),
-        Some("default" | "priority") if engine == "codex" => Ok(()),
-        Some(_) => Err("codexServiceTierOverride requires Codex and must be default or priority".into()),
+        Some("default" | "priority" | "ultrafast") if engine == "codex" => Ok(()),
+        Some(_) => Err("codexServiceTierOverride requires Codex and must be default, priority, or ultrafast".into()),
     }
 }
 
 #[tauri::command]
 pub fn codex_service_tier_override_supported() -> bool { true }
+
+/// User-granted directories that ride along with a launch. AGY treats every
+/// extra directory as an active workspace and loads its rules and skills, so
+/// grants made for other projects would leak into unrelated AGY sessions; the
+/// AGY adapter still mounts its own pasted-image and host-rule directories.
+/// Cap defensively: the list lands on a command line, and a hand-edited db
+/// should not produce an argv bomb.
+fn launch_additional_dirs(engine: &str, role_restricted: bool, dirs: Vec<String>) -> Vec<String> {
+    if role_restricted || engine == "agy" {
+        return Vec::new();
+    }
+    dirs.into_iter()
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty() && Path::new(d).is_absolute())
+        .take(32)
+        .collect()
+}
 
 fn prepare_launch(
     engine: &str,
@@ -628,6 +665,7 @@ fn prepare_launch(
     host_chat_server: Option<&Value>,
     claude_ultracode: Option<bool>,
     codex_service_tier_override: Option<String>,
+    role_policy: Option<role_policy::NativeRolePolicy>,
 ) -> Result<Launch, String> {
     validate_codex_service_tier_override(engine, codex_service_tier_override.as_deref())?;
     let engine_impl = engine_by_id(engine).ok_or_else(|| format!("unknown engine: {engine}"))?;
@@ -635,6 +673,12 @@ fn prepare_launch(
     // native CLI files remain the official configuration.
     crate::config::ensure_engine_enabled(engine)?;
     ensure_plan_approval(engine, engine_impl.as_ref(), permission.as_deref())?;
+    if computer_use == Some(true) && role_policy.is_none() {
+        if wsl || !engine_impl.supports_computer_use() {
+            return Err(format!("Engine {engine} cannot mount the local Cua Driver for this run."));
+        }
+        crate::computer_use::check_installed()?;
+    }
     if parse_compact_prompt(&prompt).is_some() {
         if !engine_impl.supports_compact() {
             return Err(format!("引擎 {engine} 不支持手动压缩上下文（/compact）"));
@@ -651,7 +695,7 @@ fn prepare_launch(
     // 工具白名单是硬约束：引擎不能兑现就直接拒绝启动（不降级为无约束）。
     let allowed_tools = match allowed_tools {
         Some(tools) if !tools.is_empty() => {
-            if !engine_impl.supports_tool_constraints() {
+            if role_policy.is_none() && !engine_impl.supports_tool_constraints() {
                 return Err(format!(
                     "engine {engine} does not support per-call tool constraints"
                 ));
@@ -665,10 +709,19 @@ fn prepare_launch(
                     .collect::<Vec<_>>(),
             )
         }
+        Some(tools) if role_policy.is_some() => Some(tools),
         Some(_) => return Err("tool constraints must not be empty".into()),
         None => None,
     };
     let provider_id = provider_id.filter(|s| !s.trim().is_empty());
+    let claude_profile = if engine == "claude" {
+        crate::claude_profiles::effective_profile(provider_id.as_deref())?
+    } else {
+        None
+    };
+    if claude_profile.is_some() && wsl {
+        return Err("claude_profile_local_required".into());
+    }
     let provider = crate::config::resolve_provider(engine, provider_id.as_deref())?;
     let channel_env = provider
         .as_ref()
@@ -680,7 +733,7 @@ fn prepare_launch(
         .filter(|m| !m.trim().is_empty())
         .or_else(|| settings.default_models.get(engine).cloned())
         .filter(|m| !m.trim().is_empty());
-    let model = if engine == "claude" {
+    let model = if engine == "claude" && claude_profile.is_none() {
         claude_channel::resolve_model(model.as_deref(), provider.as_ref(), &channel_env)
     } else {
         model
@@ -708,6 +761,7 @@ fn prepare_launch(
         return Err("The Vertex route cannot be used with agy running in WSL".into());
     }
     let req = SendRequest {
+        role_policy,
         claude_ultracode: if engine == "claude" { claude_ultracode } else { None },
         host_instructions: None,
         session_id: session_id.filter(|s| !s.trim().is_empty()),
@@ -718,21 +772,18 @@ fn prepare_launch(
         effort,
         service_tier: match engine {
             "omp" => settings.omp_openai_service_tier.clone(),
-            "codex" => codex_service_tier_override.or_else(|| settings.codex_service_tier.clone()),
+            "codex" => codex::configured_service_tier(
+                codex_service_tier_override
+                    .as_deref()
+                    .or(settings.codex_service_tier.as_deref()),
+                provider.is_some(),
+            ),
             _ => None,
         },
         permission: permission.filter(|p| !p.trim().is_empty()),
-        // Cap defensively: the list lands on a command line, and a
-        // hand-edited db should not produce an argv bomb.
-        additional_dirs: additional_dirs
-            .into_iter()
-            .map(|d| d.trim().to_string())
-            .filter(|d| !d.is_empty() && Path::new(d).is_absolute())
-            .take(32)
-            .collect(),
+        additional_dirs: launch_additional_dirs(engine, role_policy.is_some(), additional_dirs),
         provider_id,
-        // Only honored by engines that can actually mount the driver.
-        computer_use: computer_use.filter(|on| *on && engine_impl.supports_computer_use()),
+        computer_use: computer_use.filter(|on| *on && role_policy.is_none()),
         allowed_tools,
     };
     let bin = engine_bin(&settings, engine);
@@ -751,7 +802,9 @@ fn prepare_launch(
         // Pass the resolved channel snapshot to the per-run parser without
         // changing the public request or re-reading a mutable current channel.
         let mut build_req = req.clone();
-        build_req.provider_id = Some(crate::config::LOCAL_PROVIDER_ID.to_owned());
+        build_req.provider_id = Some(claude_profile.as_ref().map_or(
+            crate::config::LOCAL_PROVIDER_ID.to_owned(), |profile| profile.id.clone(),
+        ));
         engine_impl.build_command_with_host_chat(&build_req, &bin, host_chat_server)?
     } else if engine == "claude" && provider.is_some() {
         // The channel stages the single --settings overlay, including this switch.
@@ -789,7 +842,12 @@ fn prepare_launch(
         ("grok", Some(provider)) => grok::isolate_channel(&mut built, provider, &req),
         _ => Ok(()),
     }
-    .and(vertex_env);
+    .and(vertex_env)
+    .and_then(|()| role_policy::apply_final_overrides(engine, &req, &mut built, host_chat_server))
+    .and_then(|()| match claude_profile.as_ref() {
+        Some(profile) => crate::claude_profiles::configure(&mut built.command, profile, &req.workspace),
+        None => Ok(()),
+    });
     if let Err(error) = configured {
         cleanup_staged_files(&built.cleanup_files);
         if let Some(restore) = &built.mcp_restore {
@@ -798,10 +856,12 @@ fn prepare_launch(
         return Err(error);
     }
     Ok(Launch {
+        claude_profile,
         req,
         bin,
         built,
         engine_impl,
+        custom_channel: provider.is_some(),
     })
 }
 
@@ -1002,6 +1062,45 @@ pub async fn ordinary_task_test_send(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_message_inner_with_tier(
+    state: &crate::AppState,
+    engine: String,
+    workspace_path: String,
+    session_id: Option<String>,
+    prompt: String,
+    image_paths: Option<Vec<String>>,
+    model: Option<String>,
+    effort: Option<String>,
+    permission: Option<String>,
+    provider_id: Option<String>,
+    run_id: Option<String>,
+    computer_use: Option<bool>,
+    claude_ultracode: Option<bool>,
+    codex_service_tier_override: Option<String>,
+) -> Result<SendResult, String> {
+    send_message_inner_with_sink(
+        state,
+        Arc::clone(&state.sink),
+        engine,
+        workspace_path,
+        session_id,
+        prompt,
+        image_paths,
+        model,
+        effort,
+        permission,
+        provider_id,
+        run_id,
+        computer_use,
+        None,
+        claude_ultracode,
+        None,
+        codex_service_tier_override,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn send_message_inner(
     state: &crate::AppState,
     engine: String,
@@ -1090,6 +1189,20 @@ async fn send_message_inner_with_sink(
     codex_service_tier_override: Option<String>,
 ) -> Result<SendResult, String> {
     validate_codex_service_tier_override(&engine, codex_service_tier_override.as_deref())?;
+    crate::workspace_engine_access::ensure_workspace_engine_allowed(&state.db, &workspace_path, &engine)?;
+    if let Some(sid) = session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if crate::workspace_engine_access::is_session_engine_denied(
+            &state.db,
+            &engine,
+            sid,
+            &workspace_path,
+            &engine,
+        ) {
+            return Err(format!(
+                "Engine '{engine}' is disabled for this workspace in workspace access settings"
+            ));
+        }
+    }
     let _memory_foreground = crate::plugin_memory::foreground();
     let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if run_id.is_empty()
@@ -1130,6 +1243,11 @@ async fn send_message_inner_with_sink(
     let reader_abort = Arc::new(std::sync::OnceLock::new());
     {
         let mut map = state.processes.0.lock().map_err(|e| e.to_string())?;
+        // A shutdown/update fence may have closed admission after the fast
+        // check above. Recheck while publishing the pre-spawn reservation.
+        if crate::worker_host::paused() {
+            return Err("runtime_updating: task admission is paused briefly".into());
+        }
         if map.contains_key(&run_id) {
             return Err("run id already active".into());
         }
@@ -1161,6 +1279,7 @@ async fn send_message_inner_with_sink(
         committed: false,
         leader_registered: std::sync::atomic::AtomicBool::new(false),
         completion_registered: std::sync::atomic::AtomicBool::new(false),
+        failure_reason: None,
     };
     let result = send_reserved(
         state,
@@ -1186,6 +1305,9 @@ async fn send_message_inner_with_sink(
     )
     .await;
     reservation.committed = result.is_ok();
+    if let Err(error) = &result {
+        reservation.failure_reason = Some(error.clone());
+    }
     result
 }
 
@@ -1200,13 +1322,18 @@ struct SendReservation {
     // next retry early and let the old run's late finish retire the new one.
     leader_registered: std::sync::atomic::AtomicBool,
     completion_registered: std::sync::atomic::AtomicBool,
+    failure_reason: Option<String>,
 }
 
 impl Drop for SendReservation {
     fn drop(&mut self) {
         if !self.committed {
             if self.leader_registered.load(std::sync::atomic::Ordering::SeqCst) {
-                crate::host_chat::finish_run(&self.run_id);
+                if let Some(error) = self.failure_reason.as_deref() {
+                    crate::host_chat::fail_launch(&self.run_id, error);
+                } else {
+                    crate::host_chat::finish_run(&self.run_id);
+                }
             } else {
                 // Detached workers do not register a Leader role, but may have
                 // durably reserved a completion slot before their launch fails.
@@ -1254,24 +1381,44 @@ async fn send_reserved(
         claude_haiku_assist::validate_scope(&engine, wsl_tp.is_some())?;
     }
     // Host tools belong to local GUI chats, never plugin agents, mission nodes,
-    // remote CLIs or explicitly tool-constrained runs. The relay separately
+    // or remote CLIs. Tool constraints restrict execution, not collaboration. The relay separately
     // admits executable Sidechat with only the self-development tool scope.
     let is_side_run = sidechat::is_side_run_id(&run_id);
+    let auto_role_isolation = crate::collaboration_policy::auto_native_role_isolation();
     let local_gui_chat = matches!(engine.as_str(), "claude" | "codex" | "agy" | "cursor")
         && wsl_tp.is_none()
-        && allowed_tools.is_none()
+        && (allowed_tools.is_none() || (auto_role_isolation && !is_side_run))
         && Arc::ptr_eq(&sink, &state.sink);
     let ordinary_local_chat = local_gui_chat && !is_side_run;
     let local_title_source = !is_side_run && wsl_tp.is_none() && allowed_tools.is_none()
         && Arc::ptr_eq(&sink, &state.sink)
         && crate::auto_title::origin::local_workspace(&state.db, &workspace_path);
     let session_id = session_id.filter(|session| !session.trim().is_empty());
+    let provider_id = if engine == "claude" {
+        crate::claude_profiles::session_route(&state.db, session_id.as_deref(), provider_id)?
+    } else {
+        provider_id
+    };
     let detached_worker = DETACHED_WORKER_REQUEST.try_with(|value| *value).unwrap_or(false);
     if detached_worker {
         crate::host_chat::validate_worker_session(
             &state.db, &run_id, &engine, session_id.as_deref(), &workspace_path,
         )?;
     }
+    let role_scope = if ordinary_local_chat {
+        crate::collaboration_policy::RoleScope::for_auto_isolation(
+            &state.db, &run_id, &engine, &workspace_path, session_id.as_deref(),
+        )?
+    } else { None };
+    let role_policy = role_scope.as_ref().map(|scope| role_policy::NativeRolePolicy::from_scope(
+        scope, permission.as_deref(), allowed_tools.is_some(),
+    ));
+    // Strip only a redundant Windows drive prefix. A registered junction can
+    // carry a distinct workspace identity; resolving it here would retarget
+    // the native session, its rules and the final launch reservation.
+    let native_workspace = if role_scope.is_some() {
+        dunce::simplified(Path::new(&workspace_path)).to_string_lossy().into_owned()
+    } else { workspace_path.clone() };
     if !ordinary_local_chat && !detached_worker && !is_side_run {
         crate::leader::prepare_isolated_run(
             &state.db, &run_id, &engine, session_id.as_deref(), &workspace_path,
@@ -1289,28 +1436,48 @@ async fn send_reserved(
     } else {
         None
     };
+    if auto_role_isolation && ordinary_local_chat && host_chat_server.is_some() && role_policy.is_none() {
+        return Err("Register this local workspace before starting a main session with host tools".into());
+    }
+    if role_policy.is_some() && host_chat_server.is_none() {
+        return Err("Role-isolated sessions require the host workspace bridge".into());
+    }
+    if role_policy.is_some() && allowed_tools.is_some() {
+        crate::host_chat::restrict_workspace_writes(&run_id)?;
+    }
+    let explicit_codex_tier = codex_service_tier_override.clone();
+    // Role isolation disables Ultracode to preserve workspace tool boundaries,
+    // but an explicit user request must be surfaced (state + warning) rather
+    // than silently dropped.
+    let role_disabled_ultracode = !is_side_run
+        && engine == "claude"
+        && role_policy.is_some()
+        && claude_ultracode == Some(true);
     let mut launch = prepare_launch(
         &engine,
-        &workspace_path,
+        &native_workspace,
         session_id,
         prompt,
         image_paths,
         model,
         effort,
         permission,
-        // Every user-granted directory rides along as a launch argument, so
-        // a grant approved mid-conversation takes effect on the next send
-        // (each send is a fresh process).
+        // User-granted directories ride along as launch arguments (except for
+        // AGY, see `launch_additional_dirs`), so a grant approved
+        // mid-conversation takes effect on the next send.
         state.db.granted_roots().unwrap_or_default(),
         provider_id,
         computer_use,
         allowed_tools,
         wsl_tp.is_some(),
         host_chat_server.as_ref(),
-        // The read-only side branch installs one host-owned restrictions
-        // overlay below. Do not create an earlier inline ultracode overlay.
-        if is_side_run && engine == "claude" && sidechat::is_read_only_run(&run_id) { None } else { claude_ultracode }, codex_service_tier_override,
+        // The read-only side branch and role-isolated runs install one
+        // host-owned restrictions overlay below. Do not create an earlier
+        // inline ultracode overlay.
+        if (is_side_run && engine == "claude" && sidechat::is_read_only_run(&run_id)) || role_policy.is_some() { None } else { claude_ultracode }, codex_service_tier_override,
+        role_policy,
     )?;
+    let claude_profile = launch.claude_profile.clone();
     if is_side_run && engine == "claude" {
         let ephemeral = sidechat::is_ephemeral_run_id(&run_id);
         let fork_session = launch
@@ -1364,9 +1531,37 @@ async fn send_reserved(
             if plugin.is_some() && (wsl_tp.is_some() || !(ordinary_local_chat || is_side_run)) {
                 return Err("Plugin fixed instructions require a local chat or native discussion".into());
             }
-            let instructions = host_instructions::with_plugin_instructions(
-                host_instructions::with_chat_presentation(&engine, ordinary_local_chat, instructions), plugin,
-            );
+            let workspace_routing = if ordinary_local_chat {
+                crate::workspace_projects::routing_instructions_for_engine(
+                    &state.db,
+                    &workspace_path,
+                    Some(&engine),
+                )?
+            } else {
+                None
+            };
+            let roster = if ordinary_local_chat && !detached_worker {
+                crate::chat_groups::roster_instructions(
+                    &state.db, &engine, launch.req.session_id.as_deref(), &workspace_path,
+                )?
+            } else {
+                None
+            };
+            let presented = if crate::leader::is_managed_child(&run_id) {
+                host_instructions::with_collaborator_presentation(&engine, ordinary_local_chat, instructions)
+            } else {
+                host_instructions::with_chat_presentation(&engine, ordinary_local_chat, instructions)
+            };
+            let instructions = role_policy::with_instructions(&engine, launch.req.role_policy, host_instructions::with_group_roster(
+                host_instructions::with_plugin_instructions(
+                    host_instructions::with_workspace_routing(
+                        presented,
+                        workspace_routing,
+                    ),
+                    plugin,
+                ),
+                roster,
+            ));
             if engine == "claude" {
                 if let Some(text) = instructions.as_deref() {
                     host_instructions::append_claude(&mut launch.built, text)?;
@@ -1398,7 +1593,14 @@ async fn send_reserved(
     }
     mark_leader_child(&mut launch.built.command, &run_id);
     if engine == "codex" {
-        codex::apply_child_service_tier(&mut launch.built.command, &mut launch.req, &run_id);
+        codex::apply_child_service_tier(
+            &state.db,
+            &mut launch.built.command,
+            &mut launch.req,
+            &run_id,
+            explicit_codex_tier.as_deref(),
+            launch.custom_channel,
+        );
     }
     if mark_native_completion(&mut launch.built.command, &run_id, &engine, &launch.req, local_title_source, &killed) {
         completion_registered.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1479,10 +1681,6 @@ async fn send_reserved(
     // 本地 env 不跨 ssh:WSL 分支的 command 是本地 ssh 进程,apply 无意义
     // (还白跑一次登录 shell 解析);远端 codex 用发行版自己的配置。
     if engine == "codex" && wsl_tp.is_none() {
-        // v1.0.0 switched codex to `codex exec --json`: a CLI that predates
-        // the exec transport exits 1 before any event, surfacing as a bare
-        // "exit code: 1" banner. Fail fast with an actionable message.
-        codex::check_exec_support(&launch.bin, launch.req.session_id.is_some()).await?;
         codex_provider_env::apply(&mut command).await;
     }
     command
@@ -1523,6 +1721,28 @@ async fn send_reserved(
         if let Some(restore) = &launch.built.mcp_restore { restore.restore(); }
         return Err(error);
     }
+    let _live_profile = if let Some(profile) = claude_profile.as_ref() {
+        let ready = async {
+            let route = crate::claude_profiles::verify_send(profile, &launch.req.workspace, &launch.bin).await?;
+            if launch.req.session_id.is_none() {
+                let id = uuid::Uuid::new_v4().to_string();
+                command.args(["--session-id", &id]);
+                state.db.remember_session_provider("claude", &id, &profile.id, request_started_at)?;
+                launch.built.preassigned_session_id = Some(id);
+            }
+            Ok::<_, String>(crate::claude_profiles::register_live(&run_id, route))
+        }.await;
+        match ready {
+            Ok(guard) => Some(guard),
+            Err(error) => {
+                cleanup_staged_files(&cleanup_files);
+                if let Some(restore) = &launch.built.mcp_restore { restore.restore(); }
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     let spawned = state.processes.spawn_reserved_child(&run_id, &killed, || {
         let mut child = command.spawn()
             .map_err(|error| format!("failed to spawn {}: {error}", launch.bin))?;
@@ -1598,9 +1818,9 @@ async fn send_reserved(
     } else {
         launch.req.effort.clone().filter(|e| !e.trim().is_empty())
     };
-    // MCP runtime snapshots are workspace-scoped; the event dispatcher only
-    // has the run id, so remember the mapping for the run's lifetime.
-    crate::mcp::register_run(&run_id, &launch.req.workspace.to_string_lossy());
+    // MCP runtime snapshots are (engine, workspace)-scoped; the event dispatcher
+    // only has the run id, so remember the mapping for the run's lifetime.
+    crate::mcp::register_run_for_engine(&run_id, &engine, &launch.req.workspace.to_string_lossy());
     let ctx = RunContext {
         request_started_at: Some(request_started_at),
         core: TurnCore {
@@ -1624,7 +1844,42 @@ async fn send_reserved(
         #[cfg(windows)]
         _tree_guard,
     };
-    let reader = tokio::spawn(run_reader(stdout, ctx));
+    let startup_events = if role_disabled_ultracode {
+        eprintln!("[claude] role isolation disabled requested ultracode for run {run_id}");
+        vec![
+            EngineEvent::ClaudeUltracode(events::ClaudeUltracodeState {
+                enabled: false,
+                requested: Some(true),
+                available: Some(false),
+            }),
+            EngineEvent::Warn(
+                "当前会话启用了工作区角色隔离，已禁用 Ultracode 以维持安全边界。".into(),
+            ),
+        ]
+    } else {
+        Vec::new()
+    };
+    let reader = tokio::spawn(async move {
+        if let Some(_guard) = _live_profile {
+            let registry = Arc::clone(&ctx.core.registry);
+            let run_id = ctx.core.run_id.clone();
+            let mut reader = std::pin::pin!(run_reader_with_startup(
+                stdout,
+                ctx,
+                startup_events,
+                role_disabled_ultracode,
+            ));
+            tokio::select! {
+                () = &mut reader => {}
+                () = crate::claude_profiles::wait_for_proxy_loss() => {
+                    registry.kill(&run_id);
+                    reader.await;
+                }
+            }
+        } else {
+            run_reader_with_startup(stdout, ctx, startup_events, role_disabled_ultracode).await;
+        }
+    });
     // Registration order is unchanged (entries land before the task can
     // settle); the OnceLock just hands kill()/kill_all() the handle.
     let _ = reader_abort.set(reader.abort_handle());
@@ -1670,7 +1925,7 @@ async fn send_host_stream(
 
     // Plugin agents and mission nodes stream on their own sinks.
     let chat = Arc::ptr_eq(&sink, &state.sink) && !sidechat::is_side_run_id(&run_id);
-    crate::mcp::register_run(&run_id, &launch.req.workspace.to_string_lossy());
+    crate::mcp::register_run_for_engine(&run_id, &engine, &launch.req.workspace.to_string_lossy());
     let core = TurnCore {
         sink,
         registry: Arc::clone(&state.processes),
@@ -1742,14 +1997,29 @@ async fn send_host_stream(
 /// configuration. The later send receives the resolved model, not a mutable alias.
 pub(crate) fn resolve_discussion_model(engine: &str, selected: &str, provider_id: &str) -> Result<String, String> {
     crate::config::ensure_engine_enabled(engine)?;
+    let is_claude_profile = engine == "claude" && crate::claude_profiles::is_profile_id(provider_id);
     let provider = crate::config::resolve_provider_read_only(engine, Some(provider_id))?;
     let env = provider.as_ref().map(|value| crate::provider_files::channel_env(engine, value)).transpose()?.unwrap_or_default();
-    resolve_discussion_model_with(engine, selected, provider.as_ref(), &env)
+    resolve_discussion_model_for(engine, selected, provider.as_ref(), &env, is_claude_profile)
 }
 
+#[cfg(test)]
 fn resolve_discussion_model_with(engine: &str, selected: &str, provider: Option<&Value>, env: &std::collections::HashMap<String, String>) -> Result<String, String> {
+    resolve_discussion_model_for(engine, selected, provider, env, false)
+}
+
+fn resolve_discussion_model_for(
+    engine: &str,
+    selected: &str,
+    provider: Option<&Value>,
+    env: &std::collections::HashMap<String, String>,
+    is_claude_profile: bool,
+) -> Result<String, String> {
     if !matches!(engine, "claude" | "codex" | "agy") || selected.trim().is_empty() { return Err("Unsupported discussion model selection".into()); }
-    let model = if engine == "claude" && provider.is_none() { Some(models::resolve_claude_discussion_model(selected)) }
+    // Managed Claude profiles carry their own isolated CLAUDE_CONFIG_DIR and
+    // must never remap explicit models or aliases through ~/.claude/settings.json.
+    let model = if engine == "claude" && is_claude_profile { Some(selected.trim().to_owned()) }
+        else if engine == "claude" && provider.is_none() { Some(models::resolve_claude_discussion_model(selected)) }
         else if engine == "claude" { claude_channel::resolve_model(Some(selected), provider, env) } else { Some(selected.to_owned()) }
         .ok_or("Discussion model could not be resolved")?;
     let base = model.trim().strip_suffix("[1m]").unwrap_or(model.trim());
@@ -1789,6 +2059,17 @@ mod discussion_model_tests {
         assert!(resolve_discussion_model_with("codex", "auto", None, &env).is_err());
         assert_eq!(resolve_discussion_model_with("codex", "explicit-model", None, &env).unwrap(), "explicit-model");
     }
+    #[test]
+    fn managed_claude_profile_keeps_explicit_model_without_native_alias_remap() {
+        let env = std::collections::HashMap::new();
+        assert_eq!(
+            resolve_discussion_model_for("claude", "claude-opus-4-6[1m]", None, &env, true).unwrap(),
+            "claude-opus-4-6[1m]"
+        );
+        for alias in ["default", "opus", "sonnet", "haiku", "opus[1m]"] {
+            assert!(resolve_discussion_model_for("claude", alias, None, &env, true).is_err(), "{alias}");
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1809,6 +2090,20 @@ pub(crate) async fn send_side_message_inner(
     permission: Option<String>,
 ) -> Result<SendResult, String> {
     let _memory_foreground = crate::plugin_memory::foreground();
+    crate::workspace_engine_access::ensure_workspace_engine_allowed(&state.db, &workspace_path, &engine)?;
+    if let Some(parent_sid) = parent_session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if crate::workspace_engine_access::is_session_engine_denied(
+            &state.db,
+            &engine,
+            parent_sid,
+            &workspace_path,
+            &engine,
+        ) {
+            return Err(format!(
+                "Engine '{engine}' is disabled for this workspace in workspace access settings"
+            ));
+        }
+    }
     if !sidechat::is_supported_engine(&engine) {
         return Err(format!(
             "引擎 {engine} 暂不支持 /btw 与 /sidechat（目前仅支持 claude、codex、agy、cursor）"
@@ -2213,6 +2508,9 @@ pub(crate) async fn send_follow_up_inner(
     let Some(entry) = registry.get_live(key) else {
         return Ok(false);
     };
+    if let Some(profile) = crate::claude_profiles::running_profile(&entry.run_id) {
+        profile.verify().await?;
+    }
     if prompt.trim().is_empty() && images.is_empty() {
         return Err("the follow-up message is empty".to_string());
     }
@@ -2349,6 +2647,105 @@ pub async fn answer_question(
     answer_question_inner(&state, session_id, request_id, answers).await
 }
 
+/// Returns true only for parked user-input questions, strictly rejecting any
+/// permission/approval prompts (such as `codexApproval`) so parent agents can
+/// never approve tool permissions on the user's behalf.
+pub(crate) fn is_non_approval_question(input: &Value) -> bool {
+    if input.get("codexApproval").is_some()
+        || input.get("approval").is_some()
+        || input.get("permission").is_some()
+    {
+        return false;
+    }
+    if input.get("codexApp").is_some()
+        || input.get("agyAcp").is_some()
+        || input.get("kimiAcp").is_some()
+        || input.get("grokAcp").is_some()
+        || input.get("extui").is_some()
+        || input.get("opencode").is_some()
+        || input.get("dsh").is_some()
+    {
+        return true;
+    }
+    input.get("questions").is_some_and(Value::is_array)
+}
+
+pub(crate) fn emit_managed_question_settled(
+    state: &crate::AppState,
+    target_key: &str,
+    request_id: &str,
+    answers: Option<&Value>,
+) {
+    let Some((engine, run_id, session_id, is_approval)) =
+        crate::leader::question_event_target(target_key, request_id)
+    else {
+        return;
+    };
+    if is_approval {
+        return;
+    }
+    let mut data = serde_json::json!({ "requestId": request_id });
+    if let Some(answers) = answers {
+        data["answers"] = answers.clone();
+    } else {
+        data["dismissed"] = Value::Bool(true);
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    state.sink.push(serde_json::json!({
+        "runId": run_id,
+        "sessionId": session_id,
+        "engine": engine,
+        "kind": "question_settled",
+        "data": data,
+        "ts": ts,
+    }));
+}
+
+pub(crate) async fn answer_non_approval_question_inner(
+    state: &crate::AppState,
+    session_id: String,
+    request_id: String,
+    answers: Option<Value>,
+) -> Result<(), String> {
+    if let Some(outcome) = crate::worker_host::control(
+        &session_id,
+        &uuid::Uuid::new_v4().to_string(),
+        crate::task_worker::Command::AnswerQuestion {
+            question_id: request_id.clone(),
+            answers: answers.clone(),
+            require_non_approval: true,
+        },
+    )
+    .await
+    {
+        return outcome.map(|_| ());
+    }
+    let input = {
+        let entry = state
+            .processes
+            .get(&session_id)
+            .ok_or_else(|| "no running session for this answer".to_string())?;
+        let found = entry
+            .questions
+            .lock()
+            .map_err(|_| "question state is poisoned".to_string())?
+            .get(&request_id)
+            .cloned()
+            .ok_or_else(|| "question is no longer pending".to_string())?;
+        found
+    };
+    if !is_non_approval_question(&input) {
+        return Err(
+            "QUESTION_IS_APPROVAL_REQUIRES_HUMAN: Permission and approval prompts must be confirmed by the human in the GUI."
+                .to_string(),
+        );
+    }
+    answer_question_inner(state, session_id, request_id, answers).await
+}
+
 pub(crate) async fn answer_question_inner(
     state: &crate::AppState,
     session_id: String,
@@ -2356,11 +2753,32 @@ pub(crate) async fn answer_question_inner(
     answers: Option<Value>,
 ) -> Result<(), String> {
     if let Some(outcome) = crate::worker_host::control(&session_id, &uuid::Uuid::new_v4().to_string(), crate::task_worker::Command::AnswerQuestion {
-        question_id:request_id.clone(), answers:answers.clone(),
-    }).await { return outcome.map(|_| ()); }
+        question_id:request_id.clone(), answers:answers.clone(), require_non_approval: false,
+    }).await {
+        return outcome.map(|_| ());
+    }
+    let is_non_approval = dispatch_local_answer_question(
+        state,
+        &session_id,
+        &request_id,
+        answers.clone(),
+    )
+    .await?;
+    if is_non_approval {
+        emit_managed_question_settled(state, &session_id, &request_id, answers.as_ref());
+    }
+    Ok(())
+}
+
+async fn dispatch_local_answer_question(
+    state: &crate::AppState,
+    session_id: &str,
+    request_id: &str,
+    answers: Option<Value>,
+) -> Result<bool, String> {
     let entry = state
         .processes
-        .get(&session_id)
+        .get(session_id)
         .ok_or_else(|| "no running session for this answer".to_string())?;
     // Peek, don't remove: a failed write leaves the question parked so the
     // user can retry (or the EOF drain settles the card honestly).
@@ -2368,19 +2786,27 @@ pub(crate) async fn answer_question_inner(
         .questions
         .lock()
         .map_err(|_| "question state is poisoned".to_string())?
-        .get(&request_id)
+        .get(request_id)
         .cloned()
         .ok_or_else(|| "question is no longer pending".to_string())?;
+    if let Some(context) = input.get("agyAcp") {
+        let frame = agy_acp::answer_frame(context, answers.as_ref())?;
+        agy_acp::send_run_frame(&entry.run_id, frame).await?;
+        if let Ok(mut questions) = entry.questions.lock() {
+            questions.remove(request_id);
+        }
+        return Ok(true);
+    }
     if let Some(context) = input.get("kimiAcp") {
         let frame = kimi_acp::answer_frame(context, answers.as_ref())?;
         state
             .processes
-            .write_line(&session_id, frame.to_string())
+            .write_line(session_id, frame.to_string())
             .await?;
         if let Ok(mut questions) = entry.questions.lock() {
-            questions.remove(&request_id);
+            questions.remove(request_id);
         }
-        return Ok(());
+        return Ok(true);
     }
     // grok's ACP driver parks the server's `_x.ai/ask_user_question` request:
     // the answer is the JSON-RPC response line on the CLI's stdin.
@@ -2388,45 +2814,46 @@ pub(crate) async fn answer_question_inner(
         let frame = grok_acp::answer_frame(acp, answers.as_ref())?;
         state
             .processes
-            .write_line(&session_id, frame.to_string())
+            .write_line(session_id, frame.to_string())
             .await?;
         if let Ok(mut questions) = entry.questions.lock() {
-            questions.remove(&request_id);
+            questions.remove(request_id);
         }
-        return Ok(());
+        return Ok(true);
     }
     // codex's app-server driver parks `item/tool/requestUserInput`: same stdin
     // response, but its answer map is keyed by the question ids the server
     // issued — the card answers by question text.
     if input.get("codexApproval").is_some() {
-        return codex_app::answer_approval(&state.processes, &session_id, &request_id, answers.as_ref()).await;
+        codex_app::answer_approval(&state.processes, session_id, request_id, answers.as_ref()).await?;
+        return Ok(false);
     }
     if let Some(app) = input.get("codexApp") {
         let frame = codex_app::answer_frame(app, answers.as_ref())?;
         state
             .processes
-            .write_line(&session_id, frame.to_string())
+            .write_line(session_id, frame.to_string())
             .await?;
         if let Ok(mut questions) = entry.questions.lock() {
-            questions.remove(&request_id);
+            questions.remove(request_id);
         }
-        return Ok(());
+        return Ok(true);
     }
     // pi/omp rpc sessions park the render input plus the dialog method: the
     // answer is an extension_ui_response frame on the CLI's stdin.
     if let Some(extui) = input.get("extui") {
         let method = extui.get("method").and_then(Value::as_str).unwrap_or("");
-        let frame = pi_family::extension_ui_answer_frame(method, &request_id, answers.as_ref());
+        let frame = pi_family::extension_ui_answer_frame(method, request_id, answers.as_ref());
         // A failed write must surface: the frontend keeps the card pending on
         // Err instead of falsely marking the question answered.
         state
             .processes
-            .write_line(&session_id, frame.to_string())
+            .write_line(session_id, frame.to_string())
             .await?;
         if let Ok(mut questions) = entry.questions.lock() {
-            questions.remove(&request_id);
+            questions.remove(request_id);
         }
-        return Ok(());
+        return Ok(true);
     }
     // opencode attached sessions park an answer context: the reply is an HTTP
     // POST to the managed server, not a stdin line.
@@ -2439,7 +2866,7 @@ pub(crate) async fn answer_question_inner(
             .get("directory")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let request_id = opencode
+        let oc_request_id = opencode
             .get("requestId")
             .and_then(Value::as_str)
             .ok_or_else(|| "question answer context is missing the request id".to_string())?;
@@ -2450,7 +2877,7 @@ pub(crate) async fn answer_question_inner(
             None => {
                 opencode_server::post(
                     origin,
-                    &format!("/question/{request_id}/reject"),
+                    &format!("/question/{oc_request_id}/reject"),
                     directory,
                     None,
                 )
@@ -2461,7 +2888,7 @@ pub(crate) async fn answer_question_inner(
                     .ok_or_else(|| "question answer context is malformed".to_string())?;
                 opencode_server::post(
                     origin,
-                    &format!("/question/{request_id}/reply"),
+                    &format!("/question/{oc_request_id}/reply"),
                     directory,
                     Some(serde_json::json!({ "answers": answers })),
                 )
@@ -2474,7 +2901,7 @@ pub(crate) async fn answer_question_inner(
         if let Ok(mut questions) = entry.questions.lock() {
             questions.remove(request_id);
         }
-        return Ok(());
+        return Ok(true);
     }
     // dsh host sessions park an answer context instead of a tool input: the
     // answer is an HTTP outcome, not a stdin line.
@@ -2507,9 +2934,9 @@ pub(crate) async fn answer_question_inner(
         .await?;
         // Delivered: drop the parked copy so the turn-end drain skips it.
         if let Ok(mut questions) = entry.questions.lock() {
-            questions.remove(&request_id);
+            questions.remove(request_id);
         }
-        return Ok(());
+        return Ok(true);
     }
     let mut updated = match input {
         Value::Object(map) => map,
@@ -2535,12 +2962,12 @@ pub(crate) async fn answer_question_inner(
     .to_string();
     // A failed write must surface: the frontend keeps the card pending on
     // Err instead of falsely marking the question answered.
-    state.processes.write_line(&session_id, line).await?;
+    state.processes.write_line(session_id, line).await?;
     // Delivered: drop the parked copy so the EOF drain skips it.
     if let Ok(mut questions) = entry.questions.lock() {
-        questions.remove(&request_id);
+        questions.remove(request_id);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// respond_plan_review 的结果:决策已生效,或冲突(当前状态原样返回,供
@@ -2932,6 +3359,7 @@ mod permission_tests {
 
     fn req(permission: Option<&str>) -> SendRequest {
         SendRequest {
+            role_policy: None,
             claude_ultracode: None,
             host_instructions: None,
             session_id: None,
@@ -3051,6 +3479,10 @@ mod permission_tests {
 
     #[test]
     fn claude_computer_use_mounts_driver_mcp_and_preapproves_it() {
+        #[cfg(feature = "test-harness")]
+        let (_fixture, driver) = crate::computer_use::test_driver_fixture();
+        #[cfg(not(feature = "test-harness"))]
+        let driver = crate::computer_use::mcp_command();
         let mut request = req(None);
         request.computer_use = Some(true);
         let args = argv(&claude::ClaudeEngine::new(), &request);
@@ -3060,22 +3492,23 @@ mod permission_tests {
             .unwrap_or_else(|| panic!("{args:?}"));
         let config: Value =
             serde_json::from_str(&args[at + 1]).expect("mcp config must be inline JSON");
-        let server = &config["mcpServers"]["ccgui-computer"];
-        assert_eq!(server["args"], serde_json::json!(["--computer-use-mcp"]));
-        assert!(!server["command"].as_str().unwrap_or_default().is_empty());
+        let server = &config["mcpServers"]["cua-driver"];
+        assert_eq!(server["args"], serde_json::json!(["mcp"]));
+        assert_eq!(server["command"], driver);
         // Pre-approved: a click-per-approval loop would be unusable.
         let tools_at = args
             .iter()
             .position(|a| a == "--allowedTools")
             .unwrap_or_else(|| panic!("{args:?}"));
         assert!(
-            args[tools_at + 1..].contains(&"mcp__ccgui-computer".to_string()),
+            args[tools_at + 1..].contains(&"mcp__cua-driver__click".to_string()),
             "{args:?}"
         );
+        assert!(!args[tools_at + 1..].contains(&"mcp__cua-driver".to_string()));
         // Off by default: no driver, no pre-approval.
         let off = argv(&claude::ClaudeEngine::new(), &req(None));
         assert!(!off.contains(&"--mcp-config".to_string()));
-        assert!(!off.contains(&"mcp__ccgui-computer".to_string()));
+        assert!(!off.iter().any(|arg| arg.starts_with("mcp__cua-driver")));
     }
 
     /// Without this variable the CLI never emits session_state_changed and the
@@ -3507,6 +3940,23 @@ mod permission_tests {
         // Other engines have no equivalent flag: the field stays inert.
         let codex_args = argv(&codex::CodexEngine, &r);
         assert!(!codex_args.iter().any(|a| a == "--add-dir"));
+    }
+
+    #[test]
+    fn granted_dirs_skip_agy_and_role_restricted_launches() {
+        let grants = || vec![
+            if cfg!(windows) { r"G:\other-project".to_string() } else { "/other-project".to_string() },
+            "relative/dir".to_string(),
+            "   ".to_string(),
+        ];
+        let expected = vec![grants()[0].clone()];
+        assert_eq!(super::launch_additional_dirs("claude", false, grants()), expected);
+        assert_eq!(super::launch_additional_dirs("codex", false, grants()), expected);
+        // AGY would load the granted projects' rules and skills as its own.
+        assert!(super::launch_additional_dirs("agy", false, grants()).is_empty());
+        assert!(super::launch_additional_dirs("claude", true, grants()).is_empty());
+        let many: Vec<String> = (0..40).map(|i| grants()[0].clone() + &i.to_string()).collect();
+        assert_eq!(super::launch_additional_dirs("claude", false, many).len(), 32);
     }
 
     #[test]
@@ -4010,6 +4460,9 @@ mod retry_lifecycle_tests {
                 progress: None,
                 background: None,
                 ambient: Some(true),
+                started_at: None,
+                last_progress_at: None,
+                workflow_stats: None,
             }]),
         ] {
             core.dispatch_event(&mut state, event);
@@ -4925,7 +5378,7 @@ mod cursor_model_admission_tests {
     }
     fn launch(model: Option<&str>) -> Result<Launch, String> {
         prepare_launch("cursor", "C:/fixture", None, "test".into(), None,
-            model.map(str::to_owned), None, None, vec![], None, None, None, false, None, None, None,)
+            model.map(str::to_owned), None, None, vec![], None, None, None, false, None, None, None, None,)
     }
 
     #[test]
