@@ -25,7 +25,7 @@ export function createManagedParentDelivery(beforeIdleSend: (target: HostChatTar
     tab.engine === target.engine && tab.sessionId === target.nativeSessionId && tab.workspacePath === target.workspacePath);
   const choices = (state: ChatStore, target: HostChatTarget) => {
     const tab = tabOf(state, target);
-    if (!tab) throw new TaskPreSpawnError("Exact parent conversation is unavailable");
+    if (!tab) throw new TaskPreSpawnError("Exact main session is unavailable");
     const session = state.bySession[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)];
     const model = resolveSessionModel(tab, session, state.models[tab.engine]);
     const effort = resolveSessionEffort(tab, session, state.efforts[tab.engine], state.models[tab.engine]);

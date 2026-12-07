@@ -14,7 +14,7 @@ import { ipc } from "@/lib/ipc";
 import { pluginBus, resetPluginBusForTests, SESSION_ACTIVATED_TOPIC } from "@/features/plugins/runtime/events";
 import { leaderHistoryLoaded, leaderEventAllowed, isReclaimedLeaderSession } from "./event-state";
 import { invoke, listen } from "@/lib/transport";
-import { groupLeaderThreads } from "./tree";
+import { flattenLeaderThreads, groupLeaderThreads } from "./tree";
 import { useLeaderStore } from "./store";
 import { useLeaderTreeUI } from "./tree-ui";
 import { startLeaderRuntime } from "./runtime";
@@ -30,7 +30,7 @@ vi.mock("@/lib/transport", () => ({ get isWeb() { return runtime.web; }, invoke:
 vi.mock("@/lib/ipc", () => ({ ipc: { loadSessionPage: vi.fn(), grantScope: vi.fn(async () => "/granted"), officialConfigRead: vi.fn(async () => [{ path: "/global/.claude/settings.json", exists: true, format: "json", content: '{"autoCompactWindow":750000}' }]), rescanSessions: vi.fn(async () => {}), usageRecord: vi.fn(async () => {}), computerUseSetActive: vi.fn(async () => {}), remoteControlActive: vi.fn(async () => false), listPlanReviews: vi.fn(async () => []) } }));
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (key: string, options?: { title?: string; count?: number; time?: string; tokens?: string; max?: string; percent?: string }) =>
-    key === "leader.deleteGroupConfirm" ? `${key}:${options?.title}:${options?.count}` : options?.time ? `${key}:${options.time}` : key === "leader.contextUsage" ? `${key}:${options?.tokens}/${options?.max}:${options?.percent}` : key }),
+    key === "leader.deleteGroupConfirm" ? `${key}:${options?.title}:${options?.count}` : key === "leader.groupSummarySingleActive" ? `${key}:${options?.title}` : key.startsWith("leader.groupSummary") ? `${key}:${options?.count}` : options?.time ? `${key}:${options.time}` : key === "leader.contextUsage" ? `${key}:${options?.tokens}/${options?.max}:${options?.percent}` : key }),
   initReactI18next: { type: "3rdParty", init: () => {} },
 }));
 
@@ -52,16 +52,16 @@ beforeEach(() => {
   vi.mocked(ipc.loadSessionPage).mockReset().mockResolvedValue({ messages: [], subagentHistory: [], nextBefore: null });
   vi.mocked(ipc.officialConfigRead).mockReset().mockResolvedValue([{ path: "/global/.claude/settings.json", exists: true, format: "json", content: '{"autoCompactWindow":750000}' }]);
   vi.mocked(invoke).mockReset().mockResolvedValue(snapshot());
-  useLeaderTreeUI.setState({ expanded: new Set() });
+  useLeaderTreeUI.setState({ expanded: new Set(), manuallyCollapsed: new Set() });
   useCrossSessionActivityStore.getState().reset();
-  useLeaderStore.setState({ snapshot: snapshot(), error: null, busy: false, managing: null });
+  useLeaderStore.setState({ snapshot: snapshot(), error: null, busy: false, managing: null, focusedBranchId: null, deletingBranch: null });
   useChatStore.setState({ sessions: [], bySession: {}, drafts: {}, unseen: {}, openTabs: [], active: null, activeEngine: "codex", streamingByKey: {}, retryingByKey: {}, archivedSessionKeys: {} });
   node = document.createElement("div"); document.body.append(node); root = createRoot(node);
 });
 afterEach(async () => { await act(async () => root.unmount()); node.remove(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe("Leader sidebar tree", () => {
-  it.each(["workspace", "recent"])("shows each child's own cache evidence alongside task status in the %s list", async (mode) => {
+  it.each(["workspace", "recent"])("keeps member cache and status concise while surfacing attention states in the %s list", async (mode) => {
     const now = Date.now();
     vi.spyOn(Date, "now").mockReturnValue(now);
     localStorage.setItem("ccgui-next.sidebarChatListMode:v1", mode);
@@ -87,32 +87,40 @@ describe("Leader sidebar tree", () => {
       repos={[{ id: "ws", label: "workspace", defaultOpen: true, threads: grouped }]}
       activeThreadId="codex/grandchild"
     />));
-    const row = (title: string) => node.querySelector<HTMLElement>(`[title="${title}"]`)!.closest("button")!.parentElement!;
+    const row = (title: string) => [...node.querySelectorAll<HTMLButtonElement>("button[data-thread-select]")]
+      .find((button) => button.title.split("\n")[0] === title)!.parentElement!;
+    const buttonTitle = (title: string) => row(title).querySelector<HTMLButtonElement>("button[data-thread-select]")!.title;
+    const statusPill = (title: string) => row(title).querySelector<HTMLElement>('[data-testid="leader-branch-status"]');
     const chip = (title: string) => row(title).querySelector<HTMLElement>("[data-cache-heat]");
     expect(chip("root conversation")?.dataset.cacheHeat).toBe("hot");
-    const childChip = chip("child conversation");
-    expect(childChip?.dataset.cacheHeat).toBe("cold");
-    expect(childChip?.textContent).toBe("child-age");
-    expect(childChip?.classList.contains("group-hover:hidden")).toBe(false);
-    expect(row("child conversation").textContent).toContain("leader.state.completed");
-    // Codex's existing permanent-cache policy has no finite-cache chip.
+    // Settled cold member omits redundant pill and cold time chip while preserving details in row tooltip.
+    expect(chip("child conversation")).toBeNull();
+    expect(statusPill("child conversation")).toBeNull();
+    expect(buttonTitle("child conversation")).toContain("leader.state.completed");
+    // Codex running member uses the breathing dot instead of a status pill or red permanent chip.
     expect(chip("grandchild conversation")).toBeNull();
-    expect(row("grandchild conversation").querySelector('[data-cache-heat-ratio="1"]')?.getAttribute("title")).toBe("chat.cachePermanent");
-    expect(row("grandchild conversation").textContent).toContain("leader.state.running");
-    expect(chip("unknown conversation")?.dataset.cacheHeat).toBe("unknown");
-    expect(row("unknown conversation").textContent).toContain("leader.state.failed");
+    expect(row("grandchild conversation").querySelector('[data-cache-heat-ratio="1"]')).toBeNull();
+    expect(row("grandchild conversation").querySelector('[role="status"]')).not.toBeNull();
+    expect(statusPill("grandchild conversation")).toBeNull();
+    expect(buttonTitle("grandchild conversation")).toContain("leader.state.running");
+    // Failed member surfaces its status pill.
+    expect(chip("unknown conversation")).toBeNull();
+    expect(statusPill("unknown conversation")?.textContent).toBe("leader.state.failed");
+    // Settled Cursor member with hot cache retains its finite hot cache badge and hover card.
     const cursorChip = chip("cursor conversation");
     expect(cursorChip?.dataset.cacheHeat).toBe("hot");
     expect(cursorChip?.textContent).toBe("cursor-age");
     expect(cursorChip?.classList.contains("group-hover:hidden")).toBe(false);
-    expect(row("cursor conversation").textContent).toContain("leader.state.stopped");
+    expect(statusPill("cursor conversation")).toBeNull();
+    expect(buttonTitle("cursor conversation")).toContain("leader.state.stopped");
+    // Pending member without a session shows its running dot without a pill.
     expect(chip("task-pending")).toBeNull();
-    expect(row("task-pending").textContent).toContain("leader.state.starting");
+    expect(statusPill("task-pending")).toBeNull();
+    expect(row("task-pending").querySelector('[role="status"]')).not.toBeNull();
 
-    await act(async () => childChip!.focus());
+    await act(async () => cursorChip!.focus());
     const card = document.body.querySelector('[data-testid="cache-window-hover-card"]');
     expect(card).not.toBeNull();
-    expect(card?.textContent).toContain("chat.cacheHeadlineCold");
   });
   it("manages a Windows parent from its branches without an enabled mode", async () => {
     const identity = { ...parent, workspacePath: "G:/project" };
@@ -230,6 +238,79 @@ describe("Leader sidebar tree", () => {
     expect(grouped[0].leaderParentFallback).toBe(true);
     expect(grouped[0].children?.[0].selectable).toBe(false);
   });
+  it("inspects sessionless branches from the sidebar without selecting them", async () => {
+    const failed: LeaderBranch = { ...branch("failed-launch"), sessionId: null, state: "unknown", error: "Earlier retirement text" };
+    failed.delegation = {
+      requestId: "launch-request", runId: failed.runId, task: failed.task, state: "failed",
+      createdAt: failed.createdAt, updatedAt: failed.updatedAt, result: "", resultTruncated: false, error: "Executable missing",
+    };
+    const pending: LeaderBranch = { ...branch("pending-launch"), sessionId: null, state: "starting" };
+    const native = { leaders: [parent], branches: [failed, pending] };
+    useLeaderStore.setState({ snapshot: native });
+    useChatStore.setState({ active: parent, openTabs: [parent] });
+    vi.mocked(invoke).mockResolvedValue(native);
+    const select = vi.fn();
+    const threads = groupLeaderThreads([
+      rows()[0], { id: "codex/unavailable", label: "Unavailable", time: "", selectable: false },
+    ], native, parent.workspacePath);
+    await act(async () => root.render(<>
+      <AiChatSidebar repos={[{ id: "ws", label: "workspace", defaultOpen: true, threads }]}
+        activeThreadId="claude/root" onThreadSelect={select} onThreadAction={vi.fn()} onDeleteThreads={vi.fn()} />
+      <LeaderManagementHost />
+    </>));
+    const row = (id: string) => node.querySelector<HTMLElement>(`[data-thread-id="${id}"]`)!;
+    const failedRow = row("leader-branch:failed-launch");
+    const pendingRow = row("leader-branch:pending-launch");
+    const selectButton = (el: HTMLElement) => el.querySelector<HTMLButtonElement>("button[data-thread-select]")!;
+    expect(failedRow.dataset.unopenableBranch).toBe("true");
+    expect(failedRow.querySelector("[data-thread-title]")?.classList.contains("text-text-tertiary")).toBe(true);
+    expect(selectButton(failedRow).disabled).toBe(false);
+    expect(selectButton(failedRow).title).toContain("leader.state.failed");
+    expect(selectButton(failedRow).title).toContain("Executable missing");
+    expect(selectButton(failedRow).title).toContain("leader.noSessionFailedHint");
+    expect(selectButton(failedRow).title).not.toContain("Earlier retirement text");
+    expect(selectButton(pendingRow).title).toContain("leader.noSessionStartingHint");
+    expect(selectButton(failedRow).hasAttribute("aria-pressed")).toBe(false);
+    expect(selectButton(row("codex/unavailable")).disabled).toBe(true);
+    expect(row("codex/unavailable").classList.contains("cursor-pointer")).toBe(false);
+    expect(row("codex/unavailable").classList.contains("hover:bg-background-secondary-hover/80")).toBe(false);
+
+    await act(async () => selectButton(failedRow).click());
+    const card = (id: string) => document.body.querySelector<HTMLElement>(`[data-leader-branch="${id}"]`)!;
+    const button = (scope: ParentNode, label: string) => [...scope.querySelectorAll<HTMLButtonElement>("button")]
+      .find((entry) => entry.textContent === label)!;
+    const failedCard = card(failed.id);
+    const pendingCard = card(pending.id);
+    expect(useLeaderStore.getState().managing).toEqual(parent);
+    expect(failedCard.dataset.focused).toBe("true");
+    expect(document.activeElement).toBe(failedCard);
+    expect(failedCard.textContent).toContain("leader.state.failed");
+    expect(failedCard.textContent).toContain("leader.noSessionFailedDetail");
+    expect(failedCard.querySelector('[role="alert"]')?.textContent).toBe("Executable missing");
+    const open = button(failedCard, "leader.openChild");
+    expect(open.disabled).toBe(true);
+    expect(open.title).toBe("leader.openChildUnavailable");
+    expect(button(failedCard, "leader.stop").disabled).toBe(true);
+    expect(pendingCard.textContent).toContain("leader.noSessionStartingDetail");
+    expect(button(pendingCard, "leader.deleteBranch").disabled).toBe(true);
+    await act(async () => button(failedCard, "leader.deleteBranch").click());
+    const confirm = document.body.querySelector('[role="dialog"][aria-label="leader.deleteBranch"]')!;
+    expect(confirm.textContent).toContain("leader.deleteBranchConfirm");
+    expect(invoke).not.toHaveBeenCalledWith("task_branch_delete", expect.anything());
+    await act(async () => button(confirm, "common.cancel").click());
+    await act(async () => button(document.body, "common.close").click());
+    expect(useLeaderStore.getState().focusedBranchId).toBeNull();
+
+    await act(async () => pendingRow.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, button: 2 })));
+    const manage = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      .find((entry) => entry.textContent === "leader.manage")!;
+    expect(manage).toBeDefined();
+    await act(async () => manage.click());
+    expect(card(pending.id).dataset.focused).toBe("true");
+    expect(useLeaderStore.getState().focusedBranchId).toBe(pending.id);
+    expect(select).not.toHaveBeenCalled();
+    expect(useChatStore.getState().active).toEqual(parent);
+  });
   it("reveals ancestors and the workspace on child selection, preserves manual collapse and hides delete", async () => {
     const select = vi.fn(), action = vi.fn();
     const repos = [{ id: "ws", label: "workspace", threads: groupLeaderThreads(rows(), snapshot(), "/branches") }];
@@ -262,16 +343,23 @@ describe("Leader sidebar tree", () => {
 });
 
 describe("Leader TTL and context management display", () => {
-  it("keeps sidebar TTL readable alongside a truncated long title and exposes the complete expired deadline and error", async () => {
+  it("shows needs-check pill for active expired members without inline TTL and preserves full deadline and error in tooltips", async () => {
     const expired = { ...branch("child"), expired: true, deadlineAt: new Date("2026-10-04T11:15:30Z").getTime(), error: "retained failure" };
     const label = "Very long task title 中文 🚀 ".repeat(20);
     const threads = groupLeaderThreads([rows()[0], { ...rows()[1], label }], { leaders: [parent], branches: [expired] }, "/branches");
     await act(async () => root.render(<AiChatSidebar repos={[{ id: "ws", label: "workspace", threads }]} activeThreadId="codex/child" />));
-    const title = [...node.querySelectorAll<HTMLElement>("[title]")].find((element) => element.title === label)!;
+    const title = [...node.querySelectorAll<HTMLElement>("button[data-thread-select] > span[title]")]
+      .find((element) => element.title.split("\n")[0] === label)!;
     expect(title.className).toContain("truncate"); expect(title.className).toContain("min-w-0");
-    const ttl = [...node.querySelectorAll<HTMLElement>("[title]")].find((element) => element.title.includes("leader.expiredDeadline"))!;
-    expect(ttl.title).toContain(new Date(expired.deadlineAt).toLocaleString()); expect(ttl.title).toContain("retained failure");
-    expect(ttl.textContent).toContain("leader.ttlExpiredShort"); expect(ttl.querySelector(".whitespace-nowrap")).toBeTruthy();
+    expect(title.title).toContain("leader.expiredDeadline");
+    expect(title.title).toContain(new Date(expired.deadlineAt).toLocaleString());
+    expect(title.title).toContain("retained failure");
+    const statusPill = node.querySelector<HTMLElement>('[data-testid="leader-branch-status"]')!;
+    expect(statusPill.textContent).toBe("leader.needsCheck");
+    expect(statusPill.title).toContain("leader.expiredDeadline");
+    expect(statusPill.title).toContain("retained failure");
+    expect(node.textContent).not.toContain("leader.ttlExpiredShort");
+    expect(node.textContent).not.toContain("leader.ttlShort");
     expect(ipc.loadSessionPage).not.toHaveBeenCalled();
   });
   it("shows accurate expired deadlines and suggests only expired high historical occupancy without changing focus or compacting", async () => {
@@ -1332,5 +1420,198 @@ describe("parent management and lifecycle", () => {
     } finally {
       off();
     }
+  });
+});
+
+describe("Phase A collaboration group folding, low-weight continuation, and anchor summary", () => {
+  const rowSelectBtn = (title: string) => [...node.querySelectorAll<HTMLButtonElement>("button[data-thread-select]")]
+    .find((btn) => btn.title.split("\n")[0] === title);
+
+  it("folds settled members only above threshold 3 while pinning active or subtree-active members and revealing selected settled items", async () => {
+    const threeDone: LeaderBranch[] = [1, 2, 3].map((i) => ({ ...branch(`d${i}`, "claude"), state: "completed" as const }));
+    const uncollapsed = groupLeaderThreads([{ id: "claude/root", label: "Root", engine: "claude", time: "" }], { leaders: [parent], branches: threeDone }, "/branches");
+    expect(uncollapsed[0].children?.some((c) => c.settledHistory)).toBe(false);
+    expect(uncollapsed[0].children?.map((c) => c.id)).toEqual(["claude/d1", "claude/d2", "claude/d3"]);
+
+    const mixed: LeaderBranch[] = [
+      { ...branch("d1", "claude"), state: "completed" as const },
+      { ...branch("d2", "codex"), state: "stopped" as const },
+      { ...branch("active", "agy"), state: "running" as const },
+      { ...branch("parent-with-live", "claude"), state: "completed" as const },
+      { ...branch("live-grandchild", "codex", "parent-with-live", "claude"), state: "running" as const },
+      { ...branch("d3", "cursor"), state: "completed" as const },
+      { ...branch("d4", "claude"), state: "stopped" as const },
+      { ...branch("failed", "agy"), state: "failed" as const },
+    ];
+    const grouped = groupLeaderThreads([{ id: "claude/root", label: "Root", engine: "claude", time: "" }], { leaders: [parent], branches: mixed }, "/branches");
+    const topChildren = grouped[0].children!;
+    expect(topChildren.filter((c) => !c.settledHistory).map((c) => c.id)).toEqual([
+      "agy/active", "claude/parent-with-live", "agy/failed",
+    ]);
+    const bucket = topChildren.find((c) => c.settledHistory);
+    expect(bucket?.children?.map((c) => c.id)).toEqual(["claude/d1", "codex/d2", "cursor/d3", "claude/d4"]);
+    expect(flattenLeaderThreads(grouped).map((r) => r.id)).not.toContain(bucket!.id);
+    expect(grouped[0].groupSummary).toMatchObject({ total: 8, active: 2, failed: 1 });
+
+    // Parent keeps true direct member count (3 top + 4 folded = 7), settled bucket stays collapsed until toggled or selected.
+    await act(async () => root.render(<AiChatSidebar
+      repos={[{ id: "ws", label: "workspace", defaultOpen: true, threads: grouped }]}
+      activeThreadId="claude/root"
+    />));
+    expect(node.querySelector<HTMLButtonElement>('button[aria-label="leader.toggleChildren"]')?.textContent).toBe("7");
+    const settledToggle = node.querySelector<HTMLButtonElement>('[data-testid="leader-settled-history-toggle"]')!;
+    expect(settledToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(rowSelectBtn("task-d1")).toBeUndefined();
+
+    // Selecting a folded settled member reveals both outer group and settled bucket.
+    await act(async () => root.render(<AiChatSidebar
+      repos={[{ id: "ws", label: "workspace", defaultOpen: true, threads: grouped }]}
+      activeThreadId="claude/d4"
+    />));
+    expect(node.querySelector<HTMLButtonElement>('[data-testid="leader-settled-history-toggle"]')?.getAttribute("aria-expanded")).toBe("true");
+    expect(rowSelectBtn("task-d4")).toBeDefined();
+  });
+
+  it("auto-collapses all-settled groups, auto-expands active groups, and remembers manual collapse across snapshot refreshes", async () => {
+    const doneBranches: LeaderBranch[] = [
+      { ...branch("d1", "claude"), state: "completed" as const },
+      { ...branch("d2", "codex"), state: "stopped" as const },
+    ];
+    const doneGrouped = groupLeaderThreads([{ id: "claude/root", label: "Root", engine: "claude", time: "" }], { leaders: [parent], branches: doneBranches }, "/branches");
+    await act(async () => root.render(<AiChatSidebar
+      repos={[{ id: "ws", label: "workspace", defaultOpen: true, threads: doneGrouped }]}
+      activeThreadId="other/chat"
+    />));
+    expect(node.querySelector<HTMLButtonElement>('button[aria-label="leader.toggleChildren"]')?.getAttribute("aria-expanded")).toBe("false");
+    expect(rowSelectBtn("task-d1")).toBeUndefined();
+
+    // Group with an active member auto-expands, then remembers manual collapse on subsequent refreshes.
+    const liveBranches = () => [{ ...branch("live", "codex"), state: "running" as const }];
+    await act(async () => root.render(<AiChatSidebar
+      repos={[{ id: "ws", label: "workspace", defaultOpen: true, threads: groupLeaderThreads([{ id: "claude/root", label: "Root", engine: "claude", time: "" }], { leaders: [parent], branches: liveBranches() }, "/branches") }]}
+      activeThreadId="other/chat"
+    />));
+    const toggle = node.querySelector<HTMLButtonElement>('button[aria-label="leader.toggleChildren"]')!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(rowSelectBtn("task-live")).toBeDefined();
+
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+
+    await act(async () => root.render(<AiChatSidebar
+      repos={[{ id: "ws", label: "workspace", defaultOpen: true, threads: groupLeaderThreads([{ id: "claude/root", label: "Root", engine: "claude", time: "" }], { leaders: [parent], branches: liveBranches() }, "/branches") }]}
+      activeThreadId="other/chat"
+    />));
+    expect(node.querySelector<HTMLButtonElement>('button[aria-label="leader.toggleChildren"]')?.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("keeps manual follow-ups low-weight by driving member state and group summary from delegation state", async () => {
+    const manualFollowUp: LeaderBranch = {
+      ...branch("manual", "codex"),
+      state: "running",
+      expired: true,
+      deadlineAt: 1,
+      delegation: {
+        requestId: "req-done",
+        runId: "run-done",
+        task: "Finished assignment",
+        state: "completed",
+        createdAt: 1,
+        updatedAt: 2,
+        result: "Done",
+        resultTruncated: false,
+        error: null,
+      },
+    };
+    const grouped = groupLeaderThreads([{ id: "claude/root", label: "Root", engine: "claude", time: "" }], { leaders: [parent], branches: [manualFollowUp] }, "/branches");
+    expect(grouped[0].groupSummary).toMatchObject({ total: 1, active: 0, expiredActive: 0 });
+    await act(async () => root.render(<AiChatSidebar
+      repos={[{ id: "ws", label: "workspace", defaultOpen: true, threads: grouped }]}
+      activeThreadId="codex/manual"
+    />));
+    const memberRow = rowSelectBtn("task-manual")!.parentElement!;
+    expect(memberRow.querySelector('[data-testid="leader-branch-status"]')).toBeNull();
+    expect(memberRow.querySelector('[role="status"]')).toBeNull();
+    expect(node.querySelector('[data-testid="group-summary-chip"]')).toBeNull();
+  });
+
+  it("shows adaptive purple group highlight and summary on anchor without tinting member rows while preserving 1-on-1 consultation highlights", async () => {
+    const renderRoot = async (branches: LeaderBranch[]) => {
+      const grouped = groupLeaderThreads([{ id: "claude/root", label: "Root", engine: "claude", time: "root-age" }], { leaders: [parent], branches }, "/branches");
+      await act(async () => root.render(<AiChatSidebar
+        repos={[{ id: "ws", label: "workspace", defaultOpen: true, threads: grouped }]}
+        activeThreadId="other"
+      />));
+      return {
+        rootDiv: rowSelectBtn("Root")!.parentElement!,
+        summaryChip: rowSelectBtn("Root")!.parentElement!.querySelector<HTMLElement>('[data-testid="group-summary-chip"]'),
+        consultChip: rowSelectBtn("Root")!.parentElement!.querySelector<HTMLElement>('[data-testid="thread-cross-session-summary"]'),
+      };
+    };
+
+    // Subtask communication marks the anchor cleanly without old "rowDelegating" purple cover or tinting member rows.
+    await act(async () => {
+      useCrossSessionActivityStore.getState().upsertRecord({
+        scopedId: "leader:c1", requestId: "r1", kind: "subtask", status: "executing", message: "subtask", acceptedAt: 1, updatedAt: 2,
+        sender: parent, target: { engine: "codex", sessionId: "c1", workspacePath: "/branches", title: "Subtask Title" },
+      });
+    });
+
+    // 1. Single active member -> inline purple "With <title>", anchor purple highlight, meta suppressed; member row untinted.
+    let view = await renderRoot([{ ...branch("c1"), state: "running" }, { ...branch("c2"), state: "completed" }]);
+    expect(view.summaryChip?.textContent).toBe("leader.groupSummarySingleActive:task-c1");
+    expect(view.rootDiv.dataset.groupActive).toBe("true");
+    expect(view.rootDiv.dataset.commActive).toBeUndefined();
+    expect(view.rootDiv.textContent).not.toContain("root-age");
+    expect(view.consultChip).toBeNull();
+    const activeMemberDiv = rowSelectBtn("task-c1")!.parentElement!;
+    expect(activeMemberDiv.dataset.groupActive).toBeUndefined();
+    expect(activeMemberDiv.dataset.commActive).toBeUndefined();
+
+    // 2. Multiple active members -> compact purple count pill, anchor stays highlighted.
+    view = await renderRoot([{ ...branch("c1"), state: "running" }, { ...branch("c2"), state: "running" }]);
+    expect(view.summaryChip?.textContent).toBe("leader.groupSummaryActive:2");
+    expect(view.rootDiv.dataset.groupActive).toBe("true");
+    expect(view.rootDiv.textContent).toContain("root-age");
+
+    // 3. Needs check beats active
+    view = await renderRoot([{ ...branch("c1"), state: "running", expired: true, deadlineAt: 1 }, { ...branch("c2"), state: "running" }]);
+    expect(view.summaryChip?.textContent).toBe("leader.groupSummaryNeedsCheck:1");
+    expect(view.rootDiv.dataset.groupActive).toBe("true");
+
+    // 4. Failed beats needs check
+    view = await renderRoot([{ ...branch("c1"), state: "running", expired: true, deadlineAt: 1 }, { ...branch("c2"), state: "failed" }]);
+    expect(view.summaryChip?.textContent).toBe("leader.groupSummaryFailed:1");
+
+    // 5. Question beats failed
+    view = await renderRoot([
+      { ...branch("c1"), state: "failed" },
+      { ...branch("c2"), state: "waiting", pendingQuestions: [{ requestId: "q1", questions: [], askedAt: 1, isApproval: false }] },
+    ]);
+    expect(view.summaryChip?.textContent).toBe("leader.groupSummaryQuestion:1");
+
+    // 6. Approval beats question
+    view = await renderRoot([
+      { ...branch("c1"), state: "waiting", pendingQuestions: [{ requestId: "q1", questions: [], askedAt: 1, isApproval: false }] },
+      { ...branch("c2"), state: "awaiting_cost_approval" },
+    ]);
+    expect(view.summaryChip?.textContent).toBe("leader.groupSummaryApproval:1");
+
+    // 7. All settled -> silent & untinted
+    view = await renderRoot([{ ...branch("c1"), state: "completed" }]);
+    expect(view.summaryChip).toBeNull();
+    expect(view.rootDiv.dataset.groupActive).toBeUndefined();
+
+    // 8. 1-on-1 consultation still preserves purple tint and consult summary on anchor row
+    await act(async () => {
+      useCrossSessionActivityStore.getState().upsertRecord({
+        scopedId: "consult:peer", requestId: "c-req", kind: "consultation", status: "executing", message: "ping", acceptedAt: 1, updatedAt: 3,
+        sender: parent, target: { engine: "agy", sessionId: "peer", workspacePath: "/branches", title: "Peer Chat" },
+      });
+    });
+    view = await renderRoot([{ ...branch("c1"), state: "running" }]);
+    expect(view.rootDiv.dataset.commActive).toBe("true");
+    expect(view.consultChip?.textContent).toBe("crossSession.rowAsking");
+    expect(view.summaryChip).toBeNull();
   });
 });

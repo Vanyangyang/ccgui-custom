@@ -5,13 +5,31 @@ import { ipc } from "@/lib/ipc";
 import { ManagedChildTargetPicker } from "./ManagedChildTargetPicker";
 import { useEngineModels } from "./use-engine-models";
 import i18n from "@/lib/i18n";
+import { PSEUDO_LOCAL } from "@/features/settings/providers";
 
 vi.mock("./use-engine-models", () => ({ useEngineModels: vi.fn(() => ({
-  modelsByEngine: { claude: [{ id: "sonnet", label: "Sonnet" }], agy: [{ id: "gemini", label: "Gemini" }] },
-  currentChannels: { claude: "local", agy: "google" }, channelsByEngine: {}, channelModelsByEngine: {}, pendingEngines: {}, failedEngines: {}, configStatus: "loaded",
+  modelsByEngine: {
+    claude: [{ id: "sonnet", label: "Sonnet" }],
+    agy: [{ id: "gemini", label: "Gemini" }],
+    codex: [{ id: "gpt-6.2-sol", label: "GPT-6.2 Sol", supportsUltrafast: true }],
+  },
+  currentChannels: { claude: "local", agy: "google", codex: PSEUDO_LOCAL }, channelsByEngine: { codex: [{ id: PSEUDO_LOCAL, name: "Native" }, { id: "custom", name: "Relay" }] },
+  channelModelsByEngine: {}, pendingEngines: {}, failedEngines: {}, configStatus: "loaded",
 })) }));
-vi.mock("@/components/application/ai-chat/cli-menu", () => ({ CliMenu: (props: { onModelChange(engine: string, model: string): void; disabled: boolean }) =>
-  <button disabled={props.disabled} data-testid="agy" onClick={() => props.onModelChange("agy", "gemini")}>AGY</button> }));
+vi.mock("@/components/application/ai-chat/cli-menu", () => ({ CliMenu: (props: {
+  onModelChange(engine: string, model: string): void;
+  onChannelChange?(engine: string, channelId: string): void;
+  onCodexServiceTierChange?(tier: "default" | "priority" | "ultrafast"): void;
+  allowCodexFast?: boolean;
+  disabled: boolean;
+}) => (
+  <div>
+    <button disabled={props.disabled} data-testid="agy" onClick={() => props.onModelChange("agy", "gemini")}>AGY</button>
+    <button disabled={props.disabled} data-testid="codex" onClick={() => props.onModelChange("codex", "gpt-6.2-sol")}>Codex</button>
+    <button disabled={props.disabled} data-testid="codex-ultrafast" data-allow-fast={String(Boolean(props.allowCodexFast))} onClick={() => props.onCodexServiceTierChange?.("ultrafast")}>Codex Ultrafast</button>
+    <button disabled={props.disabled} data-testid="codex-relay" onClick={() => props.onChannelChange?.("codex", "custom")}>Relay</button>
+  </div>
+) }));
 let node: HTMLDivElement, root: Root;
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -57,4 +75,28 @@ it.each(["loading", "failed", "empty"])("prevents an empty fallback selection wh
   await act(async () => checkbox.click());
   expect(onChange).not.toHaveBeenCalled();
   expect(node.textContent).toContain(i18n.t(outcome === "loading" ? "chat.handoffModelsLoading" : "chat.handoffModelsFailed"));
+});
+it("supports per-handoff Codex Ultrafast on native channel, suppresses it on custom channel, and never mutates AppSettings", async () => {
+  vi.spyOn(ipc, "listEngines").mockResolvedValue([
+    { id: "claude", available: true, enabled: true }, { id: "codex", available: true, enabled: true }, { id: "agy", available: true, enabled: true },
+  ] as Awaited<ReturnType<typeof ipc.listEngines>>);
+  const saveSpy = vi.spyOn(ipc, "updateAppSettings");
+  const onChange = vi.fn();
+  const onTierChange = vi.fn();
+  await act(async () => root.render(<ManagedChildTargetPicker sourceEngine="codex" supported disabled={false}
+    onChange={onChange} onCodexServiceTierChange={onTierChange}
+    selection={{ engine: "codex", model: "gpt-6.2-sol", providerId: PSEUDO_LOCAL }} />));
+  const ultraBtn = node.querySelector('[data-testid="codex-ultrafast"]') as HTMLButtonElement;
+  expect(ultraBtn.dataset.allowFast).toBe("true");
+  await act(async () => ultraBtn.click());
+  expect(onTierChange).toHaveBeenLastCalledWith("ultrafast");
+  expect(saveSpy).not.toHaveBeenCalled();
+
+  await act(async () => root.render(<ManagedChildTargetPicker sourceEngine="codex" supported disabled={false}
+    onChange={onChange} onCodexServiceTierChange={onTierChange} codexServiceTier="ultrafast"
+    selection={{ engine: "codex", model: "gpt-6.2-sol", providerId: PSEUDO_LOCAL }} />));
+  await act(async () => (node.querySelector('[data-testid="codex-relay"]') as HTMLButtonElement).click());
+  expect(onChange).toHaveBeenLastCalledWith({ engine: "codex", model: "gpt-6.2-sol", providerId: "custom", effort: "medium" });
+  expect(onTierChange).toHaveBeenLastCalledWith("default");
+  expect(saveSpy).not.toHaveBeenCalled();
 });

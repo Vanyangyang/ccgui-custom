@@ -37,9 +37,11 @@ fn format_failure_at(engine: &str, failure: Failure, elapsed: Duration, path: &P
         "claude" => "claude",
         "codex" => "codex",
         "pi" => "pi",
+        "agy" => "agy",
         _ => "cursor",
     };
     let (kind, message) = match failure.kind {
+        SideCallError::InvalidRequest => ("invalid_request", "handoff request parameters invalid"),
         SideCallError::Unavailable => ("unavailable", "handoff provider/model unavailable"),
         SideCallError::Timeout => ("timeout", "handoff summary timed out"),
         SideCallError::BadOutput => ("invalid_output", "returned invalid summary"),
@@ -136,6 +138,32 @@ mod tests {
         assert!(message.starts_with("codex handoff summary failed"));
         assert!(message.contains("stage=sse_response_failed; http_status=200; elapsed_ms=20; timeout_ms=600000; diagnostic_id="));
         assert!(message.contains("diagnostic_log_unavailable"));
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn agy_diagnostics_record_agy_engine_instead_of_cursor() {
+        let temp =
+            std::env::temp_dir().join(format!("ccgui-handoff-agy-diag-{}", uuid::Uuid::new_v4()));
+        let path = temp.join("logs/handoff-diagnostics.jsonl");
+        let message = format_failure_at(
+            "agy",
+            Failure {
+                kind: SideCallError::Timeout,
+                stage: Some("agy_stream"),
+                http_status: None,
+                timeout_ms: Some(180_000),
+                received_bytes: None,
+                sse_events: None,
+                last_event: None,
+            },
+            Duration::from_millis(50),
+            &path,
+        );
+        assert!(message.starts_with("agy handoff summary timed out"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(value["engine"], "agy");
         std::fs::remove_dir_all(temp).unwrap();
     }
 

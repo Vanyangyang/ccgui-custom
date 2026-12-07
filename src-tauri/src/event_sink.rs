@@ -19,6 +19,7 @@ pub const PLUGIN_AGENT_EVENT_NAME: &str = "plugin-agent://event";
 /// 聊天和插件流隔离，前端 mission runtime 按 run id 路由回对应节点。
 pub const MISSION_AGENT_EVENT_NAME: &str = "mission-agent://event";
 pub const SESSIONS_CHANGED_EVENT: &str = "sessions://changed";
+pub const CHAT_GROUPS_CHANGED_EVENT: &str = "chat_groups://changed";
 pub const SCAN_PROGRESS_EVENT: &str = "scan://progress";
 pub const INSTALL_PROGRESS_EVENT: &str = "plugin://install-progress";
 pub const CLI_UPDATE_PROGRESS_EVENT: &str = "cli://update-progress";
@@ -197,6 +198,10 @@ impl EventSink {
     pub fn emit_sessions_changed(&self) {
         self.emitter.emit_json(SESSIONS_CHANGED_EVENT, "null");
     }
+    /// Non-batched immediate emit when explicit collaboration groups change.
+    pub fn emit_chat_groups_changed(&self) {
+        self.emitter.emit_json(CHAT_GROUPS_CHANGED_EVENT, "null");
+    }
     /// Follow this run's emitter into either the GUI or the worker journal.
     /// A process-global GUI callback cannot notify from an independent worker.
     pub fn emit_throughput_changed(&self) {
@@ -204,6 +209,9 @@ impl EventSink {
     }
     pub(crate) fn emit_codex_quota_observation(&self, payload: &str) {
         self.emitter.emit_json(crate::codex_quota::OBSERVATION_EVENT, payload);
+    }
+    pub(crate) fn emit_mcp_runtime_observation(&self, payload: &str) {
+        self.emitter.emit_json(crate::mcp::RUNTIME_OBSERVATION_EVENT, payload);
     }
     /// Non-batched immediate emit; the scan loop self-throttles.
     pub fn emit_scan_progress(&self, progress: ScanProgress) {

@@ -2,7 +2,7 @@ import type { HostHandoffApi, HostHandoffPreferences, HostHandoffRequest, HostHa
 import { isHandoffCompressionSelection } from "./handoff-preferences";
 import { runtimeCheckpoint } from "@/lib/runtime-checkpoint";
 import { formatHandoffError } from "./handoff-error";
-import { handoffTimingAdvances, isNativeHandoffProgress, type HandoffProgressCallback, type NativeHandoffProgress } from "@/lib/handoff-progress";
+import { isNativeHandoffProgress, nativeHandoffProgressAdvances, type HandoffProgressCallback } from "@/lib/handoff-progress";
 
 export interface HandoffCompressionRuntimeDependencies {
   scope: string;
@@ -10,6 +10,7 @@ export interface HandoffCompressionRuntimeDependencies {
   save(handoffId: string, value: unknown): Promise<void>;
   preferences(): HostHandoffPreferences;
   submit(input: HostHandoffRequest, selection: HostHandoffSelection, onProgress?: HandoffProgressCallback): Promise<string>;
+  cancel?(handoffId: string, requestId: string): Promise<void>;
   checkpoint?: Pick<typeof runtimeCheckpoint, "assertAllowed" | "registerBlocker">;
 }
 
@@ -19,14 +20,7 @@ const revision = (value: unknown): value is number => Number.isSafeInteger(value
 const bounded = (value: unknown, max: number): value is string => typeof value === "string" && value.length <= max;
 const terminal = (snapshot: HostHandoffSnapshot) => ["completed", "failed", "discarded"].includes(snapshot.status);
 const diagnostic = (error: unknown) => String(error instanceof Error ? error.message : error).slice(0, 2000);
-const phaseOrder = { reading: 0, segments: 1, merging: 2, verifying: 3 };
-function advances(previous: NativeHandoffProgress | undefined, next: NativeHandoffProgress): boolean {
-  if (!handoffTimingAdvances(previous?.timing, next.timing)) return false;
-  if (!previous || phaseOrder[next.phase] > phaseOrder[previous.phase]) return true;
-  if (phaseOrder[next.phase] < phaseOrder[previous.phase]) return false;
-  if (next.phase === "merging" && next.round !== previous.round) return next.round! > previous.round!;
-  return next.total === previous.total && (next.completed ?? 0) >= (previous.completed ?? 0);
-}
+const advances = nativeHandoffProgressAdvances;
 function fields(value: unknown, allowed: string[]): asserts value is Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value) || Object.getPrototypeOf(value) !== Object.prototype ||
     Object.keys(value).some(key => !allowed.includes(key))) throw new Error("Invalid handoff fields");
@@ -205,6 +199,40 @@ export function createHandoffCompressionRuntime(deps: HandoffCompressionRuntimeD
         entries.set(handoffId, discarded);
         try { await persist(discarded); } catch (error) { discarded.snapshot = { ...discarded.snapshot, error: `Discard could not be saved: ${diagnostic(error)}`.slice(0, 2000) }; notify(discarded); throw error; }
         notify(discarded); return copy(discarded.snapshot);
+      });
+    },
+    cancel(handoffId, requestId) {
+      if (!id(handoffId) || (requestId !== undefined && !id(requestId))) {
+        return Promise.reject(new Error("Invalid handoff identity"));
+      }
+      return serial(handoffId, async () => {
+        const entry = await load(handoffId);
+        if (!entry) return;
+        const targetRequestId = requestId ?? entry.snapshot.requestId;
+        if (entry.snapshot.requestId !== targetRequestId) {
+          throw new Error("Handoff request identity mismatch");
+        }
+        if (deps.cancel && (flights.has(handoffId) || entry.snapshot.status === "running")) {
+          try { await deps.cancel(handoffId, targetRequestId); } catch { /* Best-effort native cancellation. */ }
+        }
+        if (entry.snapshot.status === "discarded" || terminal(entry.snapshot)) return;
+        const discarded: Entry = {
+          ...entry,
+          snapshot: {
+            handoffId,
+            requestId: targetRequestId,
+            revision: entry.snapshot.revision + 1,
+            selection: copy(entry.snapshot.selection),
+            status: "discarded",
+          },
+        };
+        entries.set(handoffId, discarded);
+        try { await persist(discarded); } catch (error) {
+          discarded.snapshot = { ...discarded.snapshot, error: `Discard could not be saved: ${diagnostic(error)}`.slice(0, 2000) };
+          notify(discarded);
+          throw error;
+        }
+        notify(discarded);
       });
     },
     onEvent(callback) { listeners.add(callback); return () => { listeners.delete(callback); }; },

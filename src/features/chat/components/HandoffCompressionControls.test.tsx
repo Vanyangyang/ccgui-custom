@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import { CLI_CONFIG_CHANGED_EVENT, PSEUDO_LOCAL } from "@/features/settings/providers";
+import { CLI_DISPLAY_NAMES } from "@/components/foundations/icons/engine-brands";
 import { publishedCursorCatalog, publishCursorCatalog } from "@/components/application/ai-chat/cursor-models";
 import { HandoffCompressionControls } from "./HandoffCompressionControls";
 
@@ -97,6 +98,27 @@ describe("handoff compression unified picker", () => {
     expect(mocks.setCompressionSelection).toHaveBeenLastCalledWith("/workspace", {
       engine: "claude", model: "vendor/opus:5.5+custom", providerId: "custom/relay", effort: "high",
     });
+  });
+
+  it("selects the native AGY Neon tier without sending an independent effort or applying the current Vertex channel", async () => {
+    mocks.listEngines.mockResolvedValue([...engines, { id: "agy", enabled: true, available: true }]);
+    mocks.getCliConfig.mockResolvedValue({ agy: { current: "vertex", providers: {
+      vertex: { name: "Vertex channel", model: "gemini-4-argon" },
+    } } });
+    mocks.listEngineModels.mockImplementation(async (engine: string) => ({ authoritative: true, models: engine === "agy"
+      ? [{ id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }, { id: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" }]
+      : catalogs[engine] ?? [] }));
+    await render();
+    await press(picker());
+    await press(row(CLI_DISPLAY_NAMES.agy));
+    expect(document.querySelector('[data-engine-flyout]')?.textContent).not.toContain("Vertex channel");
+    const neon = [...document.querySelectorAll<HTMLButtonElement>('[role="radio"]')]
+      .find(button => button.getAttribute("aria-label") === `Gemini 4 Neon · ${i18n.t("chat.effortMedium")}`)!;
+    await press(neon);
+    expect(mocks.setCompressionSelection).toHaveBeenLastCalledWith("/workspace", {
+      engine: "agy", model: "gemini-4-neon-medium", providerId: PSEUDO_LOCAL,
+    });
+    expect(mocks.setCompressionMode).not.toHaveBeenCalled();
   });
 
   it("switches on/off and preserves the detailed digest choice while off", async () => {
@@ -349,5 +371,37 @@ describe("handoff compression unified picker", () => {
       if (previousPins === null) localStorage.removeItem("ccgui.cursor.visible-models"); else localStorage.setItem("ccgui.cursor.visible-models", previousPins);
       publishCursorCatalog(previousCatalog);
     }
+  });
+
+  it("keeps compression switch usable with fallback when default Cursor engine is not installed", async () => {
+    mocks.listEngines.mockResolvedValue(
+      ["claude", "codex", "pi"].map(id => ({ id, enabled: true, available: true })),
+    );
+    await render({ compressionModel: "saved-model" });
+
+    // Switch stays enabled because Claude/Codex/Pi is installed and has models.
+    expect(toggle().disabled).toBe(false);
+    const fallbackBtn = container.querySelector<HTMLButtonElement>('[data-testid="handoff-use-fallback-engine-btn"]');
+    expect(fallbackBtn).not.toBeNull();
+    expect(mocks.setCompressionSelection).not.toHaveBeenCalled();
+
+    // Toggling the switch commits the available fallback engine and enables grok mode.
+    await press(toggle());
+    expect(mocks.setCompressionSelection).toHaveBeenCalledWith(
+      "/workspace",
+      expect.objectContaining({ engine: "claude", model: "claude-default" }),
+    );
+    expect(mocks.setCompressionMode).toHaveBeenCalledWith("/workspace", "grok");
+  });
+
+  it("exposes local/detailed quick downgrade buttons under grok mode when showQuickDowngrade is enabled", async () => {
+    await render({ mode: "grok", showQuickDowngrade: true });
+    const localBtn = container.querySelector<HTMLButtonElement>('[data-testid="handoff-mode-local"]');
+    const detailedBtn = container.querySelector<HTMLButtonElement>('[data-testid="handoff-mode-detailed"]');
+    expect(localBtn).not.toBeNull();
+    expect(detailedBtn).not.toBeNull();
+
+    await press(detailedBtn!);
+    expect(mocks.setCompressionMode).toHaveBeenCalledWith("/workspace", "detailed");
   });
 });

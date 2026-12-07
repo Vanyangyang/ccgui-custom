@@ -1,5 +1,6 @@
 import { sameLeaderWorkspace } from "./workspace-path";
 import type { PromptCacheWindow } from "@/lib/ipc";
+import type { ComposerPermission } from "@/components/application/ai-chat/permission-menu";
 
 export interface LeaderIdentity {
   engine: string;
@@ -27,6 +28,13 @@ export function taskImageRefs(images: TaskImage[] = []): string[] {
     if (!/^[a-f0-9]{64}$/.test(image.sha256)) throw new Error("Invalid native task image identity");
     return `task-image:${image.sha256}`;
   });
+}
+
+export interface PendingChildQuestion {
+  requestId: string;
+  questions: unknown;
+  askedAt: number;
+  isApproval: boolean;
 }
 
 export interface LeaderBranch {
@@ -59,6 +67,10 @@ export interface LeaderBranch {
   result: string;
   resultTruncated: boolean;
   error: string | null;
+  /** Queued follow-up task_send count awaiting the current turn to settle. */
+  queuedSendCount?: number;
+  /** Pending native questions/approvals parked on the child run. */
+  pendingQuestions?: PendingChildQuestion[];
   /** Latest parent assignment; later manual child turns do not reopen its terminal state. */
   delegation?: TaskDelegation;
 }
@@ -89,8 +101,26 @@ export interface LeaderArchivedGroup {
 export interface LeaderSnapshot {
   leaders: LeaderIdentity[];
   branches: LeaderBranch[];
+  branchPermissions?: Record<string, ComposerPermission>;
   archivedGroups?: LeaderArchivedGroup[];
+  returnBudgets?: Record<string, CollaborationReturnBudget>;
 }
+
+export type CollaborationReturnBudget = { unavailable: true } | {
+  unavailable?: false;
+  taskId: string;
+  textBytes: number;
+  textLimitBytes: number;
+  imageReferences: number;
+  imageReferenceLimit: number;
+  evidenceReferences: number;
+  evidenceReferenceLimit: number;
+  deliveries: number;
+  truncatedDeliveries: number;
+  truncated: boolean;
+  exhausted: boolean;
+  accounting: string;
+};
 
 export function isDirectChild(branch: LeaderBranch, parent: LeaderIdentity) {
   return branch.parentEngine === parent.engine && branch.parentSessionId === parent.sessionId

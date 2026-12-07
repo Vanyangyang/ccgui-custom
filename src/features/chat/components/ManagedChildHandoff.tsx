@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/base/buttons/button";
+import { Switch } from "@/components/base/switch/switch";
 import { ipc, type HandoffCompressionSelection } from "@/lib/ipc";
 import type { CrossSessionCommunicationRecord } from "../cross-session";
 import { sameSessionCostWorkspace } from "../cross-session-cost";
 import { sessionKey, useChatStore } from "../store";
 import { confirmHost, managedHandoffConfirmation } from "@/features/host-confirmation/request";
-import type { HostHandoffSnapshot, HostTaskSelection } from "@ccgui/plugin-sdk";
+import type { HostHandoffProgress, HostHandoffSnapshot, HostTaskSelection } from "@ccgui/plugin-sdk";
+import type { CodexServiceTier } from "@/lib/codex-service-tier";
 import { invoke } from "@/lib/transport";
 import { resolveHandoffTargetSelection } from "@/features/leader/cost-approval";
 import { ManagedChildTargetPicker } from "./ManagedChildTargetPicker";
@@ -15,7 +17,12 @@ import { HandoffModelPicker } from "./HandoffCompressionControls";
 
 interface Props {
   record: CrossSessionCommunicationRecord;
-  onSubmit(summary: string, targetSelection?: HostTaskSelection): Promise<void>;
+  onSubmit(
+    summary: string,
+    targetSelection?: HostTaskSelection,
+    codexServiceTier?: CodexServiceTier,
+    claudeUltracode?: boolean,
+  ): Promise<void>;
   onCancel(): void;
   summaryService?: ManagedChildSummaryService;
 }
@@ -37,28 +44,53 @@ function HandoffEditor({ record, onSubmit, onCancel, summaryService }: Props) {
   const [attemptedSummary, setAttemptedSummary] = useState<string>();
   const [targetSelection, setTargetSelection] = useState<HostTaskSelection>();
   const [attemptedTarget, setAttemptedTarget] = useState<HostTaskSelection>();
+  const [codexServiceTier, setCodexServiceTier] = useState<CodexServiceTier>();
+  const [attemptedTier, setAttemptedTier] = useState<CodexServiceTier>();
+  const [claudeUltracode, setClaudeUltracode] = useState<boolean>();
+  const [attemptedUltracode, setAttemptedUltracode] = useState<boolean>();
   const [targetSupported, setTargetSupported] = useState<boolean>();
   const [compression, setCompression] = useState<HostHandoffSnapshot>();
   const [preparingCompression, setPreparingCompression] = useState(false);
   const [selection, setSelection] = useState<HandoffCompressionSelection>();
   const service = useMemo(() => summaryService ?? managedChildSummaryService(), [summaryService]);
   const sourceHistory = useRef<{ text: string; version: string; isCurrent: () => boolean }>();
-  const compressionIdentity = useRef<{ handoffId: string; requestId: string; revision: number }>();
+  const compressionIdentity = useRef<{
+    handoffId: string;
+    requestId: string;
+    revision: number;
+    progressUpdatedAt?: number;
+  }>();
   const edited = useRef(false);
   const closed = useRef(false);
   const inFlight = useRef(false);
   const compressionInFlight = useRef(false);
   const mounted = useRef(true);
   const target = record.target;
+  const sourceSessionMeta = useChatStore((s) =>
+    s.sessions.find((m) => m.engine === target.engine && m.sessionId === target.sessionId),
+  );
   const valid = summary.trim().length > 0 && summary.length <= 8000 && !summary.includes("\0");
   const model = record.leaderCostApproval?.model ?? record.costReview?.model;
+  const effectiveTargetEngine = targetSelection?.engine ?? target.engine;
+  const effectiveClaudeUltracode = claudeUltracode ?? (sourceSessionMeta?.claudeUltracode === true);
   const compressionBusy = preparingCompression || compression?.status === "running" || compression?.status === "unknown";
   const selectionChanged = !!selection && !!compression && ["engine", "model", "providerId", "effort"].some(
     key => selection[key as keyof HandoffCompressionSelection] !== compression.selection[key as keyof HandoffCompressionSelection]);
   const acceptCompression = (view: HostHandoffSnapshot) => {
     const identity = compressionIdentity.current;
-    if (!mounted.current || closed.current || !identity || identity.handoffId !== view.handoffId || identity.requestId !== view.requestId || identity.revision >= view.revision) return;
+    if (!mounted.current || closed.current || !identity || identity.handoffId !== view.handoffId || identity.requestId !== view.requestId) return;
+    if (identity.revision > view.revision) return;
+    if (identity.revision === view.revision) {
+      // Display-only progress events keep the same business revision; let monotonic
+      // progress updates pass through instead of dropping them.
+      if (view.status !== "running" || !view.progress) return;
+      if (identity.progressUpdatedAt !== undefined && view.progress.updatedAt < identity.progressUpdatedAt) return;
+      identity.progressUpdatedAt = view.progress.updatedAt;
+      setCompression(view);
+      return;
+    }
     identity.revision = view.revision;
+    identity.progressUpdatedAt = view.progress?.updatedAt;
     setCompression(view);
     if (view.status === "completed") {
       if (!view.summary?.trim() || view.summary.length > 8000 || view.summary.includes("\0")) {
@@ -67,6 +99,27 @@ function HandoffEditor({ record, onSubmit, onCancel, summaryService }: Props) {
       }
       if (!edited.current) setSummary(view.summary);
     }
+  };
+  const formatCompressionProgress = (progress: HostHandoffProgress): string => {
+    const phaseText =
+      progress.phase === "reading"
+        ? t("chat.handoffProgressReading")
+        : progress.phase === "segments"
+          ? t("chat.handoffProgressSegments", {
+              completed: progress.completed ?? 0,
+              total: progress.total ?? 0,
+            })
+          : progress.phase === "merging"
+            ? t("chat.handoffProgressMerging", {
+                round: progress.round ?? 1,
+                completed: progress.completed ?? 0,
+                total: progress.total ?? 0,
+              })
+            : t("chat.handoffProgressVerifying");
+    if (progress.timing && progress.timing.modelCalls > 0) {
+      return `${phaseText} (${progress.timing.completedModelCalls}/${progress.timing.modelCalls})`;
+    }
+    return phaseText;
   };
   const compress = async (retry = false) => {
     const source = sourceHistory.current;
@@ -145,10 +198,20 @@ function HandoffEditor({ record, onSubmit, onCancel, summaryService }: Props) {
     try {
       if (targetSelection && !targetSupported) throw new Error(t("crossSession.managedHandoffTargetUnsupported"));
       const resolved = targetSelection ? await resolveHandoffTargetSelection(targetSelection) : undefined;
+      const submittedTier = (resolved?.engine ?? target.engine) === "codex" ? codexServiceTier : undefined;
+      const submittedUltracode = (resolved?.engine ?? target.engine) === "claude" ? claudeUltracode : undefined;
       const same = (a: HostTaskSelection, b: HostTaskSelection) => ["engine", "model", "providerId", "effort"].every(key => a[key as keyof HostTaskSelection] === b[key as keyof HostTaskSelection]);
       if (attemptedTarget && (!resolved || !same(attemptedTarget, resolved))) throw new Error(t("crossSession.managedHandoffTargetInvalid"));
+      if (attemptedSummary !== undefined && attemptedTier !== submittedTier) throw new Error(t("crossSession.managedHandoffTargetInvalid"));
+      if (attemptedSummary !== undefined && attemptedUltracode !== submittedUltracode) throw new Error(t("crossSession.managedHandoffTargetInvalid"));
       if (!mounted.current || closed.current) return;
-      const accepted = await confirmHost(resolved ? managedHandoffConfirmation({ ...record, model }, submitted, resolved) : managedHandoffConfirmation({ ...record, model }, submitted));
+      const accepted = await confirmHost(
+        submittedTier !== undefined
+          ? managedHandoffConfirmation({ ...record, model }, submitted, resolved, submittedTier)
+          : resolved
+            ? managedHandoffConfirmation({ ...record, model }, submitted, resolved)
+            : managedHandoffConfirmation({ ...record, model }, submitted),
+      );
       if (!accepted || !mounted.current || closed.current) return;
       if (resolved && targetSelection) {
         const latest = await resolveHandoffTargetSelection(targetSelection);
@@ -157,7 +220,11 @@ function HandoffEditor({ record, onSubmit, onCancel, summaryService }: Props) {
       }
       setAttemptedSummary(submitted);
       setAttemptedTarget(resolved);
-      if (resolved) await onSubmit(submitted, resolved);
+      setAttemptedTier(submittedTier);
+      setAttemptedUltracode(submittedUltracode);
+      if (submittedUltracode !== undefined) await onSubmit(submitted, resolved, submittedTier, submittedUltracode);
+      else if (submittedTier !== undefined) await onSubmit(submitted, resolved, submittedTier);
+      else if (resolved) await onSubmit(submitted, resolved);
       else await onSubmit(submitted);
     }
     catch (cause) {
@@ -173,14 +240,36 @@ function HandoffEditor({ record, onSubmit, onCancel, summaryService }: Props) {
     <h3 className="font-medium text-text-primary">{t("crossSession.managedHandoffTitle")}</h3>
     <p>{t("crossSession.managedHandoffConsequence")}</p>
     <p className="[overflow-wrap:anywhere]">{t("crossSession.managedHandoffSource", { engine: target.engine, session: target.sessionId, model: model || "—" })}</p>
-    <ManagedChildTargetPicker selection={targetSelection} sourceEngine={target.engine} supported={targetSupported}
-      disabled={pending || attemptedSummary !== undefined} onChange={setTargetSelection} />
+    <ManagedChildTargetPicker selection={targetSelection} sourceEngine={target.engine} sourceModel={model}
+      sourceCodexServiceTier={sourceSessionMeta?.codexServiceTier}
+      codexServiceTier={codexServiceTier} onCodexServiceTierChange={setCodexServiceTier}
+      supported={targetSupported} disabled={pending || attemptedSummary !== undefined} onChange={setTargetSelection} />
+    {effectiveTargetEngine === "claude" && targetSupported === true && (
+      <div className="flex items-center justify-between gap-2 rounded-md bg-background-secondary-default px-2 py-1.5">
+        <span className="text-caption-1-medium text-text-secondary">
+          {t("crossSession.managedHandoffClaudeUltracode")}
+        </span>
+        <Switch
+          size="sm"
+          data-testid="managed-handoff-ultracode-toggle"
+          aria-label={t("crossSession.managedHandoffClaudeUltracode")}
+          isSelected={effectiveClaudeUltracode}
+          isDisabled={pending || attemptedSummary !== undefined}
+          onChange={setClaudeUltracode}
+        />
+      </div>
+    )}
     <p role="status">{t(history === "loading" ? "crossSession.managedHandoffLoading" : history === "loaded" ? "crossSession.managedHandoffFullHistory" : "crossSession.managedHandoffUnavailable")}</p>
     {selection && <HandoffModelPicker workspacePath={target.workspacePath} selection={selection} onSelectionChange={setSelection}
       disabled={compressionBusy || pending || attemptedSummary !== undefined} />}
     {selectionChanged && summary && <p role="status">{t("crossSession.managedHandoffSelectionChanged")}</p>}
     {compression && <div role="status" aria-label={t("crossSession.managedHandoffCompressionStatus")}>
       <p>{t(`crossSession.managedHandoffCompression_${compression.status}`)}</p>
+      {compression.status === "running" && compression.progress && (
+        <p data-testid="managed-handoff-progress" className="text-text-primary">
+          {formatCompressionProgress(compression.progress)}
+        </p>
+      )}
       <p>{t("crossSession.managedHandoffCompressionSelection", { engine: compression.selection.engine, model: compression.selection.model })}</p>
       {compression.error && <p>{compression.error}</p>}
       {["running", "unknown", "discarded"].includes(compression.status) && <p>{t("crossSession.managedHandoffCompressionDiscardHint")}</p>}

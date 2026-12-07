@@ -6,14 +6,17 @@
 mod client;
 mod protocol;
 mod storage;
-pub(crate) use client::{launch_with_context, process_identity};
+pub(crate) use client::{launch_with_context, process_identity, read_manifest, validate_manifest, worker_process_exited};
 pub use client::{discover, launch, WorkerClient};
 pub use protocol::{
     Command, Outcome, Request, Response, StartArgs, WorkerConfig, WorkerError, WorkerManifest,
     PROTOCOL,
 };
-pub(crate) use storage::{private_directory, private_file};
+pub(crate) use storage::{private_directory, private_file, EngineCursor};
 pub use storage::{EventChunk, EventFragment, EventsPage};
+
+pub(crate) const WORKER_EXIT_ERROR: &str =
+    "NATIVE_WORKER_EXITED: Native worker exited before reporting the run outcome.";
 
 use crate::event_sink::{BroadcastEmit, Emit, EventSink};
 use protocol::{token_matches, valid_id, MAX_FRAME_BYTES};
@@ -409,6 +412,7 @@ pub fn run_worker_stdio() -> Result<(), String> {
 
 pub async fn run_worker(config: WorkerConfig) -> Result<(), WorkerError> {
     let profile = validate_config(&config)?;
+    crate::engine::resolve::seed_extra_search_paths(&config.cli_search_paths);
     if let Some(context) = config.host_context.clone() {
         crate::host_chat::install_worker_context(context, &config.run_id)
             .map_err(|error| WorkerError::new("host_context", error))?;
@@ -796,9 +800,10 @@ impl Worker {
         match command {
             Command::Status => {
                 self.flush();
+                let start = self.start.lock().unwrap_or_else(|p| p.into_inner());
+                let native_complete = self.finish_native_reader(&start);
                 let (head, durable, fault) = self.journal.watermarks();
                 let auto_title_pending = crate::auto_title::has_pending();
-                let start = self.start.lock().unwrap_or_else(|p| p.into_inner());
                 let (phase, request_id, engine) = match &*start {
                     StartState::Waiting => ("waiting", None, None),
                     StartState::Starting { request_id, args } => {
@@ -809,10 +814,7 @@ impl Worker {
                         args,
                         reader,
                     } => {
-                        let phase = if !auto_title_pending
-                            && self.app.processes.active_run_count() == 0
-                            && reader.as_ref().is_some_and(|reader| reader.is_finished())
-                        {
+                        let phase = if !auto_title_pending && native_complete {
                             "retired"
                         } else if reader.is_none() {
                             "lifetime_unknown"
@@ -829,15 +831,6 @@ impl Worker {
                     }
                     _ => None,
                 };
-                let native_complete = self.app.processes.active_run_count() == 0
-                    && match &*start {
-                        StartState::Failed { .. } => true,
-                        StartState::Started {
-                            reader: Some(reader),
-                            ..
-                        } => reader.is_finished(),
-                        _ => false,
-                    };
                 let session_id = self
                     .journal
                     .session_id()
@@ -904,6 +897,42 @@ impl Worker {
         self.app.terminal_sink.flush();
         self.app.plugin_sink.flush();
         self.app.mission_sink.flush();
+    }
+
+    // Call under the start lock so Status and Retire cannot publish two errors.
+    fn finish_native_reader(&self, start: &StartState) -> bool {
+        let args = match start {
+            StartState::Failed { .. } => return self.app.processes.active_run_count() == 0,
+            StartState::Started { args, reader: Some(reader), .. } if reader.is_finished() => args,
+            _ => return false,
+        };
+        if self.app.processes.active_run_count() != 0 {
+            return false;
+        }
+
+        // A reader may have queued its real terminal immediately before exiting.
+        self.app.sink.flush();
+        let cursor = self.journal.engine_cursor();
+        if cursor.as_ref().is_some_and(|cursor| cursor.terminal) {
+            return true;
+        }
+        let (run_id, seq) = cursor
+            .as_ref()
+            .map_or((self.config.run_id.as_str(), 1), |cursor| {
+                (cursor.run_id.as_str(), cursor.seq + 1)
+            });
+        self.app.sink.push(json!({
+            "runId": run_id,
+            "sourceRunId": self.config.run_id,
+            "sessionId": self.journal.session_id().or_else(|| args.session_id.clone()),
+            "engine": args.engine,
+            "seq": seq,
+            "kind": "error",
+            "data": WORKER_EXIT_ERROR,
+            "ts": crate::engine::now_epoch_ms(),
+        }));
+        self.app.sink.flush();
+        true
     }
 
     fn start_args(&self) -> Result<StartArgs, WorkerError> {
@@ -999,15 +1028,27 @@ impl Worker {
             Command::AnswerQuestion {
                 question_id,
                 answers,
+                require_non_approval,
             } => {
-                crate::engine::answer_question_inner(
-                    &self.app,
-                    self.config.run_id.clone(),
-                    question_id,
-                    answers,
-                )
-                .await
-                .map_err(engine_error)?;
+                if require_non_approval {
+                    crate::engine::answer_non_approval_question_inner(
+                        &self.app,
+                        self.config.run_id.clone(),
+                        question_id,
+                        answers,
+                    )
+                    .await
+                    .map_err(engine_error)?;
+                } else {
+                    crate::engine::answer_question_inner(
+                        &self.app,
+                        self.config.run_id.clone(),
+                        question_id,
+                        answers,
+                    )
+                    .await
+                    .map_err(engine_error)?;
+                }
                 Ok(Value::Null)
             }
             Command::Plan {
@@ -1049,16 +1090,11 @@ impl Worker {
                 .map_err(|_| WorkerError::new("response_encode", "Encode plan result failed"))
             }
             Command::Retire { stream_id, through } => {
-                let physically_finished =
-                    match &*self.start.lock().unwrap_or_else(|p| p.into_inner()) {
-                        StartState::Failed { .. } => true,
-                        StartState::Started {
-                            reader: Some(reader),
-                            ..
-                        } => reader.is_finished(),
-                        _ => false,
-                    };
-                if !physically_finished || self.app.processes.active_run_count() != 0 {
+                let native_complete = {
+                    let start = self.start.lock().unwrap_or_else(|p| p.into_inner());
+                    self.finish_native_reader(&start)
+                };
+                if !native_complete {
                     return Err(WorkerError::new(
                         "run_active",
                         "Worker reader or native process is still active",
@@ -1286,6 +1322,7 @@ mod tests {
             token: "a".repeat(64),
             schema_hash: schema_hash(),
             host_context: None,
+            cli_search_paths: Vec::new(),
         };
         let journal =
             Arc::new(storage::Journal::new(&directory, config.worker_id.clone()).unwrap());
@@ -1618,8 +1655,9 @@ mod tests {
             reader: Some(reader.abort_handle()),
         };
         worker
-            .journal
-            .append("engine://event", json!([{"kind":"done"}]));
+            .app
+            .sink
+            .push(json!({"runId":"run-test","engine":"claude","seq":1,"kind":"done","data":{}}));
         assert_eq!(worker.read(Command::Status).unwrap()["phase"], "running");
         assert_eq!(
             worker
@@ -1638,7 +1676,9 @@ mod tests {
         );
         end.send(()).unwrap();
         reader.await.unwrap();
-        assert_eq!(worker.read(Command::Status).unwrap()["phase"], "retired");
+        let status = worker.read(Command::Status).unwrap();
+        assert_eq!(status["phase"], "retired");
+        assert_eq!(status["head"], 1);
         assert_eq!(
             worker
                 .request(request(
@@ -1655,6 +1695,98 @@ mod tests {
             "delivery_unconfirmed"
         );
         finish(worker, directory);
+    }
+
+    #[tokio::test]
+    async fn panicked_native_reader_journals_failure_before_retirement() {
+        let (worker, directory) = fixture();
+        std::fs::write(directory.join("manifest.json"), b"{}").unwrap();
+        let mut args = args();
+        args.engine = "agy".into();
+        args.session_id = Some("session-test".into());
+        let (crash, wait) = tokio::sync::oneshot::channel::<()>();
+        let reader = tokio::spawn(async move {
+            wait.await.unwrap();
+            panic!("simulated native reader crash");
+        });
+        *worker.start.lock().unwrap() = StartState::Started {
+            request_id: "synthetic-start".into(),
+            args,
+            reader: Some(reader.abort_handle()),
+        };
+        for (seq, kind) in [(1, "usage"), (2, "model")] {
+            worker.app.sink.push(json!({
+                "runId": "run-test", "engine": "agy", "sessionId": "session-test",
+                "seq": seq, "kind": kind, "data": null,
+            }));
+            worker.app.sink.flush();
+        }
+        let status = worker.read(Command::Status).unwrap();
+        assert_eq!(status["phase"], "running");
+        assert_eq!(status["head"], 2);
+
+        crash.send(()).unwrap();
+        assert!(reader.await.unwrap_err().is_panic());
+        let retire = |through| Command::Retire { stream_id: "worker-test".into(), through };
+        let stale = worker.request(request(&worker, "stale-cursor", retire(2))).await;
+        assert_eq!(stale.unwrap_err().code, "delivery_unconfirmed");
+        assert!(directory.join("manifest.json").is_file());
+        let status = worker.read(Command::Status).unwrap();
+        assert_eq!(status["nativeComplete"], true);
+        assert_eq!(status["head"], 3);
+        assert_eq!(status["durableThrough"], 3);
+        let tail = worker.journal.replay("worker-test", 2, 64).unwrap();
+        assert_eq!(tail.events.len(), 1);
+        let error = &tail.events[0].payload[0];
+        assert_eq!(error["runId"], "run-test");
+        assert_eq!(error["sourceRunId"], "run-test");
+        assert_eq!(error["sessionId"], "session-test");
+        assert_eq!(error["engine"], "agy");
+        assert_eq!(error["seq"], 3);
+        assert_eq!(error["kind"], "error");
+        assert!(error["data"].as_str().unwrap().starts_with("NATIVE_WORKER_EXITED:"));
+
+        let retired = worker.request(request(&worker, "terminal-cursor", retire(3))).await.unwrap();
+        assert_eq!(retired, json!({"retired": true, "through": 3}));
+        assert!(directory.join("manifest.retired.json").is_file());
+        finish(worker, directory);
+    }
+
+    #[tokio::test]
+    async fn native_exit_without_terminal_uses_the_current_logical_run() {
+        for continuation in [false, true] {
+            let (worker, directory) = fixture();
+            let mut args = args();
+            args.session_id = Some("session-test".into());
+            let reader = tokio::spawn(async {});
+            *worker.start.lock().unwrap() = StartState::Started {
+                request_id: "synthetic-start".into(),
+                args,
+                reader: Some(reader.abort_handle()),
+            };
+            let (expected_run, expected_seq) = if continuation {
+                worker.journal.append("engine://event", json!([
+                    {"runId":"run-test","engine":"claude","sessionId":"session-test","seq":1,"kind":"done","data":{}},
+                    {"runId":"run-test-c1","sourceRunId":"run-test","engine":"claude","sessionId":"session-test","seq":2,"kind":"session","data":"session-test"}
+                ]));
+                ("run-test-c1", 3)
+            } else {
+                ("run-test", 1)
+            };
+            reader.await.unwrap();
+            let status = worker.read(Command::Status).unwrap();
+            let head = status["head"].as_u64().unwrap();
+            assert_eq!(head, if continuation { 2 } else { 1 });
+            let tail = worker.journal.replay("worker-test", head - 1, 1).unwrap();
+            let error = &tail.events[0].payload[0];
+            assert_eq!(error["kind"], "error");
+            assert_eq!(error["runId"], expected_run);
+            assert_eq!(error["sourceRunId"], "run-test");
+            assert_eq!(error["sessionId"], "session-test");
+            assert_eq!(error["seq"], expected_seq);
+            assert_eq!(worker.read(Command::Status).unwrap()["head"], head);
+            finish(worker, directory);
+        }
     }
 
     #[tokio::test]

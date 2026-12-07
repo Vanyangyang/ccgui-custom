@@ -39,6 +39,16 @@ function fixture() {
 }
 
 describe("durable managed child completion delivery", () => {
+  it("does not send or retry when native return-budget accounting declines the notice", async () => {
+    const f = fixture();
+    f.deps.claim.mockImplementation(async () => { f.notice.state = "cancelled"; return false; });
+    await f.runtime.refresh(); await f.runtime.refresh();
+    f.runtime.wake();
+    expect(f.deps.claim).toHaveBeenCalledWith("wake-1", "new-parent-run", "task_wait successor assignment");
+    expect(f.deps.claim).toHaveBeenCalledTimes(1);
+    expect(f.engineSend).not.toHaveBeenCalled();
+    expect(f.notice.state).toBe("cancelled");
+  });
   it("delivers once, reading the saved assignment instead of redispatching it", async () => {
     const f = fixture();
     await f.runtime.refresh(); await f.runtime.refresh();
@@ -135,7 +145,7 @@ describe("durable managed child completion delivery", () => {
   it("uses a distinct delivery reservation while verifying a persistent CLI's real ACK", async () => {
     const f = fixture(); f.control.live = true;
     await f.runtime.refresh();
-    expect(f.deps.claim).toHaveBeenCalledWith("wake-1", "new-parent-run");
+    expect(f.deps.claim).toHaveBeenCalledWith("wake-1", "new-parent-run", "task_wait successor assignment");
     expect(f.deps.resolve).toHaveBeenCalledWith("wake-1", "new-parent-run", "delivered");
   });
   it("fences simultaneous runtime owners even when both reuse the same persistent CLI", async () => {
@@ -166,5 +176,178 @@ describe("durable managed child completion delivery", () => {
     await f.runtime.refresh();
     expect(f.engineSend).not.toHaveBeenCalled(); expect(f.notice.state).toBe("pending");
     expect(f.runtime.readiness()).toEqual([]);
+  });
+
+  it("batches multiple pending wakeups for the same parent into one Cohort delivery with anti-redispatch guardrail", async () => {
+    const f = fixture();
+    const notices: ParentWakeup[] = [
+      { id: "w-1", branchId: "child-ok", parent, requestId: "req-1", childRunId: "run-1", state: "pending", reason: "completed" },
+      { id: "w-2", branchId: "child-fail", parent, requestId: "req-2", childRunId: "run-2", state: "pending", reason: "failed" },
+    ];
+    const claimBatch = vi.fn(async (ids: string[], runId: string) => {
+      for (const n of notices) if (ids.includes(n.id) && n.state === "pending") { n.state = "starting"; n.runId = runId; }
+      return ids;
+    });
+    const resolveBatch = vi.fn(async (ids: string[], _runId: string, outcome: "delivered" | "retry" | "unknown" | "cancelled") => {
+      for (const n of notices) if (ids.includes(n.id)) n.state = outcome === "retry" ? "pending" : outcome;
+      return ids;
+    });
+    const runtime = createParentWakeupRuntime({
+      ...f.deps,
+      list: vi.fn(async () => notices.map(n => ({ ...n }))),
+      claimBatch,
+      resolveBatch,
+      cohortDebounceMs: 0,
+    });
+    await runtime.refresh();
+    expect(f.engineSend).toHaveBeenCalledTimes(1);
+    expect(claimBatch).toHaveBeenCalledWith(["w-1", "w-2"], "new-parent-run", f.host.continueMessage.mock.calls[0][1]);
+    expect(resolveBatch).toHaveBeenCalledWith(["w-1", "w-2"], "new-parent-run", "delivered");
+    const deliveredPrompt = f.host.continueMessage.mock.calls[0][1];
+    expect(deliveredPrompt).toContain("child-ok");
+    expect(deliveredPrompt).toContain("child-fail");
+    expect(deliveredPrompt).toContain("failed");
+    expect(deliveredPrompt).toMatch(/禁止自动重新|do NOT automatically re-spawn/i);
+    runtime.dispose();
+  });
+
+  it("debounces cohort delivery briefly while sibling children are still active and delivers immediately when all settle", async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture();
+      let activeSiblings = true;
+      let clock = 10_000;
+      const notices: ParentWakeup[] = [
+        { id: "w-a", branchId: "child-a", parent, requestId: "req-a", childRunId: "run-a", state: "pending", createdAt: clock },
+      ];
+      const runtime = createParentWakeupRuntime({
+        ...f.deps,
+        list: vi.fn(async () => notices.map(n => ({ ...n }))),
+        claim: vi.fn(async (id, runId) => {
+          const item = notices.find(n => n.id === id);
+          if (!item || item.state !== "pending") return false;
+          item.state = "starting"; item.runId = runId; return true;
+        }),
+        resolve: vi.fn(async (id, _runId, outcome) => {
+          const item = notices.find(n => n.id === id);
+          if (!item) return false;
+          item.state = outcome === "retry" ? "pending" : outcome; return true;
+        }),
+        claimBatch: vi.fn(async (ids, runId) => {
+          for (const n of notices) if (ids.includes(n.id)) { n.state = "starting"; n.runId = runId; }
+          return ids;
+        }),
+        resolveBatch: vi.fn(async (ids, _runId, outcome) => {
+          for (const n of notices) if (ids.includes(n.id)) n.state = outcome === "retry" ? "pending" : outcome;
+          return ids;
+        }),
+        hasActiveSiblings: () => activeSiblings,
+        cohortDebounceMs: 1500,
+        now: () => clock,
+      });
+      await runtime.refresh();
+      expect(f.engineSend).not.toHaveBeenCalled();
+
+      // Sibling finishes 500ms later; no active siblings left -> 0ms immediate batched delivery.
+      clock += 500;
+      activeSiblings = false;
+      notices.push({ id: "w-b", branchId: "child-b", parent, requestId: "req-b", childRunId: "run-b", state: "pending", createdAt: clock });
+      await runtime.refresh();
+      expect(f.engineSend).toHaveBeenCalledTimes(1);
+      expect(notices.every(n => n.state === "delivered")).toBe(true);
+      runtime.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-builds the batch prompt when part of a cohort was consumed by task_wait before claim", async () => {
+    const f = fixture();
+    const notices: ParentWakeup[] = [
+      { id: "w-1", branchId: "child-consumed", parent, requestId: "req-1", childRunId: "run-1", state: "pending", reason: "completed" },
+      { id: "w-2", branchId: "child-left-a", parent, requestId: "req-2", childRunId: "run-2", state: "pending", reason: "completed" },
+      { id: "w-3", branchId: "child-left-b", parent, requestId: "req-3", childRunId: "run-3", state: "pending", reason: "stopped" },
+    ];
+    notices[0].state = "consumed";
+    const listPendingOnly = vi.fn(async () => [
+      { ...notices[0], state: "pending" as const },
+      { ...notices[1] },
+      { ...notices[2] },
+    ]);
+    const claimBatch = vi.fn(async (ids: string[], runId: string) => {
+      const claimed: string[] = [];
+      for (const n of notices) {
+        if (ids.includes(n.id) && n.state === "pending") {
+          n.state = "starting";
+          n.runId = runId;
+          claimed.push(n.id);
+        }
+      }
+      return claimed;
+    });
+    const resolveBatch = vi.fn(async (ids: string[], _runId: string, outcome: "delivered" | "retry" | "unknown" | "cancelled") => {
+      for (const n of notices) if (ids.includes(n.id)) n.state = outcome === "retry" ? "pending" : outcome;
+      return ids;
+    });
+    let runCounter = 0;
+    const runtime = createParentWakeupRuntime({
+      ...f.deps,
+      runId: () => `run-${++runCounter}`,
+      list: listPendingOnly,
+      claimBatch,
+      resolveBatch,
+      cohortDebounceMs: 0,
+    });
+    await runtime.refresh();
+    expect(claimBatch).toHaveBeenNthCalledWith(1, ["w-1", "w-2", "w-3"], "run-1", f.host.continueMessage.mock.calls[0][1]);
+    expect(resolveBatch).toHaveBeenNthCalledWith(1, ["w-2", "w-3"], "run-1", "retry");
+    expect(claimBatch).toHaveBeenNthCalledWith(2, ["w-2", "w-3"], "run-2", f.host.continueMessage.mock.calls[1][1]);
+    expect(resolveBatch).toHaveBeenNthCalledWith(2, ["w-2", "w-3"], "run-2", "delivered");
+    expect(f.engineSend).toHaveBeenCalledTimes(1);
+    const deliveredPrompt = f.host.continueMessage.mock.calls.at(-1)![1];
+    expect(deliveredPrompt).not.toContain("child-consumed");
+    expect(deliveredPrompt).toContain("child-left-a");
+    expect(deliveredPrompt).toContain("child-left-b");
+    expect(notices.map((n) => n.state)).toEqual(["consumed", "delivered", "delivered"]);
+    runtime.dispose();
+  });
+
+  it("delivers wakeups for unopened managed intermediate branches via backend without opening a tab and retries after busy", async () => {
+    const f = fixture();
+    f.host.known.mockReturnValue(false);
+    f.control.status = null;
+    const notice: ParentWakeup = {
+      id: "w-managed-1",
+      branchId: "grandchild-1",
+      parent,
+      requestId: "req-grand-1",
+      childRunId: "run-grand-1",
+      state: "pending",
+      reason: "completed",
+    };
+    const deliverManaged = vi
+      .fn()
+      .mockResolvedValueOnce({ status: "busy" as const, claimedIds: [] })
+      .mockResolvedValueOnce({ status: "delivered" as const, claimedIds: ["w-managed-1"] });
+    const runtime = createParentWakeupRuntime({
+      ...f.deps,
+      list: vi.fn(async () => (notice.state === "pending" ? [{ ...notice }] : [])),
+      isManagedIntermediate: () => true,
+      deliverManaged,
+      cohortDebounceMs: 0,
+    });
+    // First refresh: intermediate branch is still busy -> does not open a tab, retries on next refresh.
+    await runtime.refresh();
+    expect(deliverManaged).toHaveBeenCalledTimes(1);
+    expect(f.host.openBackground).not.toHaveBeenCalled();
+    expect(f.host.continueMessage).not.toHaveBeenCalled();
+
+    // Second refresh (after task://changed when intermediate finishes Turn 1): delivered via backend!
+    await runtime.refresh();
+    expect(deliverManaged).toHaveBeenCalledTimes(2);
+    expect(deliverManaged.mock.calls[1][0]).toEqual(["w-managed-1"]);
+    expect(f.host.openBackground).not.toHaveBeenCalled();
+    expect(f.host.continueMessage).not.toHaveBeenCalled();
+    runtime.dispose();
   });
 });

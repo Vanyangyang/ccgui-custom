@@ -1,5 +1,97 @@
 use crate::settings::{normalize_leader_allowed_models, AppSettings};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TaskEngineCapability {
+    pub engine: String,
+    pub available: bool,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    /// `None` means unrestricted (any valid model ID accepted); `Some([])` means spawning is disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_models: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TaskSpawnCapabilities {
+    pub engines: Vec<TaskEngineCapability>,
+}
+
+pub(crate) fn capabilities_from(
+    settings: &AppSettings,
+    engines: &[(String, bool, bool)],
+) -> Result<TaskSpawnCapabilities, String> {
+    let policy = snapshot(settings)?;
+    let policy_for = |id: &str| match id {
+        "claude" => Some(&policy.claude),
+        "codex" => Some(&policy.codex),
+        "agy" => Some(&policy.agy),
+        "cursor" => Some(&policy.cursor),
+        _ => None,
+    };
+    let mut result = Vec::new();
+    for id in ["claude", "codex", "agy", "cursor"] {
+        let Some(p) = policy_for(id) else { continue };
+        let (available, enabled) = engines
+            .iter()
+            .find(|(e, _, _)| e == id)
+            .map(|(_, avail, en)| (*avail, *en))
+            .unwrap_or((true, true));
+        result.push(TaskEngineCapability {
+            engine: id.to_string(),
+            available,
+            enabled,
+            default_model: p.default_model.clone(),
+            allowed_models: p.allowed_models.clone(),
+        });
+    }
+    Ok(TaskSpawnCapabilities { engines: result })
+}
+
+pub(crate) async fn task_spawn_capabilities() -> Option<TaskSpawnCapabilities> {
+    let settings = crate::settings::read_settings().ok()?;
+    let engines: Vec<(String, bool, bool)> = crate::engine::list_engines()
+        .await
+        .ok()
+        .map(|list| list.into_iter().map(|e| (e.id, e.available, e.enabled)).collect())
+        .unwrap_or_default();
+    capabilities_from(&settings, &engines).ok()
+}
+
+pub(crate) fn format_task_spawn_capabilities_hint(caps: &TaskSpawnCapabilities) -> String {
+    let mut parts = Vec::new();
+    for item in &caps.engines {
+        let disabled_by_policy = item.allowed_models.as_ref().is_some_and(|m| m.is_empty());
+        if !item.available || !item.enabled || disabled_by_policy {
+            continue;
+        }
+        let mut details = Vec::new();
+        if let Some(def) = &item.default_model {
+            details.push(format!("default={def}"));
+        }
+        if let Some(allowed) = &item.allowed_models {
+            let preview: Vec<&str> = allowed.iter().take(6).map(String::as_str).collect();
+            let suffix = if allowed.len() > 6 { ",..." } else { "" };
+            details.push(format!("allowed=[{}{suffix}]", preview.join(",")));
+        }
+        if details.is_empty() {
+            parts.push(item.engine.clone());
+        } else {
+            parts.push(format!("{}({})", item.engine, details.join("; ")));
+        }
+    }
+    if parts.is_empty() {
+        return "Currently no collaboration session engines are enabled in Settings.".to_string();
+    }
+    let mut summary = format!("Available engines now: {}.", parts.join(", "));
+    if summary.chars().count() > 420 {
+        summary = format!("{}...", summary.chars().take(417).collect::<String>());
+    }
+    summary
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,13 +118,13 @@ impl EngineModelPolicy {
         let choices = serde_json::to_string(allowed).map_err(|e| e.to_string())?;
         if allowed.is_empty() {
             return Err(format!(
-                "Child task spawning is disabled for {engine}; allowed models: {choices}"
+                "Collaboration session spawning is disabled for {engine}; allowed models: {choices}"
             ));
         }
         if let Some(model) = requested {
             if !allowed.iter().any(|id| id == model) {
                 return Err(format!(
-                    "Child task model is not allowed for {engine}; allowed models: {choices}"
+                    "Collaboration session model is not allowed for {engine}; allowed models: {choices}"
                 ));
             }
             return Ok(Some(model.to_owned()));
@@ -87,8 +179,16 @@ pub(super) fn resolve(
         "codex" => policy.codex.resolve(engine, requested),
         "agy" => policy.agy.resolve(engine, requested),
         "cursor" => policy.cursor.resolve(engine, requested),
-        _ => Err("Child tasks support local Claude, Codex, AGY and Cursor chats only".into()),
+        _ => Err("Collaboration sessions support local Claude, Codex, AGY and Cursor chats only".into()),
     }
+}
+
+pub(super) fn configured_codex_spawn_tier<'a>(settings: &'a AppSettings, model: &str) -> Option<&'a str> {
+    let allowed = settings.leader_allowed_models.get("codex")?.as_ref()?;
+    if !allowed.iter().any(|id| id.trim() == model) {
+        return None;
+    }
+    settings.leader_codex_service_tiers.get(model).map(String::as_str)
 }
 
 /// A human-confirmed handoff carries an already resolved fixed model. Resolve
@@ -129,6 +229,23 @@ mod tests {
     fn settings(policy: serde_json::Value, defaults: serde_json::Value) -> AppSettings {
         serde_json::from_value(json!({"leaderAllowedModels":policy,"defaultModels":defaults}))
             .unwrap()
+    }
+
+    #[test]
+    fn leader_codex_spawn_speed_matches_the_resolved_allowed_model() {
+        let mut config: AppSettings = serde_json::from_value(json!({
+            "defaultModels": {"codex": "gpt-6.2-astra"},
+            "codexServiceTier": "ultrafast",
+            "leaderAllowedModels": {"codex": ["gpt-6.2-sol", "gpt-6.2-astra"]},
+            "leaderCodexServiceTiers": {"gpt-6.2-sol": "ultrafast", "gpt-6.2-astra": "priority", "removed": "priority"}
+        })).unwrap();
+        let default_model = resolve(&config, "codex", None).unwrap().unwrap();
+        assert_eq!(configured_codex_spawn_tier(&config, &default_model), Some("priority"));
+        assert_eq!(configured_codex_spawn_tier(&config, "gpt-6.2-sol"), Some("ultrafast"));
+        assert_eq!(configured_codex_spawn_tier(&config, "removed"), None);
+        config.leader_allowed_models.insert("codex".into(), None);
+        assert_eq!(configured_codex_spawn_tier(&config, "gpt-6.2-sol"), None);
+        assert_eq!(configured_codex_spawn_tier(&AppSettings::default(), "gpt-6.2-sol"), None);
     }
 
     #[test]
@@ -295,6 +412,26 @@ mod tests {
                 .as_deref(),
             Some("custom-id")
         );
+    }
+
+    #[test]
+    fn task_spawn_capabilities_summary_reflects_policy_and_availability() {
+        let settings = settings(
+            json!({"claude": ["opus", "sonnet"], "codex": null, "agy": [], "cursor": ["grok-4.7"]}),
+            json!({"claude": "opus", "codex": "gpt-5.4"}),
+        );
+        let engines = vec![
+            ("claude".to_string(), true, true),
+            ("codex".to_string(), true, true),
+            ("agy".to_string(), true, true),
+            ("cursor".to_string(), false, true),
+        ];
+        let caps = capabilities_from(&settings, &engines).unwrap();
+        let hint = format_task_spawn_capabilities_hint(&caps);
+        assert!(hint.contains("claude(default=opus; allowed=[opus,sonnet])"));
+        assert!(hint.contains("codex(default=gpt-5.4)"));
+        assert!(!hint.contains("agy"), "policy-disabled engine omitted");
+        assert!(!hint.contains("cursor"), "unavailable engine omitted");
     }
 
     #[test]

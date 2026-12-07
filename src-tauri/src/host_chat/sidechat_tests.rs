@@ -15,7 +15,7 @@ async fn sidechat_capabilities_expose_only_self_update() {
     let (relay, mut events) = fixture();
     let token = relay.register("sidechat-capabilities", "codex", Some("side-session"), "G:\\ccgui-custom").unwrap();
     let capabilities = relay.dispatch(&token, "get_host_capabilities".into(), json!({})).await.unwrap();
-    assert_eq!(capabilities, json!({"taskTools":false, "selfUpdate":true,
+    assert_eq!(capabilities, json!({"taskTools":false, "workspaceTools":false, "roleRestricted":false, "selfUpdate":true,
         "pluginManagement":false, "workspaceOrganization":false, "sessionSidebarOrganization":false, "selfUpdateOnly":true}));
     assert!(events.try_recv().is_err());
 }

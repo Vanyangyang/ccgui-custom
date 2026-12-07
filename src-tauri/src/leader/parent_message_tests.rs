@@ -84,7 +84,8 @@ fn parent_message_reports_are_rejected_but_explicit_questions_are_allowed() {
     observe(&f, &run, "child-session", "done", json!({}), 3);
     let result = f.manager.list_response(&f.manager.inner.lock(), &f.parent).unwrap();
     assert_eq!(result["branches"][0]["delegation"]["state"], "completed");
-    assert_eq!(result["branches"][0]["delegation"]["result"], "已完成 ✅");
+    assert_eq!(result["branches"][0]["receipt"]["summary"], "已完成 ✅");
+    assert!(result["branches"][0]["delegation"].get("result").is_none());
 }
 
 #[test]
@@ -138,7 +139,7 @@ fn parent_message_uses_parent_workspace_and_legacy_fallback() {
 #[test]
 fn parent_message_child_instructions_explain_the_existing_result_channel() {
     let instructions = managed_child_instructions();
-    for required in ["normal assistant output", "task_list/task_wait", "Do not call send_message", "intent=\"question\"", "task_send is parent-to-child"] {
+    for required in ["normal assistant output", "task_list/task_wait", "Do not call send_message", "intent=\"question\"", "task_send goes from the main session to its assigned collaboration session", "artifacts and evidence"] {
         assert!(instructions.contains(required));
     }
 }

@@ -3,6 +3,8 @@ use super::*;
 mod message_routing_tests;
 #[path = "session_sidebar_tests.rs"]
 mod session_sidebar_tests;
+#[path = "session_spawn_binding_tests.rs"]
+mod session_spawn_binding_tests;
 
 #[test]
 fn managed_plugin_ipc_rejects_unknown_relay_requests() {
@@ -53,8 +55,10 @@ fn organization_tools_require_the_host_capability_including_older_hosts() {
     assert_eq!(mcp::startup_capabilities(Ok(json!({"taskTools":false}))).unwrap(), (false, false, false, false));
     assert_eq!(mcp::startup_capabilities(Ok(json!({"taskTools":false,"workspaceOrganization":true}))).unwrap(), (false, false, false, true));
     for workspace_organization in [false, true] {
-        let server = mcp::HostChatServer { session_sidebar_organization: false, self_update_only: false, workspace_organization, plugin_management:false, task_tools:false, self_update:false,
-            relay:RelayClient::new("http://127.0.0.1:12345/host-chat", uuid::Uuid::new_v4().to_string()).unwrap() };
+        let server = mcp::HostChatServer::new(
+            RelayClient::new("http://127.0.0.1:12345/host-chat", uuid::Uuid::new_v4().to_string()).unwrap(),
+            false, false, false, workspace_organization, false, false, None,
+        );
         for name in ["get_workspace_organization", "save_workspace_project"] {
             assert_eq!(server.get_tool(name).is_some(), workspace_organization);
         }
@@ -224,9 +228,9 @@ async fn startup_capabilities_are_authenticated_internal_and_need_no_saved_sessi
         // Startup does not depend on the frontend being ready or session adoption.
         let server = HttpServer::start(relay.clone()).await;
         assert_eq!(server.client(&token).call("get_host_capabilities", json!({})).await.unwrap(),
-            json!({"taskTools":false, "selfUpdate":false, "pluginManagement":true, "workspaceOrganization":true, "sessionSidebarOrganization":true}));
+            json!({"taskTools":false, "workspaceTools":false, "roleRestricted":false, "selfUpdate":false, "pluginManagement":true, "workspaceOrganization":true, "sessionSidebarOrganization":true}));
         assert_eq!(server.client(&ccgui_token).call("get_host_capabilities", json!({})).await.unwrap(),
-            json!({"taskTools":false, "selfUpdate":true, "pluginManagement":true, "workspaceOrganization":true, "sessionSidebarOrganization":true}));
+            json!({"taskTools":false, "workspaceTools":false, "roleRestricted":false, "selfUpdate":true, "pluginManagement":true, "workspaceOrganization":true, "sessionSidebarOrganization":true}));
         assert!(events.try_recv().is_err());
         assert!(relay.inner.lock().transport.is_empty());
         assert_eq!(relay.dispatch("forged-token", "get_host_capabilities".into(), json!({})).await.unwrap_err().status,
@@ -247,11 +251,15 @@ fn tool_publication_and_guidance_follow_trusted_capabilities() {
     use rmcp::ServerHandler;
     for task_tools in [false, true] {
         for self_update in [false, true] {
-            let server = mcp::HostChatServer { session_sidebar_organization: false, self_update_only: false, workspace_organization: false, plugin_management: false, task_tools, self_update,
-                relay: RelayClient::new("http://127.0.0.1:12345/host-chat", uuid::Uuid::new_v4().to_string()).unwrap() };
+            let server = mcp::HostChatServer::new(
+                RelayClient::new("http://127.0.0.1:12345/host-chat", uuid::Uuid::new_v4().to_string()).unwrap(),
+                task_tools, self_update, false, false, false, false, None,
+            );
             let tools = server.visible_tools().list_all();
-            assert_eq!(tools.iter().filter(|tool| tool.name.starts_with("task_")).count(), if task_tools { 6 } else { 0 });
+            assert_eq!(tools.iter().filter(|tool| tool.name.starts_with("task_")).count(), if task_tools { 7 } else { 0 });
             assert!(!tools.iter().any(|tool| tool.name.starts_with("leader_")));
+            assert!(tools.iter().any(|tool| tool.name == "read_chat"));
+            assert!(tools.iter().any(|tool| tool.name == "search_chats"));
             assert_eq!(tools.iter().filter(|tool| is_self_update_method(&tool.name)).count(), if self_update { 3 } else { 0 });
             assert!(!tools.iter().any(|tool| tool.name == "get_host_capabilities"));
             assert_eq!(server.get_tool("task_spawn").is_some(), task_tools);
@@ -267,7 +275,7 @@ fn tool_publication_and_guidance_follow_trusted_capabilities() {
             assert_eq!(instructions.contains("ccgui-self-update"), self_update);
             assert_eq!(instructions.contains("coordinate_self_update"), self_update);
             if task_tools {
-                assert!(instructions.contains("verified child-to-parent"));
+                assert!(instructions.contains("verified collaboration-to-main"));
                 assert!(instructions.contains("acknowledge_message with outcome=handled"));
             }
             if !task_tools {
@@ -278,6 +286,26 @@ fn tool_publication_and_guidance_follow_trusted_capabilities() {
             }
         }
     }
+}
+
+#[test]
+fn session_create_is_published_and_strictly_validated() {
+    let relay = RelayClient::new("http://127.0.0.1:12345/host-chat", uuid::Uuid::new_v4().to_string()).unwrap();
+    let server = mcp::HostChatServer::new(relay.clone(), false, false, false, false, false, false, None);
+    assert!(server.visible_tools().list_all().iter().any(|tool| tool.name == "session_create"));
+    let sidechat = mcp::HostChatServer::new(relay, false, true, false, false, false, true, None);
+    assert!(!sidechat.visible_tools().list_all().iter().any(|tool| tool.name == "session_create"));
+    let ok = json!({"workspace_path":"G:/target","engine":"codex","message":"fix","request_id":"req-1"});
+    assert_eq!(validate_arguments("session_create", ok.clone()).unwrap(), ok);
+    for bad in [
+        json!({"workspace_path":"G:/target","engine":"codex","message":"fix","request_id":"bad id"}),
+        json!({"workspace_path":"G:/target","engine":"other","message":"fix","request_id":"req-1"}),
+        json!({"workspace_path":"G:/target","engine":"codex","message":"  ","request_id":"req-1"}),
+        json!({"workspace_path":"G:/target","engine":"codex","message":"fix","request_id":"req-1","parent":"x"}),
+    ] {
+        assert!(validate_arguments("session_create", bad).is_err());
+    }
+    assert!(requires_saved_session("session_create"));
 }
 
 #[test]
@@ -311,8 +339,10 @@ fn plugin_tools_are_strict_camel_case_and_capability_gated() {
     assert!(validate_arguments("install_plugin", json!({"path":path,"expected_id":"test-plugin","expectedVersion":"1.2.3"})).is_err());
     assert!(validate_arguments("reload_plugin", json!({"id":"test-plugin","expectedVersion":"1.2.3","enabled":true})).is_err());
     for plugin_management in [false, true] {
-        let server = mcp::HostChatServer { session_sidebar_organization: false, self_update_only: false, workspace_organization: false, plugin_management, task_tools:false, self_update:false,
-            relay:RelayClient::new("http://127.0.0.1:12345/host-chat", uuid::Uuid::new_v4().to_string()).unwrap() };
+        let server = mcp::HostChatServer::new(
+            RelayClient::new("http://127.0.0.1:12345/host-chat", uuid::Uuid::new_v4().to_string()).unwrap(),
+            false, false, plugin_management, false, false, false, None,
+        );
         assert_eq!(server.visible_tools().list_all().iter().filter(|tool| is_plugin_method(&tool.name)).count(), if plugin_management { 4 } else { 0 });
     }
     assert_eq!(mcp::startup_capabilities(Ok(json!({"taskTools":false,"pluginManagement":true}))).unwrap(), (false,false,true,false));
@@ -381,7 +411,10 @@ fn self_update_tools_publish_camel_case_schema_and_reject_unsafe_arguments() {
     assert_eq!(prepare.input_schema["properties"]["manifestSha256"]["pattern"], "^[0-9a-f]{64}$");
     assert_eq!(prepare.input_schema["properties"]["packageDir"]["maxLength"], 4096);
     assert!(tools.iter().any(|tool| tool.name == "get_self_update_status"));
-    let server = mcp::HostChatServer { session_sidebar_organization: false, self_update_only: false, workspace_organization: false, plugin_management: false, task_tools: false, self_update: true, relay: RelayClient::new("http://127.0.0.1:12345/host-chat", uuid::Uuid::new_v4().to_string()).unwrap() };
+    let server = mcp::HostChatServer::new(
+        RelayClient::new("http://127.0.0.1:12345/host-chat", uuid::Uuid::new_v4().to_string()).unwrap(),
+        false, true, false, false, false, false, None,
+    );
     assert!(server.get_info().instructions.unwrap().contains("ccgui-self-update"));
 }
 
@@ -413,7 +446,11 @@ async fn self_update_prepare_admits_desktop_owned_origin_but_never_freezes_under
 #[tokio::test]
 async fn self_update_status_retries_frozen_transport_without_new_authority() {
     let (relay, mut events, token) = worker_fixture();
+    assert!(!relay.is_frozen());
     let ticket = prepare_relay_update(&relay, Duration::from_secs(1)).await.unwrap();
+    assert!(relay.is_frozen());
+    assert!(relay.register_kind("blocked-launch", "codex", None, "fixture-workspace", true)
+        .unwrap_err().contains("frozen for update"));
     let server = HttpServer::start(relay.clone()).await;
     let client = server.client(&token);
     let call = tokio::spawn(async move { client.call("get_self_update_status", json!({"manifestSha256":"a".repeat(64)})).await });
@@ -423,8 +460,16 @@ async fn self_update_status_retries_frozen_transport_without_new_authority() {
     {
         let mut inner = relay.inner.lock();
         assert_eq!(inner.frozen.as_deref(), Some(ticket.nonce.as_str()));
-        inner.frozen = None;
+        // Leader admission can read this flag while checkpointing owns the relay lock.
+        let (send, received) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&relay);
+        let observation = std::thread::spawn(move || { let _ = send.send(reader.is_frozen()); });
+        assert!(received.recv_timeout(Duration::from_secs(2)).expect("reading the admission fence must not wait for the relay lock"));
+        observation.join().unwrap();
+        assert!(!inner.runs.contains_key("blocked-launch"));
+        relay.set_update_fence(&mut inner, None);
     }
+    assert!(!relay.is_frozen());
     let event = request(tokio::time::timeout(Duration::from_secs(2), events.recv()).await.unwrap().unwrap());
     assert_eq!(event.method, "get_self_update_status");
     assert!(relay.self_update_worker_owned(&event.request_id).unwrap());
@@ -1234,7 +1279,7 @@ async fn cancelled_waiter_is_removed_and_oversized_response_is_not_accepted() {
 #[test]
 fn ledger_window_key_and_serialized_bounds_and_plugin_namespace_isolation() {
     assert!(main_only("main").is_ok());
-    for label in ["", "popout", "cu-cursor", "main-2"] {
+    for label in ["", "popout", "pet-overlay", "main-2"] {
         assert!(main_only(label).is_err());
     }
     let key = format!("{LEDGER_KEY_PREFIX}[\"ccgui-uuid\",\"window-uuid\"]");
@@ -1274,15 +1319,20 @@ fn ledger_window_key_and_serialized_bounds_and_plugin_namespace_isolation() {
 #[test]
 fn rmcp_handler_and_tool_schema_compile() {
     use rmcp::ServerHandler;
-    let server = mcp::HostChatServer { session_sidebar_organization: false, self_update_only: false, workspace_organization: false, plugin_management: false,
-        task_tools: false,
-        self_update: false,
-        relay: RelayClient::new(
+    let server = mcp::HostChatServer::new(
+        RelayClient::new(
             "http://127.0.0.1:12345/host-chat",
             uuid::Uuid::new_v4().to_string(),
         )
         .unwrap(),
-    };
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        None,
+    );
     let info = server.get_info();
     assert_eq!(info.server_info.name, MCP_SERVER_NAME);
     assert!(info.capabilities.tools.is_some());
@@ -1290,6 +1340,71 @@ fn rmcp_handler_and_tool_schema_compile() {
         .instructions
         .unwrap()
         .contains("explicit authorization"));
+}
+
+#[test]
+fn mcp_descriptions_and_instructions_stay_compact_and_inject_task_capabilities() {
+    use rmcp::ServerHandler;
+    let relay = RelayClient::new("http://127.0.0.1:12345/host-chat", uuid::Uuid::new_v4().to_string()).unwrap();
+    let full = mcp::server_with_capabilities(relay.clone(), Ok(json!({
+        "taskTools": true,
+        "selfUpdate": true,
+        "pluginManagement": true,
+        "workspaceOrganization": true,
+        "sessionSidebarOrganization": true,
+        "taskCapabilities": {
+            "engines": [
+                {"engine": "claude", "available": true, "enabled": true, "defaultModel": "claude-opus-4-6", "allowedModels": ["claude-opus-4-6", "sonnet"]},
+                {"engine": "codex", "available": true, "enabled": true, "defaultModel": "gpt-5.4", "allowedModels": null},
+                {"engine": "cursor", "available": true, "enabled": true, "defaultModel": null, "allowedModels": []}
+            ]
+        }
+    }))).unwrap();
+    let tools = full.visible_tools().list_all();
+    let desc_chars: usize = tools.iter().map(|t| t.description.as_deref().unwrap_or_default().chars().count()).sum();
+    let info_chars = full.get_info().instructions.unwrap().chars().count();
+    assert!(desc_chars + info_chars <= 11_500, "static prompt tax regressed: desc={desc_chars}, info={info_chars}");
+    let spawn_desc = tools.iter().find(|t| t.name == "task_spawn").unwrap().description.as_deref().unwrap();
+    let dynamic_part = spawn_desc.split("Available engines now:").nth(1).expect("dynamic hint appended");
+    assert!(dynamic_part.contains("claude(default=claude-opus-4-6; allowed=[claude-opus-4-6,sonnet])"));
+    assert!(dynamic_part.contains("codex(default=gpt-5.4)"));
+    assert!(!dynamic_part.contains("cursor"), "disabled engine must not be advertised as available: {dynamic_part}");
+    // Older host omitting taskCapabilities degrades cleanly.
+    let legacy = mcp::server_with_capabilities(relay, Ok(json!({"taskTools": true}))).unwrap();
+    assert!(legacy.task_capabilities.is_none());
+    assert!(legacy.visible_tools().get("task_spawn").is_some());
+    assert!(legacy.visible_tools().get("read_chat").is_some());
+    assert!(legacy.visible_tools().get("search_chats").is_some());
+    assert!(legacy.visible_tools().get("task_answer_question").is_some());
+    // Sidechat hides read_chat / search_chats too.
+    let side = mcp::server_with_capabilities(full.relay.clone(), Ok(json!({"taskTools": false, "selfUpdate": true, "selfUpdateOnly": true}))).unwrap();
+    assert!(side.visible_tools().get("read_chat").is_none());
+    assert!(side.visible_tools().get("search_chats").is_none());
+}
+
+#[test]
+fn managed_collaboration_sessions_omit_chat_creation_and_organization_writes() {
+    let capabilities = |managed: bool| {
+        let mut value = json!({
+            "taskTools": true, "selfUpdate": true, "pluginManagement": true,
+            "workspaceOrganization": true, "sessionSidebarOrganization": true,
+        });
+        if managed { value["managedChild"] = json!(true); }
+        value
+    };
+    let relay = || RelayClient::new("http://127.0.0.1:12345/host-chat", uuid::Uuid::new_v4().to_string()).unwrap();
+    let main = mcp::server_with_capabilities(relay(), Ok(capabilities(false))).unwrap();
+    let child = mcp::server_with_capabilities(relay(), Ok(capabilities(true))).unwrap();
+    for name in ["session_create", "save_workspace_project", "get_session_sidebar_workspaces", "assign_session_sidebar_workspaces"] {
+        assert!(main.visible_tools().get(name).is_some(), "main session keeps {name}");
+        assert!(child.visible_tools().get(name).is_none(), "collaboration session omits {name}");
+    }
+    // The work a collaboration session actually does stays available.
+    for name in ["task_spawn", "task_wait", "send_message", "acknowledge_message", "read_chat",
+        "get_workspace_organization", "coordinate_self_update", "list_plugins", "reload_plugin"] {
+        assert!(child.visible_tools().get(name).is_some(), "collaboration session keeps {name}");
+    }
+    assert_eq!(main.visible_tools().list_all().len(), child.visible_tools().list_all().len() + 4);
 }
 
 #[test]
@@ -1303,22 +1418,22 @@ fn published_task_tools_preserve_delegation_without_model_deletion() {
     task_names.sort_unstable();
     assert_eq!(
         task_names,
-        ["task_list", "task_renew", "task_send", "task_spawn", "task_stop", "task_wait"],
-        "models may manage child execution but must not archive or delete conversations"
+        ["task_answer_question", "task_list", "task_renew", "task_send", "task_spawn", "task_stop", "task_wait"],
+        "models may manage child execution and non-approval questions but must not archive or delete conversations"
     );
 
     assert!(!tools.iter().any(|tool| tool.name.starts_with("leader_")));
     let spawn = tools.iter().find(|tool| tool.name == "task_spawn").unwrap();
     let description = spawn.description.as_deref().unwrap();
     assert!(description.contains("same workspace share files"));
-    assert!(description.contains("available development member of the parent's registered project"));
-    assert!(description.contains("human-confirmed source-to-target grant"));
-    assert!(description.contains("Registration alone is not permission"));
-    assert!(!tools.iter().any(|tool| tool.name.contains("task_workspace_access")), "agents cannot manage workspace grants");
+    assert!(description.contains("All four engines may dispatch across projects"));
+    assert!(description.contains("without a source-to-target grant"));
+    assert!(description.contains("Project membership and member roles do not restrict dispatch"));
+    assert!(!tools.iter().any(|tool| tool.name.contains("task_workspace_access")), "workspace grant management is retired");
     assert!(!description.contains("enabled Leader mode"));
-    assert!(description.contains("Completed children retain their conversation and results"));
+    assert!(description.contains("Completed collaboration sessions retain their conversation and bounded structured results"));
     let properties = spawn.input_schema.get("properties").unwrap();
-    assert!(properties["workspace_path"]["description"].as_str().unwrap().contains("development members"));
+    assert!(properties["workspace_path"]["description"].as_str().unwrap().contains("registered local"));
     assert!(!spawn.input_schema["required"].as_array().unwrap().contains(&json!("workspace_path")));
     assert!(properties.get("parent_workspace_path").is_none());
     assert!(properties.get("project_id").is_none());
@@ -1346,6 +1461,8 @@ fn published_task_tools_preserve_delegation_without_model_deletion() {
     let skill = include_str!("../../resources/skills/ccgui-collab/SKILL.md");
     assert!(!skill.contains("modelPolicy"));
     assert!(!skill.contains("Before selecting a model"));
+    assert!(skill.contains("without a source-to-target grant"));
+    assert!(!skill.contains("human-confirmed source-to-target permission"));
 
     let wait = tools.iter().find(|tool| tool.name == "task_wait").unwrap();
     let description = wait.description.as_deref().unwrap();
@@ -1355,6 +1472,12 @@ fn published_task_tools_preserve_delegation_without_model_deletion() {
     assert!(skill.contains("never poll `task_wait` in an endless loop within a single turn"));
     assert!(skill.contains("taskPreview"));
     assert!(skill.contains("resultPreview"));
+    assert!(skill.contains("ccgui://chat/<engine>/<session_id>"));
+    for name in ["list_chats", "read_chat", "search_chats"] {
+        let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+        let desc = tool.description.as_deref().unwrap();
+        assert!(desc.contains("ccgui://chat/<engine>/<session_id>"), "{name} description missing internal chat link syntax");
+    }
     assert_eq!(
         RelayClient::request_timeout_for("list_chats", &json!({})),
         Duration::from_secs(35)

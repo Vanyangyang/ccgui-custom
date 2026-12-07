@@ -2,9 +2,11 @@ import type { Disposer } from "./manifest";
 
 /** Routing from the host's /handoff preferences, independent of plugin chats. */
 export interface HostHandoffSelection {
-  engine: "claude" | "codex" | "pi" | "cursor";
+  engine: "claude" | "codex" | "pi" | "cursor" | "agy";
   model: string;
+  /** AGY compression uses the local official configuration. */
   providerId?: string;
+  /** Omit for model IDs that already carry an AGY reasoning tier. */
   effort?: string;
 }
 export interface HostHandoffPreferences {
@@ -37,7 +39,7 @@ export interface HostHandoffRequest {
   childContext?: string;
   /** Explicit selection for this operation; omitted follows /handoff preferences. */
   selection?: HostHandoffSelection;
-  /** 0.3.39: host resolves the owned pending child and reads all saved visible
+  /** 0.3.39: host resolves the assigned collaboration session and reads all saved visible
    * history. Requires host:tasks as well as host:chat; never accepts a raw session ID. */
   source?: HostHandoffManagedChildSource | HostHandoffCoordinatorSource;
 }
@@ -97,7 +99,7 @@ export interface HostHandoffSnapshot {
   readonly error?: string;
 }
 /** Desktop owner only, requires host:chat (0.3.29). Floating views dispatch to
- * their owner. Explicit text never resolves session IDs. An owned managed-child
+ * their owner. Explicit text never resolves session IDs. An assigned collaboration session
  * source additionally requires host:tasks and fullHistoryHandoff (0.3.39).
  * This uses the host /handoff compressor without opening a chat.
  * Input identity is durable before native submission;
@@ -120,5 +122,8 @@ export interface HostHandoffApi {
   /** Abandons results only, not the native inference or upstream cost. Late
    * output is ignored; runtime updates stay blocked until native work settles. */
   discard(handoffId: string, requestId: string): Promise<HostHandoffSnapshot | null>;
+  /** Requests best-effort cancellation of an in-flight native compression call.
+   * When requestId is omitted, cancels the active request for handoffId if any. */
+  cancel?(handoffId: string, requestId?: string): Promise<void>;
   onEvent(callback: (snapshot: HostHandoffSnapshot) => void): Disposer;
 }

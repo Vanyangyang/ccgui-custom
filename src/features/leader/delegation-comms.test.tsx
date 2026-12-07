@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useChatStore } from "@/features/chat/store";
+import { handleEngineEvents } from "@/features/chat/store/engine-events";
+import { restoreStreamRuntime } from "@/features/chat/store/stream";
 import { useCrossSessionActivityStore } from "@/features/chat/cross-session";
 import { invoke } from "@/lib/transport";
-import { emitLeaderStreamDelta } from "./event-state";
+import { performanceRecorder } from "@/lib/performance-diagnostics";
+import { emitLeaderStreamDeltas } from "./event-state";
 import { startLeaderRuntime, syncLeaderBranchComms } from "./runtime";
 import { useLeaderStore } from "./store";
 import type { LeaderBranch, LeaderSnapshot, TaskDelegation } from "./types";
@@ -22,6 +25,7 @@ const branch = (patch: Partial<LeaderBranch> = {}): LeaderBranch => ({
 });
 let stop: (() => void) | undefined;
 const current = () => useCrossSessionActivityStore.getState().records.find(record => record.scopedId === "leader:delegation-child")!;
+const emitLeaderStreamDelta = (branchId: string, runId: string, delta: string) => emitLeaderStreamDeltas([{ branchId, runId, delta }]);
 function publish(child: LeaderBranch) {
   const snapshot: LeaderSnapshot = { leaders: [], branches: [child] };
   useLeaderStore.setState({ snapshot });
@@ -39,9 +43,76 @@ beforeEach(() => {
   useLeaderStore.setState({ snapshot: { leaders: [], branches: [] } });
   vi.mocked(invoke).mockImplementation(async () => useLeaderStore.getState().snapshot);
 });
-afterEach(() => { stop?.(); stop = undefined; });
+afterEach(() => {
+  stop?.();
+  stop = undefined;
+  restoreStreamRuntime({ routes: [], activity: [], pending: [] });
+});
 
 describe("communication follows the durable parent delegation", () => {
+  it("times a stale snapshot read without reporting a second UI publication", async () => {
+    const pending = Promise.withResolvers<LeaderSnapshot>();
+    const timing = vi.spyOn(performanceRecorder, "duration");
+    vi.mocked(invoke).mockReturnValueOnce(pending.promise);
+    try {
+      const older = useLeaderStore.getState().refresh();
+      await useLeaderStore.getState().refresh();
+      pending.resolve({ leaders: [], branches: [branch()] });
+      await older;
+      expect(timing.mock.calls.filter(([key]) => key === "leaderSnapshotWait")).toHaveLength(2);
+      expect(timing.mock.calls.filter(([key]) => key === "leaderSnapshotPublish")).toHaveLength(1);
+      expect(useLeaderStore.getState().snapshot.branches).toHaveLength(0);
+    } finally { timing.mockRestore(); }
+  });
+
+  it("publishes additions, updates and removals from a submission snapshot in one notification", () => {
+    const previous = branch({ id: "previous", sessionId: "previous-session" });
+    syncLeaderBranchComms({ leaders: [], branches: [branch(), previous] });
+    const store = useCrossSessionActivityStore;
+    const consultation = { ...current(), scopedId: "other-chat", kind: "consultation" as const };
+    store.getState().upsertRecord(consultation);
+    const changes = vi.fn();
+    const release = store.subscribe(changes);
+    try {
+      const next = branch({ id: "new-child", sessionId: "new-session" });
+      syncLeaderBranchComms({ leaders: [], branches: [branch({ delegation: delegation({ state: "completed", result: "完成", updatedAt: 30 }) }), next] });
+      expect(changes).toHaveBeenCalledTimes(1);
+      expect(current()).toMatchObject({ status: "completed", replyText: "完成" });
+      expect(store.getState().records.map(record => record.scopedId)).toEqual(["leader:new-child", "other-chat", "leader:delegation-child"]);
+      expect(store.getState().records[1]).toBe(consultation);
+      syncLeaderBranchComms({ leaders: [], branches: [] });
+      syncLeaderBranchComms({ leaders: [], branches: [] });
+      expect(changes).toHaveBeenCalledTimes(2);
+      expect(store.getState().records).toEqual([consultation]);
+    } finally { release(); }
+  });
+
+  it("publishes the complete ordered collaboration preview once per incoming engine batch", async () => {
+    const child = branch();
+    await start(child);
+    const changes: string[] = [];
+    const release = useCrossSessionActivityStore.subscribe(() => changes.push(current().replyText ?? ""));
+    try {
+      handleEngineEvents(["你好 ", "👋", "\n\n", "**继续**"].map((data, index) => ({
+        engine: child.engine,
+        sessionId: child.sessionId,
+        runId: "run-1",
+        seq: index + 1,
+        kind: "delta",
+        data,
+        leader: { branchId: child.id, workspacePath: child.workspacePath, title: child.title },
+      })), {
+        set: useChatStore.setState,
+        get: useChatStore.getState,
+        drainQueue: () => {},
+        markUnseenIfBackground: () => {},
+        upsertSessionMeta: () => {},
+      });
+      expect(changes).toEqual(["你好 👋\n\n**继续**"]);
+      expect(current()).toMatchObject({ status: "executing", updatedAt: 20, requestId: "assignment-1" });
+    } finally { release(); }
+  });
+
   it("clears prior image identities when the same child receives a text-only assignment", () => {
     const images = [{ source: "original", path: "G:/private/image.png", sha256: "a".repeat(64) }];
     syncLeaderBranchComms(publish(branch({ delegation: delegation({ images }) })));

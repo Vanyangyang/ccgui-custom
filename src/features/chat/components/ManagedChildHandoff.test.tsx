@@ -15,11 +15,15 @@ import type { ManagedChildTargetPickerProps } from "./ManagedChildTargetPicker";
 import { invoke } from "@/lib/transport";
 import { resolveHandoffTargetSelection } from "@/features/leader/cost-approval";
 import type { HostTaskSelection } from "@ccgui/plugin-sdk";
+import type { CodexServiceTier } from "@/lib/codex-service-tier";
+import { PSEUDO_LOCAL } from "@/features/settings/providers";
 
 vi.mock("@/lib/transport", () => ({ invoke: vi.fn(), isWeb: false, listen: vi.fn(async () => () => {}) }));
 vi.mock("@/features/leader/cost-approval", () => ({ resolveHandoffTargetSelection: vi.fn() }));
-vi.mock("./ManagedChildTargetPicker", () => ({ ManagedChildTargetPicker: ({ disabled, supported, onChange }: ManagedChildTargetPickerProps) => <button
-  data-testid="target-picker" disabled={disabled || !supported} onClick={() => onChange({ engine: "codex", model: "new-child", providerId: "relay", effort: "high" })}>target</button> }));
+vi.mock("./ManagedChildTargetPicker", () => ({ ManagedChildTargetPicker: ({ disabled, supported, onChange, onCodexServiceTierChange }: ManagedChildTargetPickerProps) => <>
+  <button data-testid="target-picker" disabled={disabled || !supported} onClick={() => onChange({ engine: "codex", model: "new-child", providerId: "relay", effort: "high" })}>target</button>
+  <button data-testid="target-picker-ultrafast" disabled={disabled || !supported} onClick={() => { onChange({ engine: "codex", model: "gpt-6.2-sol", providerId: PSEUDO_LOCAL, effort: "medium" }); onCodexServiceTierChange?.("ultrafast"); }}>ultrafast target</button>
+</> }));
 vi.mock("@/features/host-confirmation/request", async (original) => ({ ...await original<typeof import("@/features/host-confirmation/request")>(), confirmHost: vi.fn() }));
 vi.mock("./HandoffCompressionControls", () => ({ HandoffModelPicker: ({ selection, onSelectionChange, disabled }: HandoffModelPickerProps) => <button disabled={disabled}
   data-testid="compression-picker" onClick={() => onSelectionChange({ engine: "claude", model: selection.model === "chosen-summary-model" ? "another-summary-model" : "chosen-summary-model", providerId: "relay", effort: "high" })}>{selection.model}</button> }));
@@ -46,7 +50,7 @@ let compress: MockInstance<typeof ipc.summarizeSessionHandoff>;
 let service: ManagedChildSummaryService;
 let currentRecord: CrossSessionCommunicationRecord;
 const compressed = "继续实现测试🙂，压缩后的子会话摘要";
-const onSubmit = vi.fn<(summary: string, selection?: HostTaskSelection) => Promise<void>>(), onCancel = vi.fn();
+const onSubmit = vi.fn<(summary: string, selection?: HostTaskSelection, codexServiceTier?: CodexServiceTier, claudeUltracode?: boolean) => Promise<void>>(), onCancel = vi.fn();
 const button = (key: string) => [...node.querySelectorAll("button")].find(item => item.textContent === i18n.t(`crossSession.${key}`))!;
 const editor = () => node.querySelector("textarea")!;
 async function render(value = record(), generate = true) {
@@ -102,6 +106,18 @@ describe("managed child handoff draft", () => {
     expect(resolveHandoffTargetSelection).toHaveBeenCalledTimes(2);
     expect(onSubmit).toHaveBeenCalledExactlyOnceWith(compressed, selected);
     expect(original.leaderCostApproval?.model).toBe("source-model");
+  });
+  it("passes selected successor codexServiceTier to confirmation dialog and onSubmit", async () => {
+    const original = record();
+    await render(original); await status("completed");
+    await act(async () => (node.querySelector('[data-testid="target-picker-ultrafast"]') as HTMLButtonElement).click());
+    await act(async () => button("managedHandoffSubmit").click());
+    const expected = { engine: "codex", model: "gpt-6.2-sol", providerId: PSEUDO_LOCAL, effort: "medium" };
+    expect(vi.mocked(confirm).mock.calls[0][0].fields).toContainEqual({
+      label: i18n.t("hostConfirmation.targetServiceTier"),
+      value: "ultrafast",
+    });
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith(compressed, expected, "ultrafast");
   });
   it("blocks a target that resolves differently after confirmation while keeping the summary editable", async () => {
     await render(); await status("completed");
@@ -259,8 +275,15 @@ describe("managed child handoff draft", () => {
     expect(node.textContent).toContain("source-model");
     expect(node.textContent).toContain("compress-model");
     expect(editor().value).toBe(compressed);
-    expect(compress).toHaveBeenCalledExactlyOnceWith({ engine: "claude", sessionId: "child", title: "Child",
-      historyScope: "full", compressionSelection: { engine: "cursor", model: "compress-model" } });
+    expect(compress).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      engine: "claude",
+      sessionId: "child",
+      title: "Child",
+      historyScope: "full",
+      compressionSelection: { engine: "cursor", model: "compress-model" },
+      requestId: expect.any(String),
+      onProgress: expect.any(Function),
+    }));
     expect(compress.mock.calls[0][0]).not.toHaveProperty("transcriptExcerpt");
     expect(onSubmit).not.toHaveBeenCalled(); expect(onCancel).not.toHaveBeenCalled();
     await act(async () => button("managedHandoffSubmit").click());
@@ -372,5 +395,98 @@ describe("managed child handoff draft", () => {
     await edit("🙂".repeat(4000));
     expect(button("managedHandoffSubmit").disabled).toBe(false);
     expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("renders same-revision running progress updates across compression phases", async () => {
+    const gate = deferred<string>();
+    let emitProgress: Parameters<typeof ipc.summarizeSessionHandoff>[0]["onProgress"];
+    compress.mockImplementationOnce((options) => {
+      emitProgress = options.onProgress;
+      return gate.promise;
+    });
+    await render();
+    await status("running");
+    expect(emitProgress).toBeTypeOf("function");
+
+    await act(async () => {
+      emitProgress?.({
+        phase: "reading",
+        timing: {
+          elapsedMs: 120,
+          readingMs: 120,
+          segmentsMs: 0,
+          mergingMs: 0,
+          verifyingMs: 0,
+          modelCalls: 0,
+          completedModelCalls: 0,
+          activeModelCalls: 0,
+          modelElapsedMs: 0,
+        },
+      });
+    });
+    expect(node.querySelector('[data-testid="managed-handoff-progress"]')?.textContent).toContain(
+      i18n.t("chat.handoffProgressReading"),
+    );
+
+    await act(async () => {
+      emitProgress?.({
+        phase: "segments",
+        completed: 2,
+        total: 4,
+        timing: {
+          elapsedMs: 1500,
+          readingMs: 120,
+          segmentsMs: 1380,
+          mergingMs: 0,
+          verifyingMs: 0,
+          modelCalls: 4,
+          completedModelCalls: 2,
+          activeModelCalls: 2,
+          modelElapsedMs: 1200,
+          lastModelCallMs: 600,
+          longestModelCallMs: 700,
+        },
+      });
+    });
+    const progressEl = node.querySelector('[data-testid="managed-handoff-progress"]');
+    expect(progressEl?.textContent).toContain(
+      i18n.t("chat.handoffProgressSegments", { completed: 2, total: 4 }),
+    );
+    expect(progressEl?.textContent).toContain("(2/4)");
+
+    await act(async () => {
+      gate.resolve(compressed);
+    });
+    await status("completed");
+    expect(node.querySelector('[data-testid="managed-handoff-progress"]')).toBeNull();
+    expect(editor().value).toBe(compressed);
+  });
+
+  it("shows Claude Ultracode toggle for Claude targets, passes value to onSubmit, and hides for non-Claude targets", async () => {
+    await render();
+    await status("completed");
+
+    const toggleWrap = node.querySelector('[data-testid="managed-handoff-ultracode-toggle"]');
+    expect(toggleWrap).not.toBeNull();
+    const toggleInput = toggleWrap?.querySelector<HTMLInputElement>('input[role="switch"]') ?? (toggleWrap as HTMLInputElement);
+    expect(toggleInput.checked).toBe(false);
+
+    await act(async () => {
+      toggleInput.click();
+    });
+    expect(toggleInput.checked).toBe(true);
+
+    await act(async () => button("managedHandoffSubmit").click());
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith(compressed, undefined, undefined, true);
+
+    // Switching target to Codex hides the Claude-only Ultracode toggle.
+    onSubmit.mockClear();
+    await act(async () => root.unmount());
+    root = createRoot(node);
+    await render();
+    await status("completed");
+    expect(node.querySelector('[data-testid="managed-handoff-ultracode-toggle"]')).not.toBeNull();
+    await act(async () => (node.querySelector('[data-testid="target-picker"]') as HTMLButtonElement).click());
+    expect(node.querySelector('[data-testid="managed-handoff-ultracode-toggle"]')).toBeNull();
   });
 });

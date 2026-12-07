@@ -1,6 +1,7 @@
 import type { ActiveSession } from "./persistence";
+import type { ComposerPermission } from "@/components/application/ai-chat/permission-menu";
 import { sessionKey } from "./persistence";
-import { effectivePermission } from "./permissions";
+import { resolveSessionPermission } from "./permissions";
 import { resolveClaudeHaikuAssist } from "../claude-haiku-assist";
 import {
   resolveSessionEffort,
@@ -29,7 +30,7 @@ export interface LiveLaunch {
   claudeUltracode?: boolean;
   claudeHaikuAssist?: boolean;
   provider: string | null;
-  permission: string | null;
+  permission: ComposerPermission | null;
   /** What the CLI itself reported for the model / effort it runs (the full
    *  model id, say, where the picker said "opus"). The store follows reports
    *  (activeModel) and then the session refresh follows the remembered picker
@@ -92,7 +93,7 @@ export function resolveLaunchSettings(
     claudeUltracode: resolveClaudeUltracode(tab, session, state.defaultClaudeUltracode),
     claudeHaikuAssist: resolveClaudeHaikuAssist(tab),
     provider: resolveSessionProvider(tab, session, state.providers[engine]) ?? null,
-    permission: effectivePermission(state.engines, engine, state.permission),
+    permission: resolveSessionPermission(state.engines, tab, state.permission, session?.permissionOverride),
   };
 }
 

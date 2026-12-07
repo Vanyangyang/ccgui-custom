@@ -19,13 +19,21 @@ export function retireLeaderBranch(id: string, key?: string) {
   if (key) { reclaimedSessions.add(key); hydrationNeeded.delete(key); }
 }
 
-type LeaderStreamObserver = (branchId: string, runId: string, delta: string) => void;
+export interface LeaderStreamDelta {
+  branchId: string;
+  runId: string;
+  delta: string;
+}
+
+type LeaderStreamObserver = (deltas: readonly LeaderStreamDelta[]) => void;
 const streamObservers = new Set<LeaderStreamObserver>();
 export function subscribeLeaderStream(cb: LeaderStreamObserver): () => void {
   streamObservers.add(cb);
   return () => { streamObservers.delete(cb); };
 }
-export function emitLeaderStreamDelta(branchId: string, runId: string, delta: string) {
-  if (reclaimedBranches.has(branchId) || !delta) return;
-  for (const cb of streamObservers) cb(branchId, runId, delta);
+export function emitLeaderStreamDeltas(deltas: readonly LeaderStreamDelta[]) {
+  if (!deltas.length || !streamObservers.size) return;
+  const visible = deltas.filter(({ branchId, delta }) => delta && !reclaimedBranches.has(branchId));
+  if (!visible.length) return;
+  for (const cb of streamObservers) cb(visible);
 }

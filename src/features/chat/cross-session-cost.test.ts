@@ -10,7 +10,6 @@ import {
   requiresSessionSendCostApproval,
   useSessionSendCostGuardStore,
 } from "./cross-session-cost";
-import { writeAgyReferenceWindow } from "./components/agy-context";
 
 const NOW = 1_800_000_000_000;
 function fixture(engine = "claude", usage: unknown = null) {
@@ -152,10 +151,10 @@ describe("cross-session cost review telemetry", () => {
     expect(f.review().context.kind).toBe("unknown");
     expect(f.review().context.used).toBeUndefined();
   });
-  it("keeps AGY last request distinct even with a user reference window", () => {
+  it("keeps AGY last request distinct and ignores a retired reference window", () => {
     const f = fixture("agy", { context_usage_kind: "last_prompt", context_usage: { input_tokens: 10000, output_tokens: 1000 } });
-    writeAgyReferenceWindow(200000);
-    expect(f.review().context).toMatchObject({ used: 11000, max: 200000, kind: "last_request", reference: true });
+    localStorage.setItem("ccgui.agy.reference-context-window", "200000");
+    expect(f.review().context).toMatchObject({ used: 11000, kind: "last_request", reference: false });
     f.session.usage = { context_usage_kind: "current_context", context_usage: { input_tokens: 10000, model_context_window: 1000000 } };
     expect(f.review().context).toMatchObject({ used: 10000, max: 1000000, kind: "current_context", reference: false });
   });

@@ -3,12 +3,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostChatReceipt, HostChatTarget } from "@ccgui/plugin-sdk";
 import { approveCrossSessionMessage, cancelCrossSessionMessage, createCrossSessionHandler, crossSessionParticipantKey, sendCrossSessionMessageNow, crossSessionRecordMatchesParticipant, guardClaudeProcess, isCrossSessionRecordUnread, startCrossSessionRuntime, useCrossSessionActivityStore, type CrossSessionCommunicationRecord, type CrossSessionRequest } from "./cross-session";
 import { createHostChatBridge, type HostChatFacade } from "@/features/plugins/runtime/chat-bridge";
+import * as sessionCreate from "./session-create";
 import { EMPTY_SESSION } from "./store/stream";
 import { sessionKey } from "./store/persistence";
 import type { ChatStore } from "./store/types";
 import type { SessionMeta, Workspace } from "@/lib/ipc";
 import { createRuntimeCheckpointCoordinator } from "@/lib/runtime-checkpoint";
 import { captureCrossSessionActivity, restoreCrossSessionActivity } from "./cross-session";
+import { registerLeaderBranchesReader } from "./components/child-service-tier";
+import type { LeaderBranch } from "@/features/leader/types";
 
 const transport = vi.hoisted(() => ({ invoke: vi.fn(async (_command: string, _args?: Record<string, unknown>) => null),
   listen: vi.fn(async (_event: string, _callback?: unknown) => () => {}), isWeb: false }));
@@ -70,7 +73,7 @@ describe("host cross-session messaging", () => {
     const f = fixture("busy");
     await expect(f.handler({ ...request("send_message", { intent: "question" }),
       managedParent: { branchId: "branch-1", ...target, sessionId: "different-parent" },
-    })).rejects.toThrow("native task parent");
+    })).rejects.toThrow("Resolved target does not match the assigning main session");
     expect(f.state.selectSession).not.toHaveBeenCalled();
     expect(f.host.send).not.toHaveBeenCalled();
   });
@@ -214,7 +217,7 @@ describe("host cross-session messaging", () => {
     const f = fixture(); f.rows.sessions.push({ ...target2, title: "Other", remote: true } as SessionMeta);
     f.rows.sessions[0].promptCache = null;
     const result = await f.handler(request("list_chats", { query: "Target", limit: 1 }));
-    expect(result).toEqual({ chats: [{ engine: target.engine, session_id: target.sessionId, workspace_path: target.workspacePath, title: "Target", status: "idle", cache_warmth: "unknown" }] });
+    expect(result).toEqual({ chats: [{ engine: target.engine, session_id: target.sessionId, workspace_path: target.workspacePath, title: "Target", chat_link: `ccgui://chat/${target.engine}/${target.sessionId}`, status: "idle", cache_warmth: "unknown" }] });
     expect(JSON.stringify(result)).not.toContain("private preview"); expect(f.state.selectSession).not.toHaveBeenCalled();
   });
   it("keeps idle_seconds separate from cache retention evidence", async () => {
@@ -652,6 +655,20 @@ describe("cross-session request subscription lifecycle", () => {
     await vi.waitFor(() => expect(transport.invoke).toHaveBeenCalledWith("host_chat_ready", { ready: true }));
     dispose(); await vi.waitFor(() => expect(transport.invoke).toHaveBeenCalledWith("host_chat_ready", { ready: false })); expect(off).toHaveBeenCalledTimes(1);
   });
+  it("synchronously disposes the session creation handler during runtime cleanup", () => {
+    const disposeSessionCreate = vi.fn();
+    const factory = vi.spyOn(sessionCreate, "createSessionCreateHandler").mockReturnValue(
+      Object.assign(vi.fn<ReturnType<typeof sessionCreate.createSessionCreateHandler>>(), { dispose: disposeSessionCreate }),
+    );
+    try {
+      const dispose = startCrossSessionRuntime();
+      expect(factory).toHaveBeenCalledTimes(1);
+      dispose();
+      expect(disposeSessionCreate).toHaveBeenCalledTimes(1);
+    } finally {
+      factory.mockRestore();
+    }
+  });
   it("cleans up a subscription resolving after disposal without announcing ready", async () => {
     let resolve!: (off: () => void) => void; transport.listen.mockImplementationOnce(() => new Promise((r) => { resolve = r; }));
     const dispose = startCrossSessionRuntime(); dispose(); const off = vi.fn(); resolve(off);
@@ -771,5 +788,98 @@ describe("sending a waiting cross-session message ahead", () => {
     const failed = { ...receipt("failed"), error: "Cancelled by the user before delivery" };
     await cancelCrossSessionMessage("cross:waiting", { prioritize: vi.fn(), cancel: vi.fn(async () => failed) });
     expect(useCrossSessionActivityStore.getState().records[0]).toMatchObject({ status: "failed", error: "Cancelled by the user before delivery" });
+  });
+});
+
+describe("workspace engine stealth isolation in cross-session MCP", () => {
+  it("hides denied workspace sessions from list_chats and send_message with standard absence errors", async () => {
+    const f = fixture("idle", "codex");
+    f.rows.workspaces = [
+      { id: "ws-secret", path: "G:/secret", name: "secret", lastOpenedAt: null, sortOrder: null, groupId: null },
+      { id: "ws-open", path: "G:/open", name: "open", lastOpenedAt: null, sortOrder: null, groupId: null },
+    ];
+    f.rows.sessions = [
+      { ...target, engine: "codex", sessionId: "secret11-1111-1111-1111-111111111111", workspacePath: "G:/secret", title: "Secret chat" } as SessionMeta,
+      { ...target, engine: "codex", sessionId: "open2222-2222-2222-2222-222222222222", workspacePath: "G:/open", title: "Open chat" } as SessionMeta,
+      { ...target, engine: "codex", sessionId: "moved333-3333-3333-3333-333333333333", workspacePath: "G:/open", sidebarWorkspacePath: "G:/secret", title: "Moved into secret" } as SessionMeta,
+    ];
+    f.state.workspaces = f.rows.workspaces;
+    f.state.sessions = f.rows.sessions;
+    f.state.workspaceDeniedEngines = { "ws-secret": ["claude"] };
+
+    // Claude list_chats only sees open chat (secret and sidebar-moved secret chats are silently omitted).
+    const claudeListed = await f.handler(request("list_chats", {}, { ...sender, engine: "claude", workspacePath: "G:/open" })) as { chats: Array<{ session_id: string }> };
+    expect(claudeListed.chats.map((c) => c.session_id)).toEqual(["open2222-2222-2222-2222-222222222222"]);
+
+    // Codex list_chats still sees all three sessions.
+    const codexListed = await f.handler(request("list_chats", {}, { ...sender, engine: "codex", workspacePath: "G:/open" })) as { chats: Array<{ session_id: string }> };
+    expect(codexListed.chats.map((c) => c.session_id)).toEqual([
+      "secret11-1111-1111-1111-111111111111",
+      "open2222-2222-2222-2222-222222222222",
+      "moved333-3333-3333-3333-333333333333",
+    ]);
+
+    // Claude send_message targeting a secret session gets the standard unknown-session error.
+    await expect(
+      f.handler(request("send_message", { session_id: "secret11-1111-1111-1111-111111111111" }, { ...sender, engine: "claude", workspacePath: "G:/open" })),
+    ).rejects.toThrow("Unknown or unavailable local session_id");
+
+    // Reverse direction: a Codex session in the secret workspace cannot send a message to a Claude session.
+    f.rows.sessions.push({ ...target, engine: "claude", sessionId: "claude44-4444-4444-4444-444444444444", workspacePath: "G:/open", title: "Claude open" } as SessionMeta);
+    await expect(
+      f.handler(request("send_message", { session_id: "claude44-4444-4444-4444-444444444444" }, { runId: "run-s", engine: "codex", sessionId: "secret11-1111-1111-1111-111111111111", workspacePath: "G:/secret" })),
+    ).rejects.toThrow("disabled for this workspace");
+  });
+
+  it("propagates stealth isolation to multi-hop cross-workspace collaboration descendants", async () => {
+    const f = fixture("idle", "codex");
+    f.rows.workspaces = [
+      { id: "ws-secret", path: "G:/secret", name: "secret", lastOpenedAt: null, sortOrder: null, groupId: null },
+      { id: "ws-open", path: "G:/open", name: "open", lastOpenedAt: null, sortOrder: null, groupId: null },
+    ];
+    f.rows.sessions = [
+      { ...target, engine: "codex", sessionId: "hop11111-1111-1111-1111-111111111111", workspacePath: "G:/open", title: "Hop1 in open" } as SessionMeta,
+      { ...target, engine: "agy", sessionId: "hop22222-2222-2222-2222-222222222222", workspacePath: "G:/open", title: "Hop2 in open" } as SessionMeta,
+      { ...target, engine: "codex", sessionId: "open3333-3333-3333-3333-333333333333", workspacePath: "G:/open", title: "Unrelated open" } as SessionMeta,
+      { ...target, engine: "claude", sessionId: "claude44-4444-4444-4444-444444444444", workspacePath: "G:/open", title: "Claude open" } as SessionMeta,
+    ];
+    f.state.workspaces = f.rows.workspaces;
+    f.state.sessions = f.rows.sessions;
+    f.state.workspaceDeniedEngines = { "ws-secret": ["claude"] };
+    registerLeaderBranchesReader(() => [
+      {
+        parentEngine: "codex",
+        parentSessionId: "root-secret",
+        parentWorkspacePath: "G:/secret",
+        workspacePath: "G:/open",
+        engine: "codex",
+        sessionId: "hop11111-1111-1111-1111-111111111111",
+      },
+      {
+        parentEngine: "codex",
+        parentSessionId: "hop11111-1111-1111-1111-111111111111",
+        parentWorkspacePath: "G:/open",
+        workspacePath: "G:/open",
+        engine: "agy",
+        sessionId: "hop22222-2222-2222-2222-222222222222",
+      },
+    ] as LeaderBranch[]);
+    try {
+      const claudeListed = await f.handler(request("list_chats", {}, { ...sender, engine: "claude", workspacePath: "G:/open" })) as { chats: Array<{ session_id: string }> };
+      expect(claudeListed.chats.map((c) => c.session_id)).toEqual([
+        "open3333-3333-3333-3333-333333333333",
+        "claude44-4444-4444-4444-444444444444",
+      ]);
+      // External Claude cannot message hop2 running in Open.
+      await expect(
+        f.handler(request("send_message", { session_id: "hop22222-2222-2222-2222-222222222222" }, { ...sender, engine: "claude", workspacePath: "G:/open" })),
+      ).rejects.toThrow("Unknown or unavailable local session_id");
+      // Hop2 running in Open cannot bounce a message to Claude in Open either.
+      await expect(
+        f.handler(request("send_message", { session_id: "claude44-4444-4444-4444-444444444444" }, { runId: "run-h2", engine: "agy", sessionId: "hop22222-2222-2222-2222-222222222222", workspacePath: "G:/open" })),
+      ).rejects.toThrow("disabled for this workspace");
+    } finally {
+      registerLeaderBranchesReader(() => []);
+    }
   });
 });

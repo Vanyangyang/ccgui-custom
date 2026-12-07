@@ -24,6 +24,24 @@ export function handoffTimingAdvances(previous: HostHandoffProgress["timing"], n
     .every(key => next[key] >= previous[key]) &&
     (previous.longestModelCallMs === undefined || next.longestModelCallMs !== undefined && next.longestModelCallMs >= previous.longestModelCallMs);
 }
+const PHASE_ORDER: Record<NativeHandoffProgress["phase"], number> = {
+  reading: 0,
+  segments: 1,
+  merging: 2,
+  verifying: 3,
+};
+
+export function nativeHandoffProgressAdvances(
+  previous: NativeHandoffProgress | undefined,
+  next: NativeHandoffProgress,
+): boolean {
+  if (!handoffTimingAdvances(previous?.timing, next.timing)) return false;
+  if (!previous || PHASE_ORDER[next.phase] > PHASE_ORDER[previous.phase]) return true;
+  if (PHASE_ORDER[next.phase] < PHASE_ORDER[previous.phase]) return false;
+  if (next.phase === "merging" && next.round !== previous.round) return (next.round ?? 0) > (previous.round ?? 0);
+  return next.total === previous.total && (next.completed ?? 0) >= (previous.completed ?? 0);
+}
+
 export function isNativeHandoffProgress(value: unknown): value is NativeHandoffProgress {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const p = value as NativeHandoffProgress;

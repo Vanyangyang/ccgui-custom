@@ -13,11 +13,8 @@ const ACTION_BUTTON =
 type GrantState = NonNullable<Message["grant"]>;
 
 /**
- * Permission-denial card: the CLI (headless) refused a tool call on an
- * out-of-workspace path and the model cannot unblock itself — its "type y in
- * the terminal" narration refers to a prompt that does not exist here. This
- * card is the real answer: grant the directory (persisted; the next claude
- * launch gets --add-dir) or decline.
+ * A denied directory can be granted before the next launch. A blocked
+ * operation without a directory is shown as a completed refusal.
  */
 export function GrantCard({ message, onAnswer, readOnly = false }: { message: Message; onAnswer?: (accept: boolean) => void; readOnly?: boolean }) {
   const { t } = useTranslation();
@@ -40,7 +37,9 @@ export function GrantCard({ message, onAnswer, readOnly = false }: { message: Me
     <div className="flex max-w-[85%] flex-col gap-2 rounded-xl border border-border-secondary bg-background-secondary-default px-3.5 py-2.5 text-left">
       <div className="flex items-center gap-1.5 text-caption-1-medium text-text-primary">
         <FolderLock className="size-3.5 shrink-0 text-foreground-icon-secondary" aria-hidden />
-        {t(path ? "chat.grantTitle" : "chat.grantTitleAction")}
+        {path ? t("chat.grantTitle") : grant.tool
+          ? t("chat.grantBlockedTool", { tool: grant.tool })
+          : t("chat.grantTitleAction")}
       </div>
       {message.text && (
         <div className="break-words text-caption-1-regular text-text-secondary">
@@ -52,8 +51,11 @@ export function GrantCard({ message, onAnswer, readOnly = false }: { message: Me
           {path}
         </div>
       )}
-      {grant.status === "pending" && !readOnly && (
-        <PendingGrant grant={grant} path={path} onAnswer={answer} />
+      {!path && (
+        <div className="text-caption-1-regular text-text-tertiary">{t("chat.grantUnavailable")}</div>
+      )}
+      {path && grant.status === "pending" && !readOnly && (
+        <PendingGrant grant={grant} onAnswer={answer} />
       )}
       {grant.status === "granted" && (
         <GrantedGrant
@@ -63,7 +65,7 @@ export function GrantCard({ message, onAnswer, readOnly = false }: { message: Me
           onResend={() => !readOnly && !onAnswer && key && void resendLastUser(key)}
         />
       )}
-      {grant.status === "declined" && (
+      {path && grant.status === "declined" && (
         <div className="text-caption-1-regular text-text-tertiary">
           {t("chat.grantDeclined")}
         </div>
@@ -72,39 +74,15 @@ export function GrantCard({ message, onAnswer, readOnly = false }: { message: Me
   );
 }
 
-/** Pending card body: scope note + allow/decline pair, or the explanatory
- *  fallback when no path could be recovered. */
+/** Scope note and allow/decline actions for a directory grant. */
 function PendingGrant({
   grant,
-  path,
   onAnswer,
 }: {
   grant: GrantState;
-  path: string;
   onAnswer: (accept: boolean) => void;
 }) {
   const { t } = useTranslation();
-  if (!path) {
-    // No path was recoverable (e.g. a denied shell command): a directory
-    // grant cannot apply. Explain instead of rendering a dead disabled
-    // button; dismissing settles the card as declined.
-    return (
-      <>
-        <div className="text-caption-1-regular text-text-tertiary">
-          {t("chat.grantUnavailable")}
-        </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => onAnswer(false)}
-            className={`${ACTION_BUTTON} bg-background-tertiary-default text-text-secondary hover:bg-background-tertiary-hover`}
-          >
-            {t("chat.grantDismiss")}
-          </button>
-        </div>
-      </>
-    );
-  }
   return (
     <>
       {grant.dir && (

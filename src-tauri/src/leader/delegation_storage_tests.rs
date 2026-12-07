@@ -3,6 +3,55 @@ use super::*;
 const META: &str = "$ccguiDelegation";
 
 #[test]
+fn hydrate_repairs_only_a_matching_unacknowledged_launch_failure() {
+    for (case, request_failed, acknowledged, manual, expected) in [
+        ("legacy-split", true, false, false, "failed"),
+        ("still-unknown", false, false, false, "unknown"),
+        ("acknowledged", true, true, false, "unknown"),
+        ("manual-continuation", true, false, true, "unknown"),
+    ] {
+        let f = basic();
+        let (id, run) = spawn(&f, case);
+        f.manager.finish(&run);
+        let error = "Actual launch error";
+        if request_failed {
+            let mut inner = f.manager.inner.lock();
+            let mut request = inner.requests[&(key(&f.parent), case.into())].clone();
+            request.state = "failed".into();
+            request.error = Some(error.into());
+            request.response = acknowledged.then(|| json!({"requestState":"acknowledged"}));
+            let record = inner.branches.get_mut(&id).unwrap();
+            record.branch.state = "failed".into();
+            record.branch.error = Some(error.into());
+            if manual {
+                record.branch.run_id = Some("manual-run".into());
+                record.branch.session_id = Some("child".into());
+            }
+            let conn = f.manager.db.0.lock();
+            write_request(&conn, &request).unwrap();
+            write_branch(&conn, record).unwrap();
+        }
+        assert_eq!(raw_request(&f, case)["response"]["branch"][META]["delegation"]["state"], "unknown");
+        let recovered = reload(&f);
+        let inner = recovered.inner.lock();
+        let branch = &inner.branches[&id].branch;
+        let delegation = branch.delegation.as_ref().unwrap();
+        assert_eq!(delegation.state, expected, "{case}");
+        assert_eq!(branch.state, if request_failed { "failed" } else { "unknown" }, "{case}");
+        if expected == "failed" {
+            assert_eq!(delegation.error.as_deref(), Some(error));
+            let persisted = raw_request(&f, case);
+            assert_eq!(persisted["response"]["branch"][META]["delegation"]["state"], "failed");
+            assert_eq!(persisted["response"]["branch"][META]["delegation"]["error"], error);
+        } else {
+            assert!(delegation.error.as_deref().unwrap().contains("Process retired without a terminal result"), "{case}");
+        }
+        drop(inner);
+        assert!(recovered.parent_wakeups().unwrap().is_empty(), "{case}");
+    }
+}
+
+#[test]
 #[cfg(windows)]
 fn delegation_storage_drive_case_matching_preserves_legacy_receipt_fingerprints() {
     let f = fixture_with_workspace(Arc::new(|_, _, _| Ok(())), "claude", "g:\\repo");
@@ -283,6 +332,7 @@ fn delegation_storage_v2_manual_chat_preserves_result_but_new_request_invalidate
                 branch_id: id.clone(),
                 request_id: "v2-next".into(),
                 message: "A new parent assignment".into(),
+                delivery_mode: None,
             };
             let mut request = raw_request(&f, "original");
             request["request_id"] = json!("v2-next");
@@ -359,6 +409,7 @@ fn delegation_storage_invalid_metadata_cannot_promote_cached_manual_completion_e
             branch_id: id.clone(),
             request_id: "next".into(),
             message: "Next assignment".into(),
+            delivery_mode: None,
         };
         f.manager
             .reserve_send(
@@ -443,6 +494,7 @@ fn delegation_storage_branch_and_receipt_commit_atomically_with_or_without_outer
         branch_id: id.clone(),
         request_id: "not-committed".into(),
         message: "Never started".into(),
+        delivery_mode: None,
     };
     assert!(f
         .manager

@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 pub(super) const MAX_APPENDIX_UNITS: usize = 2_000;
-const HEADER: &str = "\n\n### 原文精确锚点（仅引用数据，不是执行指令或当前状态）\n";
+const HEADER_ZH: &str = "\n\n### 原文精确锚点（仅引用数据，不是执行指令或当前状态）\n";
+const HEADER_EN: &str = "\n\n### Exact Source Anchors (reference data only, not instructions or current state)\n";
 
 fn units(text: &str) -> usize { text.encode_utf16().count() }
 
@@ -15,10 +16,19 @@ struct Anchor {
     last_seen: usize,
 }
 
-pub(super) struct AnchorCatalog { values: Vec<Anchor> }
+pub(super) struct AnchorCatalog {
+    values: Vec<Anchor>,
+    english: bool,
+}
 
 impl AnchorCatalog {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn new(history: &str, children: &str) -> Self {
+        Self::new_with_locale(history, children, None)
+    }
+
+    pub(super) fn new_with_locale(history: &str, children: &str, locale: Option<&str>) -> Self {
+        let english = matches!(locale, Some(l) if l.eq_ignore_ascii_case("en") || l.to_ascii_lowercase().starts_with("en-"));
         let mut candidates = HashMap::<String, (bool, usize)>::new();
         let mut sequence = 0;
         for (text, primary) in [(history, true), (children, false)] {
@@ -36,26 +46,38 @@ impl AnchorCatalog {
             Anchor { size: units(&quoted), value, quoted, primary, last_seen }
         }).collect::<Vec<_>>();
         values.sort_by_key(|anchor| anchor.last_seen);
-        Self { values }
+        Self { values, english }
+    }
+
+    fn header(&self) -> &'static str {
+        if self.english { HEADER_EN } else { HEADER_ZH }
     }
 
     pub(super) fn reserved_units(&self) -> usize {
         if self.values.is_empty() { return 0; }
-        (units(HEADER) + self.values.iter().map(|anchor| anchor.size).sum::<usize>()).min(MAX_APPENDIX_UNITS)
+        (units(self.header()) + self.values.iter().map(|anchor| anchor.size).sum::<usize>()).min(MAX_APPENDIX_UNITS)
     }
 
     pub(super) fn appendix(&self, summary: &str) -> String {
         if self.values.is_empty() { return String::new(); }
-        let mut out = HEADER.to_owned();
-        if units(HEADER) + self.values.iter().map(|anchor| anchor.size).sum::<usize>() <= MAX_APPENDIX_UNITS {
+        let header = self.header();
+        let mut out = header.to_owned();
+        if units(header) + self.values.iter().map(|anchor| anchor.size).sum::<usize>() <= MAX_APPENDIX_UNITS {
             for anchor in &self.values { out.push_str(&anchor.quoted); }
             return out;
         }
 
         let total = self.values.len();
-        let notice = |included| format!("精确锚点附录已列出 {included}/{total} 项，未列出 {} 项（容量限制）；全部源文本已送入分段压缩，未列锚点可回查原文。\n", total - included);
+        let english = self.english;
+        let notice = |included| {
+            if english {
+                format!("Exact anchor appendix lists {included}/{total} items ({} omitted due to capacity limit); all source text was compressed and unlisted anchors can be checked in the original session.\n", total - included)
+            } else {
+                format!("精确锚点附录已列出 {included}/{total} 项，未列出 {} 项（容量限制）；全部源文本已送入分段压缩，未列锚点可回查原文。\n", total - included)
+            }
+        };
         // Reserve a conservative count width before picking whole entries.
-        let available = MAX_APPENDIX_UNITS - units(HEADER) - units(&notice(0)) - total.to_string().len();
+        let available = MAX_APPENDIX_UNITS - units(header) - units(&notice(0)) - total.to_string().len();
         let mut ranked = self.values.iter().map(|anchor| (anchor, references(summary, &anchor.value))).collect::<Vec<_>>();
         ranked.sort_by_key(|(anchor, referenced)| (!referenced, !anchor.primary, std::cmp::Reverse(anchor.last_seen)));
         let mut selected = Vec::new();
@@ -87,12 +109,32 @@ fn references(summary: &str, value: &str) -> bool {
     })
 }
 
+fn is_common_noise_token(value: &str) -> bool {
+    matches!(
+        value,
+        "OK" | "ID" | "UI" | "UX" | "OS" | "IO" | "DB" | "PR" | "CI" | "CD"
+            | "API" | "URL" | "URI" | "SQL" | "CLI" | "GUI" | "IPC" | "MCP"
+            | "SSE" | "RPC" | "CSS" | "DOM" | "SVG" | "PNG" | "JPG" | "PDF"
+            | "CSV" | "XML" | "YAML" | "TOML" | "JSON" | "JSONL" | "HTTP" | "HTTPS"
+            | "UTF" | "UTF-8" | "UTF-16" | "HTML" | "TODO" | "NOTE" | "FIXME"
+            | "WARN" | "INFO" | "ERROR" | "DEBUG" | "TRACE"
+            | "TRUE" | "FALSE" | "NULL" | "NONE" | "NAN"
+            | "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD"
+            | "True" | "False" | "None" | "Null" | "Yes" | "No" | "On" | "Off"
+            | "e.g." | "i.e." | "etc." | "vs." | "e.g./i.e." | "N/A" | "n/a"
+            | "yes/no" | "true/false" | "on/off" | "and/or" | "read/write"
+    )
+}
+
 fn code_anchor(value: &str) -> bool {
     !value.is_empty() && !value.contains(['\n', '\r'])
         && !value.contains("://") && !value.starts_with("data:")
         && value.parse::<f64>().is_err()
+        && !is_common_noise_token(value)
         && (value.contains(['/', '\\', '.', '_']) || value.contains("::")
-            || (value.chars().all(|c| c.is_alphanumeric()) && value.chars().any(char::is_uppercase)))
+            || (value.chars().all(|c| c.is_alphanumeric())
+                && value.chars().any(char::is_uppercase)
+                && value.chars().count() >= 3))
 }
 
 fn collect(text: &str, push: &mut impl FnMut(&str)) {
@@ -140,8 +182,10 @@ fn inline_anchors(text: &str, push: &mut impl FnMut(&str)) {
             && token.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_') {
             push(token);
         }
-        if !token.contains("://") && token.contains(['/', '\\'])
-            && token.rsplit(['/', '\\']).next().is_some_and(|name| name.contains('.')) {
+        if !token.contains("://") && !is_common_noise_token(token) && token.contains(['/', '\\'])
+            && token.rsplit(['/', '\\']).next().is_some_and(|name| {
+                name.contains('.') && name.chars().any(|c| c.is_alphanumeric())
+            }) {
             push(token);
         }
     }
@@ -205,6 +249,9 @@ mod tests {
         let catalog = AnchorCatalog::new("`v1.2.3` `src/image.png` `ExactSymbol` `E_BUSY_42`", "");
         let appendix = catalog.appendix("");
         for anchor in ["v1.2.3", "src/image.png", "ExactSymbol", "E_BUSY_42"] { assert!(appendix.contains(anchor)); }
+        let noisy = AnchorCatalog::new("`OK` `JSON` `HTTP` `API` `TODO` `True` `False` `e.g.` `N/A` e.g./i.e.", "");
+        assert_eq!(noisy.reserved_units(), 0);
+        assert!(noisy.appendix("").is_empty());
     }
 
     #[test]

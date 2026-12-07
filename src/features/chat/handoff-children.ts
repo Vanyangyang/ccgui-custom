@@ -39,75 +39,9 @@ const quote = (text: string) => text.split("\n").map((line) => `> ${line}`).join
 export const isHandoffChildAttention = (branch: LeaderBranch) => branch.expired || branch.state !== "completed";
 const needsAttention = isHandoffChildAttention;
 const omittedText = () => i18n.t("chat.handoffChildrenExcerptOmitted");
-const truncatedText = () => i18n.t("chat.handoffChildrenTruncated");
 // Preserve unusual identifiers losslessly without letting their newlines create
 // Markdown structures inside the quoted digest.
 const identifier = (value: string) => /[\r\n]/u.test(value) ? JSON.stringify(value) : value;
-
-// Keep grapheme clusters (including joined emoji) intact, while accounting in
-// Unicode code points rather than UTF-16 units.
-function clip(text: string, budget: number): string {
-  let result = "";
-  for (const { segment } of new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text)) {
-    if (length(result) + length(segment) > budget) break;
-    result += segment;
-  }
-  return result;
-}
-
-function inline(text: string, budget: number): string {
-  const flat = text.replace(/\s+/gu, " ").replace(/[`~]/gu, "ˋ").trim();
-  return length(flat) <= budget ? flat : `${clip(flat, budget)}…`;
-}
-
-function fenceLine(line: string) {
-  const prefix = line.match(/^(?: {0,3}>[ \t]?)+/u)?.[0] ?? "";
-  return { text: line.slice(prefix.length), depth: (prefix.match(/>/gu) ?? []).length };
-}
-
-/** Fenced blocks are atomic: retain a complete block or replace it as a unit.
- * An unfinished streaming fence is also omitted, never emitted unclosed. */
-function excerpt(text: string, budget: number): { text: string; truncated: boolean } {
-  const lines = text.replace(/\r\n?/gu, "\n").trim().split("\n");
-  const units: string[] = [];
-  for (let index = 0; index < lines.length; index++) {
-    const first = fenceLine(lines[index]);
-    const opening = first.text.match(/^ {0,3}(`{3,}|~{3,})/u);
-    if (!opening) {
-      units.push(lines[index]);
-      continue;
-    }
-    const fence = opening[1];
-    const start = index;
-    let closed = false;
-    while (++index < lines.length) {
-      const last = fenceLine(lines[index]);
-      const closing = last.text.match(/^ {0,3}(`{3,}|~{3,})\s*$/u)?.[1];
-      if (last.depth === first.depth && closing && closing[0] === fence[0] && closing.length >= fence.length) {
-        closed = true;
-        break;
-      }
-    }
-    units.push(closed ? lines.slice(start, index + 1).join("\n") : omittedText());
-  }
-  let result = "";
-  let truncated = units.join("\n") !== lines.join("\n");
-  for (const unit of units) {
-    const separator = result ? "\n" : "";
-    if (length(quote(result + separator + unit)) <= budget) {
-      result += separator + unit;
-      continue;
-    }
-    truncated = true;
-    const remaining = budget - length(quote(result + separator));
-    const next = /^ {0,3}(`{3,}|~{3,})/u.test(fenceLine(unit.split("\n")[0]).text)
-      ? (length(omittedText()) <= remaining ? omittedText() : "")
-      : clip(unit, remaining);
-    result += separator + next;
-    break;
-  }
-  return { text: result.trim() || omittedText(), truncated };
-}
 
 function metadata(branch: LeaderBranch): string {
   const state = branch.state === "completed"
@@ -115,13 +49,11 @@ function metadata(branch: LeaderBranch): string {
     : branch.state === "waiting"
       ? i18n.t("chat.handoffChildrenWaiting")
       : i18n.t(`leader.state.${branch.state}`);
-  const parts = [inline(branch.title || branch.task || branch.id, 60), state];
+  // This block can be copied straight into a continuing model's draft. Only
+  // host routing metadata belongs here; reports return through the native ledger.
+  const parts = [identifier(branch.id), state];
   if (branch.expired) parts.push(i18n.t("chat.handoffChildrenExpired"));
   if (branch.state === "running" || branch.state === "starting") parts.push(i18n.t("chat.handoffChildrenPartial"));
-  if (branch.error) {
-    parts.push(i18n.t("chat.handoffChildrenError", { error: inline(branch.error, 100) }));
-    if (length(branch.error) > 100) parts.push(truncatedText());
-  }
   // Identifiers are never truncated: a reference too large for the budget
   // causes this whole task to be omitted during selection.
   parts.push(branch.sessionId
@@ -131,8 +63,7 @@ function metadata(branch: LeaderBranch): string {
 }
 
 function minimum(branch: LeaderBranch): string {
-  const flags = branch.resultTruncated || branch.result.trim() ? ` | ${truncatedText()}` : "";
-  return `${metadata(branch)}${flags}\n${branch.result.trim() ? omittedText() : i18n.t("chat.handoffChildrenNoResult")}`;
+  return `${metadata(branch)}\n${omittedText()}`;
 }
 
 const sortForDigest = (branches: readonly LeaderBranch[]): LeaderBranch[] =>
@@ -166,26 +97,16 @@ function renderDigestFromSorted(
   }
   const omitted = total - selected.length;
   const omittedAttention = attention - selected.filter(needsAttention).length;
-  function render(budget: number, perResult: number): string {
-    let remaining = budget - occupied;
-    const items = selected.map((branch, index) => {
-      const min = minimum(branch);
-      if (!branch.result.trim()) return min;
-      const allowance = Math.min(perResult, Math.floor(remaining / (selected.length - index)) + length(quote(omittedText())));
-      const result = excerpt(branch.result, allowance);
-      const flags = branch.resultTruncated || result.truncated ? ` | ${truncatedText()}` : "";
-      const item = `${metadata(branch)}${flags}\n${result.text}`;
-      remaining -= length(quote(item)) - length(quote(min));
-      return item;
-    });
+  function render(): string {
+    const items = selected.map(minimum);
     const body = [asOf, ...items, ...(omitted ? [omission(omitted, omittedAttention)] : []), control];
     return `${heading}\n\n${body.map(quote).join("\n")}`;
   }
   return {
     digest: {
       heading,
-      block: render(2400, 300),
-      context: render(6000, 800),
+      block: render(),
+      context: render(),
       total,
       included: selected.length,
       omitted,

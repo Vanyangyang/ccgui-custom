@@ -7,8 +7,8 @@ import { EFFORT_LABEL_KEYS, getEffortLevels } from "@/components/application/ai-
 import { ipc, type EngineInfo, type HandoffCompressionSelection } from "@/lib/ipc";
 import { CLI_CONFIG_CHANGED_EVENT, PSEUDO_LOCAL } from "@/features/settings/providers";
 import { useEngineModels } from "./components/use-engine-models";
+import { COMPRESSION_ENGINES, hasHandoffChannels, hasHandoffEffort } from "./handoff-preferences";
 
-export const COMPRESSION_ENGINES = new Set(["claude", "codex", "pi", "cursor"]);
 const NO_PIN = async () => {};
 const EMPTY_ENGINES: EngineInfo[] = [];
 const EMPTY_CHOICES: Record<string, HandoffCompressionSelection> = {};
@@ -47,7 +47,10 @@ export function useHandoffModelCatalog(selection: HandoffCompressionSelection, c
   }, [loadEngines]);
   const selected = useMemo(() => ({ ...choices, [selection.engine]: selection }), [choices, selection]);
   const models = useMemo(() => Object.fromEntries(Object.entries(selected).map(([id, choice]) => [id, choice.model])), [selected]);
-  const providers = useMemo(() => Object.fromEntries(Object.entries(selected).map(([id, choice]) => [id, choice.providerId ?? PSEUDO_LOCAL])), [selected]);
+  const providers = useMemo<Record<string, string>>(() => ({
+    ...Object.fromEntries(Object.entries(selected).map(([id, choice]) => [id, choice.providerId ?? PSEUDO_LOCAL])),
+    agy: PSEUDO_LOCAL,
+  }), [selected]);
   const supportedEngines = useMemo(() => engines.filter(engine => engine.enabled && engine.available && COMPRESSION_ENGINES.has(engine.id)), [engines]);
   // Compression uses local isolated transports, never the destination's model
   // defaults or the shared Cursor parameter preferences.
@@ -61,38 +64,57 @@ function CatalogProbe({ selection, finish }: {
 }) {
   const { t } = useTranslation();
   const { status, supportedEngines, providers, catalog } = useHandoffModelCatalog(selection);
+  const [partialAllowed, setPartialAllowed] = useState(false);
+
+  const coreReady = status === "loaded" && catalog.configStatus === "loaded" && catalog.settingsStatus === "loaded";
+  const settledEnginesCount = supportedEngines.filter(
+    engine => !catalog.pendingEngines[engine.id] && (catalog.catalogs[engine.id] || catalog.failedEngines[engine.id]),
+  ).length;
+  const allEnginesSettled = supportedEngines.every(
+    engine => !catalog.pendingEngines[engine.id] && (catalog.catalogs[engine.id] || catalog.failedEngines[engine.id]),
+  );
+
+  // If at least one engine already settled, don't let one slow engine stall
+  // the entire catalog until the 15s hard timeout.
+  useEffect(() => {
+    if (!coreReady || allEnginesSettled || settledEnginesCount === 0) return;
+    const timer = setTimeout(() => setPartialAllowed(true), 6_000);
+    return () => clearTimeout(timer);
+  }, [coreReady, allEnginesSettled, settledEnginesCount]);
+
   useEffect(() => {
     if (status === "error" || catalog.configStatus === "error" || catalog.settingsStatus === "error") {
       finish(new Error("HANDOFF_MODEL_CATALOG_DISCOVERY_FAILED"));
       return;
     }
-    // Pending flags are populated by effects. Also require an actual outcome
-    // for every discovered engine, closing the first-render readiness gap.
-    if (status !== "loaded" || catalog.configStatus !== "loaded" || catalog.settingsStatus !== "loaded"
-      || supportedEngines.some(engine => catalog.pendingEngines[engine.id]
-        || (!catalog.catalogs[engine.id] && !catalog.failedEngines[engine.id]))) return;
+    // Pending flags are populated by effects. Require an actual outcome for
+    // every discovered engine, or resolve settled engines after the partial grace window.
+    if (!coreReady || (!allEnginesSettled && !(partialAllowed && settledEnginesCount > 0))) return;
     const engines: HostHandoffCatalog["engines"] = supportedEngines.map(engine => {
       const id = engine.id as HandoffCompressionSelection["engine"];
-      const channels = id === "cursor" ? [] : catalog.channelsByEngine[id] ?? [];
-      const requestedProvider = id === "cursor" ? PSEUDO_LOCAL : providers[id] ?? catalog.currentChannels[id] ?? PSEUDO_LOCAL;
+      const channels = hasHandoffChannels(id) ? catalog.channelsByEngine[id] ?? [] : [];
+      const requestedProvider = hasHandoffChannels(id) ? providers[id] ?? catalog.currentChannels[id] ?? PSEUDO_LOCAL : PSEUDO_LOCAL;
       const providerId = requestedProvider === PSEUDO_LOCAL || channels.some(channel => channel.id === requestedProvider)
         ? requestedProvider : PSEUDO_LOCAL;
-      const models = (catalog.modelsByEngine[id] ?? []).map(model => ({ id: model.id, label: model.label }));
-      const available = !catalog.failedEngines[id] && models.length > 0;
+      const pendingOrMissing = !!catalog.pendingEngines[id] || (!catalog.catalogs[id] && !catalog.failedEngines[id]);
+      const models = pendingOrMissing ? [] : (catalog.modelsByEngine[id] ?? []).map(model => ({ id: model.id, label: model.label }));
+      const available = !pendingOrMissing && !catalog.failedEngines[id] && models.length > 0;
+      const model = models[0]?.id ?? "";
+      const hasEffort = available && hasHandoffEffort(id, model);
       return {
         id, label: CLI_DISPLAY_NAMES[id] ?? id, available,
         models: available ? models : [],
         providers: channels.map(channel => ({ id: channel.id, label: channel.label })),
-        efforts: id === "cursor" ? [] : getEffortLevels(id).map(effort => ({ id: effort, label: t(EFFORT_LABEL_KEYS[effort]) })),
-        defaultSelection: { engine: id, model: models[0]?.id ?? "", providerId, ...(id === "cursor" ? {} : { effort: "medium" }) },
+        efforts: hasEffort ? getEffortLevels(id).map(effort => ({ id: effort, label: t(EFFORT_LABEL_KEYS[effort]) })) : [],
+        defaultSelection: { engine: id, model, providerId, ...(hasEffort ? { effort: "medium" } : {}) },
       };
     });
     finish(null, { selection: {
       engine: selection.engine, model: selection.model,
-      providerId: selection.engine === "cursor" ? PSEUDO_LOCAL : selection.providerId ?? PSEUDO_LOCAL,
-      ...(selection.engine === "cursor" ? {} : { effort: selection.effort ?? "medium" }),
+      providerId: !hasHandoffChannels(selection.engine) ? PSEUDO_LOCAL : selection.providerId ?? PSEUDO_LOCAL,
+      ...(hasHandoffEffort(selection.engine, selection.model) ? { effort: selection.effort ?? "medium" } : {}),
     }, engines });
-  }, [status, supportedEngines, providers, catalog, selection, finish, t]);
+  }, [status, coreReady, allEnginesSettled, partialAllowed, settledEnginesCount, supportedEngines, providers, catalog, selection, finish, t]);
   return null;
 }
 

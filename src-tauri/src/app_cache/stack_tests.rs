@@ -70,6 +70,8 @@ fn summarize_session_handoff_future_stays_small() {
                 None,
                 None,
                 Default::default(),
+                None,
+                None,
             );
             let bytes = std::mem::size_of_val(&future);
             eprintln!("summarize_session_handoff future: {bytes} bytes");

@@ -1,5 +1,121 @@
 use super::*;
 
+#[test]
+fn launch_failure_only_marks_a_starting_branch_failed() {
+    let f = basic();
+    let error = "Worker could not start";
+    let (failed, failed_run) = spawn(&f, "launch-failed");
+    f.clock.fetch_add(10, Ordering::SeqCst);
+    f.manager.fail_launch(&failed_run, error);
+    f.manager.finish(&failed_run);
+    let failed = branch(&f, &failed);
+    let delegation = failed.delegation.as_ref().unwrap();
+    assert_eq!(failed.state, "failed");
+    assert_eq!(failed.error.as_deref(), Some(error));
+    assert!(failed.session_id.is_none());
+    assert_eq!(delegation.state, "failed");
+    assert_eq!(delegation.error.as_deref(), Some(error));
+    assert_eq!(delegation.updated_at, failed.updated_at);
+    assert!(f.manager.inner.lock().runs[&failed_run].retired);
+
+    let (running, running_run) = spawn(&f, "running");
+    observe(&f, &running_run, "child", "delta", json!("live"), 1);
+    assert_eq!(branch(&f, &running).state, "running");
+    f.manager.fail_launch(&running_run, error);
+    let (ordinary, ordinary_run) = spawn(&f, "ordinary-finish");
+    f.manager.finish(&ordinary_run);
+    for id in [running, ordinary] {
+        let retired = branch(&f, &id);
+        let delegation = retired.delegation.unwrap();
+        assert_eq!(retired.state, "unknown");
+        assert_eq!(delegation.state, "unknown");
+        assert_eq!(retired.error, delegation.error);
+        assert!(retired.error.unwrap().contains("Process retired without a terminal result"));
+    }
+    let notices = f.manager.parent_wakeups().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].branch_id, failed.id);
+    assert_eq!(notices[0].reason.as_deref(), Some("failed"));
+
+    let (stopped, stopped_run) = spawn(&f, "stop-during-launch");
+    f.manager.inner.lock().branches.get_mut(&stopped).unwrap().stopping = true;
+    f.manager.fail_launch(&stopped_run, error);
+    assert!(f.manager.acknowledge(&f.parent, "stop-during-launch", &stopped_run, Err(error.into())).is_err());
+    assert_eq!(branch(&f, &stopped).state, "stopped");
+    assert_eq!(delegated(&f, &stopped)["state"], "stopped");
+}
+
+#[test]
+fn late_launch_error_reconciles_a_retired_delegation_and_replays_after_reload() {
+    let f = basic();
+    let request_id = "late-failure";
+    let error = "Host chat is frozen for update; no run was registered";
+    let (id, run) = spawn(&f, request_id);
+    f.manager.finish(&run);
+    assert_eq!(branch(&f, &id).state, "unknown");
+    assert_eq!(delegated(&f, &id)["state"], "unknown");
+    assert_eq!(f.manager.acknowledge(&f.parent, request_id, &run, Err(error.into())), Err(error.into()));
+
+    let recovered = reload(&f);
+    for manager in [f.manager.as_ref(), &recovered] {
+        let inner = manager.inner.lock();
+        let branch = &inner.branches[&id].branch;
+        let delegation = branch.delegation.as_ref().unwrap();
+        assert_eq!(branch.state, "failed");
+        assert_eq!(branch.error.as_deref(), Some(error));
+        assert_eq!(delegation.state, "failed");
+        assert_eq!(delegation.error.as_deref(), Some(error));
+        assert_eq!(manager.replay(&inner, &f.parent, request_id, "task_spawn", &encoded(&args(request_id)).unwrap()), Err(error.into()));
+    }
+    assert!(recovered.parent_wakeups().unwrap().is_empty());
+}
+
+#[test]
+fn paused_admission_blocks_new_spawn_and_send_without_changing_existing_receipts() {
+    let directory = std::env::current_dir().unwrap();
+    let workspace = directory.to_str().unwrap();
+    let mut f = fixture_with_workspace(Arc::new(|_, _, _| Ok(())), "claude", workspace);
+    f.manager.db.0.lock().execute(
+        "INSERT INTO workspaces(id,path) VALUES(?1,?2)",
+        params![workspace, workspace],
+    ).unwrap();
+    save_group_session(&f, &f.parent, "Parent", "");
+    let (id, run) = spawn(&f, "existing");
+    settle(&f, &id, &run, "existing-child");
+    let receipt = f.manager.acknowledge(&f.parent, "existing", &run, Ok(crate::engine::SendResult {
+        run_id: run.clone(), session_id: Some("existing-child".into()),
+    })).unwrap();
+    let before = encoded(&branch(&f, &id)).unwrap();
+    Arc::get_mut(&mut f.manager).unwrap().launch_admission_paused = || true;
+
+    let reserve = |args: &SpawnArgs| f.manager.reserve_authorized_spawn(
+        None, &f.parent, "manual", args, encoded(args).unwrap(), None, None,
+    );
+    let Reservation::Replay(replayed) = reserve(&args("existing")).expect("replay an acknowledged launch while paused") else {
+        panic!("paused admission must never restart an existing request");
+    };
+    assert_eq!(replayed, receipt);
+    assert!(matches!(reserve(&args("blocked")), Err(error) if error.contains("frozen for update")));
+    let send = SendArgs {
+        branch_id: id.clone(),
+        request_id: "blocked-send".into(),
+        message: "Continue".into(),
+        images: Vec::new(),
+        delivery_mode: None,
+    };
+    let mut inner = f.manager.inner.lock();
+    assert!(matches!(f.manager.start_send(&mut inner, &f.parent, "manual", &send, encoded(&send).unwrap(), Vec::new()), Err(error) if error.contains("frozen for update")));
+    assert_eq!(inner.branches.len(), 1);
+    assert_eq!(inner.requests.len(), 1);
+    assert_eq!(inner.runs.len(), 2);
+    assert_eq!(encoded(&inner.branches[&id].branch).unwrap(), before);
+    drop(inner);
+    let recovered = reload(&f);
+    let inner = recovered.inner.lock();
+    assert_eq!(inner.branches.len(), 1);
+    assert_eq!(inner.requests.len(), 1);
+}
+
 fn delegated(f: &Fixture, id: &str) -> Value {
     encoded(&branch(f, id)).unwrap()["delegation"].clone()
 }
@@ -128,6 +244,7 @@ fn delegation_explicit_task_send_replaces_projection_and_preserves_old_receipt()
         branch_id: id.clone(),
         request_id: "next-task".into(),
         message: "New assignment".into(),
+        delivery_mode: None,
     };
     let Reservation::Start((_, next_run)) = f
         .manager
@@ -369,6 +486,7 @@ fn delegation_ambiguous_legacy_order_uses_nonexecuting_unknown_identity() {
         branch_id: id.clone(),
         request_id: "second".into(),
         message: "Second task".into(),
+        delivery_mode: None,
     };
     let Reservation::Start((_, next_run)) = f
         .manager
@@ -414,6 +532,7 @@ fn delegation_old_request_replay_adds_unknown_projection_to_nonterminal_legacy_a
         branch_id: id.clone(),
         request_id: "second".into(),
         message: "Second task".into(),
+        delivery_mode: None,
     };
     f.manager
         .reserve_send(
@@ -581,6 +700,7 @@ fn delegation_monotonic_time_survives_clock_rollback_and_legacy_prefix_is_not_re
         branch_id: id.clone(),
         request_id: "next".into(),
         message: "Next".into(),
+        delivery_mode: None,
     };
     f.manager
         .reserve_send(

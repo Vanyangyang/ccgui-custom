@@ -153,6 +153,38 @@ pub(crate) fn retire_manifest(directory: &Path) -> Result<(), WorkerError> {
     .map_err(|_| io_error("Retire worker manifest failed"))
 }
 
+#[derive(Clone)]
+pub(crate) struct EngineCursor {
+    pub run_id: String,
+    pub engine: Option<String>,
+    pub seq: u64,
+    pub terminal: bool,
+}
+
+impl EngineCursor {
+    pub(crate) fn observe(cursor: &mut Option<Self>, event: &Value) {
+        let (Some(run_id), Some(seq)) = (event["runId"].as_str(), event["seq"].as_u64()) else {
+            return;
+        };
+        let terminal = matches!(event["kind"].as_str(), Some("done" | "error"));
+        // The reader's sequence continues across its logical turns. Cleanup
+        // events emitted after a terminal do not reopen that turn.
+        match cursor.as_mut() {
+            Some(cursor) if cursor.run_id == run_id => {
+                cursor.seq = cursor.seq.max(seq);
+                cursor.terminal |= terminal;
+            }
+            Some(cursor) if cursor.seq >= seq => {}
+            _ => *cursor = Some(Self {
+                run_id: run_id.into(),
+                engine: event["engine"].as_str().map(str::to_owned),
+                seq,
+                terminal,
+            }),
+        }
+    }
+}
+
 struct JournalState {
     file: File,
     records: Vec<StoredEvent>,
@@ -160,6 +192,7 @@ struct JournalState {
     pending: VecDeque<PendingEvent>,
     pending_bytes: usize,
     session_id: Option<String>,
+    engine_cursor: Option<EngineCursor>,
     fault: bool,
     #[cfg(test)]
     write_failure: bool,
@@ -269,6 +302,7 @@ impl Journal {
                 pending: VecDeque::new(),
                 pending_bytes: 0,
                 session_id: None,
+                engine_cursor: None,
                 fault: false,
                 #[cfg(test)]
                 write_failure: false,
@@ -315,6 +349,7 @@ impl Journal {
                     {
                         state.session_id = Some(session.into());
                     }
+                    EngineCursor::observe(&mut state.engine_cursor, event);
                 }
             }
         }
@@ -379,6 +414,14 @@ impl Journal {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .session_id
+            .clone()
+    }
+
+    pub(super) fn engine_cursor(&self) -> Option<EngineCursor> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .engine_cursor
             .clone()
     }
 

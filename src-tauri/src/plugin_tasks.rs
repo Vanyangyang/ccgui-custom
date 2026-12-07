@@ -451,6 +451,7 @@ pub(crate) fn validate_plan(
 
 fn side_call_error(error: SideCallError) -> String {
     match error {
+        SideCallError::InvalidRequest => err("invalid_request", "the planner request parameters are invalid"),
         SideCallError::Unavailable => err("planner_unavailable", "the planner engine, model or channel is unavailable"),
         SideCallError::Timeout => err("timeout", "the planner did not answer in time"),
         SideCallError::BadOutput => err("bad_output", "the planner returned no usable structured answer"),

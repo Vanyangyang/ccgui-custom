@@ -1,0 +1,14 @@
+{
+  "id": "card-1",
+  "engine": "codex",
+  "sessionId": "main",
+  "workspacePath": "G:/plan",
+  "targetWorkspace": "G:/creative/images",
+  "targetPath": "G:/creative/images/manifest.json",
+  "action": "workspace_write",
+  "goal": "Record approved portraits",
+  "acceptance": "Verify the manifest against the approved list",
+  "canAllowOnce": true,
+  "writePreview": "Exact content 中文🙂",
+  "workspaces": ["G:/plan", "G:/creative/images", "G:/game"]
+}

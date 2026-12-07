@@ -1,7 +1,7 @@
 //! Desktop-side admission and reconnection. Native pipes belong to task workers;
 //! this registry contains only routing proxies and replay cursors.
 use crate::event_sink::Emit;
-use crate::task_worker::{self, Command, StartArgs, WorkerClient, WorkerError};
+use crate::task_worker::{self, Command, EngineCursor, StartArgs, WorkerClient, WorkerError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -47,6 +47,8 @@ struct Route {
     physically_complete: AtomicBool,
     native_complete: AtomicBool,
     archived: AtomicBool,
+    engine_cursor: Mutex<Option<EngineCursor>>,
+    exit_event: Mutex<Option<Value>>,
 }
 
 fn host() -> Option<Arc<Host>> {
@@ -91,10 +93,14 @@ pub(crate) async fn initialize(
     });
     for manifest in workers {
         let client = WorkerClient::new(manifest);
-        let status = client
+        let status = match client
             .request(&uuid::Uuid::new_v4().to_string(), Command::Status)
             .await
-            .map_err(error)?;
+        {
+            Ok(status) => status,
+            Err(_) if task_worker::worker_process_exited(client.manifest()) => continue,
+            Err(cause) => return Err(error(cause)),
+        };
         let session = status["sessionId"].as_str().map(str::to_string);
         let route = owner.install(client, session.clone(), status["engine"].as_str().map(str::to_owned))?;
         // Restore before replay even if the native process finished while the
@@ -153,6 +159,98 @@ pub(crate) async fn initialize(
 pub(crate) fn enabled() -> bool {
     host().is_some_and(|host| host.ready.load(Ordering::SeqCst))
 }
+
+fn shutdown_worker_settled(status: &Value, observed: u64) -> bool {
+    status["physicalComplete"].as_bool() == Some(true)
+        && status["autoTitlePending"].as_bool() == Some(false)
+        && status["nativeComplete"].as_bool() == Some(true)
+        && status["activeRuns"].as_u64() == Some(0)
+        && status["journalFault"].as_bool() == Some(false)
+        && status["receiptFault"].as_bool() == Some(false)
+        && status["head"].as_u64() == Some(observed)
+        && status["durableThrough"].as_u64() == Some(observed)
+}
+
+/// Native completion can precede worker-owned auto-title work. Observe fresh
+/// status without retiring workers, advancing cursors, or pausing their work.
+pub(crate) async fn shutdown_activity() -> Vec<String> {
+    use futures_util::StreamExt;
+    let Some(owner) = host() else {
+        return vec!["native-coordinator-unavailable".into()];
+    };
+    if !owner.ready.load(Ordering::SeqCst) || owner.stopped.load(Ordering::SeqCst) {
+        return vec!["native-coordinator-unavailable".into()];
+    }
+    let routes: Vec<_> = match owner.workers.lock() {
+        Ok(routes) => routes.values().cloned().collect(),
+        Err(_) => return vec!["worker-background-work".into()],
+    };
+    let check = async {
+        let mut checks = futures_util::stream::iter(routes.into_iter().map(|route| async move {
+            if route.observation_fault.load(Ordering::SeqCst) { return false; }
+            // Archived routes already passed the immutable-tail validation.
+            if route.archived.load(Ordering::SeqCst) { return true; }
+            let request_id = uuid::Uuid::new_v4().to_string();
+            match route.client.request(&request_id, Command::Status).await {
+                Ok(status) => !route.observation_fault.load(Ordering::SeqCst)
+                    && shutdown_worker_settled(&status, route.observed.load(Ordering::SeqCst)),
+                Err(_) => false,
+            }
+        })).buffer_unordered(8);
+        while let Some(settled) = checks.next().await {
+            if !settled { return false; }
+        }
+        true
+    };
+    // One deadline covers all routes, including those waiting for a slot.
+    match tokio::time::timeout(Duration::from_secs(2), check).await {
+        Ok(true) => Vec::new(),
+        _ => vec!["worker-background-work".into()],
+    }
+}
+
+#[cfg(test)]
+mod shutdown_worker_activity_tests {
+    use super::*;
+
+    fn finished_status() -> Value {
+        json!({"physicalComplete":true,"autoTitlePending":false,
+            "nativeComplete":true,"activeRuns":0,"journalFault":false,
+            "receiptFault":false,"head":12,"durableThrough":12})
+    }
+
+    #[test]
+    fn completed_worker_can_settle_before_archival() {
+        assert!(shutdown_worker_settled(&finished_status(), 12));
+    }
+
+    #[test]
+    fn native_completion_does_not_hide_auto_title_or_unobserved_tail() {
+        let mut status = finished_status();
+        status["autoTitlePending"] = json!(true);
+        assert!(!shutdown_worker_settled(&status, 12));
+        assert!(!shutdown_worker_settled(&finished_status(), 11));
+        assert!(!shutdown_worker_settled(&finished_status(), 13));
+    }
+
+    #[test]
+    fn missing_faulted_and_incomplete_statuses_remain_blocking() {
+        for key in ["physicalComplete", "autoTitlePending", "nativeComplete", "activeRuns",
+            "journalFault", "receiptFault", "head", "durableThrough"] {
+            let mut status = finished_status();
+            status.as_object_mut().unwrap().remove(key);
+            assert!(!shutdown_worker_settled(&status, 12), "missing {key}");
+        }
+        for (key, value) in [("physicalComplete", json!(false)), ("nativeComplete", json!(false)),
+            ("activeRuns", json!(1)), ("journalFault", json!(true)), ("receiptFault", json!(true)),
+            ("durableThrough", json!(11)), ("head", json!(13)), ("activeRuns", json!("0"))] {
+            let mut status = finished_status();
+            status[key] = value;
+            assert!(!shutdown_worker_settled(&status, 12), "invalid {key}");
+        }
+    }
+}
+
 pub(crate) fn paused() -> bool {
     PAUSED.load(Ordering::SeqCst)
 }
@@ -247,9 +345,26 @@ impl Host {
     fn finish_native(&self, route: &Route) {
         let manifest = route.client.manifest();
         self.app.state::<crate::AppState>().processes.remove_run_if_pid(&manifest.run_id, manifest.pid);
+        crate::mcp::mark_run_ended(&manifest.run_id);
         if !route.native_complete.swap(true, Ordering::SeqCst) {
             crate::host_chat::finish_run(&manifest.run_id);
         }
+    }
+
+    fn finish_closed_worker(&self, route: &Route) {
+        let manifest = route.client.manifest();
+        let exit = {
+            let cursor = route.engine_cursor.lock().unwrap_or_else(|p| p.into_inner());
+            let session = route.session_id.lock().unwrap_or_else(|p| p.into_inner());
+            missing_terminal_event(&manifest.run_id, cursor.as_ref(), route.engine.as_deref(), session.as_deref())
+        };
+        if let Some(mut projection) = exit.clone() {
+            crate::leader::observe_event(&mut projection);
+        }
+        *route.exit_event.lock().unwrap_or_else(|p| p.into_inner()) = exit;
+        self.finish_native(route);
+        route.physically_complete.store(true, Ordering::SeqCst);
+        crate::host_chat::abandon_launch(&manifest.run_id);
     }
 
     fn bind_session(&self, route: &Route, session: &str) -> Result<(), String> {
@@ -349,6 +464,8 @@ impl Host {
             physically_complete: AtomicBool::new(false),
             native_complete: AtomicBool::new(false),
             archived: AtomicBool::new(false),
+            engine_cursor: Mutex::new(None),
+            exit_event: Mutex::new(None),
         });
         self.workers
             .lock()
@@ -512,9 +629,7 @@ impl Host {
                                         match archive(&stream).await {
                                             Ok(_) => {
                                                 route.archived.store(true, Ordering::SeqCst);
-                                                crate::host_chat::abandon_launch(
-                                                    &route.client.manifest().run_id,
-                                                );
+                                                owner.finish_closed_worker(&route);
                                                 return;
                                             }
                                             Err(_) => { /* Kept unavailable; never claim an unverified archive is replayable. */
@@ -528,6 +643,12 @@ impl Host {
                     }
                     Err(cause) => {
                         if let Ok(saved) = archive(&route.client.manifest().worker_id).await {
+                            // A crash may leave an incomplete last write. Keep
+                            // anything already observed by the renderer.
+                            if saved.head() < cursor {
+                                owner.finish_closed_worker(&route);
+                                return;
+                            }
                             route.head.store(saved.head(), Ordering::SeqCst);
                             while cursor < saved.head() {
                                 let page = match saved.replay(cursor, 128) {
@@ -548,10 +669,14 @@ impl Host {
                                     route.observed.store(cursor, Ordering::SeqCst);
                                 }
                             }
-                            owner.finish_native(&route);
-                            route.physically_complete.store(true, Ordering::SeqCst);
                             route.archived.store(true, Ordering::SeqCst);
-                            crate::host_chat::abandon_launch(&route.client.manifest().run_id);
+                            owner.finish_closed_worker(&route);
+                            return;
+                        }
+                        let manifest = route.client.manifest().clone();
+                        if tokio::task::spawn_blocking(move || task_worker::worker_process_exited(&manifest))
+                            .await.unwrap_or(false) {
+                            owner.finish_closed_worker(&route);
                             return;
                         }
                         let state = owner.app.state::<crate::AppState>();
@@ -573,6 +698,9 @@ impl Host {
     fn observe_envelope(&self, route: &Route, envelope: &crate::runtime_events::EventEnvelope) -> Result<(), String> {
         if envelope.name == crate::codex_quota::OBSERVATION_EVENT {
             crate::codex_quota::ingest_worker_observation(&envelope.payload);
+        }
+        if envelope.name == crate::mcp::RUNTIME_OBSERVATION_EVENT {
+            crate::mcp::ingest_worker_observation(&envelope.payload);
         }
         if envelope.name == crate::event_sink::ENGINE_EVENT_NAME {
             let events = envelope.payload.as_array().ok_or("Worker engine batch is invalid")?;
@@ -603,6 +731,17 @@ impl Host {
                 if projection["leader"]["identityRejected"] == true {
                     return Err("Worker event native identity was rejected".into());
                 }
+                EngineCursor::observe(
+                    &mut route.engine_cursor.lock().unwrap_or_else(|p| p.into_inner()),
+                    event,
+                );
+                if matches!(event["kind"].as_str(), Some("done" | "turn_complete")) {
+                    match event["engine"].as_str() {
+                        Some("agy") => crate::agy_quota::schedule_post_turn_refresh(),
+                        Some("codex") => crate::codex_quota::schedule_post_turn_refresh(),
+                        _ => {}
+                    }
+                }
             }
         }
         let raw = serde_json::to_string(envelope).map_err(|_| "Encode worker event failed")?;
@@ -620,6 +759,22 @@ impl Host {
 fn worker_event_belongs_to(base: &str, event_run: &str) -> bool {
     event_run == base || event_run.strip_prefix(base).and_then(|tail| tail.strip_prefix("-c"))
         .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn missing_terminal_event(base: &str, cursor: Option<&EngineCursor>, engine: Option<&str>, session: Option<&str>) -> Option<Value> {
+    if cursor.is_some_and(|cursor| cursor.terminal) { return None; }
+    let (run_id, seq) = cursor.map_or((base, 1), |cursor| (cursor.run_id.as_str(), cursor.seq.saturating_add(1)));
+    let engine = cursor.and_then(|cursor| cursor.engine.as_deref()).or(engine).unwrap_or("");
+    Some(json!({
+        "runId": run_id,
+        "sourceRunId": base,
+        "sessionId": session,
+        "engine": engine,
+        "seq": seq,
+        "kind": "error",
+        "data": task_worker::WORKER_EXIT_ERROR,
+        "workerExited": true,
+    }))
 }
 
 fn native_tail_observed(status: &Value, observed: u64) -> bool {
@@ -664,7 +819,7 @@ async fn archive(id: &str) -> Result<Arc<crate::worker_archive::Archive>, String
     }
     let id_owned = id.to_owned();
     let opened = tauri::async_runtime::spawn_blocking(move || {
-        crate::worker_archive::open(&crate::paths::app_home(), &id_owned)
+        crate::worker_archive::open_finished(&crate::paths::app_home(), &id_owned)
     })
     .await
     .map_err(|_| "Read worker archive task failed".to_string())??;
@@ -692,6 +847,8 @@ pub(crate) async fn ensure_sources(cursors: &HashMap<String, u64>) -> Result<(),
         if let Some(route) = route {
             let head = if route.archived.load(Ordering::SeqCst) {
                 archive(id).await?.head()
+            } else if route.physically_complete.load(Ordering::SeqCst) {
+                route.observed.load(Ordering::SeqCst)
             } else {
                 route
                     .client
@@ -723,6 +880,9 @@ pub(crate) async fn ensure_sources(cursors: &HashMap<String, u64>) -> Result<(),
             physically_complete: AtomicBool::new(true),
             native_complete: AtomicBool::new(true),
             archived: AtomicBool::new(true),
+            engine_cursor: Mutex::new(saved.engine_cursor().cloned()),
+            exit_event: Mutex::new(missing_terminal_event(&saved.manifest().run_id,
+                saved.engine_cursor(), None, saved.session_id().as_deref())),
         });
         let mut routes = owner.workers.lock().unwrap_or_else(|p| p.into_inner());
         let at_capacity = routes.len() >= MAX_SOURCES;
@@ -788,6 +948,9 @@ pub(crate) async fn start(
     // between child spawn, stable Start receipt, and returning the session id.
     tauri::async_runtime::spawn(async move {
         let _memory_foreground = memory_foreground;
+        let perf_started = std::time::Instant::now();
+        let perf_engine = args.engine.clone();
+        let perf_resumed = args.session_id.is_some();
         let _admission = loop {
             if owner.stopped.load(Ordering::SeqCst) {
                 return Err("Task host is closing".into());
@@ -799,6 +962,9 @@ pub(crate) async fn start(
             drop(guard);
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
+        let admission_wait_ms = perf_started.elapsed().as_millis() as u64;
+        let mut retire_wait_ms = 0u64;
+        let mut spawn_ms = 0u64;
         let route = if let Some(route) = owner.route(&run_id) {
             route
         } else {
@@ -807,6 +973,7 @@ pub(crate) async fn start(
             }
             let state = owner.app.state::<crate::AppState>();
             if let Some(session) = &args.session_id {
+                let retire_started = std::time::Instant::now();
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
                 while let Some(previous) = state.processes.get(session) {
                     if let Some(route) = owner.route(&previous.run_id) {
@@ -828,6 +995,7 @@ pub(crate) async fn start(
                     }
                     tokio::time::sleep(Duration::from_millis(40)).await;
                 }
+                retire_wait_ms = retire_started.elapsed().as_millis() as u64;
             }
             {
                 let mut map = state
@@ -859,6 +1027,7 @@ pub(crate) async fn start(
                 run_id: run_id.clone(),
                 committed: false,
                 tasks_registered: false,
+                failure_reason: None,
             };
             let executable =
                 std::env::current_exe().map_err(|_| "Resolve task executable failed")?;
@@ -876,27 +1045,50 @@ pub(crate) async fn start(
                 None
             };
             reservation.tasks_registered = context.is_some();
+            let spawn_started = std::time::Instant::now();
             let manifest =
                 match task_worker::launch_with_context(&executable, &run_id, context).await {
                     Ok(manifest) => manifest,
                     Err(cause) => {
-                        crate::host_chat::finish_run(&run_id);
-                        return Err(error(cause));
+                        let message = error(cause);
+                        reservation.failure_reason = Some(message.clone());
+                        return Err(message);
                     }
                 };
+            spawn_ms = spawn_started.elapsed().as_millis() as u64;
             if owner.stopped.load(Ordering::SeqCst) {
                 let client = WorkerClient::new(manifest);
                 let _ = client
                     .request(&uuid::Uuid::new_v4().to_string(), Command::Shutdown)
                     .await;
-                return Err("Task host closed during worker launch".into());
+                let message = "Task host closed during worker launch".to_string();
+                reservation.failure_reason = Some(message.clone());
+                return Err(message);
             }
-            let route = owner.install(WorkerClient::new(manifest), args.session_id.clone(), Some(args.engine.clone()))?;
+            let route = match owner.install(WorkerClient::new(manifest), args.session_id.clone(), Some(args.engine.clone())) {
+                Ok(route) => route,
+                Err(message) => {
+                    reservation.failure_reason = Some(message.clone());
+                    return Err(message);
+                }
+            };
             reservation.committed = true;
             owner.poll(route.clone());
             route
         };
+        let start_rpc_started = std::time::Instant::now();
         let result = route_request(&route, &run_id, Command::Start { args }).await?;
+        let start_rpc_ms = start_rpc_started.elapsed().as_millis() as u64;
+        eprintln!(
+            "[perf] worker_start engine={} resumed={} admission_wait_ms={} retire_wait_ms={} spawn_ms={} start_rpc_ms={} total_ms={}",
+            perf_engine,
+            perf_resumed,
+            admission_wait_ms,
+            retire_wait_ms,
+            spawn_ms,
+            start_rpc_ms,
+            perf_started.elapsed().as_millis() as u64,
+        );
         if owner
             .app
             .state::<crate::AppState>()
@@ -932,13 +1124,18 @@ struct Reservation {
     run_id: String,
     committed: bool,
     tasks_registered: bool,
+    failure_reason: Option<String>,
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
         if !self.committed {
             self.registry.remove_run_if_pid(&self.run_id, 0);
             if self.tasks_registered {
-                crate::host_chat::finish_run(&self.run_id);
+                if let Some(error) = self.failure_reason.as_deref() {
+                    crate::host_chat::fail_launch(&self.run_id, error);
+                } else {
+                    crate::host_chat::finish_run(&self.run_id);
+                }
             } else {
                 crate::host_chat::abandon_launch(&self.run_id);
             }
@@ -1028,7 +1225,27 @@ pub(crate) async fn control(
         }
         crate::host_chat::revoke_run(&route.client.manifest().run_id);
     }
-    Some(route_request(&route, request_id, command).await)
+    let settled_question = match &command {
+        Command::AnswerQuestion {
+            question_id,
+            answers,
+            ..
+        } => Some((question_id.clone(), answers.clone())),
+        _ => None,
+    };
+    let result = route_request(&route, request_id, command).await;
+    if result.is_ok() {
+        if let Some((question_id, answers)) = settled_question {
+            let state = owner.app.state::<crate::AppState>();
+            crate::engine::emit_managed_question_settled(
+                &state,
+                &route.client.manifest().run_id,
+                &question_id,
+                answers.as_ref(),
+            );
+        }
+    }
+    Some(result)
 }
 
 fn recovery_control_allowed(command: &Command) -> bool {
@@ -1046,6 +1263,8 @@ pub(crate) struct Source {
     session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     recovery_error: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_event: Option<Value>,
 }
 
 #[tauri::command]
@@ -1055,9 +1274,88 @@ pub(crate) async fn runtime_worker_terminal_outcome(
     session_id: String,
     workspace_path: String,
 ) -> Result<Option<crate::worker_archive::TerminalOutcome>, String> {
-    tokio::task::spawn_blocking(move || crate::worker_archive::terminal_outcome(
-        &crate::paths::app_home(), &run_id, &engine, &session_id, &workspace_path,
-    )).await.map_err(|_| "Read worker terminal archive task failed".to_string())?
+    tokio::task::spawn_blocking(move || {
+        match crate::worker_archive::lookup_terminal_outcome(
+            &crate::paths::app_home(),
+            &run_id,
+            &engine,
+            &session_id,
+            &workspace_path,
+        )? {
+            crate::worker_archive::TerminalLookup::Outcome(outcome) => Ok(Some(outcome)),
+            crate::worker_archive::TerminalLookup::RetiredWithoutTerminal => {
+                Ok(Some(crate::worker_archive::TerminalOutcome {
+                    status: "unrecoverable",
+                    run_id,
+                    engine,
+                    session_id,
+                }))
+            }
+            crate::worker_archive::TerminalLookup::NotFound => Ok(None),
+        }
+    })
+    .await
+    .map_err(|_| "Read worker terminal archive task failed".to_string())?
+}
+
+pub(crate) fn spawn_archive_cleanup() {
+    tauri::async_runtime::spawn(async move {
+        // Delay first sweep so startup history scans and live-update handoff
+        // replay sources settle before any stale archive is pruned.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let mut interval = tokio::time::interval(Duration::from_secs(12 * 3600));
+        loop {
+            interval.tick().await;
+            let Some(owner) = host() else {
+                continue;
+            };
+            if owner.stopped.load(Ordering::SeqCst) {
+                break;
+            }
+            if owner.paused.load(Ordering::SeqCst)
+                || owner.observers_paused.load(Ordering::SeqCst)
+            {
+                continue;
+            }
+            let mut protected: HashSet<String> = owner
+                .workers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .keys()
+                .cloned()
+                .collect();
+            for (id, _) in ARCHIVES.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+                protected.insert(id.clone());
+            }
+            let profile = match dunce::canonicalize(crate::paths::app_home()) {
+                Ok(path) => path,
+                Err(_) => continue,
+            };
+            match tokio::task::spawn_blocking(move || {
+                crate::worker_archive::cleanup_task_workers(
+                    &profile,
+                    &protected,
+                    crate::worker_archive::CleanupPolicy::default(),
+                    std::time::SystemTime::now(),
+                )
+            })
+            .await
+            {
+                Ok(Ok(report))
+                    if report.retired_dead_manifests > 0 || report.removed_archives > 0 =>
+                {
+                    eprintln!(
+                        "[worker-archive] cleanup: retired_dead={} removed_archives={}",
+                        report.retired_dead_manifests, report.removed_archives
+                    );
+                }
+                Ok(Err(error)) => {
+                    eprintln!("[worker-archive] cleanup skipped: {error}");
+                }
+                _ => {}
+            }
+        }
+    });
 }
 
 #[tauri::command]
@@ -1073,19 +1371,25 @@ pub(crate) async fn runtime_worker_sources(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .values()
-                .map(|route| Source {
+                .map(|route| {
+                    let active = !route.physically_complete.load(Ordering::SeqCst);
+                    Source {
                     stream_id: route.client.manifest().worker_id.clone(),
                     run_id: route.client.manifest().run_id.clone(),
                     head: route.observed.load(Ordering::SeqCst),
-                    active: !route.physically_complete.load(Ordering::SeqCst),
+                    active,
                     replay_only: route.replay_only.load(Ordering::SeqCst),
                     recovery_error: route.observation_fault.load(Ordering::SeqCst)
                         .then_some("worker-recovery-failed"),
+                    exit_event: if active { None } else {
+                        route.exit_event.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                    },
                     session_id: route
                         .session_id
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .clone(),
+                    }
                 })
                 .collect()
         })
@@ -1252,6 +1556,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn missing_terminal_uses_the_latest_turn_and_preserves_real_terminal_events() {
+        let mut cursor = None;
+        EngineCursor::observe(&mut cursor, &json!({"runId":"run-a","engine":"claude","seq":2,"kind":"done"}));
+        EngineCursor::observe(&mut cursor, &json!({"runId":"run-a","engine":"claude","seq":3,"kind":"throughput"}));
+        assert!(missing_terminal_event("run-a", cursor.as_ref(), None, Some("native-a")).is_none());
+        EngineCursor::observe(&mut cursor, &json!({"runId":"run-a-c1","engine":"claude","seq":4,"kind":"delta"}));
+        let failure = missing_terminal_event("run-a", cursor.as_ref(), None, Some("native-a")).unwrap();
+        assert_eq!(failure["runId"], "run-a-c1");
+        assert_eq!(failure["sourceRunId"], "run-a");
+        assert_eq!(failure["seq"], 5);
+        assert_eq!(failure["kind"], "error");
+        assert_eq!(failure["sessionId"], "native-a");
+        assert_eq!(failure["workerExited"], true);
+        let no_frames = missing_terminal_event("run-b", None, Some("agy"), None).unwrap();
+        assert_eq!(no_frames["runId"], "run-b");
+        assert_eq!(no_frames["seq"], 1);
+    }
+
     fn route(id: &str, completed: bool) -> Arc<Route> {
         Arc::new(Route {
             client: WorkerClient::new(task_worker::WorkerManifest {
@@ -1277,6 +1600,8 @@ mod tests {
             physically_complete: AtomicBool::new(completed),
             native_complete: AtomicBool::new(completed),
             archived: AtomicBool::new(completed),
+            engine_cursor: Mutex::new(None),
+            exit_event: Mutex::new(None),
         })
     }
     #[test]

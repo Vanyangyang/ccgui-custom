@@ -11,6 +11,7 @@ vi.mock("@/lib/ipc", () => ({ ipc: {
   rescanSessions: vi.fn(async () => {}), usageRecord: vi.fn(async () => {}),
   computerUseSetActive: vi.fn(async () => {}),
   activeRunIds: vi.fn(async () => []),
+  interruptSession: vi.fn(async () => true),
 } }));
 vi.mock("@/lib/events", () => ({
   listenEngineEvents: vi.fn(async () => () => {}),
@@ -327,7 +328,7 @@ describe("native task lifecycle", () => {
     ], deps);
     expect(deps.get().bySession[KEY].nativeTasks?.[0].status).toBe("completed");
     handleEngineEvents([event("delta", 1, "Next response", "native-next")], deps);
-    expect(deps.get().bySession[KEY].nativeTasks).toBeUndefined();
+    expect(deps.get().bySession[KEY].nativeTasks).toEqual([]);
     expect(runRouting.has("native-run")).toBe(false);
     handleEngineEvents([
       event("tasks", 5, { tasks: [task()] }),
@@ -553,7 +554,7 @@ describe("live follow-up bookkeeping", () => {
     const current = {
       ...EMPTY_SESSION,
       nativeTaskRunId: "native-run",
-      liveLaunch: { model: "m", effort: null, provider: null, permission: "auto", grantedSinceLaunch: true },
+      liveLaunch: { model: "m", effort: null, provider: null, permission: "auto" as const, grantedSinceLaunch: true },
       followUpAt: 1,
       queueParked: true,
       interruptRequestedAt: 2,
@@ -736,5 +737,366 @@ describe("a response's metadata belongs to the response's own rows", () => {
     expect(row.usage).toBeUndefined();
     expect(rows()[1]).toEqual(oldReply);
     expect(deps.get().bySession[KEY].usage).toEqual(OLD_USAGE);
+  });
+});
+
+describe("agy acp native task lifecycle", () => {
+  const AGY_KEY = sessionKey("agy", "agy-session", "/ws");
+  const agyEvent = (kind: ChatEngineEvent["kind"], seq: number, data: unknown, runId = "agy-run"): ChatEngineEvent => ({
+    kind, seq, data, runId, engine: "agy", sessionId: "agy-session",
+  });
+
+  beforeEach(() => {
+    dropRunUsage("agy-run");
+    untrackRun("agy-run");
+    useChatStore.setState((s) => ({
+      bySession: {
+        ...s.bySession,
+        [AGY_KEY]: { ...EMPTY_SESSION, messages: [{ seq: 1, role: "user", text: "pnpm build", ts: null }] },
+      },
+    }));
+  });
+
+  afterEach(() => {
+    drainPending(AGY_KEY);
+    dropRunUsage("agy-run");
+    untrackRun("agy-run");
+  });
+
+  it.each(["waiting", "requires_action"] as const)("keeps %s occupied after Stop ACK until native cleanup without releasing queued messages", async (activity) => {
+    handleEngineEvents([
+      agyEvent("tasks", 1, { tasks: [{ ...task(), kind: "command", background: true }] }),
+      agyEvent("question", 2, { requestId: "agy-question", input: { questions: [{ question: "Continue?", options: [] }] } }),
+      agyEvent("activity", 3, { state: activity }),
+    ], deps);
+    const queued = { id: "queued-agy", text: "Next request", images: [], queuedAt: Date.now() };
+    useChatStore.setState((s) => ({
+      bySession: { ...s.bySession, [AGY_KEY]: { ...s.bySession[AGY_KEY], queue: [queued] } },
+    }));
+    const refreshSessionUsage = useChatStore.getState().refreshSessionUsage;
+    useChatStore.setState({ refreshSessionUsage: vi.fn(async () => {}) });
+    try {
+      // The stop IPC resolves before the reader's task/card/done events arrive.
+      await useChatStore.getState().interrupt({ engine: "agy", sessionId: "agy-session", workspacePath: "/ws" });
+    } finally {
+      useChatStore.setState({ refreshSessionUsage });
+    }
+    const stopped = deps.get().bySession[AGY_KEY];
+    expect(ipc.interruptSession).toHaveBeenCalledWith("agy-run");
+    expect(stopped).toMatchObject({ streaming: true, queueParked: true, nativeActivity: activity });
+    expect(stopped.interruptRequestedAt).not.toBeNull();
+    expect(stopped.settledRunIds ?? []).not.toContain("agy-run");
+    expect(runRouting.get("agy-run")).toBe(AGY_KEY);
+    // Only native cleanup may settle task and question status.
+    expect(stopped.nativeTasks?.[0].status).toBe("running");
+    expect(stopped.messages.find((row) => row.question)?.question?.status).toBe("pending");
+
+    handleEngineEvents([
+      agyEvent("activity", 4, { state: "running" }),
+      agyEvent("delta", 5, "Output delivered before native cleanup"),
+      agyEvent("tasks", 6, { tasks: [{ ...task("stopped"), kind: "command", background: true }] }),
+      agyEvent("question_settled", 7, { requestId: "agy-question" }),
+      agyEvent("done", 8, { usage: null, interrupted: true }),
+    ], deps);
+    const settled = deps.get().bySession[AGY_KEY];
+    expect(settled).toMatchObject({ streaming: false, nativeActivity: null });
+    expect(settled.settledRunIds).toContain("agy-run");
+    expect(settled.nativeTasks?.[0].status).toBe("stopped");
+    expect(settled.messages.find((row) => row.question)?.question?.status).toBe("cancelled");
+    expect(settled.messages.some((row) => row.text.includes("Output delivered before native cleanup"))).toBe(true);
+    expect(settled.queue).toEqual([queued]);
+    expect(deps.drainQueue).not.toHaveBeenCalled();
+    expect(runRouting.has("agy-run")).toBe(false);
+  });
+
+  it("surfaces unknown task cleanup and Error after the cancellation ACK", async () => {
+    handleEngineEvents([agyEvent("tasks", 1, { tasks: [task()] })], deps);
+    await useChatStore.getState().interrupt({ engine: "agy", sessionId: "agy-session", workspacePath: "/ws" });
+    expect(deps.get().bySession[AGY_KEY].streaming).toBe(true);
+    handleEngineEvents([
+      agyEvent("tasks", 2, { tasks: [task("unknown")] }),
+      agyEvent("error", 3, "ACP worker cleanup was not confirmed"),
+    ], deps);
+    const failed = deps.get().bySession[AGY_KEY];
+    expect(failed.streaming).toBe(false);
+    expect(failed.error).toContain("ACP worker cleanup was not confirmed");
+    expect(failed.nativeTasks?.[0].status).toBe("unknown");
+    expect(runRouting.has("agy-run")).toBe(false);
+    expect(deps.drainQueue).not.toHaveBeenCalled();
+  });
+
+  it("settles locally when cancellation confirms there is no registered live run", async () => {
+    handleEngineEvents([agyEvent("tasks", 1, { tasks: [task()] })], deps);
+    vi.mocked(ipc.interruptSession).mockResolvedValueOnce(false);
+    await useChatStore.getState().interrupt({ engine: "agy", sessionId: "agy-session", workspacePath: "/ws" });
+    expect(deps.get().bySession[AGY_KEY]).toMatchObject({ streaming: false, interrupted: true });
+    expect(runRouting.has("agy-run")).toBe(false);
+    expect(deps.drainQueue).not.toHaveBeenCalled();
+  });
+
+  it("does not let a late cancellation reply or cleanup replace a newer run", async () => {
+    handleEngineEvents([agyEvent("tasks", 1, { tasks: [task()] })], deps);
+    let acknowledge!: (accepted: boolean) => void;
+    vi.mocked(ipc.interruptSession).mockImplementationOnce(() => new Promise((resolve) => { acknowledge = resolve; }));
+    const stop = useChatStore.getState().interrupt({ engine: "agy", sessionId: "agy-session", workspacePath: "/ws" });
+    handleEngineEvents([agyEvent("done", 2, { usage: null, interrupted: true })], deps);
+    handleEngineEvents([agyEvent("tasks", 1, { tasks: [{ ...task(), id: "new-task" }] }, "agy-next")], deps);
+    acknowledge(false);
+    await stop;
+    handleEngineEvents([
+      agyEvent("tasks", 3, { tasks: [task("unknown")] }),
+      agyEvent("error", 4, "Old cleanup failure"),
+    ], deps);
+    expect(deps.get().bySession[AGY_KEY]).toMatchObject({ streaming: true, nativeTaskRunId: "agy-next", error: null });
+    expect(deps.get().bySession[AGY_KEY].nativeTasks?.[0].id).toBe("new-task");
+    expect(runRouting.get("agy-next")).toBe(AGY_KEY);
+    dropRunUsage("agy-next");
+    untrackRun("agy-next");
+  });
+
+  it("adopts agy nativeTaskRunId, protects background waiting runs from orphan sweeps, and settles wakeup continuations", async () => {
+    handleEngineEvents([
+      agyEvent("tasks", 1, {
+        tasks: [{
+          id: "task-206",
+          kind: "command",
+          description: "Production build",
+          status: "running",
+          progress: "vite v6.4.3 building for production...",
+          background: true,
+        }],
+      }),
+      agyEvent("delta", 2, "Build moved to background."),
+      agyEvent("turn_complete", 3, { usage: { input_tokens: 120, output_tokens: 30 } }),
+      agyEvent("activity", 4, { state: "waiting" }),
+    ], deps);
+
+    const waiting = deps.get().bySession[AGY_KEY];
+    expect(waiting.nativeTaskRunId).toBe("agy-run");
+    expect(waiting.streaming).toBe(true);
+    expect(waiting.nativeActivity).toBe("waiting");
+    expect(waiting.nativeTasks?.[0]).toMatchObject({
+      id: "task-206",
+      status: "running",
+      progress: "vite v6.4.3 building for production...",
+    });
+    expect(waiting.messages.at(-1)?.usage).toMatchObject({ input_tokens: 120, output_tokens: 30 });
+    expect(ipc.usageRecord).toHaveBeenCalledTimes(1);
+
+    vi.advanceTimersByTime(60 * 60_000);
+    expect(rereads()).toHaveBeenCalledWith(AGY_KEY);
+    routeRun("native-other", OTHER);
+    await reconcileOrphanRuns(ipc.activeRunIds, () => {});
+    expect(runRouting.get("agy-run")).toBe(AGY_KEY);
+
+    handleEngineEvents([
+      agyEvent("tasks", 5, {
+        tasks: [{
+          id: "task-206",
+          kind: "command",
+          description: "Production build",
+          status: "completed",
+          progress: "dist/index.js 42 kB",
+          background: true,
+        }],
+      }),
+      agyEvent("activity", 6, { state: "running" }),
+      agyEvent("delta", 7, "Build completed: dist/index.js 42 kB."),
+      agyEvent("turn_complete", 8, { usage: { input_tokens: 160, output_tokens: 24 } }),
+      agyEvent("done", 9, { usage: null }),
+    ], deps);
+
+    const settled = deps.get().bySession[AGY_KEY];
+    expect(settled.streaming).toBe(false);
+    expect(settled.nativeActivity).toBeNull();
+    expect(settled.nativeTasks?.[0]).toMatchObject({ status: "completed", progress: "dist/index.js 42 kB" });
+    expect(settled.messages.at(-1)).toMatchObject({
+      role: "assistant",
+      text: "Build completed: dist/index.js 42 kB.",
+      usage: { input_tokens: 160, output_tokens: 24 },
+    });
+    expect(ipc.usageRecord).toHaveBeenCalledTimes(2);
+    expect(runRouting.has("agy-run")).toBe(false);
+  });
+
+  it("settles active native tasks to unknown on abrupt run error and accepts later late stopped cleanup", async () => {
+    handleEngineEvents([
+      agyEvent("tasks", 1, {
+        tasks: [{
+          id: "task-50",
+          kind: "command",
+          description: "Inspect agy ACP strings",
+          status: "running",
+          summary: "python -c ...",
+          background: true,
+        }],
+      }),
+      agyEvent("delta", 2, "Running command."),
+      agyEvent("turn_complete", 3, { usage: { input_tokens: 40, output_tokens: 10 } }),
+      agyEvent("activity", 4, { state: "waiting" }),
+    ], deps);
+
+    expect(deps.get().bySession[AGY_KEY].nativeTasks?.[0].status).toBe("running");
+
+    // Simulate abrupt worker death before a final tasks snapshot could flush.
+    handleEngineEvents([agyEvent("error", 5, "AGY ACP daemon exited unexpectedly")], deps);
+
+    const errored = deps.get().bySession[AGY_KEY];
+    expect(errored.streaming).toBe(false);
+    expect(errored.nativeActivity).toBeNull();
+    expect(errored.nativeTasks?.[0].status).toBe("unknown");
+    expect(runRouting.has("agy-run")).toBe(false);
+
+    vi.advanceTimersByTime(60 * 60_000);
+    await reconcileOrphanRuns(ipc.activeRunIds, () => {});
+    expect(runRouting.has("agy-run")).toBe(false);
+
+    // A late cleanup tasks snapshot may still upgrade unknown -> stopped.
+    handleEngineEvents([
+      agyEvent("tasks", 6, {
+        tasks: [{
+          id: "task-50",
+          kind: "command",
+          description: "Inspect agy ACP strings",
+          status: "stopped",
+          summary: "python -c ...",
+          background: true,
+        }],
+      }),
+    ], deps);
+    expect(deps.get().bySession[AGY_KEY].nativeTasks?.[0].status).toBe("stopped");
+  });
+
+  it("parses and preserves startedAt/lastProgressAt and keeps silent running tasks protected as running", async () => {
+    const t0 = 1_700_000_000_000;
+    const parsed = readNativeTasks({
+      tasks: [
+        {
+          id: "task-453",
+          kind: "command",
+          description: "node --test",
+          status: "running",
+          background: true,
+          startedAt: t0,
+          lastProgressAt: t0 + 10_000,
+        },
+        {
+          id: "bad-ts",
+          kind: "command",
+          description: "bad",
+          status: "running",
+          startedAt: -5,
+          lastProgressAt: Number.NaN,
+        },
+      ],
+    });
+    expect(parsed).toEqual([
+      {
+        id: "task-453",
+        kind: "command",
+        description: "node --test",
+        status: "running",
+        background: true,
+        startedAt: t0,
+        lastProgressAt: t0 + 10_000,
+      },
+      {
+        id: "bad-ts",
+        kind: "command",
+        description: "bad",
+        status: "running",
+      },
+    ]);
+
+    handleEngineEvents([
+      agyEvent("tasks", 1, {
+        tasks: [{
+          id: "task-453",
+          kind: "command",
+          description: "node --test",
+          status: "running",
+          background: true,
+          startedAt: t0,
+          lastProgressAt: t0,
+        }],
+      }),
+      agyEvent("delta", 2, "Running node --test"),
+      agyEvent("turn_complete", 3, { usage: null }),
+      agyEvent("activity", 4, { state: "waiting" }),
+    ], deps);
+
+    // Later update omitting startedAt retains initial startedAt.
+    handleEngineEvents([
+      agyEvent("tasks", 5, {
+        tasks: [{
+          id: "task-453",
+          kind: "command",
+          description: "node --test",
+          status: "running",
+          background: true,
+          lastProgressAt: t0 + 30_000,
+        }],
+      }),
+    ], deps);
+    expect(deps.get().bySession[AGY_KEY].nativeTasks?.[0]).toMatchObject({
+      status: "running",
+      startedAt: t0,
+      lastProgressAt: t0 + 30_000,
+    });
+
+    // Silence beyond stall threshold & orphan threshold must not auto-mutate status or drop protection.
+    vi.advanceTimersByTime(60 * 60_000);
+    await reconcileOrphanRuns(ipc.activeRunIds, () => {});
+    expect(runRouting.get("agy-run")).toBe(AGY_KEY);
+    expect(deps.get().bySession[AGY_KEY].nativeTasks?.[0].status).toBe("running");
+  });
+
+  it("Plan A: keeps nativeTasks as [] across new turns and done without returning to undefined", async () => {
+    const { beginNativeRun } = await import("./store/native-tasks");
+    handleEngineEvents([
+      event("tasks", 1, { tasks: [task("completed")] }),
+      event("done", 2, { usage: null }),
+    ], deps);
+    expect(deps.get().bySession[KEY].nativeTasks).toHaveLength(1);
+
+    const next = beginNativeRun(deps.get().bySession[KEY], "native-turn-2");
+    expect(next.nativeTasks).toEqual([]);
+
+    handleEngineEvents([
+      event("delta", 1, "Plain answer", "native-turn-2"),
+      event("done", 2, { usage: null }, "native-turn-2"),
+    ], deps);
+    expect(deps.get().bySession[KEY].nativeTaskRunId).toBe("native-turn-2");
+    expect(deps.get().bySession[KEY].nativeTasks).toEqual([]);
+  });
+
+  it("Plan A: draft-to-native onSession keeps draft tasks instead of letting empty [] cur overwrite", () => {
+    const draftKey = "new:claude:/ws";
+    const nativeId = "native-sess-1";
+    const realKey = `claude/${nativeId}`;
+    const draftTask = { ...task("running"), id: "draft-task-1", description: "Early task" };
+    runRouting.set("native-run", draftKey);
+    deps.set((s) => ({
+      bySession: {
+        ...s.bySession,
+        [draftKey]: {
+          ...s.bySession[KEY],
+          nativeTaskRunId: "native-run",
+          nativeTasks: [draftTask],
+          nativeTaskSeq: 2,
+        },
+        [realKey]: {
+          ...s.bySession[KEY],
+          nativeTaskRunId: "native-run",
+          nativeTasks: [],
+          nativeTaskSeq: undefined,
+        },
+      },
+    }));
+    handleEngineEvents([
+      { engine: "claude", sessionId: null, runId: "native-run", seq: 3, kind: "session", data: nativeId },
+    ], deps);
+    expect(deps.get().bySession[realKey].nativeTasks).toEqual([draftTask]);
+    expect(deps.get().bySession[realKey].nativeTaskSeq).toBe(2);
   });
 });

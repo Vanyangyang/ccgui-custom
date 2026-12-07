@@ -141,8 +141,10 @@ export function CrossSessionCostApproval({ record }: { record: CrossSessionCommu
     {canHandoff && record.leaderCostApproval && <p className="text-text-tertiary">{t("crossSession.managedHandoffPreparationCost")}</p>}
     {canHandoff && !record.leaderCostApproval && <p>{t("crossSession.costHandoffPending")}</p>}
     {error && <p role="alert" className="text-notification-error [overflow-wrap:anywhere]">{error}</p>}
-    {managedHandoff ? <ManagedChildHandoff record={managedHandoff.record} onCancel={() => setManagedHandoff(undefined)} onSubmit={async (summary, targetSelection) => {
-      if (targetSelection) await handoffLeaderCostApproval(managedHandoff.record, summary, managedHandoff.operationId, targetSelection);
+    {managedHandoff ? <ManagedChildHandoff record={managedHandoff.record} onCancel={() => setManagedHandoff(undefined)} onSubmit={async (summary, targetSelection, codexServiceTier, claudeUltracode) => {
+      if (claudeUltracode !== undefined) await handoffLeaderCostApproval(managedHandoff.record, summary, managedHandoff.operationId, targetSelection, codexServiceTier, claudeUltracode);
+      else if (codexServiceTier !== undefined) await handoffLeaderCostApproval(managedHandoff.record, summary, managedHandoff.operationId, targetSelection, codexServiceTier);
+      else if (targetSelection) await handoffLeaderCostApproval(managedHandoff.record, summary, managedHandoff.operationId, targetSelection);
       else await handoffLeaderCostApproval(managedHandoff.record, summary, managedHandoff.operationId);
       if (mounted.current) setManagedHandoff(undefined);
     }} /> : <div className="flex flex-wrap gap-2">

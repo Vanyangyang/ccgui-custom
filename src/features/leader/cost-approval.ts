@@ -3,6 +3,7 @@ import { crossSessionParticipantKey, useCrossSessionActivityStore, type CrossSes
 import { useLeaderStore } from "./store";
 import type { LeaderSnapshot } from "./types";
 import type { HostTaskSelection } from "@ccgui/plugin-sdk";
+import type { CodexServiceTier } from "@/lib/codex-service-tier";
 import i18n from "@/lib/i18n";
 
 const TARGET_ERROR_KEYS = {
@@ -36,11 +37,20 @@ export function isHandoffTargetSelection(value: unknown): value is HostTaskSelec
 }
 
 /** Read-only native resolution; never changes the current chat or its defaults. */
-export async function resolveHandoffTargetSelection(selection: HostTaskSelection): Promise<HostTaskSelection> {
+export async function resolveHandoffTargetSelection(selection: HostTaskSelection, claudeUltracode?: boolean | null): Promise<HostTaskSelection> {
   if (!isHandoffTargetSelection(selection)) throw new HandoffTargetSelectionError("HANDOFF_TARGET_INVALID");
+  if (claudeUltracode != null && (typeof claudeUltracode !== "boolean" || selection.engine !== "claude")) {
+    throw new HandoffTargetSelectionError("HANDOFF_TARGET_INVALID");
+  }
   const requested = { ...selection };
+  const ultracode = claudeUltracode ?? undefined;
   let resolved: HostTaskSelection;
-  try { resolved = await invoke<HostTaskSelection>("task_resolve_handoff_selection", { selection: requested }); }
+  try {
+    resolved = await invoke<HostTaskSelection>("task_resolve_handoff_selection", {
+      selection: requested,
+      ...(ultracode !== undefined ? { claudeUltracode: ultracode } : {}),
+    });
+  }
   catch (cause) { throw targetResolutionError(cause); }
   if (!isHandoffTargetSelection(resolved) || resolved.engine !== requested.engine || resolved.providerId !== requested.providerId) {
     throw new HandoffTargetSelectionError("HANDOFF_TARGET_INVALID");
@@ -80,12 +90,19 @@ export function resolveLeaderCostApproval(record: CrossSessionCommunicationRecor
 
 /** An explicit human action. The native ledger revalidates and reserves the
  * replacement before any model launch; an uncertain retry keeps the same id. */
-export function handoffLeaderCostApproval(record: CrossSessionCommunicationRecord, summary: string, operationId: string, targetSelection?: HostTaskSelection): Promise<void> {
+export function handoffLeaderCostApproval(record: CrossSessionCommunicationRecord, summary: string, operationId: string, targetSelection?: HostTaskSelection, codexServiceTier?: CodexServiceTier, claudeUltracode?: boolean | null): Promise<void> {
   const approval = record.leaderCostApproval;
-  if (!approval || !record.target.sessionId || record.target.sessionId.startsWith("leader-branch:")) return Promise.reject(new Error("Missing managed child identity"));
+  if (!approval || !record.target.sessionId || record.target.sessionId.startsWith("leader-branch:")) return Promise.reject(new Error("Missing collaboration session identity"));
   if (!summary.trim() || summary.length > 8000 || summary.includes("\0") || !operationId || operationId.length > 128) return Promise.reject(new Error("Invalid handoff summary or operation identity"));
   if (targetSelection !== undefined && !isHandoffTargetSelection(targetSelection)) return Promise.reject(new Error("Invalid handoff target selection"));
+  if (codexServiceTier != null && !["default", "priority", "ultrafast"].includes(codexServiceTier)) return Promise.reject(new Error("Invalid Codex service tier"));
+  if (claudeUltracode != null && typeof claudeUltracode !== "boolean") return Promise.reject(new Error("Invalid Claude Ultracode flag"));
   const target = targetSelection && { ...targetSelection };
+  const tier = codexServiceTier ?? undefined;
+  const ultracode = claudeUltracode ?? undefined;
+  if (ultracode !== undefined && (target?.engine ?? record.target.engine) !== "claude") {
+    return Promise.reject(new Error("Claude Ultracode is only valid for Claude handoff targets"));
+  }
   const current = useCrossSessionActivityStore.getState().records.find(item => item.scopedId === record.scopedId);
   if (!current || current.status !== "awaiting_cost_approval" || current.leaderCostApproval?.branchId !== approval.branchId ||
     current.leaderCostApproval?.requestId !== approval.requestId || current.leaderCostApproval?.model !== approval.model ||
@@ -93,13 +110,15 @@ export function handoffLeaderCostApproval(record: CrossSessionCommunicationRecor
     crossSessionParticipantKey(current.target) !== crossSessionParticipantKey(record.target) ||
     JSON.stringify(current.imageRefs ?? []) !== JSON.stringify(record.imageRefs ?? [])) return Promise.reject(new Error("Cost review changed; refresh before handing off"));
   const key = JSON.stringify([approval.branchId, approval.requestId]);
-  return exclusive(key, JSON.stringify(["handoff", operationId, summary, ...(target ? [target] : [])]), async () => {
+  return exclusive(key, JSON.stringify(["handoff", operationId, summary, ...(target ? [target] : []), ...(tier ? [{ codexServiceTier: tier }] : []), ...(ultracode !== undefined ? [{ claudeUltracode: ultracode }] : [])]), async () => {
     try {
       await invoke<LeaderSnapshot>("task_handoff_child", {
         parentEngine: record.sender.engine, parentSessionId: record.sender.sessionId,
         workspacePath: record.sender.workspacePath, branchId: approval.branchId, requestId: approval.requestId,
         sourceSessionId: record.target.sessionId, reviewedModel: approval.model ?? null, operationId, summary,
         ...(target ? { targetSelection: target } : {}),
+        ...(tier ? { codexServiceTier: tier } : {}),
+        ...(ultracode !== undefined ? { claudeUltracode: ultracode } : {}),
       });
     } finally {
       await useLeaderStore.getState().refresh();

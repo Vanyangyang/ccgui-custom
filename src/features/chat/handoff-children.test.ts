@@ -47,10 +47,12 @@ describe("handoff children", () => {
     expect(result.block).not.toContain("Task parent");
     expect(result.block).not.toContain("Duplicate");
     expect(result.block).toContain(i18n.t("chat.handoffChildrenBranch", { id: "missing" }));
-    expect(result.block.match(/Same/g)).toHaveLength(2);
+    expect(result.block).toContain("codex/session-child");
+    expect(result.block).toContain("codex/session-grandchild");
+    expect(result.block).not.toContain("Same");
   });
 
-  it("preserves states, report-only completion, expiration, errors and empty/truncated results", () => {
+  it("preserves host states and expiration while keeping report and error text out of generated drafts", () => {
     const states: LeaderBranch["state"][] = ["starting", "running", "waiting", "awaiting_cost_approval", "completed", "failed", "stopped", "unknown", "reclaiming"];
     const result = digest(states.map((state) => branch(state, {
       state, result: state === "completed" ? "" : "output",
@@ -58,13 +60,14 @@ describe("handoff children", () => {
       expired: state === "running", resultTruncated: state === "stopped",
     })));
     expect(result.included).toBe(states.length);
-    for (const key of ["Completed", "Waiting", "Expired", "NoResult", "Truncated", "Partial"]) {
+    for (const key of ["Completed", "Waiting", "Expired", "ExcerptOmitted", "Partial"]) {
       expect(result.block).toContain(i18n.t(`chat.handoffChildren${key}`));
     }
     for (const state of ["awaiting_cost_approval", "failed", "stopped", "unknown", "reclaiming"]) {
       expect(result.block).toContain(i18n.t(`leader.state.${state}`));
     }
-    expect(result.block).toContain(i18n.t("chat.handoffChildrenError", { error: "reason" }));
+    expect(result.block).not.toContain("reason");
+    expect(result.block).not.toContain("output");
     expect(result.attention).toBe(8);
     expect(result.block.startsWith(`${result.heading}\n\n> `)).toBe(true);
     expect(result.block.split("\n").slice(2).every((line) => line.startsWith("> "))).toBe(true);
@@ -77,9 +80,9 @@ describe("handoff children", () => {
       branch("a", { state: "waiting", updatedAt: 5 }),
       branch("expired", { expired: true, updatedAt: 10 }),
     ]);
-    expect(result.block.indexOf("Task expired")).toBeLessThan(result.block.indexOf("Task a"));
-    expect(result.block.indexOf("Task a")).toBeLessThan(result.block.indexOf("Task z"));
-    expect(result.block.indexOf("Task z")).toBeLessThan(result.block.indexOf("Task done"));
+    expect(result.block.indexOf("> expired |")).toBeLessThan(result.block.indexOf("> a |"));
+    expect(result.block.indexOf("> a |")).toBeLessThan(result.block.indexOf("> z |"));
+    expect(result.block.indexOf("> z |")).toBeLessThan(result.block.indexOf("> done |"));
   });
 
   it.each(["zh", "en"])("bounds counts and budgets with accurate omission counts (%s)", async (language) => {
@@ -94,7 +97,7 @@ describe("handoff children", () => {
     expect(result.omitted).toBe(40 - result.included);
     expect(result.omittedAttention).toBe(20 - result.included);
     expect(result.block).toContain(i18n.t("chat.handoffChildrenOmitted", { count: result.omitted, attention: result.omittedAttention }));
-    expect(result.context.length).toBeGreaterThan(result.block.length);
+    expect(result.context).toBe(result.block);
     expect(result.block.match(/codex\/session-\d+/g)).toEqual(result.context.match(/codex\/session-\d+/g));
     for (const text of [result.block, result.context]) {
       expect(text).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u);
@@ -110,23 +113,24 @@ describe("handoff children", () => {
     ]);
     expect(result).toMatchObject({ total: 3, included: 1, omitted: 2, omittedAttention: 2 });
     expect(result.block).toContain("codex/session-normal");
-    expect(result.block).toContain(i18n.t("chat.handoffChildrenTruncated"));
+    expect(result.block).not.toContain("标题");
+    expect(result.block).not.toContain("错误");
     expect(size(result.block)).toBeLessThanOrEqual(2400);
     expect(size(result.context)).toBeLessThanOrEqual(6000);
   });
 
-  it("keeps complete code fences and omits long or unfinished fences without splitting emoji", () => {
+  it("never copies raw code, Chinese, emoji or incomplete logs into generated model drafts", () => {
     const result = digest([
       branch("short", { result: "```ts\nconst n = 1;\n```\n中文😀" }),
       branch("long", { result: `~~~ts\n${"x".repeat(2000)}\n~~~` }),
       branch("open", { result: "before\n```ts\nstreaming" }),
     ]);
-    expect(result.block).toContain("> ```ts\n> const n = 1;\n> ```");
-    expect(result.block).toContain("中文😀");
+    expect(result.block).not.toContain("const n = 1");
+    expect(result.block).not.toContain("中文😀");
     expect(result.block).not.toContain("~~~");
     expect(result.block).not.toContain("streaming");
-    expect(result.block.match(/```/g)).toHaveLength(2);
-    expect(result.context.match(/```/g)).toHaveLength(2);
+    expect(result.block).not.toContain("```");
+    expect(result.context).not.toContain("```");
     expect(result.block).toContain(i18n.t("chat.handoffChildrenExcerptOmitted"));
   });
 
@@ -139,15 +143,15 @@ describe("handoff children", () => {
     expect(unusual.block.split("\n").some((line) => line === "> ```")).toBe(false);
   });
 
-  it("keeps quoted fences atomic, including nested quotes and unfinished output", () => {
+  it("keeps quoted and nested raw output out of both generated context variants", () => {
     const result = digest([
       branch("quoted", { result: "> ```ts\n> const n = 1;\n> ```" }),
       branch("long-quote", { result: `> > ~~~ts\n> > ${"x".repeat(1000)}\n> > ~~~` }),
       branch("unfinished-quote", { result: "> ```ts\n> still running" }),
     ]);
     for (const text of [result.block, result.context]) {
-      expect(text).toContain("> > ```ts\n> > const n = 1;\n> > ```");
-      expect(text.match(/```/g)).toHaveLength(2);
+      expect(text).not.toContain("const n = 1");
+      expect(text).not.toContain("```");
       expect(text).not.toContain("~~~");
       expect(text).not.toContain("still running");
     }
@@ -185,9 +189,10 @@ describe("handoff children", () => {
     // Selecting previously omitted items or clearing to 0 rebuilds digest cleanly
     const tailOnly = buildHandoffChildrenForSelection(fromParent.candidates, ["d-13", "d-14"], 0);
     expect(tailOnly).toMatchObject({ total: 2, included: 2, omitted: 0 });
-    expect(tailOnly.block).toContain("Descendant 13");
-    expect(tailOnly.block).toContain("Descendant 14");
-    expect(tailOnly.block).not.toContain("Descendant 0");
+    expect(tailOnly.block).toContain("codex/session-d-13");
+    expect(tailOnly.block).toContain("codex/session-d-14");
+    expect(tailOnly.block).not.toContain("Descendant");
+    expect(tailOnly.block).not.toContain("codex/session-d-0");
 
     const cleared = buildHandoffChildrenForSelection(fromParent.candidates, [], 0);
     expect(cleared).toMatchObject({ block: "", context: "", total: 0, included: 0, omitted: 0 });

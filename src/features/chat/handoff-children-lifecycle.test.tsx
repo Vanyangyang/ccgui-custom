@@ -1,12 +1,14 @@
 import { act } from "react";
+import { webcrypto } from "node:crypto";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type Workspace } from "@/lib/ipc";
+import * as transport from "@/lib/transport";
 import i18n from "@/lib/i18n";
 import type { LeaderBranch, LeaderSnapshot } from "@/features/leader/types";
 import { sessionKey, useChatStore } from "./store";
 import { EMPTY_SESSION } from "./store/stream";
-import { replaceHandoffDraftSummary, useHandoffStore } from "./session-cleanup";
+import { admitGeneratedHandoffReturn, HANDOFF_GENERATED_RETURN_KEY, replaceHandoffDraftSummary, useHandoffStore } from "./session-cleanup";
 import { HANDOFF_PREFERENCES_KEY } from "./handoff-preferences";
 import { HandoffOverlayCard } from "./components/HandoffOverlayCard";
 
@@ -52,6 +54,8 @@ async function mountCard() {
   await act(async () => root!.render(<HandoffOverlayCard active={useChatStore.getState().active} />));
 }
 beforeEach(async () => {
+  vi.stubGlobal("crypto", webcrypto);
+  localStorage.removeItem(HANDOFF_GENERATED_RETURN_KEY);
   await i18n.changeLanguage("zh");
   localStorage.removeItem(HANDOFF_PREFERENCES_KEY);
   useHandoffStore.setState({ byWorkspace: {} });
@@ -60,6 +64,18 @@ beforeEach(async () => {
     workspaces: [{ path: destination } as Workspace] });
   vi.spyOn(ipc, "taskSnapshot").mockResolvedValue(snapshot);
   vi.spyOn(ipc, "handoffFullHistorySupported").mockResolvedValue(true);
+  vi.spyOn(ipc, "inspectSessionHandoff").mockResolvedValue({
+    messageCount: 2,
+    visibleBytes: 256,
+    budgetBytes: 8 * 1024 * 1024,
+    estimatedSegments: 1,
+    nearBudgetLimit: false,
+    exceedsBudget: false,
+    hasWorkflowRuns: false,
+    workflowRunCount: 0,
+    sourceClaudeUltracode: null,
+    warnings: [],
+  });
   vi.spyOn(ipc, "summarizeSessionHandoff").mockResolvedValue("model merged summary");
 });
 afterEach(async () => {
@@ -70,11 +86,46 @@ afterEach(async () => {
   useHandoffStore.setState({ byWorkspace: {} });
   useChatStore.setState(original);
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  localStorage.removeItem(HANDOFF_GENERATED_RETURN_KEY);
   localStorage.removeItem(HANDOFF_PREFERENCES_KEY);
 });
 
 describe("handoff child snapshot lifecycle", () => {
-  it.each(["local", "grok"] as const)("includes reports absent from parent history in %s mode with a protected splice boundary", async (mode) => {
+  it("admits generated collaboration summaries against the actual run and leaves edited human summaries alone", async () => {
+    const admission = vi.spyOn(transport, "invoke").mockResolvedValue(undefined);
+    useHandoffStore.getState().startHandoff({ ...args, initialMode: "grok" });
+    await vi.waitFor(() => expect(entry().grokStatus).toBe("done"));
+    await admitGeneratedHandoffReturn(entry(), draft(), "actual-native-run");
+    expect(admission).toHaveBeenCalledExactlyOnceWith("task_admit_handoff_return", expect.objectContaining({
+      runId: "actual-native-run", requestId: entry().id, branchIds: [child.id],
+      summary: "model merged summary", payload: expect.stringContaining("> model merged summary"),
+    }));
+    const retained = localStorage.getItem(HANDOFF_GENERATED_RETURN_KEY)!;
+    expect(retained).toContain("fingerprint");
+    expect(retained).not.toContain("model merged summary");
+    const restoredPrompt = draft();
+    const liveEntry = entry();
+    const restoredOrigin = liveEntry.id;
+    useHandoffStore.setState({ byWorkspace: {} });
+    await admitGeneratedHandoffReturn(undefined, restoredPrompt, "restored-native-run", workspacePath);
+    expect(admission).toHaveBeenLastCalledWith("task_admit_handoff_return", expect.objectContaining({
+      runId: "restored-native-run", requestId: restoredOrigin, branchIds: [child.id], summary: "model merged summary",
+    }));
+    const old = JSON.parse(retained);
+    localStorage.setItem(HANDOFF_GENERATED_RETURN_KEY, JSON.stringify(old.map((origin: object) => ({ ...origin, createdAt: 0 }))));
+    await expect(admitGeneratedHandoffReturn(undefined, restoredPrompt, "expired-run", workspacePath)).rejects.toThrow(i18n.t("chat.handoffReturnExpired"));
+    localStorage.setItem(HANDOFF_GENERATED_RETURN_KEY, retained);
+    await admitGeneratedHandoffReturn(liveEntry, replaceHandoffDraftSummary(draft(), "Human-written summary")!, "human-run");
+    expect(admission).toHaveBeenCalledTimes(2);
+    admission.mockRejectedValue(new Error("HANDOFF_RETURN_BUDGET_EXHAUSTED"));
+    await expect(admitGeneratedHandoffReturn(liveEntry, draft(), "retry-native-run")).rejects.toThrow("HANDOFF_RETURN_BUDGET_EXHAUSTED");
+    expect(admission).toHaveBeenLastCalledWith("task_admit_handoff_return", expect.objectContaining({ runId: "retry-native-run" }));
+    useChatStore.getState().setDraft(key(), "");
+    expect(localStorage.getItem(HANDOFF_GENERATED_RETURN_KEY)).toBeNull();
+  });
+
+  it.each(["local", "grok"] as const)("includes only collaboration routing metadata in %s drafts and preserves the selected-history boundary", async (mode) => {
     const pending = deferred<LeaderSnapshot>();
     vi.mocked(ipc.taskSnapshot).mockReturnValue(pending.promise);
     useHandoffStore.getState().startHandoff({ ...args, initialMode: mode });
@@ -87,7 +138,8 @@ describe("handoff child snapshot lifecycle", () => {
     const children = entry().children!;
     expect(entry()).toMatchObject({ childrenStatus: "ready", childrenApplied: true });
     expect(draft()).toContain(children.block);
-    expect(draft()).toContain("child-only evidence");
+    expect(draft()).not.toContain("child-only evidence");
+    expect(draft()).toContain("claude/child-session");
     expect(draft()).toContain("接下来请继续：user next task");
     expect(ipc.taskSnapshot).toHaveBeenCalledTimes(1);
     if (mode === "grok") {
@@ -96,7 +148,8 @@ describe("handoff child snapshot lifecycle", () => {
         childContext: children.context, historyScope: "full",
       }));
       expect(vi.mocked(ipc.summarizeSessionHandoff).mock.calls[0][0]).not.toHaveProperty("transcriptExcerpt");
-      expect(children.context.length).toBeGreaterThan(children.block.length);
+      expect(children.context).toBe(children.block);
+      expect(vi.mocked(ipc.summarizeSessionHandoff).mock.calls[0][0].childBranchIds).toEqual([child.id]);
       expect(draft()).toContain("model merged summary");
       expect(draft()).not.toContain("> parent conclusion");
     } else expect(ipc.summarizeSessionHandoff).not.toHaveBeenCalled();
@@ -126,7 +179,8 @@ describe("handoff child snapshot lifecycle", () => {
     useHandoffStore.getState().setCompressionMode(workspacePath, "local");
     pending.resolve(snapshot);
     await flush();
-    expect(draft()).toContain("child-only evidence");
+    expect(draft()).not.toContain("child-only evidence");
+    expect(draft()).toContain("claude/child-session");
     expect(ipc.summarizeSessionHandoff).not.toHaveBeenCalled();
   });
 
@@ -221,7 +275,7 @@ describe("handoff child snapshot lifecycle", () => {
     expect(ipc.summarizeSessionHandoff).toHaveBeenCalledTimes(1);
     expect(ipc.taskSnapshot).toHaveBeenCalledTimes(1);
     summary.resolve("summary after failed send");
-    await flush();
+    await vi.waitFor(() => expect(entry().grokStatus).toBe("done"));
     expect(draft()).toContain("summary after failed send");
     expect(draft()).toContain(children.block);
     expect(draft()).toContain("user appended before send lock");
@@ -298,7 +352,8 @@ describe("handoff child snapshot lifecycle", () => {
     await flush();
     expect(entry()).toBeUndefined();
     expect(entry(destination)).toMatchObject({ workspacePath, children: { total: 1 } });
-    expect(draft(destination, "claude")).toContain("child-only evidence");
+    expect(draft(destination, "claude")).not.toContain("child-only evidence");
+    expect(draft(destination, "claude")).toContain("claude/child-session");
     await vi.waitFor(() => expect(draft(destination, "claude")).toContain("model merged summary"));
     expect(draft(workspacePath)).not.toContain("child-only evidence");
     expect(useChatStore.getState().drafts[otherKey]).toBe("unrelated draft");
@@ -327,8 +382,10 @@ describe("handoff child snapshot lifecycle", () => {
     await mountCard();
 
     expect(entry().selectedChildIds).toHaveLength(5);
-    expect(draft()).toContain("auth report ok");
-    expect(draft()).toContain("webhook partial");
+    expect(draft()).toContain("claude/sid-done-1");
+    expect(draft()).toContain("claude/sid-fail-1");
+    expect(draft()).not.toContain("auth report ok");
+    expect(draft()).not.toContain("webhook partial");
 
     // Expand picker
     const toggleBtn = container!.querySelector('[data-testid="handoff-children-toggle"]') as HTMLButtonElement;
@@ -354,8 +411,8 @@ describe("handoff child snapshot lifecycle", () => {
     const completedBtn = container!.querySelector('[data-testid="handoff-children-select-completed"]') as HTMLButtonElement;
     await act(async () => { completedBtn.click(); });
     expect(entry().selectedChildIds).toEqual(["c-done-1", "c-done-2", "c-done-3"]);
-    expect(draft()).toContain("auth report ok");
-    expect(draft()).not.toContain("webhook partial");
+    expect(draft()).toContain("claude/sid-done-1");
+    expect(draft()).not.toContain("claude/sid-fail-1");
     expect(draft()).toContain("接下来请继续：user next task");
 
     // Clear all -> removes child block cleanly while keeping summary & user prompt
@@ -425,7 +482,8 @@ describe("handoff child snapshot lifecycle", () => {
     // Selection change immediately cancels obsolete flight and keeps "压缩所选" enabled!
     expect(cancelSpy).toHaveBeenCalledWith(firstReq.requestId);
     expect(entry().selectedChildIds).toEqual(["b-peer-1"]);
-    expect(draft()).toContain("sibling api findings");
+    expect(draft()).not.toContain("sibling api findings");
+    expect(draft()).toContain("codex/child-peer-1");
     expect(container!.textContent).toContain(i18n.t("chat.handoffChildrenSelectionStale"));
     const compressBtn = container!.querySelector('[data-testid="handoff-children-compress-btn"]') as HTMLButtonElement;
     expect(compressBtn.disabled).toBe(false);
@@ -449,11 +507,14 @@ describe("handoff child snapshot lifecycle", () => {
       childBranchIds: ["b-peer-1"],
     });
 
-    await act(async () => { second.resolve("merged summary with sibling api"); await flush(); });
-    expect(entry().grokStatus).toBe("done");
+    await act(async () => {
+      second.resolve("merged summary with sibling api");
+      await vi.waitFor(() => expect(entry().grokStatus).toBe("done"));
+    });
     expect(entry().childrenSelectionModified).toBe(false);
     expect(draft()).toContain("merged summary with sibling api");
-    expect(draft()).toContain("sibling api findings");
+    expect(draft()).not.toContain("sibling api findings");
+    expect(draft()).toContain("codex/child-peer-1");
   });
 
   it("allows stopping an active compression without closing handoff, then unchecking children and re-distilling", async () => {
@@ -510,5 +571,174 @@ describe("handoff child snapshot lifecycle", () => {
     expect(entry().grokStatus).toBe("done");
     expect(draft()).toContain("parent-only compressed summary");
     expect(draft()).not.toContain("child-only evidence");
+  });
+
+  it("displays live compression progress stages, enforces monotonic order, and allows lowering high effort mid-run", async () => {
+    localStorage.setItem(
+      HANDOFF_PREFERENCES_KEY,
+      JSON.stringify({
+        enabled: true,
+        model: "gpt-6.1-terra",
+        selection: { engine: "codex", model: "gpt-6.1-terra", effort: "xhigh" },
+      }),
+    );
+    const first = deferred<string>();
+    const second = deferred<string>();
+    let calls = 0;
+    let latestOnProgress: Parameters<typeof ipc.summarizeSessionHandoff>[0]["onProgress"];
+    vi.spyOn(ipc, "taskSnapshot").mockResolvedValue(emptySnapshot);
+    vi.spyOn(ipc, "cancelSessionHandoff").mockResolvedValue(true);
+    vi.spyOn(ipc, "summarizeSessionHandoff").mockImplementation((req) => {
+      calls += 1;
+      latestOnProgress = req.onProgress;
+      return calls === 1 ? first.promise : second.promise;
+    });
+
+    useHandoffStore.getState().startHandoff({ ...args, initialMode: "grok" });
+    await flush();
+    await mountCard();
+
+    await vi.waitFor(() => expect(calls).toBe(1));
+    const hint = container!.querySelector('[data-testid="handoff-high-effort-hint"]');
+    expect(hint?.textContent).toContain(i18n.t("chat.effortXhigh"));
+    const lowerBtn = container!.querySelector('[data-testid="handoff-lower-effort-btn"]') as HTMLButtonElement;
+    expect(lowerBtn.textContent).toBe(i18n.t("chat.handoffUseMediumEffort"));
+
+    await act(async () => {
+      latestOnProgress?.({ phase: "reading" });
+      await flush();
+    });
+    expect(container!.querySelector('[data-testid="handoff-grok-status"]')?.textContent).toContain(
+      i18n.t("chat.handoffProgressReading"),
+    );
+
+    const segTiming = {
+      elapsedMs: 1200,
+      readingMs: 200,
+      segmentsMs: 1000,
+      mergingMs: 0,
+      verifyingMs: 0,
+      modelCalls: 4,
+      completedModelCalls: 2,
+      activeModelCalls: 2,
+      modelElapsedMs: 1800,
+      lastModelCallMs: 900,
+      longestModelCallMs: 900,
+    };
+    await act(async () => {
+      latestOnProgress?.({ phase: "segments", completed: 2, total: 5, timing: segTiming });
+      await flush();
+    });
+    expect(container!.querySelector('[data-testid="handoff-grok-status"]')?.textContent).toContain(
+      i18n.t("chat.handoffProgressSegments", { completed: 2, total: 5 }),
+    );
+    expect(
+      container!.querySelector('[data-testid="handoff-grok-status"] span[title]')?.getAttribute("title"),
+    ).toBe(i18n.t("chat.handoffProgressCallsTooltip", { completed: 2, started: 4, active: 2 }));
+
+    // Out-of-order regression must be ignored.
+    await act(async () => {
+      latestOnProgress?.({ phase: "segments", completed: 1, total: 5, timing: segTiming });
+      await flush();
+    });
+    expect(entry().grokProgress?.completed).toBe(2);
+
+    const mergeTiming = {
+      ...segTiming,
+      elapsedMs: 2200,
+      segmentsMs: 1500,
+      mergingMs: 500,
+      modelCalls: 6,
+      completedModelCalls: 5,
+      activeModelCalls: 1,
+      modelElapsedMs: 3000,
+      lastModelCallMs: 500,
+    };
+    await act(async () => {
+      latestOnProgress?.({ phase: "merging", round: 1, completed: 1, total: 2, timing: mergeTiming });
+      await flush();
+    });
+    expect(container!.querySelector('[data-testid="handoff-grok-status"]')?.textContent).toContain(
+      i18n.t("chat.handoffProgressMerging", { round: 1, completed: 1, total: 2 }),
+    );
+
+    await act(async () => {
+      latestOnProgress?.({
+        phase: "verifying",
+        timing: { ...mergeTiming, elapsedMs: 2500, mergingMs: 800, verifyingMs: 100, completedModelCalls: 6, activeModelCalls: 0 },
+      });
+      await flush();
+    });
+    expect(container!.querySelector('[data-testid="handoff-grok-status"]')?.textContent).toContain(
+      i18n.t("chat.handoffProgressVerifying"),
+    );
+
+    // Clicking lower effort cancels xhigh run, updates effort to medium, and re-distills when the flight ends.
+    await act(async () => {
+      lowerBtn.click();
+      await flush();
+    });
+    expect(ipc.cancelSessionHandoff).toHaveBeenCalledTimes(1);
+    expect(entry().compressionSelection?.effort).toBe("medium");
+    expect(container!.querySelector('[data-testid="handoff-high-effort-hint"]')).toBeNull();
+
+    await act(async () => {
+      first.resolve("stale xhigh summary");
+      await flush();
+    });
+    await vi.waitFor(() => expect(calls).toBe(2));
+    expect(vi.mocked(ipc.summarizeSessionHandoff).mock.calls[1][0]).toEqual(
+      expect.objectContaining({
+        compressionSelection: expect.objectContaining({
+          engine: "codex",
+          model: "gpt-6.1-terra",
+          effort: "medium",
+        }),
+      }),
+    );
+
+    await act(async () => {
+      second.resolve("medium effort summary");
+      await flush();
+    });
+    expect(entry().grokStatus).toBe("done");
+    expect(draft()).toContain("medium effort summary");
+  });
+
+  it("skips trailing CLI rate-limit banners in local and detailed summaries when real replies exist", async () => {
+    vi.spyOn(ipc, "taskSnapshot").mockResolvedValue(emptySnapshot);
+    const rateLimitedState = {
+      ...EMPTY_SESSION,
+      messages: [
+        { seq: 1, ts: "1", role: "user" as const, text: "fix slow handoff" },
+        { seq: 2, ts: "2", role: "assistant" as const, text: "Increased CHUNK_CHARS to 64k and enabled 4x Codex concurrency." },
+        { seq: 3, ts: "3", role: "assistant" as const, text: "> You've hit your 5-hour limit · resets 7:20am (Asia/Singapore)" },
+      ],
+    };
+    useHandoffStore.getState().startHandoff({ ...args, sourceState: rateLimitedState, initialMode: "local" });
+    await flush();
+    expect(draft()).toContain("Increased CHUNK_CHARS to 64k");
+    expect(draft()).not.toContain("You've hit your 5-hour limit");
+
+    useHandoffStore.getState().setCompressionMode(workspacePath, "detailed");
+    expect(draft()).toContain("Increased CHUNK_CHARS to 64k");
+    expect(draft()).not.toContain("You've hit your 5-hour limit");
+
+    // Falls back to the banner only when no real assistant reply exists in the session.
+    const bannerOnlyState = {
+      ...EMPTY_SESSION,
+      messages: [
+        { seq: 1, ts: "1", role: "user" as const, text: "only banner" },
+        { seq: 2, ts: "2", role: "assistant" as const, text: "> You've hit your 5-hour limit · resets 7:20am (Asia/Singapore)" },
+      ],
+    };
+    useHandoffStore.getState().startHandoff({
+      ...args,
+      workspacePath: destination,
+      sourceState: bannerOnlyState,
+      initialMode: "local",
+    });
+    await flush();
+    expect(draft(destination)).toContain("You've hit your 5-hour limit");
   });
 });

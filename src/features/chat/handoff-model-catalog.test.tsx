@@ -4,6 +4,7 @@ import i18n from "@/lib/i18n";
 import { CLI_CONFIG_CHANGED_EVENT, PSEUDO_LOCAL } from "@/features/settings/providers";
 import { publishedCursorCatalog } from "@/components/application/ai-chat/cursor-models";
 import { readHandoffModelCatalog } from "./handoff-model-catalog";
+import type { HandoffCompressionSelection } from "@/lib/ipc";
 
 const mocks = vi.hoisted(() => ({ listEngines: vi.fn(), getCliConfig: vi.fn(), getAppSettings: vi.fn(), listEngineModels: vi.fn(), cursorModelCatalog: vi.fn() }));
 vi.mock("@/lib/ipc", () => ({ ipc: mocks }));
@@ -15,7 +16,7 @@ function deferred<T>() {
   const promise = new Promise<T>(yes => { resolve = yes; });
   return { promise, resolve };
 }
-async function read(value = selection) {
+async function read(value: HandoffCompressionSelection = selection) {
   let result!: Awaited<ReturnType<typeof readHandoffModelCatalog>>;
   await act(async () => { void readHandoffModelCatalog(value).then(value => { result = value; }); });
   return result;
@@ -66,6 +67,21 @@ describe("read-only handoff model catalog", () => {
   it("recomputes local-channel models for the requested provider without appending stale selection", async () => {
     const result = await read({ ...selection, providerId: PSEUDO_LOCAL });
     expect(result.engines[0].models.map(model => model.id)).toEqual(["claude-model", "private/custom"]);
+  });
+
+  it("projects the native AGY model ID and uses its encoded reasoning tier", async () => {
+    mocks.listEngines.mockResolvedValue([{ id: "agy", available: true, enabled: true }]);
+    mocks.getCliConfig.mockResolvedValue({ agy: { current: "vertex", providers: {
+      vertex: { name: "Vertex", model: "gemini-4-argon" },
+    } } });
+    mocks.listEngineModels.mockResolvedValue({ authoritative: true, models: [{ id: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" }] });
+    const selection = { engine: "agy" as const, model: "gemini-4-neon-medium", providerId: PSEUDO_LOCAL };
+    const result = await read(selection);
+    expect(result.selection).toEqual(selection);
+    expect(result.engines).toEqual([expect.objectContaining({
+      id: "agy", available: true, providers: [], efforts: [], defaultSelection: selection,
+      models: [expect.objectContaining({ id: selection.model })],
+    })]);
   });
 
   it("keeps healthy engines selectable when a saved provider is missing and defaults to local configuration", async () => {
@@ -130,5 +146,26 @@ describe("read-only handoff model catalog", () => {
     });
     expect(mocks.getAppSettings).toHaveBeenCalledTimes(reads);
     expect(document.querySelector("[role=dialog]")).toBeNull();
+  });
+
+  it("resolves partial catalog after 6s grace window when one engine hangs while others are ready", async () => {
+    vi.useFakeTimers();
+    const hanging = deferred<unknown>();
+    mocks.listEngines.mockResolvedValue([
+      { id: "claude", available: true, enabled: true },
+      { id: "codex", available: true, enabled: true },
+    ]);
+    mocks.listEngineModels.mockImplementation((engine: string) => {
+      if (engine === "codex") return hanging.promise;
+      return Promise.resolve({ authoritative: true, models: [{ id: "claude-model", name: "Claude" }] });
+    });
+    let result: Awaited<ReturnType<typeof readHandoffModelCatalog>> | undefined;
+    await act(async () => { void readHandoffModelCatalog(selection).then(value => { result = value; }); });
+    expect(result).toBeUndefined();
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_000); });
+    expect(result).toBeDefined();
+    expect(result!.engines.find(e => e.id === "claude")?.available).toBe(true);
+    expect(result!.engines.find(e => e.id === "codex")?.available).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

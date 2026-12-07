@@ -60,7 +60,7 @@ export interface HostTaskCatalogProject {
 }
 
 export interface HostTaskCatalog {
-  /** 0.3.22: exact launch selection and project-member native child routing. 0.3.23: durable image attachments. */
+  /** 0.3.22: exact launch selection and project-member native collaboration routing. 0.3.23: durable image attachments. */
   readonly capabilities?: { readonly existingConversationAttachment?: boolean; readonly nativeCoordination: boolean; readonly images?: boolean; readonly continuousCoordination?: boolean; readonly fixedInstructions?: boolean; readonly immediateMessages?: boolean; readonly coordinatorMessageQueue?: boolean; readonly costReviewDialog?: boolean; readonly composerPrediction?: boolean; readonly coordinatorServiceTier?: boolean; readonly coordinatorInputCostReview?: boolean; readonly costHandoffPreview?: boolean; readonly managedChildCostHandoff?: boolean; readonly managedChildHandoffSelection?: boolean; readonly fullHistoryHandoff?: boolean; readonly coordinatorFullHistoryHandoff?: boolean };
   readonly defaultEngine: string;
   readonly engines: readonly HostTaskCatalogEngine[];
@@ -88,7 +88,7 @@ export interface HostTaskHistoryItem extends HostTaskSessionRef {
   readonly effort: string | null;
   readonly open: boolean;
   readonly status: "idle" | "busy" | "awaiting_permission" | "closed";
-  /** Native child-task parent, when this chat is a host-managed child. */
+  /** Assigning main session, when this chat is a host-managed collaboration session. */
   readonly parent: { readonly engine: string; readonly sessionId: string } | null;
   readonly childCount: number;
   /** This plugin's task requests delivered into this chat. */

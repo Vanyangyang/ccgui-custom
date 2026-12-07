@@ -2,6 +2,7 @@ import i18n from "@/lib/i18n";
 import { invoke } from "@/lib/transport";
 import type { ConfirmationContent } from "./types";
 import type { HostTaskSelection } from "@ccgui/plugin-sdk";
+import type { CodexServiceTier } from "@/lib/codex-service-tier";
 
 interface SessionRef { engine: string; sessionId: string; workspacePath: string; title?: string }
 interface ManagedHandoffContent {
@@ -14,7 +15,12 @@ export function confirmationAppearance() {
 }
 
 /** Read-only content; only the isolated host window can answer the native request. */
-export function managedHandoffConfirmation(source: ManagedHandoffContent, summary: string, targetSelection?: HostTaskSelection): ConfirmationContent {
+export function managedHandoffConfirmation(
+  source: ManagedHandoffContent,
+  summary: string,
+  targetSelection?: HostTaskSelection,
+  codexServiceTier?: CodexServiceTier,
+): ConfirmationContent {
   const label = (ref: SessionRef) => `${ref.engine} / ${ref.sessionId}\n${ref.workspacePath}`;
   return {
     title: i18n.t("crossSession.managedHandoffDialogTitle"),
@@ -25,6 +31,7 @@ export function managedHandoffConfirmation(source: ManagedHandoffContent, summar
       { label: i18n.t("hostConfirmation.model"), value: source.model || "—" },
       ...(targetSelection ? [{ label: i18n.t("crossSession.managedHandoffTargetLabel"),
         value: `${targetSelection.engine} / ${targetSelection.model}\n${i18n.t("hostConfirmation.targetProvider")}: ${targetSelection.providerId}${targetSelection.effort ? `\n${i18n.t("hostConfirmation.targetEffort")}: ${targetSelection.effort}` : ""}` }] : []),
+      ...(codexServiceTier ? [{ label: i18n.t("hostConfirmation.targetServiceTier"), value: codexServiceTier }] : []),
       { label: i18n.t("hostConfirmation.images"), value: i18n.t("hostConfirmation.imageCount", { count: source.imageRefs?.length ?? 0 }) },
     ],
     sections: [

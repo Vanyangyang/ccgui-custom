@@ -14,6 +14,9 @@ pub struct TaskCostApproval {
     /// Exact reviewed attachment identities, never filesystem paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_refs: Vec<String>,
+    /// Preserves the original SendArgs.delivery_mode for exact fingerprint verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_mode: Option<SendDeliveryMode>,
 }
 
 // Fixed safety allowance for starting the next request, not measured latency.
@@ -106,7 +109,7 @@ impl LeaderManager {
         let mut visited = HashSet::new();
         loop {
             if visited.len() >= MAX_DIRECT_BRANCHES {
-                return Err("Task handoff chain exceeds the direct-child limit".into());
+                return Err("Task handoff chain exceeds the direct-collaboration session limit".into());
             }
             if !visited.insert(current.clone()) {
                 return Err("Task handoff chain contains a cycle".into());
@@ -163,7 +166,7 @@ impl LeaderManager {
                         || inner.pending_bindings.contains_key(id))
             })
         {
-            return Err("Task handoff requires the child and descendants to be fully idle".into());
+            return Err("Task handoff requires the collaboration session and descendants to be fully idle".into());
         }
         Ok(())
     }
@@ -179,12 +182,38 @@ impl LeaderManager {
             reviewed_model, operation_id, summary, None)
     }
 
+    #[cfg(test)]
     pub(super) fn reserve_handoff_with_selection(
         &self, parent: &LeaderIdentity, branch_id: &str, request_id: &str,
         source_session_id: &str, reviewed_model: Option<&str>, operation_id: &str, summary: &str,
         target: Option<&crate::plugin_conversations::Selection>,
     ) -> Result<Option<(LeaderBranch, String, String, String)>, String> {
+        self.reserve_handoff_with_options(parent, branch_id, request_id, source_session_id,
+            reviewed_model, operation_id, summary, target, None, None)
+    }
+
+    pub(super) fn reserve_handoff_with_options(
+        &self, parent: &LeaderIdentity, branch_id: &str, request_id: &str,
+        source_session_id: &str, reviewed_model: Option<&str>, operation_id: &str, summary: &str,
+        target: Option<&crate::plugin_conversations::Selection>,
+        codex_service_tier: Option<&str>,
+        claude_ultracode: Option<bool>,
+    ) -> Result<Option<(LeaderBranch, String, String, String)>, String> {
         if let Some(target) = target { crate::plugin_conversations::validate_selection(target)?; }
+        if claude_ultracode.is_some() && target.is_some_and(|t| t.engine != "claude") {
+            return Err("claudeUltracode is only supported when handing off to a Claude collaboration session".into());
+        }
+        let normalized_tier = codex_service_tier
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        if let Some(tier) = normalized_tier {
+            if !crate::engine::valid_codex_service_tier(tier) {
+                return Err("Codex service tier must be default, priority, or ultrafast".into());
+            }
+            if target.is_some_and(|t| t.engine != "codex") {
+                return Err("codexServiceTier is only supported when handing off to a Codex collaboration session".into());
+            }
+        }
         text_limit(branch_id, "branch_id", 128)?;
         text_limit(request_id, "request_id", 128)?;
         text_limit(source_session_id, "source_session_id", 256)?;
@@ -194,9 +223,25 @@ impl LeaderManager {
         }
         let mut inner = self.inner.lock();
         if inner.shutdown || inner.retiring.contains(&(parent.engine.clone(), parent.session_id.clone())) {
-            return Err("Task handoff is unavailable while the coordinator or parent is retiring".into());
+            return Err("Task handoff is unavailable while the coordinator or main session is retiring".into());
         }
-        let source = self.child(&inner, parent, branch_id)?.clone();
+        let mut source = self.child(&inner, parent, branch_id)?.clone();
+        if claude_ultracode.is_some() && target.is_none() && source.branch.engine != "claude" {
+            return Err("claudeUltracode is only supported when handing off to a Claude collaboration session".into());
+        }
+        if let Some(tier) = normalized_tier {
+            if target.is_none() && source.branch.engine != "codex" {
+                return Err("codexServiceTier is only supported when handing off to a Codex collaboration session".into());
+            }
+            if tier == "ultrafast" {
+                let target_provider = target
+                    .map(|t| t.provider_id.as_str())
+                    .or(source.branch.provider_id.as_deref());
+                if crate::config::resolve_provider_read_only("codex", target_provider)?.is_some() {
+                    return Err("Codex ultrafast tier is only available on the native Codex channel".into());
+                }
+            }
+        }
         let mut handoff_identity = json!([
             legacy_key(parent), branch_id, request_id, source_session_id, reviewed_model, operation_id, summary,
         ]);
@@ -206,6 +251,12 @@ impl LeaderManager {
         // Omission preserves the legacy durable fingerprint exactly.
         if let Some(target) = target {
             handoff_identity.as_array_mut().expect("handoff identity").push(json!({ "targetSelection": target }));
+        }
+        if let Some(tier) = normalized_tier {
+            handoff_identity.as_array_mut().expect("handoff identity").push(json!({ "codexServiceTier": tier }));
+        }
+        if let Some(ultracode) = claude_ultracode {
+            handoff_identity.as_array_mut().expect("handoff identity").push(json!({ "claudeUltracode": ultracode }));
         }
         let fingerprint = arguments_fingerprint(&handoff_identity)?;
         if let Some((_, existing)) = inner.branches.iter().find(|(_, record)| {
@@ -226,11 +277,11 @@ impl LeaderManager {
             return Ok(None);
         }
         if source.branch.handoff_to.is_some() {
-            return Err("This child was already handed off by another operation".into());
+            return Err("This collaboration session was already handed off by another operation".into());
         }
         // This also verifies any predecessor link when handing off a successor.
         if self.resolve_child_id(&inner, parent, branch_id)? != branch_id {
-            return Err("Handoff must identify the currently held physical child".into());
+            return Err("Handoff must identify the currently held physical collaboration session".into());
         }
         let request_key = (key(parent), request_id.into());
         let mut held_request = inner.requests.get(&request_key).cloned()
@@ -246,7 +297,7 @@ impl LeaderManager {
                     || delegation.images != source.branch.images
             })
         {
-            return Err("Task cost approval request does not match this child".into());
+            return Err("Task cost approval request does not match this collaboration session".into());
         }
         if source.branch.session_id.as_deref() != Some(source_session_id)
             || source.branch.model.as_deref() != reviewed_model || approval.model.as_deref() != reviewed_model
@@ -265,6 +316,7 @@ impl LeaderManager {
             branch_id: held_request.requested_branch_id.clone().unwrap_or_else(|| branch_id.into()),
             request_id: request_id.into(), message: source.branch.task.clone(),
             images: source.branch.images.iter().map(|image| image.source.clone()).collect(),
+            delivery_mode: approval.delivery_mode.clone(),
         };
         if held_request.arguments_fingerprint.as_deref() != Some(arguments_fingerprint(&encoded(&original_args)?)?.as_str()) {
             return Err("Held task message no longer matches the approved request".into());
@@ -301,9 +353,12 @@ impl LeaderManager {
             self.handoff_idle(&inner, descendant)?;
         }
         if inner.branches.values().filter(|r| belongs(&r.branch, parent) && r.branch.state != "reclaimed").count() >= MAX_DIRECT_BRANCHES {
-            return Err("Task handoff would exceed the retained direct-child limit".into());
+            return Err("Task handoff would exceed the retained direct-collaboration session limit".into());
         }
-        self.spawn_workspace(parent, Some(&source.branch.workspace_path))?;
+        let successor_engine = target
+            .map(|t| t.engine.as_str())
+            .unwrap_or(&source.branch.engine);
+        self.spawn_workspace_for_engine(parent, Some(&source.branch.workspace_path), successor_engine)?;
         let task = format!("[Handoff summary]\n{summary}\n\n[Original pending assignment — preserve all requirements]\n{}", source.branch.task);
         text_limit(&task, "handoff task", MAX_INPUT_CHARS)?;
         let id = uuid::Uuid::new_v4().to_string();
@@ -342,6 +397,7 @@ impl LeaderManager {
         });
         successor.output = Output::default();
         successor.questions.clear();
+        successor.branch.pending_questions.clear();
         successor.plans.clear();
         successor.stopping = false;
         successor.dirty = false;
@@ -350,6 +406,7 @@ impl LeaderManager {
             workspace_path: Some(successor.branch.workspace_path.clone()), request_id: spawn_request_id.clone(),
             engine: successor.branch.engine.clone(), title: successor.branch.title.clone(), task,
             model: successor.branch.model.clone(), effort: successor.branch.effort.clone(), ttl_seconds: None,
+            service_tier: normalized_tier.map(str::to_owned),
             images: successor.branch.images.iter().map(|image| image.source.clone()).collect(),
         };
         let spawn_request = Request {
@@ -358,7 +415,23 @@ impl LeaderManager {
             branch_id: id.clone(), requested_branch_id: None, state: "starting".into(), response: None,
             error: None, projection: None, projection_invalid: false,
         };
-        let mut source = source;
+        // Migrate any queued follow-ups atomically to the handoff successor.
+        let migrated_queued_ids: Vec<String> = source
+            .branch
+            .queued_sends
+            .iter()
+            .map(|q| q.request_id.clone())
+            .collect();
+        successor.branch.queued_sends = std::mem::take(&mut source.branch.queued_sends);
+        let mut migrated_requests = Vec::new();
+        for qid in &migrated_queued_ids {
+            if let Some(mut req) = inner.requests.get(&(key(parent), qid.clone())).cloned() {
+                if req.state == "queued" {
+                    req.branch_id = id.clone();
+                    migrated_requests.push(req);
+                }
+            }
+        }
         source.branch.handoff_to = Some(TaskHandoffLink {
             branch_id: id.clone(), request_id: request_id.into(), operation_id: operation_id.into(),
             payload_fingerprint: fingerprint,
@@ -366,6 +439,7 @@ impl LeaderManager {
         source.branch.state = "handed_off".into();
         source.branch.cost_approval = None;
         source.branch.run_id = None;
+        source.branch.pending_questions.clear();
         source.branch.updated_at = now;
         delegation::sync(&mut source.branch);
         source.dirty = false;
@@ -380,8 +454,52 @@ impl LeaderManager {
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         write_request(&tx, &held_request)?;
         write_request(&tx, &spawn_request)?;
+        for req in &migrated_requests {
+            write_request(&tx, req)?;
+        }
         write_branch(&tx, &source)?;
         write_branch(&tx, &successor)?;
+        if successor.branch.engine == "codex" {
+            let inherited = if source.branch.engine == "codex" {
+                crate::db::codex_session_service_tier::resolve_child(
+                    &tx,
+                    Some(&source.branch.id),
+                    source.branch.session_id.as_deref(),
+                )?
+            } else {
+                None
+            };
+            let successor_tier = normalized_tier.map(str::to_owned).or(inherited);
+            let custom_channel = crate::config::resolve_provider_read_only(
+                "codex",
+                successor.branch.provider_id.as_deref(),
+            )
+            .ok()
+            .flatten()
+            .is_some();
+            let filtered = crate::engine::codex::configured_service_tier(
+                successor_tier.as_deref(),
+                custom_channel,
+            );
+            crate::db::codex_session_service_tier::set_branch(
+                &tx,
+                &id,
+                filtered.as_deref(),
+            )?;
+        }
+        if successor.branch.engine == "claude" {
+            let inherited = if source.branch.engine == "claude" {
+                crate::db::resolve_branch_claude_ultracode(
+                    &tx,
+                    &source.branch.id,
+                    source.branch.session_id.as_deref(),
+                )?
+            } else {
+                None
+            };
+            let successor_ultracode = claude_ultracode.or(inherited);
+            crate::db::set_branch_claude_ultracode_tx(&tx, &id, successor_ultracode)?;
+        }
         tx.commit().map_err(|e| e.to_string())?;
         let branch = successor.branch.clone();
         let permission = successor.permission.clone();
@@ -389,6 +507,9 @@ impl LeaderManager {
         inner.branches.insert(id.clone(), successor);
         inner.requests.insert(request_key, held_request);
         inner.requests.insert((key(parent), spawn_request_id.clone()), spawn_request);
+        for req in migrated_requests {
+            inner.requests.insert((key(parent), req.request_id.clone()), req);
+        }
         inner.runs.insert(run_id.clone(), Run {
             engine: branch.engine.clone(), session_id: None, workspace_path: branch.workspace_path.clone(),
             permission: permission.clone(), branch_id: Some(id), leader_eligible: true,
@@ -534,10 +655,12 @@ impl LeaderManager {
             cache,
             model: record.branch.model.clone(),
             image_refs: attachments::refs(&record.branch.images),
+            delivery_mode: args.delivery_mode.clone(),
         });
         delegation::begin(&mut record.branch, &args.request_id);
         record.output = Output::default();
         record.questions.clear();
+        record.branch.pending_questions.clear();
         record.plans.clear();
         record.dirty = false;
         let response = held_response(&args.request_id, &record.branch)?;
@@ -636,7 +759,7 @@ impl LeaderManager {
             .retiring
             .contains(&(parent.engine.clone(), parent.session_id.clone()))
         {
-            return Err("Parent chat is being archived or deleted".into());
+            return Err("Main session is being archived or deleted".into());
         }
         let record = self.child(&inner, parent, branch_id)?;
         let request = inner
@@ -647,7 +770,7 @@ impl LeaderManager {
             return Err("Task cost approval request does not match this branch".into());
         }
         if request.state == "handed_off" {
-            return Err("This cost approval was already handed off to a new child".into());
+            return Err("This cost approval was already handed off to a new collaboration session".into());
         }
         if request.state != "awaiting_cost_approval" {
             return Ok(None);
@@ -661,7 +784,7 @@ impl LeaderManager {
             return Err("Task cost approval request does not match this branch".into());
         }
         if fenced(&record.branch.state) || record.stopping {
-            return Err("Child is being stopped or reclaimed".into());
+            return Err("Collaboration session is being stopped or reclaimed".into());
         }
         if !approve {
             self.cancel_held_send(&mut inner, parent, branch_id)?;
@@ -717,7 +840,7 @@ impl LeaderManager {
             .branch
             .session_id
             .as_deref()
-            .ok_or("Child has no native session identity")?;
+            .ok_or("Collaboration session has no native session identity")?;
         archive::ensure_available(&inner, &record.branch.engine, session, Some(branch_id))?;
         if inner
             .retiring
@@ -732,7 +855,7 @@ impl LeaderManager {
             })
         {
             return Err(
-                "Child is still running or being reclaimed; wait or stop it before sending".into(),
+                "Collaboration session is still running or being reclaimed; wait or stop it before sending".into(),
             );
         }
         let permission = record.permission.clone();
@@ -741,6 +864,7 @@ impl LeaderManager {
             request_id: request_id.into(),
             message: record.branch.task.clone(),
             images: record.branch.images.iter().map(|image| image.source.clone()).collect(),
+            delivery_mode: approval.delivery_mode.clone(),
         };
         let arguments = encoded(&SendArgs {
             branch_id: request.requested_branch_id.clone().unwrap_or_else(|| branch_id.into()),

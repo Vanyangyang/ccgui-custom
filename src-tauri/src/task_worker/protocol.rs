@@ -21,6 +21,8 @@ pub struct WorkerConfig {
     pub schema_hash: String,
     #[serde(default)]
     pub host_context: Option<crate::host_chat::WorkerHostContext>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cli_search_paths: Vec<PathBuf>,
 }
 
 /// Persisted only inside the private, profile-bound worker directory.
@@ -82,6 +84,8 @@ pub enum Command {
     AnswerQuestion {
         question_id: String,
         answers: Option<Value>,
+        #[serde(default)]
+        require_non_approval: bool,
     },
     Plan {
         plan_id: String,

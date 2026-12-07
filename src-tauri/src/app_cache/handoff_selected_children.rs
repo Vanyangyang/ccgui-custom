@@ -4,6 +4,7 @@ use super::full_handoff::{self, SourceStamp, MAX_TEXT_BYTES};
 use crate::db::Db;
 use crate::leader::{same_workspace, LeaderArchivedGroup, LeaderBranch, LeaderIdentity, LeaderSnapshot};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_SELECTED_CHILD_BRANCHES: usize = 64;
 
@@ -193,7 +194,7 @@ fn normalize_branch_ids(raw_ids: &[String]) -> Result<Vec<&str>, String> {
 
 fn format_branch_state(branch: &LeaderBranch) -> &'static str {
     match branch.state.as_str() {
-        "completed" => "子任务报告完成（尚未验收）",
+        "completed" => "协作会话报告完成（尚未验收）",
         "running" | "starting" => "运行中快照（过程内容）",
         "waiting" => "等待输入或审批",
         "awaiting_cost_approval" => "等待成本确认",
@@ -219,7 +220,7 @@ fn format_fallback_section(index: usize, branch: &LeaderBranch) -> String {
     };
     let expired = if branch.expired { " | 已到检查期限" } else { "" };
     let mut section = format!(
-        "### 所选子对话 {}：{}（{} | 状态：{}{} | 任务账本记录）\n",
+        "### 所选协作会话 {}：{}（{} | 状态：{}{} | 任务账本记录）\n",
         index + 1,
         title,
         ref_label,
@@ -246,6 +247,7 @@ fn format_fallback_section(index: usize, branch: &LeaderBranch) -> String {
     section
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn resolve_selected_child_histories(
     db: &Db,
     snapshot: &LeaderSnapshot,
@@ -254,6 +256,28 @@ pub(super) fn resolve_selected_child_histories(
     source_workspace_path: Option<&str>,
     selected_branch_ids: &[String],
     primary_text_bytes: usize,
+) -> Result<(String, Vec<VerifiedChildStamp>), String> {
+    resolve_selected_child_histories_cancellable(
+        db,
+        snapshot,
+        source_engine,
+        source_session_id,
+        source_workspace_path,
+        selected_branch_ids,
+        primary_text_bytes,
+        None,
+    )
+}
+
+pub(super) fn resolve_selected_child_histories_cancellable(
+    db: &Db,
+    snapshot: &LeaderSnapshot,
+    source_engine: &str,
+    source_session_id: &str,
+    source_workspace_path: Option<&str>,
+    selected_branch_ids: &[String],
+    primary_text_bytes: usize,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(String, Vec<VerifiedChildStamp>), String> {
     let ordered_ids = normalize_branch_ids(selected_branch_ids)?;
     if ordered_ids.is_empty() {
@@ -271,60 +295,94 @@ pub(super) fn resolve_selected_child_histories(
         chosen.push(branch);
     }
 
+    // Batch-resolve all child session file paths in one call (triggering at most
+    // ONE full workspace rescan across the entire selected child set).
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err("handoff cancelled".into());
+    }
+    let child_keys: Vec<(&str, &str)> = chosen
+        .iter()
+        .filter_map(|branch| {
+            branch
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|sid| (branch.engine.as_str(), sid))
+        })
+        .collect();
+    let resolved_paths = if child_keys.is_empty() {
+        HashMap::new()
+    } else {
+        crate::history::reader::resolve_session_file_paths_batch(db, &child_keys)?
+    };
+
     let mut sections = String::new();
     let mut stamps = Vec::new();
     for (idx, branch) in chosen.into_iter().enumerate() {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("handoff cancelled".into());
+        }
         if idx > 0 {
             sections.push_str("\n\n");
         }
         let section = match branch.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(child_sid) => match full_handoff::read_saved_history(db, &branch.engine, child_sid) {
-                Ok((history_text, stamp)) => {
-                    if !matches!(branch.state.as_str(), "starting" | "running") {
-                        stamps.push(VerifiedChildStamp {
-                            engine: branch.engine.clone(),
-                            session_id: child_sid.to_owned(),
-                            stamp,
-                        });
-                    }
-                    let ref_label = format!("{}/{child_sid}", branch.engine);
-                    let title = if branch.title.trim().is_empty() {
-                        ref_label.as_str()
-                    } else {
-                        branch.title.trim()
-                    };
-                    let expired = if branch.expired { " | 已到检查期限" } else { "" };
-                    let mut text = format!(
-                        "### 所选子对话 {}：{}（{} | 状态：{}{}）\n",
-                        idx + 1,
-                        title,
-                        ref_label,
-                        format_branch_state(branch),
-                        expired,
-                    );
-                    if let Some(error) = branch.error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        text.push_str("任务错误：");
-                        text.push_str(error);
-                        text.push('\n');
-                    }
-                    text.push_str(history_text.trim_end());
-                    text.push('\n');
-                    text
-                }
-                Err(err)
-                    if err.contains("saved session not found")
-                        || err.contains("saved visible history is empty") =>
-                {
+            Some(child_sid) => {
+                // Skip redundant disk rescans for branches whose session file still
+                // does not exist after the single batch scan above.
+                let found = resolved_paths.contains_key(&(branch.engine.clone(), child_sid.to_owned()));
+                if !found {
                     format_fallback_section(idx, branch)
+                } else {
+                    match full_handoff::read_saved_history_cancellable(db, &branch.engine, child_sid, cancel) {
+                        Ok((history_text, stamp)) => {
+                            if !matches!(branch.state.as_str(), "starting" | "running") {
+                                stamps.push(VerifiedChildStamp {
+                                    engine: branch.engine.clone(),
+                                    session_id: child_sid.to_owned(),
+                                    stamp,
+                                });
+                            }
+                            let ref_label = format!("{}/{child_sid}", branch.engine);
+                            let title = if branch.title.trim().is_empty() {
+                                ref_label.as_str()
+                            } else {
+                                branch.title.trim()
+                            };
+                            let expired = if branch.expired { " | 已到检查期限" } else { "" };
+                            let mut text = format!(
+                                "### 所选协作会话 {}：{}（{} | 状态：{}{}）\n",
+                                idx + 1,
+                                title,
+                                ref_label,
+                                format_branch_state(branch),
+                                expired,
+                            );
+                            if let Some(error) = branch.error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                text.push_str("任务错误：");
+                                text.push_str(error);
+                                text.push('\n');
+                            }
+                            text.push_str(history_text.trim_end());
+                            text.push('\n');
+                            text
+                        }
+                        Err(err)
+                            if err.contains("saved session not found")
+                                || err.contains("saved visible history is empty") =>
+                        {
+                            format_fallback_section(idx, branch)
+                        }
+                        Err(err)
+                            if matches!(branch.state.as_str(), "starting" | "running")
+                                && err.contains("kept changing") =>
+                        {
+                            format_fallback_section(idx, branch)
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
-                Err(err)
-                    if matches!(branch.state.as_str(), "starting" | "running")
-                        && err.contains("kept changing") =>
-                {
-                    format_fallback_section(idx, branch)
-                }
-                Err(err) => return Err(err),
-            },
+            }
             None => format_fallback_section(idx, branch),
         };
         sections.push_str(&section);
@@ -342,7 +400,8 @@ pub(super) fn verify_selected_child_stamps(
     stamps: &[VerifiedChildStamp],
 ) -> Result<(), String> {
     for item in stamps {
-        full_handoff::ensure_saved_history_unchanged(db, &item.engine, &item.session_id, &item.stamp)?;
+        full_handoff::ensure_saved_history_unchanged(db, &item.engine, &item.session_id, &item.stamp)
+            .map_err(|error| format!("selected handoff child {}/{}: {error}", item.engine, item.session_id))?;
     }
     Ok(())
 }
@@ -380,6 +439,8 @@ mod tests {
             delegation: None,
             handoff_to: None,
             handoff_from: None,
+            queued_sends: Vec::new(),
+            pending_questions: Vec::new(),
         }
     }
 
@@ -393,7 +454,9 @@ mod tests {
         let snapshot = LeaderSnapshot {
             leaders: Vec::new(),
             branches: vec![b1, b2, foreign],
+            branch_permissions: Default::default(),
             archived_groups: Vec::new(),
+            return_budgets: Default::default(),
         };
 
         // From parent session: select only b2
@@ -482,7 +545,9 @@ mod tests {
         let snapshot = LeaderSnapshot {
             leaders: Vec::new(),
             branches: vec![b_saved, b_no_file],
+            branch_permissions: Default::default(),
             archived_groups: Vec::new(),
+            return_budgets: Default::default(),
         };
 
         let (resolved, stamps) = resolve_selected_child_histories(
@@ -502,9 +567,17 @@ mod tests {
         assert!(resolved.contains("Ledger report for b-fallback"));
         verify_selected_child_stamps(&db, &stamps).unwrap();
 
+        // Usage/bookkeeping appends do not change the selected child's input.
+        use std::io::Write;
+        let mut append = std::fs::OpenOptions::new().append(true).open(&child_file).unwrap();
+        writeln!(append, "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\"}}}}").unwrap();
+        drop(append);
+        verify_selected_child_stamps(&db, &stamps).unwrap();
+
         // Mutating the saved child session invalidates stamp verification
         std::fs::write(&child_file, "{}\n").unwrap();
-        assert!(verify_selected_child_stamps(&db, &stamps).is_err());
+        let error = verify_selected_child_stamps(&db, &stamps).unwrap_err();
+        assert!(error.contains("selected handoff child codex/child-saved"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

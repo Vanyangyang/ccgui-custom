@@ -56,6 +56,26 @@ function threadParticipant(threadId?: string, workspacePath?: string, leaderBran
 
 // Transient emphasis only; never changes selection, disclosure or read state.
 const useCommsEmphasis = create<{ owner?: string; participant?: CrossSessionParticipant }>(() => ({}));
+const noRecords: CrossSessionCommunicationRecord[] = [];
+const recordsByParticipant = new WeakMap<CrossSessionCommunicationRecord[], Map<string, CrossSessionCommunicationRecord[]>>();
+
+function participantRecords(records: CrossSessionCommunicationRecord[], key: string) {
+  let index = recordsByParticipant.get(records);
+  if (!index) {
+    index = new Map();
+    for (const record of records) {
+      const sender = crossSessionParticipantKey(record.sender);
+      const target = crossSessionParticipantKey(record.target);
+      for (const side of sender === target ? [sender] : [sender, target]) {
+        const entries = index.get(side);
+        if (entries) entries.push(record);
+        else index.set(side, [record]);
+      }
+    }
+    recordsByParticipant.set(records, index);
+  }
+  return index.get(key) ?? noRecords;
+}
 
 export function useCrossSessionThreadActivity(
   threadId?: string,
@@ -64,29 +84,64 @@ export function useCrossSessionThreadActivity(
 ) {
   const { t } = useTranslation();
   const participant = threadParticipant(threadId, workspacePath, leaderBranch);
-  const records = useCrossSessionActivityStore(useShallow((state) => participant
-    ? state.records.filter((record) => crossSessionRecordMatchesParticipant(record, participant)) : []));
+  const participantKey = participant ? crossSessionParticipantKey(participant) : undefined;
+  const records = useCrossSessionActivityStore(useShallow(state => participantKey
+    ? participantRecords(state.records, participantKey) : noRecords));
   const emphasized = useCommsEmphasis((state) => state.participant);
-  const active = records.find((record) => record.status === "awaiting_cost_approval") ??
-    records.find((record) => isCrossSessionPendingRecord(record));
-  const outgoing = !!active && !!participant && crossSessionParticipantKey(active.sender) === crossSessionParticipantKey(participant);
-  const other = active ? outgoing ? active.target : active.sender : undefined;
+  const pickActive = (list: CrossSessionCommunicationRecord[]) =>
+    list.find((record) => record.status === "awaiting_cost_approval") ??
+    list.find((record) => isCrossSessionPendingRecord(record));
+  const active = pickActive(records);
+  const nonSubtask = pickActive(records.filter((record) => record.kind !== "subtask"));
+  const otherParticipant = (record?: CrossSessionCommunicationRecord) => {
+    if (!record || !participant) return undefined;
+    return crossSessionParticipantKey(record.sender) === crossSessionParticipantKey(participant)
+      ? record.target : record.sender;
+  };
+  const other = otherParticipant(active);
+  const nonSubtaskOther = otherParticipant(nonSubtask);
   const title = useChatStore((state) => other ? resolveParticipantLabel(other, state.sessions) : "");
-  const isSubtask = active?.kind === "subtask";
-  const summary = active?.mailbox ? `${t("crossSession.inboxWith", { title })} · ${t(`crossSession.mailboxPhase.${active.mailbox.phase}`)}${active.mailbox.waitReason ? ` · ${t(`crossSession.mailboxWait.${active.mailbox.waitReason}`)}` : ""}` : active ? t(active.status === "awaiting_cost_approval" ? "crossSession.rowAwaitingCostApproval" :
-    active.status === "awaiting_permission" ? "crossSession.rowAwaitingPermission" :
-    outgoing ? (isSubtask ? "crossSession.rowDelegating" : "crossSession.rowAsking") :
-    active.status === "executing" ? (isSubtask ? "crossSession.rowSubtaskRunning" : "crossSession.rowReplying") :
-    (isSubtask ? "crossSession.rowSubtaskStarting" : "crossSession.rowReceiving"), { title }) : undefined;
+  const nonSubtaskTitle = useChatStore((state) => nonSubtaskOther ? resolveParticipantLabel(nonSubtaskOther, state.sessions) : "");
+  const formatSummary = (record: CrossSessionCommunicationRecord | undefined, otherTitle: string) => {
+    if (!record || !participant) return undefined;
+    if (record.mailbox) {
+      return `${t("crossSession.inboxWith", { title: otherTitle })} · ${t(`crossSession.mailboxPhase.${record.mailbox.phase}`)}${record.mailbox.waitReason ? ` · ${t(`crossSession.mailboxWait.${record.mailbox.waitReason}`)}` : ""}`;
+    }
+    const outgoing = crossSessionParticipantKey(record.sender) === crossSessionParticipantKey(participant);
+    const isSubtask = record.kind === "subtask";
+    return t(record.status === "awaiting_cost_approval" ? "crossSession.rowAwaitingCostApproval" :
+      record.status === "awaiting_permission" ? "crossSession.rowAwaitingPermission" :
+      outgoing ? (isSubtask ? "crossSession.rowDelegating" : "crossSession.rowAsking") :
+      record.status === "executing" ? (isSubtask ? "crossSession.rowSubtaskRunning" : "crossSession.rowReplying") :
+      (isSubtask ? "crossSession.rowSubtaskStarting" : "crossSession.rowReceiving"), { title: otherTitle });
+  };
+  const summary = formatSummary(active, title);
+  const nonSubtaskSummary = formatSummary(nonSubtask, nonSubtaskTitle);
   const related = !!participant && !!emphasized && crossSessionParticipantKey(participant) !== crossSessionParticipantKey(emphasized) &&
     records.some((record) => crossSessionRecordMatchesParticipant(record, emphasized) && isCrossSessionPendingRecord(record));
-  return { active: !!active, summary, related };
+  return {
+    active: !!active,
+    summary,
+    nonSubtaskActive: !!nonSubtask,
+    nonSubtaskSummary,
+    related,
+  };
 }
 
 function StatusIcon({ status, mailbox }: Pick<CrossSessionCommunicationRecord, "status" | "mailbox">) {
-  if (mailbox) return mailbox.phase === "uncertain" || mailbox.phase === "deferred"
-    ? <CircleAlert className="size-3 shrink-0 text-text-warning-primary" aria-hidden />
-    : <Clock className="size-3 shrink-0 text-text-tertiary" aria-hidden />;
+  if (mailbox) {
+    if (mailbox.disposition?.by === "human" || mailbox.phase === "handled" ||
+      (mailbox.phase === "consumed" && mailbox.waitReason !== "constraint_unconfirmed")) {
+      return <Check className="size-3 shrink-0 text-notification-success-foreground" aria-hidden />;
+    }
+    if (mailbox.phase === "retrieved" && status === "executing") {
+      return <span className="sidebar-thread-status sidebar-thread-status-processing" aria-hidden />;
+    }
+    if (mailbox.phase === "uncertain" || mailbox.waitReason === "constraint_unconfirmed" || mailbox.waitReason === "processing_unconfirmed") {
+      return <CircleAlert className="size-3 shrink-0 text-text-warning-primary" aria-hidden />;
+    }
+    return <Clock className="size-3 shrink-0 text-text-tertiary" aria-hidden />;
+  }
   if (status === "failed" || status === "unknown" || status === "awaiting_permission" || status === "awaiting_cost_approval") {
     return <CircleAlert className={cx("size-3 shrink-0", status === "failed" ? "text-notification-error" : "text-text-warning-primary")} aria-hidden />;
   }
@@ -117,10 +172,11 @@ export function CrossSessionThreadIndicator({
 
 function CommsPopover({ participant }: { participant?: CrossSessionParticipant }) {
   const { t } = useTranslation();
+  const participantKey = participant ? crossSessionParticipantKey(participant) : undefined;
   // Only matching records update a row; streaming in other conversations does
   // not invalidate every sidebar row or the chat's regular status indicator.
-  const records = useCrossSessionActivityStore(useShallow((state) => participant
-    ? state.records.filter((record) => crossSessionRecordMatchesParticipant(record, participant))
+  const records = useCrossSessionActivityStore(useShallow(state => participantKey
+    ? participantRecords(state.records, participantKey)
     : state.records));
   const popover = usePopoverState();
   const emphasisOwner = useId();
@@ -135,7 +191,6 @@ function CommsPopover({ participant }: { participant?: CrossSessionParticipant }
   // records available in the overview without leaving marks on either row.
   const activeRecords = records.filter((record) => isCrossSessionPendingRecord(record));
   const activeCount = activeRecords.length;
-  const participantKey = participant ? crossSessionParticipantKey(participant) : undefined;
   useEffect(() => {
     if (!activeCount) clearEmphasis();
   }, [activeCount, emphasisOwner]);
@@ -337,7 +392,11 @@ function CommsDetails({ records, participant, onClose }: {
             </button>}
           </div>
         </div>
-        {record.mailbox && <p className="text-caption-1-regular text-text-secondary">{t(`crossSession.mailboxKind.${record.mailbox.kind}`)}{record.mailbox.waitReason && ` · ${t(`crossSession.mailboxWait.${record.mailbox.waitReason}`)}`}</p>}
+        {record.mailbox && <p className="text-caption-1-regular text-text-secondary">
+          {t(`crossSession.mailboxKind.${record.mailbox.kind}`)}
+          {record.mailbox.waitReason && ` · ${t(`crossSession.mailboxWait.${record.mailbox.waitReason}`)}`}
+          {record.mailbox.disposition && ` · ${t(`crossSession.mailboxDisposition.${record.mailbox.disposition.action}`)}`}
+        </p>}
         <p hidden={!!record.mailbox && !cardExpanded} data-testid="cross-session-card-prompt" className={cx("whitespace-pre-wrap text-caption-1-regular text-text-secondary [overflow-wrap:anywhere]", !record.mailbox && !cardExpanded && "line-clamp-3")}>
           <span className="font-medium">{t(record.mailbox ? "crossSession.inboxOriginal" : record.kind === "subtask" ? "crossSession.subtaskPromptLabel" : "crossSession.promptLabel")}： </span>{record.message}
         </p>
@@ -347,7 +406,9 @@ function CommsDetails({ records, participant, onClose }: {
           <span className="whitespace-pre-wrap [overflow-wrap:anywhere]">{record.replyText}</span>
           {record.truncated && <span className="text-text-tertiary">{t("crossSession.truncated")}</span>}
         </div>}
+        {record.interjectedDuringRun && <p className="text-caption-2-medium text-text-tertiary">{t("crossSession.interjectedDuringRunNotice")}</p>}
         {record.mailbox?.impactReview && <p hidden={!cardExpanded} data-testid="cross-session-impact-review" className="whitespace-pre-wrap text-caption-1-regular text-text-secondary [overflow-wrap:anywhere]">{t("crossSession.inboxImpactReview")}： {record.mailbox.impactReview}</p>}
+        {record.mailbox?.observedTools && record.mailbox.observedTools.length > 0 && <p hidden={!cardExpanded} data-testid="cross-session-observed-tools" className="whitespace-pre-wrap text-caption-1-regular text-text-secondary [overflow-wrap:anywhere]">{t("crossSession.observedToolsLabel")}： {record.mailbox.observedTools.join(", ")}</p>}
         {record.error && <p role="alert" className="text-caption-1-regular text-notification-error [overflow-wrap:anywhere]">{localizeRunError(record.error, t)}</p>}
       </section>;
     })}

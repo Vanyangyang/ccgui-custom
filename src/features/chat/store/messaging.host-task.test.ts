@@ -3,6 +3,8 @@ import { createMessagingActions } from "./messaging";
 import { backgroundDraftBlockReason, createTabActions, isBackgroundDraftAvailable } from "./tabs";
 import { handleEngineEvents, settledRuns, settledRunOutcomes, settleOrphanedRuns } from "./engine-events";
 import { useSidechatStore } from "@/features/sidechat/store";
+import { registerLeaderBranchesReader } from "../components/child-service-tier";
+import { PSEUDO_LOCAL } from "@/features/settings/providers";
 import { getConversationModeState } from "@/features/plugins/conversation/state";
 import { EMPTY_SESSION, adoptedDraftKeys, runRouting, flushPendingStreams, reconcileOrphanRuns } from "./stream";
 import { hasPendingHostEngine, hostPendingKey } from "./host-pending-chat";
@@ -202,15 +204,53 @@ describe("independent host first turn", () => {
   });
   it("stops a private run before ACK and repeats the stop after late native registration", async () => {
     const f = independent(), response = Promise.withResolvers<{ runId: string; sessionId: string | null }>();
+    mocks.ipc.interruptSession.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
     mocks.ipc.sendMessage.mockReturnValueOnce(response.promise);
     const sending = f.actions.send("stop this", [], f.options, f.target);
     await vi.waitFor(() => expect(mocks.ipc.sendMessage).toHaveBeenCalledOnce());
     await f.actions.interrupt(undefined, f.runId);
     expect(mocks.ipc.interruptSession).toHaveBeenCalledWith(f.runId);
     response.resolve({ runId: f.runId, sessionId: f.nativeId }); await sending;
-    expect(mocks.ipc.interruptSession).toHaveBeenCalledWith(f.nativeId);
-    expect(f.get().bySession[sessionKey("agy", f.nativeId, "")].interrupted).toBe(true);
+    expect(mocks.ipc.interruptSession).toHaveBeenNthCalledWith(2, f.runId);
+    const nativeKey = sessionKey("agy", f.nativeId, "");
+    expect(f.get().bySession[nativeKey]).toMatchObject({ streaming: true, queueParked: true });
+    expect(runRouting.get(f.runId)).toBe(nativeKey);
+    handleEngineEvents([f.event("done", 2, { usage: null, interrupted: true }, f.nativeId)], f.deps);
+    expect(f.get().bySession[nativeKey].streaming).toBe(false);
     expect(runRouting.has(f.runId)).toBe(false); f.protectedState();
+  });
+  it("settles a private run when both pre-registration and registered cancellation return false", async () => {
+    const f = independent(), response = Promise.withResolvers<{ runId: string; sessionId: string | null }>();
+    mocks.ipc.interruptSession.mockResolvedValueOnce(false).mockResolvedValueOnce(false);
+    mocks.ipc.sendMessage.mockReturnValueOnce(response.promise);
+    const sending = f.actions.send("stop missing run", [], f.options, f.target);
+    await vi.waitFor(() => expect(mocks.ipc.sendMessage).toHaveBeenCalledOnce());
+    await f.actions.interrupt(undefined, f.runId);
+    expect(f.get().bySession[f.privateKey]).toMatchObject({ streaming: true, queueParked: true });
+    response.resolve({ runId: f.runId, sessionId: f.nativeId });
+    await sending;
+    expect(mocks.ipc.interruptSession).toHaveBeenCalledTimes(2);
+    expect(mocks.ipc.interruptSession).toHaveBeenNthCalledWith(2, f.runId);
+    expect(f.get().bySession[sessionKey("agy", f.nativeId, "")]).toMatchObject({ streaming: false, interrupted: true });
+    expect(runRouting.has(f.runId)).toBe(false);
+    f.protectedState();
+  });
+  it("does not retry the same run ID when registration wins against an in-flight false cancellation", async () => {
+    const f = independent(), response = Promise.withResolvers<{ runId: string; sessionId: string | null }>();
+    const cancellation = Promise.withResolvers<boolean>();
+    mocks.ipc.interruptSession.mockReturnValueOnce(cancellation.promise);
+    mocks.ipc.sendMessage.mockReturnValueOnce(response.promise);
+    const sending = f.actions.send("stop racing registration", [], f.options, f.target);
+    await vi.waitFor(() => expect(mocks.ipc.sendMessage).toHaveBeenCalledOnce());
+    const stopping = f.actions.interrupt(undefined, f.runId);
+    response.resolve({ runId: f.runId, sessionId: f.nativeId });
+    await sending;
+    cancellation.resolve(false);
+    await stopping;
+    expect(mocks.ipc.interruptSession).toHaveBeenCalledExactlyOnceWith(f.runId);
+    expect(f.get().bySession[sessionKey("agy", f.nativeId, "")]).toMatchObject({ streaming: false, interrupted: true });
+    expect(runRouting.has(f.runId)).toBe(false);
+    f.protectedState();
   });
   it("does not use a concurrent user pending run as the origin of a mismatched task run", async () => {
     const f = independent(), response = Promise.withResolvers<{ runId: string; sessionId: string | null }>();
@@ -227,7 +267,7 @@ describe("independent host first turn", () => {
     expect(runRouting.get("user-run")).toBe(f.userKey);
     expect(f.get().bySession[f.privateKey].queueParked).toBe(true);
   });
-  it("a stopped private run's late ACK cannot interrupt a successor on its native session", async () => {
+  it.each(["both", "throughput", "route"])("a stopped private run's late ACK cannot interrupt a successor on its native session (%s)", async evidence => {
     const f = independent(), response = Promise.withResolvers<{ runId: string; sessionId: string | null }>();
     mocks.ipc.sendMessage.mockReturnValueOnce(response.promise);
     const sending = f.actions.send("original", [], f.options, f.target);
@@ -236,12 +276,16 @@ describe("independent host first turn", () => {
     handleEngineEvents([f.event("done", 2, { usage: null }, f.nativeId)], f.deps);
     const nativeKey = sessionKey("agy", f.nativeId, "");
     expect(settledRunOutcomes.get(f.runId)).toEqual({ key: nativeKey, status: "cancelled" });
-    f.get().bySession[nativeKey].throughput = { runId: "successor", startedAt: Date.now() } as never;
+    if (evidence !== "route") f.get().bySession[nativeKey].throughput = { runId: "successor", startedAt: Date.now() } as never;
     f.get().bySession[nativeKey].streaming = true; f.get().bySession[nativeKey].interrupted = true;
-    runRouting.set("successor", nativeKey);
+    if (evidence !== "throughput") runRouting.set("successor", nativeKey);
+    const successorState = f.get().bySession[nativeKey];
     response.resolve({ runId: f.runId, sessionId: f.nativeId }); await sending;
     expect(mocks.ipc.interruptSession).not.toHaveBeenCalledWith(f.nativeId);
-    expect(runRouting.get("successor")).toBe(nativeKey); f.protectedState();
+    expect(mocks.ipc.interruptSession).toHaveBeenCalledExactlyOnceWith(f.runId);
+    expect(f.get().bySession[nativeKey]).toBe(successorState);
+    if (evidence !== "throughput") expect(runRouting.get("successor")).toBe(nativeKey);
+    f.protectedState();
   });
 });
 
@@ -260,6 +304,36 @@ describe("host continuation native delivery seam", () => {
     });
     return { ...f, tab, key: k };
   }
+  it.each([true, false])("uses the latest context snapshot arriving during the durable fence for follow-up and rollback (accepted=%s)", async accepted => {
+    const f = streaming("claude");
+    const snapshot = (used: number) => ({
+      context_usage_kind: "current_context", context_usage_source: "acp_usage_update",
+      context_usage: { input_tokens: used, output_tokens: 0 }, model_context_window: 1_000_000,
+    });
+    f.get().bySession[f.key].usage = snapshot(10_000);
+    let latest: unknown;
+    mocks.ipc.sendFollowUp.mockImplementationOnce(async () => {
+      expect(f.get().bySession[f.key].usage).toMatchObject({ ...snapshot(40_000), context_usage_stale: true });
+      return accepted;
+    });
+    const pending = f.actions.sendWhileBusy("new request", [], { requestedRunId: "next", hostContinuation: {
+      beforeDelivery: async () => {
+        await Promise.resolve();
+        // Exercise the shared mutation/rollback with an ACP-shaped retained reading.
+        f.set((state: ChatStore) => ({ bySession: { ...state.bySession,
+          [f.key]: { ...state.bySession[f.key], usage: snapshot(40_000) },
+        } }));
+        latest = f.get().bySession[f.key].usage;
+      }, onReceived: vi.fn(),
+    } }, f.tab);
+    if (accepted) await pending;
+    else {
+      await expect(pending).rejects.toBeInstanceOf(HostChatBusyError);
+      expect(f.get().bySession[f.key].usage).toBe(latest);
+      expect(f.get().bySession[f.key].usage).not.toHaveProperty("context_usage_stale");
+    }
+    expect(f.get().bySession[f.key].usage).toMatchObject(snapshot(40_000));
+  });
   it.each(["codex", "claude"])("trusted parent input precedes queued user rows without consuming them: %s", async engine => {
     const f = streaming(engine);
     const queued = { id: "user-pending", text: "user draft", images: [], queuedAt: 1 };
@@ -778,4 +852,40 @@ it("does not inherit a stale draft provider when the accepted default is empty",
   const f = fixture({ openTabs: [user, draft], bySession: { [draftKey]: { ...EMPTY_SESSION, messages: [], queue: [], activeProvider: "stale-channel" } } });
   expect(f.tabs.openBackgroundDraft("claude", "G:/task", { defaultProvider: null })).toBe(false);
   expect(f.get().bySession[draftKey].activeProvider).toBe("stale-channel");
+});
+
+describe("managed Codex collaboration session service tier", () => {
+  it("defaults managed Codex child sends to default, honors stored ultrafast on native channel, and suppresses ultrafast on custom relay", async () => {
+    const childTab = { engine: "codex", sessionId: "codex-child-1", workspacePath: "G:/two" };
+    const childKey = sessionKey("codex", "codex-child-1", "G:/two");
+    registerLeaderBranchesReader(() => [{
+      id: "branch-codex-1", parentEngine: "claude", parentSessionId: user.sessionId, parentWorkspacePath: user.workspacePath,
+      workspacePath: "G:/two", engine: "codex", sessionId: "codex-child-1", title: "Codex Child", task: "work",
+      model: "gpt-6.2-sol", effort: null, runId: "run-b1", state: "completed", createdAt: 1, updatedAt: 2,
+      lastActivityAt: 2, deadlineAt: Date.now() + 60_000, expired: false, result: "", resultTruncated: false, error: null,
+    }]);
+    try {
+      const f = fixture({
+        active: childTab,
+        openTabs: [user, childTab],
+        bySession: { [childKey]: { ...EMPTY_SESSION, messages: [], queue: [] } },
+      });
+      await f.actions.send("turn 1", [], { requestedRunId: "codex-child-default" }, childTab);
+      expect(mocks.ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ codexServiceTierOverride: "default" }));
+
+      f.set({
+        bySession: { [childKey]: { ...EMPTY_SESSION, messages: [], queue: [], codexServiceTier: "ultrafast", activeProvider: PSEUDO_LOCAL } },
+      });
+      await f.actions.send("turn 2", [], { requestedRunId: "codex-child-ultra-native" }, childTab);
+      expect(mocks.ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ codexServiceTierOverride: "ultrafast" }));
+
+      f.set({
+        bySession: { [childKey]: { ...EMPTY_SESSION, messages: [], queue: [], codexServiceTier: "ultrafast", activeProvider: "relay" } },
+      });
+      await f.actions.send("turn 3", [], { requestedRunId: "codex-child-ultra-relay" }, childTab);
+      expect(mocks.ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ codexServiceTierOverride: "default" }));
+    } finally {
+      registerLeaderBranchesReader(() => []);
+    }
+  });
 });

@@ -1,7 +1,7 @@
 //! Keep managed task output out of the ordinary saved-chat consultation queue.
 use super::*;
 
-const REPORT_CHANNEL_ERROR: &str = "TASK_REPORT_REQUIRES_TASK_CHANNEL: No consultation was queued. Write progress or completion in normal assistant output during the delegated run; the parent reads it through task_list/task_wait. A later manual continuation does not reopen a completed delegation. Do not wait for a reply to a report. task_send is parent-to-child only. Only an actual question requiring the parent's reply may use send_message with intent=\"question\", under the existing authorization and cost approval rules. A target prefix matching your parent is conservatively treated as the parent; specify exact target selectors when contacting an unrelated chat.";
+const REPORT_CHANNEL_ERROR: &str = "TASK_REPORT_REQUIRES_TASK_CHANNEL: No consultation was queued. Report managed progress or completion in normal assistant output (your main session reads it via task_list/task_wait), not send_message; use send_message with intent=\"question\" only for an actual question needing the main session's reply.";
 
 /// Host-generated routing evidence, never accepted from tool arguments.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

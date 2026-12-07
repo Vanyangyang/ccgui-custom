@@ -43,11 +43,11 @@ describe("cross-workspace native task groups", () => {
     expect(roots[0].children?.[0].id).toBe("codex/child");
   });
 
-  it("moves the complete tree to the root sidebar assignment without changing execution paths", () => {
+  it("moves the tree with the root sidebar assignment while allowing collaboration sessions to choose their own workspace", () => {
     const snapshot: LeaderSnapshot = { leaders: [], branches: [branch("child", "root", "G:/plan", "G:/game"), branch("grandchild", "child", "G:/game", "G:/assets")] };
     const all: AiChatThread[] = [
       { ...row("root", "G:/plan"), sidebarWorkspacePath: "g:\\sorted\\" },
-      { ...row("child", "G:/game"), label: "Custom child", streaming: true, sidebarWorkspacePath: "G:/ignored" },
+      { ...row("child", "G:/game"), label: "Custom child", streaming: true },
       row("grandchild", "G:/assets"),
     ];
     const result = groupLeaderThreads([all[0]], snapshot, "G:/sorted", all);
@@ -55,8 +55,37 @@ describe("cross-workspace native task groups", () => {
       ["codex/root", "G:/plan"], ["codex/child", "G:/game"], ["codex/grandchild", "G:/assets"],
     ]);
     expect(result[0].children?.[0]).toMatchObject({ label: "Custom child", streaming: true });
-    for (const path of ["G:/plan", "G:/game", "G:/assets", "G:/ignored"]) {
+    for (const path of ["G:/plan", "G:/game", "G:/assets"]) {
       expect(groupLeaderThreads(all.filter((item) => (item.sidebarWorkspacePath ?? item.workspacePath) === path), snapshot, path, all)).toEqual([]);
+    }
+
+    // Assigning the collaboration session its own sidebarWorkspacePath places it (and its un-overridden descendants)
+    // as a top-level item in that target workspace without pulling its parent or duplicating in the root's workspace.
+    const reassignedAll: AiChatThread[] = [
+      { ...row("root", "G:/plan"), sidebarWorkspacePath: "g:\\sorted\\" },
+      { ...row("child", "G:/game"), label: "Custom child", streaming: true, sidebarWorkspacePath: "G:/custom" },
+      row("grandchild", "G:/assets"),
+    ];
+    const sortedRows = groupLeaderThreads([reassignedAll[0]], snapshot, "G:/sorted", reassignedAll);
+    expect(sortedRows.map((item) => item.id)).toEqual(["codex/root"]);
+    expect(sortedRows[0].children ?? []).toEqual([]);
+
+    const customRows = groupLeaderThreads([reassignedAll[1]], snapshot, "G:/custom", reassignedAll);
+    expect(customRows).toHaveLength(1);
+    expect(customRows[0]).toMatchObject({
+      id: "codex/child",
+      label: "Custom child",
+      streaming: true,
+      protectedFromDeletion: true,
+      selectable: true,
+      workspacePath: "G:/game",
+    });
+    expect(customRows[0].leaderBranch?.id).toBe("child");
+    expect(customRows[0].children?.map((item) => [item.id, item.workspacePath])).toEqual([
+      ["codex/grandchild", "G:/assets"],
+    ]);
+    for (const path of ["G:/plan", "G:/game", "G:/assets"]) {
+      expect(groupLeaderThreads(reassignedAll.filter((item) => (item.sidebarWorkspacePath ?? item.workspacePath) === path), snapshot, path, reassignedAll)).toEqual([]);
     }
     expect(all[0]).not.toHaveProperty("children");
     expect(all[1]).not.toHaveProperty("children");

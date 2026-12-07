@@ -1,5 +1,8 @@
 import type { Message, TodoItem, TodosPayload } from "@/lib/ipc";
 import type { NativeTask } from "@/lib/events";
+import { NATIVE_TASK_STALL_THRESHOLD_MS } from "../store/native-tasks";
+
+export { NATIVE_TASK_STALL_THRESHOLD_MS };
 
 export type AgentTaskStepState = "active" | "paused" | "complete";
 
@@ -18,6 +21,34 @@ export interface AgentTaskStep {
   nativeTaskId?: string;
   nativeKind?: string;
   nativeAmbient?: boolean;
+  nativeStartedAt?: number;
+  nativeLastProgressAt?: number;
+  nativeSummary?: string;
+  nativeProgress?: string;
+}
+
+export interface NativeStepSilence {
+  stalled: boolean;
+  quietMs: number;
+  quietMinutes: number;
+  since?: number;
+}
+
+export function getNativeStepSilence(step: AgentTaskStep, now: number): NativeStepSilence {
+  if (step.nativeStatus !== "running" || step.nativeAmbient) {
+    return { stalled: false, quietMs: 0, quietMinutes: 0 };
+  }
+  const since = step.nativeLastProgressAt ?? step.nativeStartedAt;
+  if (since === undefined || !Number.isFinite(since)) {
+    return { stalled: false, quietMs: 0, quietMinutes: 0 };
+  }
+  const quietMs = Math.max(0, now - since);
+  return {
+    stalled: quietMs >= NATIVE_TASK_STALL_THRESHOLD_MS,
+    quietMs,
+    quietMinutes: Math.floor(quietMs / 60_000),
+    since,
+  };
 }
 
 export function deriveNativeTaskSteps(tasks: NativeTask[], runId: string): AgentTaskStep[] {
@@ -29,6 +60,10 @@ export function deriveNativeTaskSteps(tasks: NativeTask[], runId: string): Agent
     nativeTaskId: task.id,
     nativeKind: task.kind,
     nativeAmbient: task.ambient,
+    ...(task.startedAt !== undefined ? { nativeStartedAt: task.startedAt } : {}),
+    ...(task.lastProgressAt !== undefined ? { nativeLastProgressAt: task.lastProgressAt } : {}),
+    ...(task.summary !== undefined ? { nativeSummary: task.summary } : {}),
+    ...(task.progress !== undefined ? { nativeProgress: task.progress } : {}),
     detail: [task.summary, task.progress].filter(Boolean).join("\n\n") || undefined,
   }));
 }
@@ -40,19 +75,50 @@ export function deriveNativeTaskSteps(tasks: NativeTask[], runId: string): Agent
  * tool label (engine-dependent: Claude "Task" / "Agent" / "Workflow",
  * pi-family "task · intent", Codex/Grok spawn_* names, Kimi agent swarm).
  */
+const SUBAGENT_TOOL_NAMES = new Set([
+  "task",
+  "agent",
+  "subagent",
+  "spawn",
+  "spawn_agent",
+  "spawn_subagent",
+  "workflow",
+  "run_workflow",
+  "pipeline",
+  "dispatch",
+  "dispatch_agent",
+  "delegate",
+  "invoke_subagent",
+  "agent_swarm",
+]);
+
+const SUBAGENT_MANAGEMENT_PREFIX_RE = /^(?:manage|list|kill|stop|get|check|cancel)_/;
+
+const SUBAGENT_WHOLE_TOKEN_RE = /(?:^|_)(?:subagents?|workflows?)(?:$|_)/;
+
+const SUBAGENT_SHORT_PHRASE_RE =
+  /^(?:subagent\s*#?\d+|spawn\s+(?:a\s+)?subagents?|spawn\s+(?:an?\s+)?agents?|agent\s+swarm|run\s+(?:workflow|invoke_subagent)|dispatch\s+(?:parallel\s+)?(?:agents?|subagents?))$/i;
+
 export function isSubagentToolLabel(text: string): boolean {
   if (!text) return false;
   // pi-family labels are "name · intent" — match on the tool name head.
   const head = text.split("·")[0].trim().toLowerCase();
-  const first = head.split(/[\s/\\]+/)[0].replace(/-/g, "_");
-  if (first === "task" || first === "agent" || first === "subagent") return true;
-  if (first === "spawn" || first === "spawn_agent" || first === "spawn_subagent") return true;
-  if (first === "workflow" || first === "run_workflow" || first === "pipeline") return true;
-  if (first === "dispatch" || first === "dispatch_agent" || first === "delegate") return true;
-  if (/^subagent\s*\d+/.test(head)) return true;
-  if (head.includes("spawn agent") || head.includes("spawn subagent")) return true;
-  if (head.includes("agent swarm") || head.includes("agent_swarm")) return true;
-  if (head.includes("workflow") || head.includes("subagent")) return true;
+  if (!head) return false;
+  if (/["'`/\\;|&<$]/.test(head)) return false;
+  if (/^[a-z]:/.test(head)) return false;
+  if (/(?:^|\s)-/.test(head)) return false;
+
+  if (SUBAGENT_SHORT_PHRASE_RE.test(head)) return true;
+
+  if (!/^[a-z0-9_:-]+$/.test(head)) return false;
+  const tail = head
+    .replace(/^mcp__(?:[^_]|_(?!_))+__/, "")
+    .split(":")
+    .pop()!
+    .replace(/-/g, "_");
+  if (!tail || SUBAGENT_MANAGEMENT_PREFIX_RE.test(tail)) return false;
+  if (SUBAGENT_TOOL_NAMES.has(tail)) return true;
+  if (SUBAGENT_WHOLE_TOKEN_RE.test(tail)) return true;
   return false;
 }
 

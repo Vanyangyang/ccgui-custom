@@ -3,6 +3,8 @@ use super::*;
 mod task_lifecycle_tests;
 #[path = "delegation_tests.rs"]
 mod delegation_tests;
+#[path = "shutdown_activity_tests.rs"]
+mod shutdown_activity_tests;
 #[path = "delegation_storage_tests.rs"]
 mod delegation_storage_tests;
 #[path = "cross_workspace_tests.rs"]
@@ -13,6 +15,8 @@ mod parent_message_tests;
 mod image_tests;
 #[path = "parent_wakeup_tests.rs"]
 mod parent_wakeup_tests;
+#[path = "return_budget_tests.rs"]
+mod return_budget_tests;
 #[path = "subtree_archive_tests.rs"]
 mod subtree_archive_tests;
 use crate::engine::ChildEntry;
@@ -323,8 +327,8 @@ fn ordinary_task_parents_ignore_legacy_flags_but_cannot_manage_each_others_child
     let inner = f.manager.inner.lock();
     assert!(f.manager.child(&inner, &parent, &id).is_ok());
     assert!(f.manager.child(&inner, &other_parent, &other_id).is_ok());
-    assert!(f.manager.child(&inner, &parent, &other_id).err().unwrap().contains("direct parent"));
-    assert!(f.manager.child(&inner, &other_parent, &id).err().unwrap().contains("direct parent"));
+    assert!(f.manager.child(&inner, &parent, &other_id).err().unwrap().contains("Only the assigning main session may operate this branch"));
+    assert!(f.manager.child(&inner, &other_parent, &id).err().unwrap().contains("Only the assigning main session may operate this branch"));
     let mut forged = other.clone();
     forged.session_id = f.caller.session_id.clone();
     assert!(f.manager.authorize(&inner, &forged).is_err());
@@ -377,7 +381,7 @@ fn legacy_request_methods_migrate_durably_without_restarting_spawn_or_send() {
     settle(&f, &id, &run, "migrated-child");
     f.manager.acknowledge(&f.parent, &spawn_args.request_id, &run,
         Ok(crate::engine::SendResult { run_id: run.clone(), session_id: Some("migrated-child".into()) })).unwrap();
-    let send_args = SendArgs { images: Vec::new(), branch_id: id.clone(), request_id: "migrated-send".into(), message: "Continue the same task".into() };
+    let send_args = SendArgs { images: Vec::new(), branch_id: id.clone(), request_id: "migrated-send".into(), message: "Continue the same task".into(), delivery_mode: None };
     hot_send_cache(&f, &id);
     let Reservation::Start((_, send_run)) = f.manager.reserve_send(&f.caller, &f.parent, "manual",
         &send_args, encoded(&send_args).unwrap()).unwrap() else { panic!("unexpected replay") };
@@ -923,6 +927,7 @@ fn args(request_id: &str) -> SpawnArgs {
         model: None,
         effort: None,
         ttl_seconds: Some(60),
+        service_tier: None,
     }
 }
 
@@ -949,6 +954,34 @@ fn spawn_with_args(f: &Fixture, args: &SpawnArgs) -> (String, String) {
     }
 }
 
+#[tokio::test]
+async fn leader_codex_explicit_standard_tier_overrides_saved_speed() {
+    let settings: crate::settings::AppSettings = serde_json::from_value(json!({
+        "leaderAllowedModels": {"codex": ["gpt-6.2-sol"]},
+        "leaderCodexServiceTiers": {"gpt-6.2-sol": "ultrafast"}
+    })).unwrap();
+    assert_eq!(resolve_spawn_service_tier(&settings, "codex", Some("gpt-6.2-sol"), Some("default")).await.unwrap().as_deref(), Some("default"));
+    assert_eq!(resolve_spawn_service_tier(&settings, "claude", Some("gpt-6.2-sol"), None).await.unwrap(), None);
+}
+
+#[test]
+fn leader_codex_spawn_records_resolved_speed_without_changing_request_identity() {
+    let f = basic();
+    let mut spawn_args = args("policy-codex-speed");
+    let arguments = encoded(&spawn_args).unwrap();
+    spawn_args.service_tier = Some("priority".into());
+    let Reservation::Start((id, _)) = f.manager.reserve_spawn(
+        &f.caller, &f.parent, "manual", &spawn_args, arguments.clone(),
+        Some("gpt-6.2-astra".into()), None,
+    ).unwrap() else { panic!("unexpected spawn replay"); };
+    assert_eq!(crate::db::codex_session_service_tier::get_branch(&f.manager.db.0.lock(), &id).unwrap().as_deref(), Some("priority"));
+    spawn_args.service_tier = None;
+    assert!(matches!(f.manager.reserve_spawn(
+        &f.caller, &f.parent, "manual", &spawn_args, arguments,
+        Some("gpt-6.2-astra".into()), None,
+    ).unwrap(), Reservation::Replay(_)));
+}
+
 #[test]
 fn leader_model_policy_changes_do_not_interfere_with_send_settings() {
     let f = basic();
@@ -962,7 +995,7 @@ fn leader_model_policy_changes_do_not_interfere_with_send_settings() {
     f.manager.finish(&run);
     let settings: crate::settings::AppSettings = serde_json::from_value(json!({"leaderAllowedModels":{"codex":[]}})).unwrap();
     assert!(model_policy::resolve(&settings, "codex", Some("saved-model")).is_err());
-    let send = SendArgs { images: Vec::new(), branch_id: id, request_id: "policy-followup".into(), message: "Continue the existing task".into() };
+    let send = SendArgs { images: Vec::new(), branch_id: id, request_id: "policy-followup".into(), message: "Continue the existing task".into(), delivery_mode: None };
     hot_send_cache(&f, &send.branch_id);
     let Reservation::Start((branch, _)) = f.manager.reserve_send(
         &f.caller, &f.parent, "manual", &send, encoded(&send).unwrap(),
@@ -1043,6 +1076,7 @@ fn held_send(f: &Fixture, id: &str, request_id: &str) -> SendArgs {
     let args = SendArgs {
         images: Vec::new(),
         branch_id: id.into(), request_id: request_id.into(), message: "Continue 中文 😀".into(),
+        delivery_mode: None,
     };
     let Reservation::Replay(receipt) = f.manager.reserve_send(
         &f.caller, &f.parent, "manual", &args, encoded(&args).unwrap(),
@@ -1425,7 +1459,7 @@ async fn native_handoff_multihop_wait_wakes_on_successor_completion() {
     assert_eq!(response["branches"][0]["id"], original);
     assert_eq!(response["branches"][0]["actualBranchId"], third.id);
     assert_eq!(response["branches"][0]["delegation"]["state"], "completed");
-    assert_eq!(response["branches"][0]["delegation"]["result"], "final result 中文 😀");
+    assert_eq!(response["branches"][0]["receipt"]["summary"], "final result 中文 😀");
 }
 
 #[tokio::test]
@@ -1504,7 +1538,7 @@ async fn native_handoff_chain_after_restart_routes_send_and_cancel_from_root_ali
     let manager = Arc::new(reload(&f).unwrap());
     manager.processes.insert(f.caller.run_id.clone(), reservation(&f.caller.run_id));
     manager.prepare(&f.caller.run_id, &f.caller.engine, Some(&f.caller.session_id), &f.caller.workspace_path, Some("manual")).unwrap();
-    let followup = SendArgs { images: Vec::new(), branch_id: id.clone(), request_id: "after-restart".into(), message: "Final question".into() };
+    let followup = SendArgs { images: Vec::new(), branch_id: id.clone(), request_id: "after-restart".into(), message: "Final question".into(), delivery_mode: None };
     let Reservation::Replay(held) = manager.reserve_send(&f.caller, &f.parent, "manual", &followup, encoded(&followup).unwrap()).unwrap() else { panic!("cold send must be held"); };
     assert_eq!(held["branch"]["id"], third.id);
     assert_eq!(manager.inner.lock().requests[&(key(&f.parent), followup.request_id)].requested_branch_id.as_deref(), Some(id.as_str()));
@@ -1726,7 +1760,7 @@ fn write_cost_agy_context(path: &std::path::Path, estimate: Option<u64>, max: Op
 }
 
 fn assert_cost_context_send(f: &Fixture, id: &str, bypass: bool) {
-    let send = SendArgs { images: Vec::new(), branch_id: id.into(), request_id: "context-send".into(), message: "Continue".into() };
+    let send = SendArgs { images: Vec::new(), branch_id: id.into(), request_id: "context-send".into(), message: "Continue".into(), delivery_mode: None };
     let result = f.manager.reserve_send(&f.caller, &f.parent, "manual", &send, encoded(&send).unwrap()).unwrap();
     assert_eq!(matches!(result, Reservation::Start(_)), bypass);
     assert_eq!(branch(f, id).cost_approval.is_none(), bypass);
@@ -1902,6 +1936,7 @@ fn task_cost_approval_small_context_concurrent_duplicate_send_starts_once() {
         images: Vec::new(),
         branch_id: id.clone(), request_id: "concurrent-context-send".into(),
         message: "Continue once 中文 😀".into(),
+        delivery_mode: None,
     };
     let (runs_before, requests_before) = {
         let inner = f.manager.inner.lock();
@@ -2021,6 +2056,7 @@ fn task_cost_approval_codex_gpt_has_no_cache_time_gate() {
                 branch_id: id.clone(),
                 request_id: "policy-send".into(),
                 message: "Next".into(),
+                delivery_mode: None,
             };
             let result = f
                 .manager
@@ -2203,7 +2239,7 @@ fn task_cost_approval_hot_sends_but_cold_and_expiring_evidence_hold() {
         settle(&f, &id, &run, "cache-session");
         hot_send_cache(&f, &id);
         f.clock.fetch_add(elapsed, Ordering::SeqCst);
-        let args = SendArgs { images: Vec::new(), branch_id: id.clone(), request_id: "cache-send".into(), message: "Next".into() };
+        let args = SendArgs { images: Vec::new(), branch_id: id.clone(), request_id: "cache-send".into(), message: "Next".into(), delivery_mode: None };
         let result = f.manager.reserve_send(&f.caller, &f.parent, "manual", &args, encoded(&args).unwrap()).unwrap();
         assert_eq!(matches!(result, Reservation::Replay(_)), holds);
         assert_eq!(branch(&f, &id).cost_approval.is_some(), holds);
@@ -2281,7 +2317,7 @@ async fn task_cost_approval_cancel_stop_and_wrong_identity_never_launch() {
 fn task_cost_approval_busy_and_failed_persistence_keep_request_held() {
     let f = basic();
     let (id, run) = spawn(&f, "busy-approval-spawn");
-    let args = SendArgs { images: Vec::new(), branch_id: id.clone(), request_id: "busy-approval-send".into(), message: "Next".into() };
+    let args = SendArgs { images: Vec::new(), branch_id: id.clone(), request_id: "busy-approval-send".into(), message: "Next".into(), delivery_mode: None };
     assert!(f.manager.reserve_send(&f.caller, &f.parent, "manual", &args, encoded(&args).unwrap()).is_err());
     settle(&f, &id, &run, "busy-approval-session");
     let args = held_send(&f, &id, "busy-approval-send");
@@ -2432,7 +2468,10 @@ fn argument_schemas_reject_parent_spoofing_permission_and_invalid_ttl() {
     args["ttl_seconds"] = json!(60);
     args["permission"] = json!("bypass");
     assert!(validate_arguments("task_spawn", args).is_err());
-    assert!(validate_arguments("task_wait", json!({"timeout_seconds":121})).is_err());
+    let clamped = validate_arguments("task_wait", json!({"timeout_seconds": 121})).unwrap();
+    assert_eq!(clamped["timeout_seconds"], 120);
+    let normalized = validate_arguments("task_wait", json!({"branch_id": "branch-1"})).unwrap();
+    assert_eq!(normalized["branch_ids"], json!(["branch-1"]));
     assert!(validate_arguments("task_wait", json!({"timeout_seconds":120})).is_ok());
     assert!(validate_arguments("task_wait", json!({"timeout_seconds":20, "include_task":true})).is_ok());
     assert!(validate_arguments("task_list", json!({"include_task":true})).is_ok());
@@ -2667,6 +2706,7 @@ fn duplicate_requests_launch_once_and_conflicts_fail() {
         branch_id: id,
         request_id: "stable-key".into(),
         message: "next turn".into(),
+        delivery_mode: None,
     };
     assert!(f
         .manager
@@ -2750,11 +2790,13 @@ fn ttl_marks_attention_without_deleting_retrying_or_changing_waiting() {
     assert_eq!(encoded(&f.manager.inner.lock().requests[&(key(&f.parent), "one".into())]).unwrap(), request_before);
     assert_eq!(f.manager.inner.lock().branches.len(), 1);
     assert_eq!(f.manager.inner.lock().requests.len(), 1);
-    assert!(f.manager.inner.lock().branches[&id].questions.contains("q1"));
+    assert!(f.manager.inner.lock().branches[&id].questions.contains_key("q1"));
     let views = f.manager.views(&f.manager.inner.lock(), &f.parent, Some(&[id.clone()])).unwrap();
     assert_eq!(views[0]["needsAttention"], true);
     assert_eq!(views[0]["processAlive"], true);
     assert_eq!(views[0]["cacheWarmth"], "unknown");
+    f.manager.renew(&f.parent, &id, Some(120)).unwrap();
+    assert!(!branch(&f, &id).expired);
     observe(
         &f,
         &run,
@@ -2768,9 +2810,7 @@ fn ttl_marks_attention_without_deleting_retrying_or_changing_waiting() {
     f.clock.fetch_add(300_000, Ordering::SeqCst);
     f.manager.checkpoint().unwrap();
     assert_eq!(branch(&f, &id).state, "completed");
-    assert!(branch(&f, &id).expired);
-    f.manager.renew(&f.parent, &id, Some(120)).unwrap();
-    assert!(!branch(&f, &id).expired);
+    assert!(!branch(&f, &id).expired, "completed branch must not become expired after deadline");
 }
 
 #[test]
@@ -4373,6 +4413,7 @@ async fn reclamation_erases_branch_and_all_requests_without_touching_sibling() {
         branch_id: id.clone(),
         request_id: "private-send".into(),
         message: "private-message-sentinel".into(),
+        delivery_mode: None,
     };
     hot_send_cache(&f, &id);
     let Reservation::Start((_, send_run)) = f
@@ -5737,34 +5778,29 @@ async fn task_list_and_wait_compact_payloads_and_emit_wait_hint_while_running() 
 
     let default_list = f.manager.list_response(&f.manager.inner.lock(), &f.parent).unwrap();
     let b = &default_list["branches"][0];
-    let expected_task_preview: String = long_task.chars().take(TASK_PREVIEW_CHARS).collect();
-    let expected_tail: String = stream_full
-        .chars()
-        .skip(stream_full.chars().count() - RUNNING_RESULT_PREVIEW_CHARS)
-        .collect();
-    assert_eq!(b["taskPreview"], expected_task_preview);
-    assert_eq!(b["taskTruncated"], true);
+    let summary = b["receipt"]["summary"].as_str().unwrap();
+    assert!(summary.len() <= 1024);
+    assert!(stream_full.ends_with(summary));
+    assert!(summary.contains("最新进度摘要"));
+    assert!(b.get("taskPreview").is_none());
     assert!(b.get("task").is_none());
-    assert_eq!(b["delegation"]["taskPreview"], expected_task_preview);
-    assert_eq!(b["delegation"]["taskTruncated"], true);
+    assert!(b["delegation"].get("taskPreview").is_none());
     assert!(b["delegation"].get("task").is_none());
     assert_eq!(b["state"], "running");
-    assert_eq!(b["result"], expected_tail);
-    assert_eq!(b["resultPreview"], true);
-    assert_eq!(b["resultTruncated"], true);
+    assert!(b.get("result").is_none());
+    assert_eq!(b["returnBudget"]["truncated"], true);
     assert_eq!(b["delegation"]["state"], "running");
-    assert_eq!(b["delegation"]["result"], expected_tail);
-    assert_eq!(b["delegation"]["resultPreview"], true);
-    assert_eq!(b["delegation"]["resultTruncated"], true);
+    assert!(b["delegation"].get("result").is_none());
 
     let full_task_list = f
         .manager
         .list_response_with_options(&f.manager.inner.lock(), &f.parent, true, false)
         .unwrap();
     let b_full = &full_task_list["branches"][0];
-    assert_eq!(b_full["taskPreview"], expected_task_preview);
-    assert_eq!(b_full["task"].as_str().unwrap().chars().count(), 512);
-    assert_eq!(b_full["delegation"]["task"].as_str().unwrap().chars().count(), 512);
+    assert!(b_full.get("taskPreview").is_none());
+    assert!(b_full.get("task").is_none());
+    assert!(b_full["delegation"].get("task").is_none());
+    assert_eq!(branch(&f, &id).task, long_task);
 
     let timed_out_wait = f
         .manager
@@ -5782,8 +5818,7 @@ async fn task_list_and_wait_compact_payloads_and_emit_wait_hint_while_running() 
     assert_eq!(timed_out_wait["timedOut"], true);
     assert_eq!(timed_out_wait["waitHint"], TASK_WAIT_ACTIVE_HINT);
     assert!(timed_out_wait["branches"][0].get("task").is_none());
-    assert_eq!(timed_out_wait["branches"][0]["delegation"]["result"], expected_tail);
-    assert_eq!(timed_out_wait["branches"][0]["delegation"]["resultPreview"], true);
+    assert_eq!(timed_out_wait["branches"][0]["receipt"]["summary"], summary);
 
     observe(&f, &run, "compact-session", "done", json!({}), 3);
     f.manager.finish(&run);
@@ -5794,7 +5829,7 @@ async fn task_list_and_wait_compact_payloads_and_emit_wait_hint_while_running() 
             &f.caller,
             &f.parent,
             &WaitArgs {
-                branch_ids: Some(vec![id]),
+                branch_ids: Some(vec![id.clone()]),
                 timeout_seconds: Some(0),
                 include_task: Some(true),
             },
@@ -5805,8 +5840,8 @@ async fn task_list_and_wait_compact_payloads_and_emit_wait_hint_while_running() 
     assert!(settled_wait.get("waitHint").is_none());
     let settled_branch = &settled_wait["branches"][0];
     assert_eq!(settled_branch["delegation"]["state"], "completed");
-    assert_eq!(settled_branch["delegation"]["result"], stream_full);
-    assert!(settled_branch["delegation"].get("resultPreview").is_none());
+    assert_eq!(settled_branch["receipt"]["summary"], summary);
     assert_eq!(settled_branch["delegation"]["resultTruncated"], false);
-    assert!(settled_branch["delegation"].get("task").is_some());
+    assert!(settled_branch["delegation"].get("task").is_none());
+    assert_eq!(branch(&f, &id).delegation.unwrap().result, stream_full);
 }

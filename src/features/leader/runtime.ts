@@ -55,6 +55,7 @@ export function syncLeaderBranchComms(
   const sessions = useChatStore.getState().sessions;
   const existingById = new Map(store.records.map((r) => [r.scopedId, r]));
   const validScopedIds = new Set<string>();
+  const updates: CrossSessionCommunicationRecord[] = [];
 
   for (const branch of activeBranches) {
     const assignment = branch.delegation ?? branch;
@@ -147,15 +148,13 @@ export function syncLeaderBranchComms(
       leaderDelegationId: branch.delegation?.requestId,
       ...(initialReviewed ? { reviewedBy: initialReviewed } : {}),
     };
-    store.upsertRecord(record);
+    updates.push(record);
   }
 
   const staleIds = store.records
     .filter((r) => r.scopedId.startsWith("leader:") && !validScopedIds.has(r.scopedId))
     .map((r) => r.scopedId);
-  if (staleIds.length) {
-    store.removeRecords(staleIds);
-  }
+  store.applyRecordBatch(updates, new Set(staleIds));
 }
 
 export function startLeaderRuntime() {
@@ -189,19 +188,26 @@ export function startLeaderRuntime() {
     knownArchived = nextArchived;
     removeReclaimed([...reclaimed.values()]);
   });
-  const offStream = subscribeLeaderStream((branchId, runId, delta) => {
+  const offStream = subscribeLeaderStream(deltas => {
     if (disposed) return;
-    const scopedId = `leader:${branchId}`;
-    const store = useCrossSessionActivityStore.getState();
-    const existing = store.records.find((r) => r.scopedId === scopedId);
-    if (!existing || (existing.status !== "executing" && existing.status !== "received")) return;
-    if (!existing.runId || (runId !== existing.runId &&
-      !(runId.startsWith(`${existing.runId}-c`) && /^\d+$/.test(runId.slice(existing.runId.length + 2))))) return;
-    store.upsertRecord({
-      ...existing,
-      replyText: `${existing.replyText ?? ""}${delta}`,
-      // Text arrival is not a new native status sample. Keep its timestamp
-      // and status so subsequent snapshots cannot oscillate with this preview.
+    useCrossSessionActivityStore.setState(state => {
+      const byId = new Map(state.records.map(record => [record.scopedId, record]));
+      const replies = new Map<string, string>();
+      for (const { branchId, runId, delta } of deltas) {
+        const scopedId = `leader:${branchId}`;
+        const record = byId.get(scopedId);
+        if (!record?.runId || (record.status !== "executing" && record.status !== "received")) continue;
+        if (runId !== record.runId &&
+          !(runId.startsWith(`${record.runId}-c`) && /^\d+$/.test(runId.slice(record.runId.length + 2)))) continue;
+        replies.set(scopedId, (replies.get(scopedId) ?? record.replyText ?? "") + delta);
+      }
+      if (!replies.size) return state;
+      // Publish once for the native batch. Preview growth does not advance a
+      // record's native timestamp or replace its status.
+      return { records: state.records.map(record => {
+        const replyText = replies.get(record.scopedId);
+        return replyText === undefined ? record : { ...record, replyText, reviewedBy: undefined };
+      }) };
     });
   });
   const refresh = () => {

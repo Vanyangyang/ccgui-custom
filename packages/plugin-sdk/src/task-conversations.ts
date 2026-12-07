@@ -35,7 +35,7 @@ export interface HostTaskConversationChild {
   sessionRef: HostTaskSessionRef | null;
   delegation?: { requestId?: string; state: string; result?: string | null };
   /** Native successor/predecessor links for durable operation reconciliation (0.3.37).
-   * handed_off is terminal for this child, not completion of its successor. */
+   * handed_off is terminal for this collaboration session, not completion of its successor. */
   handoffFrom?: { branchId: string; requestId: string; operationId: string };
   handoffTo?: { branchId: string; requestId: string; operationId: string };
 }
@@ -72,7 +72,7 @@ export interface HostTaskRequestCostEstimate {
 /** A bounded, read-only projection of a human cost decision belonging to this
  * coordinator or one of its proven descendants. */
 export interface HostTaskCostApproval {
-  /** Coordinator input, cross-session message, or managed child task. Older hosts may omit the kind. */
+  /** Coordinator input, cross-session message, or managed collaboration task. Older hosts may omit the kind. */
   kind?: "coordinatorInput" | "crossSession" | "leader";
   id: string;
   requestId: string;
@@ -114,7 +114,7 @@ export interface HostTaskConversationSnapshot {
   effectiveSelection?: HostTaskSelection;
   status: "starting" | "running" | "waiting" | "idle" | "stopping" | "cancelled" | "failed" | "unknown";
   /** Actual native coordinator activity (0.3.44), independent of queued inputs
-   * and managed children counted by status. Older hosts may omit this field. */
+   * and managed collaboration sessions counted by status. Older hosts may omit this field. */
   nativeStatus?: "idle" | "busy" | "awaiting_permission";
   /** True at an idle reply boundary, including a live Claude process waiting
    * for background tasks. Does not bypass canSend or delivery approval gates. */
@@ -181,7 +181,7 @@ export interface HostTaskCostHandoffRequest {
  * cost review is eligible. The host displays a native human confirmation and
  * revalidates the full source afterwards; plugin booleans cannot approve it.
  * Persist operationId before calling. Never automatically retry an uncertain
- * result: inspect child handoff links to reconcile the native ledger instead. */
+ * result: inspect collaboration-session handoff links to reconcile the native ledger instead. */
 export interface HostTaskManagedHandoffRequest extends HostTaskCostHandoffRequest {
   /** Exact sourceStamp returned by previewCostHandoff for this source. */
   sourceStamp: string;
@@ -190,14 +190,14 @@ export interface HostTaskManagedHandoffRequest extends HostTaskCostHandoffReques
   /** Nonempty, at most 8000 UTF-16 units, no NUL. Sent exactly as confirmed. */
   summary: string;
   /** Requires managedChildHandoffSelection. Independent successor configuration;
-   * omitted preserves the source child's configuration. The host resolves and
+   * omitted preserves the source collaboration session's configuration. The host resolves and
    * confirms the exact target before submission. Freeze with operationId. */
   targetSelection?: HostTaskSelection;
 }
 export type HostTaskManagedHandoffResult = {
   /** accepted proves a native successor link, not completion of its task.
    * Cancellation leaves the ledger unchanged. Unknown outcomes reject; inspect
-   * children using the persisted operationId, never automatically resubmit. */
+   * collaboration sessions using the persisted operationId, never automatically resubmit. */
   status: "accepted" | "cancelled";
   snapshot: HostTaskConversationSnapshot;
 } | {

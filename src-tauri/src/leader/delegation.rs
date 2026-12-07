@@ -5,7 +5,7 @@ use super::*;
 const RESTART_UNKNOWN: &str = "DELEGATION_RESTART_UNKNOWN: Application restarted; the previous delegated run's outcome is unknown. Inspect before sending again.";
 const LEGACY_UNKNOWN: &str = "DELEGATION_LEGACY_UNKNOWN: The original delegated run or its final result cannot be reliably recovered from this older task record. Inspect the chat history; later manual replies are not the delegated result.";
 
-fn error_preview(error: &Option<String>) -> Option<String> {
+pub(super) fn error_preview(error: &Option<String>) -> Option<String> {
     const MARKER: &str = "\n[truncated]";
     error.as_ref().map(|error| {
         if error.chars().count() <= MAX_INPUT_CHARS {
@@ -79,6 +79,35 @@ pub(super) fn sync(branch: &mut LeaderBranch) {
     delegation.result_truncated = branch.result_truncated;
     delegation.error = error_preview(&branch.error);
     delegation.cost_approval = branch.cost_approval.clone();
+}
+
+/// Reconcile a launch failure reported by `acknowledge(Err)` for this exact
+/// unacknowledged run. If an earlier pre-launch retirement sealed the delegation
+/// as `"unknown"` before the launch error arrived, replace it with the
+/// authoritative `"failed"` outcome instead of leaving branch and delegation split.
+pub(super) fn reconcile_launch_failure(
+    branch: &mut LeaderBranch,
+    request_id: &str,
+    run_id: &str,
+) {
+    let Some(delegation) = &mut branch.delegation else {
+        return;
+    };
+    if delegation.request_id != request_id
+        || delegation.run_id.as_deref() != Some(run_id)
+        || matches!(
+            delegation.state.as_str(),
+            "completed" | "waiting" | "stopped" | "handed_off" | "reclaimed"
+        )
+    {
+        return;
+    }
+    delegation.state = branch.state.clone();
+    delegation.updated_at = delegation.updated_at.max(branch.updated_at);
+    delegation.result = branch.result.clone();
+    delegation.result_truncated = branch.result_truncated;
+    delegation.error = error_preview(&branch.error);
+    delegation.cost_approval = None;
 }
 
 pub(super) fn begin(branch: &mut LeaderBranch, request_id: &str) {

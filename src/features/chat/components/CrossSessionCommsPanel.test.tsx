@@ -510,4 +510,35 @@ describe("cross-session communication details", () => {
     await click(filter("all"));
     expect(cards()).toHaveLength(1);
   });
+
+  it("shows neutral processing status for active retrieved mail and displays human disposition truthfully", async () => {
+    store.getState().upsertRecord(record({
+      scopedId: "active-retrieved",
+      status: "executing",
+      mailbox: { phase: "retrieved", relation: "reply", parentRequestId: "p1", kind: "information", retrievedAt: 10 },
+    }));
+    store.getState().upsertRecord(record({
+      scopedId: "human-verified",
+      status: "unknown",
+      mailbox: {
+        phase: "consumed",
+        relation: "update",
+        parentRequestId: "p2",
+        kind: "constraint",
+        waitReason: "constraint_unconfirmed",
+        disposition: { by: "human", action: "verified", at: 20 },
+      },
+    }));
+    await renderOverview();
+    await click(overview());
+    expect(filter("active").getAttribute("aria-pressed")).toBe("true");
+    expect(details()?.querySelectorAll('[data-testid="cross-session-comm-card"]')).toHaveLength(1);
+    expect(details()?.textContent).toContain(i18n.t("crossSession.mailboxPhase.retrieved"));
+    expect(details()?.textContent).not.toContain(i18n.t("crossSession.mailboxWait.processing_unconfirmed"));
+
+    await click(filter("finished"));
+    expect(details()?.querySelectorAll('[data-testid="cross-session-comm-card"]')).toHaveLength(1);
+    expect(details()?.textContent).toContain(i18n.t("crossSession.mailboxDisposition.verified"));
+    expect(details()?.textContent).not.toContain(i18n.t("crossSession.mailboxPhase.handled"));
+  });
 });

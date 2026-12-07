@@ -144,7 +144,7 @@ impl HandoffRun {
         let now = Instant::now();
         Self(Arc::new(RunState {
             id: uuid::Uuid::new_v4().to_string(),
-            engine: match engine { "codex" => "codex", "claude" => "claude", "pi" => "pi", "cursor" => "cursor", _ => "unknown" },
+            engine: match engine { "codex" => "codex", "claude" => "claude", "pi" => "pi", "cursor" => "cursor", "agy" => "agy", _ => "unknown" },
             path,
             timings: Mutex::new(Timings {
                 start: now, phase_start: now, phases: [Duration::ZERO; 4],
@@ -295,5 +295,18 @@ mod tests {
         let run = HandoffRun::new("codex", HandoffPhase::Reading, Some(std::env::temp_dir()));
         run.finish(Outcome::Failed);
         assert_eq!(run.progress().timing.unwrap().model_calls, 0);
+    }
+
+    #[test]
+    fn agy_timing_logs_record_agy_engine_instead_of_unknown() {
+        let directory = std::env::temp_dir().join(format!("ccgui-handoff-agy-timing-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("timings.jsonl");
+        let run = HandoffRun::new("agy", HandoffPhase::Reading, Some(path.clone()));
+        run.finish(Outcome::Completed);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let row: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(row["engine"], "agy");
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

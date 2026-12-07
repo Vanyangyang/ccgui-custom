@@ -1,4 +1,5 @@
 import { SequencedEventStream, type EventEnvelope, type ReplayBatch } from "./runtime-event-stream";
+import type { EngineEventPayload } from "./events";
 
 export type WorkerCursors = Record<string, number>;
 export interface WorkerEnvelopeIdentity { streamId: string; seq: number }
@@ -26,10 +27,29 @@ export class WorkerEventTransportError extends Error {
   }
 }
 
-type Source = { stream: SequencedEventStream; target: number };
+type WorkerExitEvent = EngineEventPayload & { sourceRunId: string };
+type Source = {
+  stream: SequencedEventStream;
+  target: number;
+  exitEvent?: WorkerExitEvent;
+  exitDelivered?: boolean;
+};
 type Queued = { event: EventEnvelope; bytes: number };
+type SyncReason = "connect" | "poll" | "queued";
 const nonnegative = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 const validId = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+
+function validExitEvent(value: unknown): value is WorkerExitEvent {
+  if (!value || typeof value !== "object") return false;
+  const event = value as Partial<WorkerExitEvent>;
+  return event.workerExited === true && event.kind === "error"
+    && validId(event.runId) && validId(event.sourceRunId)
+    && (event.runId === event.sourceRunId || (
+      event.runId.startsWith(event.sourceRunId + "-c") && /^\d+$/.test(event.runId.slice(event.sourceRunId.length + 2))
+    ))
+    && typeof event.engine === "string" && (event.sessionId === null || validId(event.sessionId))
+    && nonnegative(event.seq) && event.seq > 0 && typeof event.data === "string";
+}
 
 /**
  * Per-worker consumption with a serialized replay/checkpoint boundary. Existing
@@ -117,7 +137,7 @@ export class WorkerEventTransport {
         }, generation);
         this.assertAlive();
         this.phase = "running";
-        await this.synchronize(true);
+        await this.synchronize("connect");
       } catch (error) {
         if (this.phase !== "disposed" && generation === this.startGeneration) {
           this.clearListeners();
@@ -132,7 +152,7 @@ export class WorkerEventTransport {
   }
 
   reconnect(): Promise<void> {
-    return this.enqueue(() => this.synchronize(true));
+    return this.enqueue(() => this.synchronize("connect"));
   }
 
   /** Resolves only after earlier replay/delivery finishes. Persist chat and cursors together now. */
@@ -141,7 +161,7 @@ export class WorkerEventTransport {
     return this.enqueue(async () => {
       // A prior failed fanout may have committed some subscribers. Finish that
       // envelope (or reject) before allowing UI + cursor checkpoint capture.
-      await this.synchronize(false);
+      await this.synchronize("queued");
       const failed = [...this.sources.keys()].find(id => this.recoveryErrors.has(id));
       if (failed) throw new WorkerEventTransportError("worker-recovery-failed", "Worker recovery requires attention", failed);
       this.paused = true;
@@ -152,7 +172,7 @@ export class WorkerEventTransport {
   resume(): Promise<void> {
     return this.enqueue(async () => {
       this.paused = false;
-      await this.synchronize(true);
+      await this.synchronize("connect");
     }).finally(() => this.scheduleReconciliation());
   }
 
@@ -235,6 +255,7 @@ export class WorkerEventTransport {
       if (this.recoveryErrors.has(event.stream_id)) return;
       if (!this.sources.has(event.stream_id) && event.seq === 1) this.addSource(event.stream_id, 0);
       const source = this.sources.get(event.stream_id);
+      if (source?.exitDelivered) return;
       // Even a dropped final live frame advances the authoritative replay target.
       // Watermark reconciliation also repairs frames lost before reaching JS.
       if (source) source.target = Math.max(source.target, event.seq);
@@ -267,7 +288,7 @@ export class WorkerEventTransport {
     this.reconcileTimer = setTimeout(() => {
       this.reconcileTimer = undefined;
       // Schedule the next tick only after this serialized read has settled.
-      void this.reconnect().catch(() => {}).finally(() => this.scheduleReconciliation());
+      void this.enqueue(() => this.synchronize("poll")).catch(() => {}).finally(() => this.scheduleReconciliation());
     }, 2_000);
     (this.reconcileTimer as unknown as { unref?: () => void }).unref?.();
   }
@@ -277,29 +298,45 @@ export class WorkerEventTransport {
     this.flushScheduled = true;
     void this.enqueue(async () => {
       this.flushScheduled = false;
-      await this.synchronize(false);
+      await this.synchronize("queued");
     }).catch(() => {});
   }
 
-  private async synchronize(listSources: boolean): Promise<void> {
-    if (this.phase !== "running" || this.paused) return;
-    if (listSources) {
-      const expectedSources = [...this.sources.keys()];
-      // A new host only has a small archive index cache. Ask it to resolve every
-      // known stream from durable storage, including already retired workers.
-      const listed = expectedSources.length
-        ? await this.deps.rawInvoke("runtime_worker_sources", { streamIds: expectedSources })
-        : await this.deps.rawInvoke("runtime_worker_sources");
-      this.assertAlive();
-      if (!Array.isArray(listed)) throw new WorkerEventTransportError("invalid-sources", "Invalid worker source list");
-      const available = new Set<string>();
-      for (const item of listed) {
-        if (!item || !validId(item.streamId) || typeof item.runId !== "string" || !nonnegative(item.head)
-          || (Object.prototype.hasOwnProperty.call(item, "replayOnly") && typeof item.replayOnly !== "boolean")
-          || (Object.prototype.hasOwnProperty.call(item, "recoveryError") && !validId(item.recoveryError))) throw new WorkerEventTransportError("invalid-sources", "Invalid worker source entry");
-        available.add(item.streamId);
+  private async readSourceList(streamIds: string[]) {
+    const listed = streamIds.length
+      ? await this.deps.rawInvoke("runtime_worker_sources", { streamIds })
+      : await this.deps.rawInvoke("runtime_worker_sources");
+    if (!Array.isArray(listed)) throw new WorkerEventTransportError("invalid-sources", "Invalid worker source list");
+    const available = new Set<string>();
+    for (const item of listed) {
+      if (!item || !validId(item.streamId) || typeof item.runId !== "string" || !nonnegative(item.head)
+        || (Object.prototype.hasOwnProperty.call(item, "replayOnly") && typeof item.replayOnly !== "boolean")
+        || (Object.prototype.hasOwnProperty.call(item, "recoveryError") && !validId(item.recoveryError))
+        || (Object.prototype.hasOwnProperty.call(item, "exitEvent") &&
+          (!validExitEvent(item.exitEvent) || item.exitEvent.sourceRunId !== item.runId || item.active !== false))) {
+        throw new WorkerEventTransportError("invalid-sources", "Invalid worker source entry");
       }
-      if (available.size > this.limits.maxSources) throw new WorkerEventTransportError("source-limit", "Too many discovered worker sources");
+      available.add(item.streamId);
+    }
+    if (available.size > this.limits.maxSources) throw new WorkerEventTransportError("source-limit", "Too many discovered worker sources");
+    return { listed, available };
+  }
+
+  private async synchronize(reason: SyncReason): Promise<void> {
+    if (this.phase !== "running" || this.paused) return;
+    if (reason !== "queued") {
+      const expectedSources = [...this.sources.keys()];
+      // Periodic polling reads the host's existing route heads. Supplying known
+      // stream IDs to every poll would repeatedly reopen their retired journals.
+      let { listed, available } = await this.readSourceList(reason === "connect" ? expectedSources : []);
+      this.assertAlive();
+      if (reason === "poll") {
+        const missing = expectedSources.filter(id => !available.has(id));
+        if (missing.length) {
+          ({ listed, available } = await this.readSourceList(missing));
+          this.assertAlive();
+        }
+      }
       for (const id of this.recoveryErrors) {
         if (!available.has(id)) {
           this.recoveryErrors.delete(id);
@@ -325,38 +362,62 @@ export class WorkerEventTransport {
         this.recoveryReported.delete(item.streamId);
         const source = this.sources.get(item.streamId);
         if (source) {
-          if (item.head < source.stream.cursor) throw new WorkerEventTransportError("source-regressed", "Worker archive head is behind its consumed cursor", item.streamId);
+          if (item.head < source.stream.cursor && !item.exitEvent) throw new WorkerEventTransportError("source-regressed", "Worker archive head is behind its consumed cursor", item.streamId);
           source.target = Math.max(source.target, item.head);
+          if (item.exitEvent) source.exitEvent = item.exitEvent;
         }
       }
     }
     // Snapshot the work set and replay target: continuous live traffic cannot
     // prolong a checkpoint barrier indefinitely.
     for (const [id, source] of [...this.sources]) {
-      if (this.recoveryErrors.has(id)) continue;
-      const queue = this.queues.get(id);
-      const count = queue?.length ?? 0;
-      for (let index = 0; index < count; index++) {
-        const item = queue![0];
-        const result = source.stream.push(item.event);
-        if (!result.ok) throw new WorkerEventTransportError(result.error!.code, result.error!.message, id);
-        queue!.shift();
-        this.queuedCount--;
-        this.queuedBytes -= item.bytes;
+      if (this.recoveryErrors.has(id) || source.exitDelivered) continue;
+      try {
+        await this.replaySource(id, source);
+      } catch (error) {
+        // Keep the consumed prefix when the process is definitively gone and a
+        // damaged journal cannot supply the unseen remainder.
+        if (!source.exitEvent || this.phase !== "running") throw error;
+        this.report(error);
       }
-      if (queue?.length === 0) this.queues.delete(id);
-      const target = source.target;
-      let pages = 0;
-      while (source.stream.cursor < target || source.stream.needsReplay()) {
-        if (++pages > this.limits.maxReplayPages) throw new WorkerEventTransportError("replay-limit", "Worker replay exceeded its page budget", id);
-        const before = source.stream.cursor;
-        const batch = await this.deps.rawInvoke("runtime_worker_events", { streamId: id, after: before, limit: this.limits.replayLimit }) as ReplayBatch;
-        this.assertAlive();
-        if (!batch || batch.stream_id !== id || !nonnegative(batch.through) || !Array.isArray(batch.events)) throw new WorkerEventTransportError("invalid-replay", "Invalid worker replay response", id);
-        const result = source.stream.resume(batch);
-        if (!result.ok) throw new WorkerEventTransportError(result.error!.code, result.error!.message, id);
-        if (source.stream.cursor <= before && (source.stream.cursor < target || source.stream.needsReplay())) throw new WorkerEventTransportError("replay-stalled", "Worker replay made no progress", id);
+      if (source.exitEvent) {
+        // Failure is a desktop projection. Keep its fanout receipt separate
+        // from the original journal, especially when the last write was lost.
+        this.deps.deliver("engine://event", [source.exitEvent], { streamId: `worker-exit:${id}`, seq: 1 });
+        source.exitDelivered = true;
+        const discarded = this.queues.get(id);
+        if (discarded) {
+          for (const item of discarded) this.queuedBytes -= item.bytes;
+          this.queuedCount -= discarded.length;
+          this.queues.delete(id);
+        }
       }
+    }
+  }
+
+  private async replaySource(id: string, source: Source) {
+    const queue = this.queues.get(id);
+    const count = queue?.length ?? 0;
+    for (let index = 0; index < count; index++) {
+      const item = queue![0];
+      const result = source.stream.push(item.event);
+      if (!result.ok) throw new WorkerEventTransportError(result.error!.code, result.error!.message, id);
+      queue!.shift();
+      this.queuedCount--;
+      this.queuedBytes -= item.bytes;
+    }
+    if (queue?.length === 0) this.queues.delete(id);
+    const target = source.target;
+    let pages = 0;
+    while (source.stream.cursor < target || source.stream.needsReplay()) {
+      if (++pages > this.limits.maxReplayPages) throw new WorkerEventTransportError("replay-limit", "Worker replay exceeded its page budget", id);
+      const before = source.stream.cursor;
+      const batch = await this.deps.rawInvoke("runtime_worker_events", { streamId: id, after: before, limit: this.limits.replayLimit }) as ReplayBatch;
+      this.assertAlive();
+      if (!batch || batch.stream_id !== id || !nonnegative(batch.through) || !Array.isArray(batch.events)) throw new WorkerEventTransportError("invalid-replay", "Invalid worker replay response", id);
+      const result = source.stream.resume(batch);
+      if (!result.ok) throw new WorkerEventTransportError(result.error!.code, result.error!.message, id);
+      if (source.stream.cursor <= before && (source.stream.cursor < target || source.stream.needsReplay())) throw new WorkerEventTransportError("replay-stalled", "Worker replay made no progress", id);
     }
   }
 }

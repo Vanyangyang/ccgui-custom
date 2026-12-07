@@ -10,18 +10,34 @@ function initial(): Set<string> {
 function persist(expanded: Set<string>) {
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify([...expanded])); } catch { /* Persistence is optional. */ }
 }
-export const useLeaderTreeUI = create<{ expanded: Set<string>; toggle: (id: string) => void; reveal: (id: string) => void }>((set) => ({
+export const useLeaderTreeUI = create<{
+  expanded: Set<string>;
+  manuallyCollapsed: Set<string>;
+  toggle: (id: string, currentlyExpanded?: boolean) => void;
+  reveal: (id: string) => void;
+}>((set) => ({
   expanded: initial(),
-  toggle: (id) => set((s) => {
+  manuallyCollapsed: new Set(),
+  toggle: (id, currentlyExpanded) => set((s) => {
+    const isCurrentlyExpanded = currentlyExpanded ?? s.expanded.has(id);
     const expanded = new Set(s.expanded);
-    if (expanded.has(id)) expanded.delete(id); else expanded.add(id);
+    const manuallyCollapsed = new Set(s.manuallyCollapsed);
+    if (isCurrentlyExpanded) {
+      expanded.delete(id);
+      manuallyCollapsed.add(id);
+    } else {
+      expanded.add(id);
+      manuallyCollapsed.delete(id);
+    }
     persist(expanded);
-    return { expanded };
+    return { expanded, manuallyCollapsed };
   }),
   reveal: (id) => set((s) => {
-    if (s.expanded.has(id)) return s;
+    if (s.expanded.has(id) && !s.manuallyCollapsed.has(id)) return s;
     const expanded = new Set(s.expanded).add(id);
+    const manuallyCollapsed = new Set(s.manuallyCollapsed);
+    manuallyCollapsed.delete(id);
     persist(expanded);
-    return { expanded };
+    return { expanded, manuallyCollapsed };
   }),
 }));

@@ -11,11 +11,30 @@ import { cloneCheckpointValue, runtimeCheckpoint } from "@/lib/runtime-checkpoin
 import { crossSessionCostReview, requiresCrossSessionCostApproval, type CrossSessionCostReview } from "./cross-session-cost";
 import { leaderWorkspacePathKey } from "@/features/leader/workspace-path";
 import { workspaceCatalogPathKey } from "@/lib/workspace-path";
+import { isSessionHiddenForEngine } from "@/lib/workspace-engine-access";
+import { getRegisteredLeaderBranches } from "./components/child-service-tier";
+import { toChatLink } from "@/lib/chatLinks";
 import { handlePluginManagementRequest, isPluginManagementMethod } from "@/features/plugins/runtime/management";
 import { handleWorkspaceOrganizationRequest, isWorkspaceOrganizationMethod } from "@/features/projects/management";
 import { sameParticipant, targetParticipant, type CorrespondenceEnvelope, type CorrespondenceReceipt, type InboxCaller,
-  type InboxMessageKind, type InboxReceiptState, type InboxSummary, type ManagedParentTarget } from "@/features/plugins/runtime/chat-inbox";
+  type InboxHumanDispositionAction, type InboxMessageKind, type InboxReceiptState, type InboxSummary, type ManagedParentTarget, type PeerMessageIntent } from "@/features/plugins/runtime/chat-inbox";
 import { createManagedParentDelivery } from "./managed-parent-delivery";
+import { createPeerLiveDelivery } from "./peer-live-delivery";
+import { createSessionCreateHandler, desktopSessionCreateDeps, type SessionSpawnGrant } from "./session-create";
+import {
+  admitPeerThreadMessage,
+  commitPeerReplyResult,
+  consumePeerReplySync,
+  isPeerMutedInStore,
+  recordSuspendedTaskAnchor,
+  refreshPeerThreadsAndMutes,
+  registerPeerReplyWaiting,
+  startPeerReplyWakeupRuntime,
+  tryAutoResumeSuspendedAnchors,
+  usePeerThreadStore,
+  type PeerReplyParticipant,
+  type PeerThreadAdmitResult,
+} from "./peer-reply-wakeup";
 
 export interface CrossSessionRequest {
   requestId: string;
@@ -24,6 +43,8 @@ export interface CrossSessionRequest {
   arguments: Record<string, unknown>;
   /** Native-only proof; send_message arguments cannot select this route. */
   managedParent?: ManagedParentTarget;
+  /** Native-only session_create admission (reserved run, provenance checked). */
+  sessionSpawn?: SessionSpawnGrant;
 }
 
 export type CrossSessionCommunicationStatus = "preparing" | "handed_off" | HostChatReceipt["status"];
@@ -59,6 +80,8 @@ export interface CrossSessionCommunicationRecord {
   reviewedBy?: string[];
   costReview?: CrossSessionCostReview;
   mailbox?: InboxReceiptState;
+  threadId?: string;
+  interjectedDuringRun?: boolean;
 }
 
 export function isCrossSessionActiveStatus(status: CrossSessionCommunicationStatus): boolean {
@@ -72,7 +95,40 @@ export function isCrossSessionActiveStatus(status: CrossSessionCommunicationStat
   );
 }
 export function isCrossSessionPendingRecord(record: CrossSessionCommunicationRecord): boolean {
-  return isCrossSessionActiveStatus(record.status) || (!!record.mailbox && record.mailbox.phase !== "handled" && record.status !== "failed");
+  if (isCrossSessionActiveStatus(record.status)) return true;
+  if (!record.mailbox || record.status === "failed") return false;
+  if (record.mailbox.disposition?.by === "human") return false;
+  if (record.mailbox.phase === "handled") return false;
+  if (record.mailbox.phase === "consumed" && record.mailbox.waitReason !== "constraint_unconfirmed") return false;
+  return true;
+}
+
+/** Stable version fingerprint for local UI-only dismissal of an inbox reminder. */
+export function inboxRecordVersionKey(record: CrossSessionCommunicationRecord): string {
+  return JSON.stringify([
+    record.status,
+    record.mailbox?.phase ?? null,
+    record.mailbox?.waitReason ?? null,
+    record.mailbox?.disposition?.action ?? null,
+    record.updatedAt,
+  ]);
+}
+
+/** Whether a mailbox record should occupy the floating composer-adjacent inbox card.
+ *  Normally retrieved + executing messages are already in the active timeline and
+ *  collapse immediately out of the floating card; only awaiting-delivery or genuine
+ *  reconciliation/deferred notices stay visible until resolved or dismissed. */
+export function isCrossSessionInboxFloatingRecord(
+  record: CrossSessionCommunicationRecord,
+  participantKey: string,
+  dismissed: Record<string, string> = {},
+): boolean {
+  if (!record.mailbox || record.status === "awaiting_cost_approval") return false;
+  if (!isCrossSessionPendingRecord(record)) return false;
+  if (crossSessionParticipantKey(record.target) !== participantKey) return false;
+  if (record.mailbox.phase === "retrieved" && record.status === "executing" && !record.mailbox.waitReason) return false;
+  if (dismissed[record.scopedId] === inboxRecordVersionKey(record)) return false;
+  return true;
 }
 
 export function crossSessionParticipantKey(participant: CrossSessionParticipant): string {
@@ -108,6 +164,7 @@ function sameReviewContent(
     current.replyText === observed.replyText &&
     current.error === observed.error &&
     current.message === observed.message &&
+    JSON.stringify(current.mailbox ?? null) === JSON.stringify(observed.mailbox ?? null) &&
     JSON.stringify(current.imageRefs ?? []) === JSON.stringify(observed.imageRefs ?? []) &&
     (current.runId === undefined || observed.runId === undefined || current.runId === observed.runId)
   );
@@ -133,35 +190,41 @@ function retainedRecords(records: CrossSessionCommunicationRecord[]) {
 
 interface CrossSessionActivityState {
   records: CrossSessionCommunicationRecord[];
+  dismissedInboxByKey: Record<string, string>;
   upsertRecord: (record: CrossSessionCommunicationRecord) => void;
+  applyRecordBatch: (updates: readonly CrossSessionCommunicationRecord[], removed?: ReadonlySet<string>) => void;
   removeRecords: (scopedIds: Iterable<string>) => void;
   applyReceipt: (receipt: CorrespondenceReceipt) => void;
   markFailed: (scopedId: string, error: string) => void;
   markReviewed: (observedRecords: CrossSessionCommunicationRecord[], participant?: CrossSessionParticipant) => void;
+  dismissInboxNotice: (scopedId: string, versionKey: string) => void;
   clearFinished: () => void;
   reset: () => void;
 }
 
-export const useCrossSessionActivityStore = create<CrossSessionActivityState>((set) => ({
+export const useCrossSessionActivityStore = create<CrossSessionActivityState>((set, get) => ({
   records: [],
-  upsertRecord: (record) =>
-    set((state) => {
-      const idx = state.records.findIndex((r) => r.scopedId === record.scopedId);
-      const next =
-        idx >= 0
-          ? state.records.map((r, i) => (i === idx ? preserveReview(r, { ...r, ...record }) : r))
-          : retainedRecords([record, ...state.records]);
-      return {
-        records: next,
-      };
-    }),
-  removeRecords: (scopedIds) =>
-    set((state) => {
-      const target = new Set(scopedIds);
-      if (!target.size) return state;
-      const next = state.records.filter((r) => !target.has(r.scopedId));
-      return next.length === state.records.length ? state : { records: next };
-    }),
+  dismissedInboxByKey: {},
+  upsertRecord: record => get().applyRecordBatch([record]),
+  removeRecords: scopedIds => get().applyRecordBatch([], new Set(scopedIds)),
+  applyRecordBatch: (updates, removed) => set(state => {
+    let records = state.records;
+    for (const update of updates) {
+      const index = records.findIndex(record => record.scopedId === update.scopedId);
+      if (index < 0) {
+        records = retainedRecords([update, ...records]);
+      } else {
+        const previous = records[index];
+        if (records === state.records) records = records.slice();
+        records[index] = preserveReview(previous, { ...previous, ...update });
+      }
+    }
+    if (removed?.size) {
+      const remaining = records.filter(record => !removed.has(record.scopedId));
+      if (remaining.length !== records.length) records = remaining;
+    }
+    return records === state.records ? state : { records };
+  }),
   applyReceipt: (receipt) =>
     set((state) => {
       const idx = state.records.findIndex((r) => r.scopedId === receipt.requestId);
@@ -186,6 +249,7 @@ export const useCrossSessionActivityStore = create<CrossSessionActivityState>((s
         acceptedAt: receipt.acceptedAt || current.acceptedAt,
         updatedAt: receipt.updatedAt || Date.now(),
         mailbox: receipt.mailbox ? { ...receipt.mailbox } : current.mailbox,
+        ...(receipt.interjectedDuringRun ? { interjectedDuringRun: true } : {}),
       };
       const next = [...state.records];
       next[idx] = preserveReview(current, updated);
@@ -222,11 +286,15 @@ export const useCrossSessionActivityStore = create<CrossSessionActivityState>((s
       });
       return changed ? { records } : state;
     }),
+  dismissInboxNotice: (scopedId, versionKey) =>
+    set((state) => ({
+      dismissedInboxByKey: { ...state.dismissedInboxByKey, [scopedId]: versionKey },
+    })),
   clearFinished: () =>
     set((state) => ({
       records: state.records.filter(isCrossSessionPendingRecord),
     })),
-  reset: () => set({ records: [] }),
+  reset: () => set({ records: [], dismissedInboxByKey: {} }),
 }));
 
 // The approval card must survive the same runtime handoff as its held ledger
@@ -253,12 +321,44 @@ if (import.meta.hot) import.meta.hot.dispose(unregisterActivityCheckpoint);
 
 type Bridge = Pick<PluginContext["chat"], "identity" | "inspect" | "submit" | "receipt"> &
   Pick<ReturnType<typeof createHostChatBridge>, "submitForCostApproval" | "submitWithCostGuard"> & Partial<Pick<PluginContext["chat"], "onEvent">> &
-  Partial<Pick<ReturnType<typeof createHostChatBridge>, "submitCorrespondence" | "findCorrespondence" | "inboxStatus" | "readMessages" | "acknowledgeMessage">>;
+  Partial<Pick<ReturnType<typeof createHostChatBridge>, "submitCorrespondence" | "findCorrespondence" | "inboxStatus" | "readMessages" | "acknowledgeMessage" | "isRunServingPeerOrInterjection">>;
+interface PeerReplyOutboxHooks {
+  register(args: { id: string; requestId: string; threadId?: string; sender: PeerReplyParticipant; target: PeerReplyParticipant }): Promise<void>;
+  commit(args: {
+    id: string;
+    requestId: string;
+    threadId?: string;
+    sender: PeerReplyParticipant;
+    target: PeerReplyParticipant;
+    outcome: "completed" | "failed" | "unknown";
+    replyText?: string;
+    truncated?: boolean;
+    error?: string;
+  }): Promise<void>;
+  consumeSync(id: string): Promise<boolean>;
+}
+interface PeerThreadHooks {
+  admit(args: {
+    scopedId: string;
+    requestId: string;
+    sender: PeerReplyParticipant;
+    target: PeerReplyParticipant;
+    senderRunId: string;
+    requestedThreadId?: string;
+    intent: PeerMessageIntent;
+    expectsReply: boolean;
+    isFinalAnswerFor?: string;
+    requestedMaxRounds?: number;
+    payloadBytes: number;
+  }): Promise<PeerThreadAdmitResult>;
+}
 interface Dependencies {
   store: { getState(): ChatStore };
   bridge: Bridge;
   catalog(): Promise<{ sessions: SessionMeta[]; archived: SessionMeta[]; workspaces: Workspace[] }>;
   isActive?(): boolean;
+  peerReply?: PeerReplyOutboxHooks;
+  peerThread?: PeerThreadHooks;
 }
 const storage: PluginStorageBackend = {
   get: (_id, key) => invoke("host_chat_ledger_get", { key }),
@@ -339,8 +439,10 @@ function publicReceipt(receipt: HostChatReceipt | null, id: string) {
   if (!receipt) return null;
   const review = receipt.status === "awaiting_cost_approval"
     ? useCrossSessionActivityStore.getState().records.find((r) => r.scopedId === receipt.requestId)?.costReview : undefined;
+  const wakeable = receipt.status === "queued" || receipt.status === "received" || receipt.status === "executing";
   return {
     ...receipt, requestId: id, message_id: receipt.requestId,
+    ...(wakeable ? { next: "end_turn_for_wakeup" as const } : {}),
     ...(receipt.status === "awaiting_cost_approval" ? {
       submitted_to_model: false,
       cost_review: review,
@@ -417,6 +519,22 @@ export function guardClaudeProcess(host: HostChatFacade, deps = {
   };
 }
 
+function hasPendingCrossSessionForTarget(target: { engine: string; sessionId: string; workspacePath: string }): boolean {
+  const targetKey = crossSessionParticipantKey(target);
+  return useCrossSessionActivityStore.getState().records.some((record) => {
+    if (crossSessionParticipantKey(record.target) !== targetKey) return false;
+    if (record.kind === "subtask") return false;
+    if (record.mailbox && record.mailbox.relation !== "interjection") return false;
+    return (
+      record.status === "preparing" ||
+      record.status === "queued" ||
+      record.status === "received" ||
+      record.status === "executing" ||
+      record.status === "awaiting_permission"
+    );
+  });
+}
+
 /** Host-owned preparation sits outside the plugin's open/loaded-only bridge. */
 export function createCrossSessionHandler(deps: Dependencies) {
   const preparing = new Map<string, Promise<unknown>>();
@@ -448,14 +566,50 @@ export function createCrossSessionHandler(deps: Dependencies) {
   deps.bridge.onEvent?.((receipt) => {
     if (!deps.isActive || deps.isActive()) {
       useCrossSessionActivityStore.getState().applyReceipt(receipt);
+      const corr = receipt as CorrespondenceReceipt;
+      if (
+        (!corr.mailbox || corr.mailbox.relation === "interjection") &&
+        (receipt.status === "completed" || receipt.status === "failed" || receipt.status === "unknown")
+      ) {
+        const record = useCrossSessionActivityStore.getState().records.find((r) => r.scopedId === receipt.requestId);
+        if (record && (!record.mailbox || record.mailbox.relation === "interjection") && record.kind !== "subtask") {
+          if (deps.peerReply) {
+            void deps.peerReply
+              .commit({
+                id: record.scopedId,
+                requestId: record.requestId,
+                threadId: record.threadId,
+                sender: record.sender,
+                target: record.target,
+                outcome: receipt.status,
+                replyText: receipt.text,
+                truncated: receipt.truncated,
+                error: receipt.error,
+              })
+              .catch(() => {});
+          }
+          queueMicrotask(() => {
+            if (deps.isActive && !deps.isActive()) return;
+            void tryAutoResumeSuspendedAnchors({
+              store: deps.store,
+              hasPendingInterjectionForTarget: hasPendingCrossSessionForTarget,
+              target: record.target,
+            });
+          });
+        }
+      }
     }
   });
-  async function catalog() {
+  async function catalog(callerEngine?: string) {
     const rows = await deps.catalog();
+    const storeState = deps.store.getState();
     const archived = new Set(rows.archived.map((s) => sessionKey(s.engine, s.sessionId, s.workspacePath)));
+    const deniedMap = storeState.workspaceDeniedEngines;
+    const branches = callerEngine ? getRegisteredLeaderBranches() : [];
     return rows.sessions.filter((s) => !s.remote && !archived.has(sessionKey(s.engine, s.sessionId, s.workspacePath)) &&
-      !deps.store.getState().archivedSessionKeys[sessionKey(s.engine, s.sessionId, s.workspacePath)] &&
-      rows.workspaces.some((w) => workspaceCatalogPathKey(w.path) === workspaceCatalogPathKey(s.workspacePath) && !(w.meta && "wsl" in w.meta)));
+      !storeState.archivedSessionKeys[sessionKey(s.engine, s.sessionId, s.workspacePath)] &&
+      rows.workspaces.some((w) => workspaceCatalogPathKey(w.path) === workspaceCatalogPathKey(s.workspacePath) && !(w.meta && "wsl" in w.meta)) &&
+      (!callerEngine || !isSessionHiddenForEngine(callerEngine, s, rows.workspaces, deniedMap, branches, rows.sessions)));
   }
   return async (request: CrossSessionRequest): Promise<unknown> => {
     assertActive();
@@ -474,17 +628,50 @@ export function createCrossSessionHandler(deps: Dependencies) {
       }
       if (!deps.bridge.acknowledgeMessage || Object.keys(args).some(key => !["message_id", "read_request_id", "outcome", "response", "impact_review"].includes(key))) throw new Error("Invalid inbox acknowledgement arguments or unavailable inbox capability");
       const receipt = await deps.bridge.acknowledgeMessage(caller, requiredString(args.message_id, "message_id"), {
-        readRequestId: requestId(args.read_request_id), outcome: args.outcome as "handled" | "deferred",
+        ...(args.read_request_id == null ? {} : { readRequestId: requestId(args.read_request_id) }), outcome: args.outcome as "handled" | "deferred",
         ...(args.response == null ? {} : { response: args.response as string }), ...(args.impact_review == null ? {} : { impactReview: args.impact_review as string }) });
       assertActive(); useCrossSessionActivityStore.getState().applyReceipt(receipt);
-      return { receipt, ...await inboxNotice(caller) };
+      const isLiveInterjection = receipt.mailbox?.relation === "interjection";
+      if (isLiveInterjection && (receipt.status === "completed" || receipt.status === "unknown")) {
+        const record = useCrossSessionActivityStore.getState().records.find((r) => r.scopedId === receipt.requestId);
+        if (record) {
+          if (deps.peerReply) {
+            await deps.peerReply.commit({
+              id: record.scopedId,
+              requestId: record.requestId,
+              threadId: record.threadId,
+              sender: record.sender,
+              target: record.target,
+              outcome: receipt.status === "completed" ? "completed" : "unknown",
+              replyText: receipt.text,
+              truncated: receipt.truncated,
+              error: receipt.error,
+            }).catch(() => {});
+          }
+          queueMicrotask(() => {
+            if (deps.isActive && !deps.isActive()) return;
+            void tryAutoResumeSuspendedAnchors({
+              store: deps.store,
+              hasPendingInterjectionForTarget: hasPendingCrossSessionForTarget,
+              target: record.target,
+            });
+          });
+        }
+      }
+      return {
+        receipt,
+        ...(isLiveInterjection ? {
+          continuationReminder: "Your reply has been delivered to the requester. Resume and complete your original primary task without repeating already-finished side effects.",
+        } : {}),
+        ...await inboxNotice(caller),
+      };
     }
     if (request.method === "list_chats") {
       if (args.query !== undefined && typeof args.query !== "string") throw new Error("Invalid query");
       const query = (args.query as string | undefined)?.toLocaleLowerCase() ?? "";
       const limit = args.limit === undefined ? 50 : args.limit;
       if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error("limit must be an integer from 1 to 200");
-      const rows = await catalog();
+      const rows = await catalog(request.sender?.engine);
       assertActive();
       return { chats: rows.filter((s) => !query || `${s.customTitle ?? s.title}\n${s.engine}\n${s.sessionId}\n${s.engine}/${s.sessionId}\n${s.workspacePath}`.toLocaleLowerCase().includes(query))
         .slice(0, limit).map((s) => {
@@ -501,6 +688,7 @@ export function createCrossSessionHandler(deps: Dependencies) {
             session_id: s.sessionId,
             workspace_path: s.workspacePath,
             title: s.customTitle ?? s.title,
+            chat_link: toChatLink(s.engine, s.sessionId),
             status,
             ...(hasUpdatedAt ? { idle_seconds: idleSeconds } : {}),
             cache_warmth: cacheWarmth,
@@ -522,7 +710,16 @@ export function createCrossSessionHandler(deps: Dependencies) {
       assertActive();
       const notice = await inboxNotice(caller);
       const settled = await waitForReceipt(deps.bridge, scoped, initial, notice.inbox?.pending || notice.inbox?.waitingOnCaller?.length ? 0 : wait, assertActive, caller);
-      if (settled) useCrossSessionActivityStore.getState().applyReceipt(settled);
+      if (settled) {
+        useCrossSessionActivityStore.getState().applyReceipt(settled);
+        if (
+          deps.peerReply &&
+          !(settled as CorrespondenceReceipt).mailbox &&
+          (settled.status === "completed" || settled.status === "failed" || settled.status === "unknown")
+        ) {
+          await deps.peerReply.consumeSync(scoped).catch(() => {});
+        }
+      }
       return { receipt: publicReceipt(settled, id), ...await inboxNotice(caller) };
     }
     const serializationKey = await scopedId({ ...request.sender, workspacePath: workspaceCatalogPathKey(caller.workspacePath) }, id);
@@ -539,15 +736,36 @@ export function createCrossSessionHandler(deps: Dependencies) {
     const relatedId = updateOf ?? replyTo;
     if (args.message_kind != null && (!relatedId || !["information", "constraint", "correction"].includes(args.message_kind as string))) throw new Error("message_kind requires a valid associated message");
     if (relatedId && !deps.bridge.submitCorrespondence) throw new Error("Associated inbox capability is unavailable");
-    const rows = await catalog();
+    const rows = await catalog(request.sender.engine);
     assertActive();
     const scopedRows = rows.filter((s) => (!engine || s.engine === engine) && (!workspace || workspaceCatalogPathKey(s.workspacePath) === workspaceCatalogPathKey(workspace)));
     const exact = scopedRows.filter((s) => s.sessionId === sessionId);
     const matches = exact.length ? exact : sessionId.length >= 8 ? scopedRows.filter((s) => s.sessionId.startsWith(sessionId)) : [];
     if (matches.length !== 1) throw new Error(matches.length ? "Ambiguous session_id; specify exact engine and workspace" : "Unknown or unavailable local session_id");
     const meta = matches[0];
+    const storeState = deps.store.getState();
+    const senderSessionMeta = storeState.sessions?.find(
+      (s) => s.engine === request.sender.engine && s.sessionId === request.sender.sessionId,
+    );
+    if (
+      isSessionHiddenForEngine(
+        meta.engine,
+        {
+          engine: request.sender.engine,
+          sessionId: request.sender.sessionId,
+          workspacePath: request.sender.workspacePath,
+          sidebarWorkspacePath: senderSessionMeta?.sidebarWorkspacePath,
+        },
+        storeState.workspaces ?? [],
+        storeState.workspaceDeniedEngines,
+        getRegisteredLeaderBranches(),
+        storeState.sessions ?? [],
+      )
+    ) {
+      throw new Error(`Engine '${meta.engine}' is disabled for this workspace in workspace access settings`);
+    }
     if (request.managedParent && !sameParticipant(request.managedParent, meta)) {
-      throw new Error("Resolved target does not match the native task parent");
+      throw new Error("Resolved target does not match the assigning main session");
     }
     if (rows.filter((s) => s.engine === meta.engine && s.sessionId === meta.sessionId).length !== 1) throw new Error("Conflicting native session identities across workspaces");
     if (meta.engine === request.sender.engine && meta.sessionId === request.sender.sessionId) throw new Error("Cannot send a message to the sender's own session");
@@ -555,12 +773,89 @@ export function createCrossSessionHandler(deps: Dependencies) {
     if (prompt.length > 131_072) throw new Error("Attributed message exceeds host prompt limit");
     const target: HostChatTarget = { client: "ccgui", engine: meta.engine, nativeSessionId: meta.sessionId, guiSessionId: meta.sessionId,
       workspacePath: meta.workspacePath, ...await deps.bridge.identity() };
+    const rawIntent = args.intent == null ? undefined : String(args.intent);
+    if (rawIntent !== undefined && !["question", "request", "handoff", "information"].includes(rawIntent)) {
+      throw new Error("Invalid intent");
+    }
+    const intent = rawIntent as PeerMessageIntent | undefined;
+    const requestedThreadId = args.thread_id == null ? undefined : requiredString(args.thread_id, "thread_id");
+    const requestedMaxRounds = args.max_rounds == null ? undefined : Number(args.max_rounds);
+    if (requestedMaxRounds !== undefined && (!Number.isInteger(requestedMaxRounds) || requestedMaxRounds < 1 || requestedMaxRounds > 24)) {
+      throw new Error("max_rounds must be an integer from 1 to 24");
+    }
+    const expectsReply = args.expects_reply == null
+      ? intent !== "information"
+      : Boolean(args.expects_reply);
+    if (intent === "information" && expectsReply) {
+      throw new Error("intent=\"information\" cannot set expects_reply=true");
+    }
+    const senderMeta = rows.find((s) => s.engine === request.sender.engine && s.sessionId === request.sender.sessionId);
+    const relatedScopedId = relatedId
+      ? await scopedId(updateOf ? request.sender : { ...request.sender, engine: meta.engine, sessionId: meta.sessionId, workspacePath: meta.workspacePath }, relatedId)
+      : undefined;
+
+    // Enforce bounded discussion thread budget and peer-wakeup turn confinement (P1).
+    let admittedThread: PeerThreadAdmitResult | undefined;
+    if (deps.peerThread && !request.managedParent) {
+      const linkedRecord = relatedScopedId
+        ? useCrossSessionActivityStore.getState().records.find((r) => r.scopedId === relatedScopedId)
+        : undefined;
+      admittedThread = await deps.peerThread.admit({
+        scopedId: scoped,
+        requestId: id,
+        sender: {
+          engine: request.sender.engine,
+          sessionId: request.sender.sessionId!,
+          workspacePath: request.sender.workspacePath,
+          title: senderMeta ? (senderMeta.customTitle ?? senderMeta.title) : undefined,
+        },
+        target: {
+          engine: meta.engine,
+          sessionId: meta.sessionId,
+          workspacePath: meta.workspacePath,
+          title: meta.customTitle ?? meta.title,
+        },
+        senderRunId: caller.runId,
+        requestedThreadId: requestedThreadId ?? linkedRecord?.threadId ?? (relatedScopedId ? relatedScopedId : undefined),
+        intent: intent ?? (relatedId ? "information" : "request"),
+        expectsReply: relatedId ? false : expectsReply,
+        isFinalAnswerFor: replyTo ? relatedScopedId : undefined,
+        requestedMaxRounds,
+        payloadBytes: new TextEncoder().encode(prompt).length,
+      });
+      assertActive();
+    }
+
+    // Same-thread multi-round follow-ups are allowed to interject directly back into
+    // the peer; thread budgets, third-party confinement, single-active-interjection,
+    // and never-preempt-peer-turn guards prevent loops and protect session quality.
+    const effectiveIntent: PeerMessageIntent | undefined = intent;
+
     const envelope: CorrespondenceEnvelope = { sender: { engine: caller.engine, sessionId: caller.sessionId, workspacePath: caller.workspacePath }, requestId: id,
       ...(request.managedParent && !relatedId ? { managedParent: request.managedParent } : {}),
       ...(relatedId ? { relation: { type: updateOf ? "update" : "reply", requestId: relatedId,
-        scopedId: await scopedId(updateOf ? request.sender : { ...request.sender, engine: meta.engine, sessionId: meta.sessionId, workspacePath: meta.workspacePath }, relatedId) },
-        kind: (args.message_kind ?? "information") as InboxMessageKind } : {}) };
-    const senderMeta = rows.find((s) => s.engine === request.sender.engine && s.sessionId === request.sender.sessionId);
+        scopedId: relatedScopedId! },
+        kind: (args.message_kind ?? "information") as InboxMessageKind } : {}),
+      ...(effectiveIntent !== undefined ? { intent: effectiveIntent } : {}),
+      ...(admittedThread ? { thread: {
+        threadId: admittedThread.thread.threadId,
+        questionsUsed: admittedThread.thread.questionsUsed,
+        maxQuestions: admittedThread.thread.maxQuestions,
+        remainingQuestions: admittedThread.remainingQuestions,
+        isFinalRound: admittedThread.isFinalRound,
+      } } : {}),
+      ...(args.expects_reply != null || intent === "information" ? { expectsReply } : {}),
+    };
+    const threadMetaPayload = admittedThread ? {
+      thread: {
+        thread_id: admittedThread.thread.threadId,
+        questions_used: admittedThread.thread.questionsUsed,
+        max_questions: admittedThread.thread.maxQuestions,
+        remaining_questions: admittedThread.remainingQuestions,
+        is_final_round: admittedThread.isFinalRound,
+        state: admittedThread.thread.state,
+      },
+    } : {};
     const existingReceipt = await deps.bridge.receipt(scoped);
     assertActive();
     if (existingReceipt) {
@@ -570,12 +865,13 @@ export function createCrossSessionHandler(deps: Dependencies) {
       const notice = await inboxNotice(caller);
       const settled = await waitForReceipt(deps.bridge, scoped, previous, notice.inbox?.pending || notice.inbox?.waitingOnCaller?.length ? 0 : wait, assertActive, caller);
       if (settled) useCrossSessionActivityStore.getState().applyReceipt(settled);
-      return { ...publicReceipt(settled, id), ...await inboxNotice(caller) };
+      return { ...publicReceipt(settled, id), ...threadMetaPayload, ...await inboxNotice(caller) };
     }
     const now = Date.now();
     useCrossSessionActivityStore.getState().upsertRecord({
       scopedId: scoped,
       requestId: id,
+      ...(admittedThread ? { threadId: admittedThread.thread.threadId } : {}),
       sender: {
         engine: request.sender.engine,
         sessionId: request.sender.sessionId!,
@@ -625,6 +921,25 @@ export function createCrossSessionHandler(deps: Dependencies) {
         const latest = sampleReview(freshMeta, current?.status ?? "idle");
         return requiresCrossSessionCostApproval(latest);
       };
+      if (deps.peerReply && !envelope.relation && !envelope.managedParent && expectsReply) {
+        await deps.peerReply.register({
+          id: scoped,
+          requestId: id,
+          threadId: admittedThread?.thread.threadId,
+          sender: {
+            engine: request.sender.engine,
+            sessionId: request.sender.sessionId!,
+            workspacePath: request.sender.workspacePath,
+            title: senderMeta ? (senderMeta.customTitle ?? senderMeta.title) : undefined,
+          },
+          target: {
+            engine: meta.engine,
+            sessionId: meta.sessionId,
+            workspacePath: meta.workspacePath,
+            title: meta.customTitle ?? meta.title,
+          },
+        }).catch(() => {});
+      }
       const submitted = await (deps.bridge.submitCorrespondence
         ? deps.bridge.submitCorrespondence(submission, envelope, { requiresCostApproval: requiresCrossSessionCostApproval(review), costGuard: true, reviewedModel: review.model ?? null, checkCost })
         : requiresCrossSessionCostApproval(review)
@@ -634,8 +949,19 @@ export function createCrossSessionHandler(deps: Dependencies) {
       assertActive();
       const notice = await inboxNotice(caller);
       const settled = await waitForReceipt(deps.bridge, scoped, submitted, notice.inbox?.pending || notice.inbox?.waitingOnCaller?.length ? 0 : wait, assertActive, caller);
-      if (settled) useCrossSessionActivityStore.getState().applyReceipt(settled);
-      return { ...publicReceipt(settled, id), ...await inboxNotice(caller) };
+      if (settled) {
+        useCrossSessionActivityStore.getState().applyReceipt(settled);
+        if (
+          deps.peerReply &&
+          !envelope.relation &&
+          !envelope.managedParent &&
+          expectsReply &&
+          (settled.status === "completed" || settled.status === "failed" || settled.status === "unknown")
+        ) {
+          await deps.peerReply.consumeSync(scoped).catch(() => {});
+        }
+      }
+      return { ...publicReceipt(settled, id), ...threadMetaPayload, ...await inboxNotice(caller) };
     } catch (error) {
       useCrossSessionActivityStore.getState().markFailed(scoped, error instanceof Error ? error.message : String(error));
       throw error;
@@ -645,7 +971,7 @@ export function createCrossSessionHandler(deps: Dependencies) {
 }
 
 type CrossSessionQueueControls = Pick<ReturnType<typeof createHostChatBridge>, "prioritize" | "cancel">;
-let queueControls: (CrossSessionQueueControls & Pick<ReturnType<typeof createHostChatBridge>, "approveCost">) | undefined;
+let queueControls: (CrossSessionQueueControls & Pick<ReturnType<typeof createHostChatBridge>, "approveCost" | "disposeInboxEntry">) | undefined;
 
 /** Only a human UI action calls this host-only control. The MCP tool and the
  * plugin facade cannot acknowledge or bypass the approval. Busy targets queue. */
@@ -676,6 +1002,7 @@ export async function sendCrossSessionMessageNow(
   if (receipt.status !== "queued" && receipt.status !== "received") return;
   const { engine, nativeSessionId: sessionId, workspacePath } = receipt.target;
   if (store.getState().bySession[sessionKey(engine, sessionId, workspacePath)]?.streaming) {
+    recordSuspendedTaskAnchor({ engine, sessionId, workspacePath }, scopedId, store);
     await store.getState().interrupt({ engine, sessionId, workspacePath });
   }
 }
@@ -690,6 +1017,19 @@ export async function cancelCrossSessionMessage(
   if (receipt) useCrossSessionActivityStore.getState().applyReceipt(receipt);
 }
 
+/** Human reconciliation for unsettled inbox records (verified / dropped / superseded).
+ *  Preserves original model phase/status verbatim without forging `handled`. */
+export async function disposeCrossSessionInboxMessage(
+  scopedId: string,
+  action: InboxHumanDispositionAction,
+  note?: string,
+  controls: Pick<ReturnType<typeof createHostChatBridge>, "disposeInboxEntry"> | undefined = queueControls,
+): Promise<void> {
+  if (!controls) throw new Error("Host chat runtime is unavailable");
+  const receipt = await controls.disposeInboxEntry(scopedId, action, note);
+  if (receipt) useCrossSessionActivityStore.getState().applyReceipt(receipt);
+}
+
 // Serial readiness changes prevent StrictMode/re-mount startup acknowledgements
 // from racing an old cleanup and disabling the new subscription.
 let readinessOwner: symbol | undefined;
@@ -700,6 +1040,7 @@ export function startCrossSessionRuntime(): () => void {
   readinessOwner = owner;
   let disposed = false;
   let off: (() => void) | undefined;
+  let offAutoResume: (() => void) | undefined;
   const initialized = Promise.withResolvers<void>();
   // The bootstrap participant observes this rejection. Also handle disposal
   // before bootstrap begins waiting, so StrictMode does not leak a rejection.
@@ -708,18 +1049,30 @@ export function startCrossSessionRuntime(): () => void {
   const bridge = createHostChatBridge("ccgui-cross-session", storage, {
     host: async () => (managedHost = guardClaudeProcess(await desktopChatFacade())), checkpointReady: () => initialized.promise,
     managedParent: async () => createManagedParentDelivery(async target => {
-      if (!managedHost?.beforeIdleSend) throw new HostChatBusyError("Native parent process guard is unavailable");
+      if (!managedHost?.beforeIdleSend) throw new HostChatBusyError("Native main-session process guard is unavailable");
       await managedHost.beforeIdleSend(target);
     }),
+    peerLive: async () => createPeerLiveDelivery(),
+    isPeerMuted: isPeerMutedInStore,
   });
   queueControls = bridge;
+  const peerReplyWakeup = startPeerReplyWakeupRuntime();
   const handler = createCrossSessionHandler({ store: useChatStore, bridge,
     isActive: () => !disposed,
+    peerReply: {
+      register: registerPeerReplyWaiting,
+      commit: commitPeerReplyResult,
+      consumeSync: consumePeerReplySync,
+    },
+    peerThread: {
+      admit: admitPeerThreadMessage,
+    },
     catalog: async () => {
       const [sessions, archived, workspaces] = await Promise.all([ipc.listSessions(), ipc.listArchivedSessions(), ipc.listWorkspaces()]);
       return { sessions, archived, workspaces };
     },
   });
+  const sessionCreate = createSessionCreateHandler(desktopSessionCreateDeps(() => !disposed));
   const ready = (value: boolean) => {
     readinessChain = readinessChain.catch(() => {}).then(async () => {
       if (readinessOwner === owner && (!value || !disposed)) await invoke("host_chat_ready", { ready: value });
@@ -732,6 +1085,8 @@ export function startCrossSessionRuntime(): () => void {
       ? handleWorkspaceOrganizationRequest(payload, () => !disposed)
       : isPluginManagementMethod(payload.method)
       ? handlePluginManagementRequest(payload, () => !disposed)
+      : payload.method === "session_create"
+      ? sessionCreate(payload)
       : handler(payload);
     void response.then((result) => invoke("host_chat_respond", { requestId: payload.requestId, result, error: null }),
       (error: unknown) => invoke("host_chat_respond", { requestId: payload.requestId, result: null, error: String(error) }))
@@ -745,9 +1100,22 @@ export function startCrossSessionRuntime(): () => void {
     // attests the restored handler/listeners/ledger, not permission to dispatch.
     await ready(true);
     initialized.resolve();
+    offAutoResume = useChatStore.subscribe(() => {
+      if (disposed) return;
+      if (!Object.keys(usePeerThreadStore.getState().suspendedAnchors).length) return;
+      void tryAutoResumeSuspendedAnchors({
+        store: useChatStore,
+        hasPendingInterjectionForTarget: hasPendingCrossSessionForTarget,
+      });
+    });
+    void peerReplyWakeup.refresh();
+    void refreshPeerThreadsAndMutes();
   }).catch((error: unknown) => { initialized.reject(error); if (!disposed) console.error("[host-chat] request subscription unavailable"); });
   return () => {
     disposed = true;
+    offAutoResume?.();
+    peerReplyWakeup.dispose();
+    sessionCreate.dispose();
     if (queueControls === bridge) queueControls = undefined;
     initialized.reject(new Error("Host chat runtime has been disposed"));
     off?.();

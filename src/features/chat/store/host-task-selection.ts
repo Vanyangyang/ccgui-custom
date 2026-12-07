@@ -6,7 +6,7 @@ export interface HostLaunchChoices {
   effort?: string;
   providerId?: string;
   /** Per-run override supplied by an explicitly configured coordinator. */
-  codexServiceTierOverride?: "default" | "priority";
+  codexServiceTierOverride?: "default" | "priority" | "ultrafast";
   defaultModel?: string | null;
   defaultEffort?: string | null;
   defaultProvider?: string | null;

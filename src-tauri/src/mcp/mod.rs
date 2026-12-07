@@ -171,8 +171,8 @@ pub(crate) struct McpConfigSection {
     pub(crate) errors: Vec<McpSourceError>,
 }
 
-/// 运行时条目：来自实际会话（Claude init 事件），带采集时间与所属会话。
-#[derive(Debug, Clone, Serialize)]
+/// 运行时条目：来自实际会话（Claude init / Codex startupStatus 事件），带采集时间与所属会话。
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct McpRuntimeEntry {
     pub(crate) name: String,
@@ -328,10 +328,10 @@ pub(crate) async fn mcp_inventory(
     let engines = crate::config::ENGINES
         .iter()
         .map(|engine| {
-            // 目前只有 Claude 的会话会广播 MCP 快照；其余引擎保留
-            // 「不支持查询」的显式状态。
-            let runtime = if *engine == "claude" {
-                runtime::claude_section(workspace.as_deref())
+            // Claude（system/init）与 Codex（mcpServer/startupStatus/updated）
+            // 均会在会话期广播运行时 MCP 快照；其余引擎保留「不支持查询」的显式状态。
+            let runtime = if matches!(*engine, "claude" | "codex") {
+                runtime::engine_section(engine, workspace.as_deref())
             } else {
                 McpRuntimeSection {
                     // Localized by the UI; `unsupported` means "this build cannot
@@ -506,5 +506,70 @@ mod tests {
         assert_eq!(other.status, "no_session");
         assert!(other.entries.is_empty());
         assert_eq!(runtime::claude_section(None).status, "no_session");
+    }
+
+    #[test]
+    fn worker_observation_propagates_engine_scoped_snapshots_and_guards_stale_end() {
+        let ws = format!("/tmp/ws-mcp-worker-{}", uuid::Uuid::new_v4());
+        let captured = Arc::new(ChangedEvents::default());
+        let sink = crate::event_sink::EventSink::new(captured.clone());
+
+        runtime::register_run_for_engine("run-claude-1", "claude", &ws);
+        runtime::register_run_for_engine("run-codex-1", "codex", &ws);
+        runtime::register_run_for_engine("run-codex-2", "codex", &ws);
+
+        runtime::record_from_run_with_sink(
+            "run-claude-1",
+            Some("c-sess"),
+            vec![("alpha".into(), Some("connected".into()))],
+            vec!["mcp__alpha__ping".into()],
+            Some(&sink),
+        );
+        runtime::record_from_run_with_sink(
+            "run-codex-1",
+            Some("x-sess-1"),
+            vec![("beta".into(), Some("connected".into()))],
+            vec![],
+            Some(&sink),
+        );
+        runtime::record_from_run_with_sink(
+            "run-codex-2",
+            Some("x-sess-2"),
+            vec![("gamma".into(), Some("failed".into()))],
+            vec![],
+            Some(&sink),
+        );
+        // Older codex run ending must not clobber the newer active run's snapshot.
+        runtime::mark_run_ended_with_sink("run-codex-1", Some(&sink));
+
+        let codex_now = runtime::engine_section("codex", Some(&ws));
+        assert_eq!(codex_now.status, "ready");
+        assert_eq!(codex_now.session_id.as_deref(), Some("x-sess-2"));
+        assert_eq!(codex_now.entries.len(), 1);
+        assert_eq!(codex_now.entries[0].name, "gamma");
+
+        // Claude snapshot on the same workspace remains isolated.
+        let claude_now = runtime::engine_section("claude", Some(&ws));
+        assert_eq!(claude_now.status, "ready");
+        assert_eq!(claude_now.entries[0].name, "alpha");
+
+        // Simulate GUI ingesting worker journal observation for a remote workspace.
+        let remote_ws = format!("/tmp/ws-mcp-remote-{}", uuid::Uuid::new_v4());
+        let obs_events: Vec<(String, String)> = captured.0.lock().unwrap().clone();
+        assert!(obs_events.iter().all(|(name, _)| name == RUNTIME_OBSERVATION_EVENT));
+        let mut snap: Value = serde_json::from_str(&obs_events[1].1).unwrap();
+        snap["workspace"] = serde_json::json!(remote_ws);
+        runtime::ingest_worker_observation(&snap);
+        let remote = runtime::engine_section("codex", Some(&remote_ws));
+        assert_eq!(remote.status, "ready");
+        assert_eq!(remote.entries[0].name, "beta");
+
+        let mut ended: Value = serde_json::from_str(&obs_events[3].1).unwrap();
+        ended["workspace"] = serde_json::json!(remote_ws);
+        runtime::ingest_worker_observation(&ended);
+        assert_eq!(
+            runtime::engine_section("codex", Some(&remote_ws)).status,
+            "session_ended"
+        );
     }
 }

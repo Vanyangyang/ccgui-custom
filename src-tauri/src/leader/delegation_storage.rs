@@ -329,6 +329,27 @@ pub(super) fn hydrate(inner: &mut Inner, now: i64) -> Result<(), String> {
                     .filter(|metadata| metadata.delegation.created_at == at);
                 let first = latest.next()?;
                 latest.next().is_none().then_some(first.delegation.clone())
+            })
+            .map(|mut d| {
+                // Heal historical pre-launch failures where an early retirement
+                // sealed the delegation as `"unknown"` before `acknowledge(Err)`
+                // recorded the authoritative launch failure on the branch/request.
+                if d.state == "unknown"
+                    && record.branch.state == "failed"
+                    && d.run_id.is_some()
+                    && d.run_id == record.branch.run_id
+                    && requests.iter().any(|req| {
+                        req.request_id == d.request_id
+                            && req.state == "failed"
+                            && req.response.is_none()
+                    })
+                {
+                    d.state = "failed".into();
+                    d.updated_at = d.updated_at.max(record.branch.updated_at);
+                    d.error = delegation::error_preview(&record.branch.error);
+                    d.cost_approval = None;
+                }
+                d
             });
         record.branch.delegation = Some(latest.unwrap_or_else(|| {
             let request_id = (requests.len() == 1).then(|| requests[0].request_id.as_str());

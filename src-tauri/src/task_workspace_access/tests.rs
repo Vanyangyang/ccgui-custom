@@ -29,12 +29,6 @@ impl Fixture {
             target,
         }
     }
-    fn request(&self) -> GrantRequest {
-        GrantRequest {
-            parent_workspace_id: "source".into(),
-            target_workspace_id: "target".into(),
-        }
-    }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -43,39 +37,39 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn external_targets_require_an_exact_directional_grant_and_revocation_keeps_records_separate() {
+fn registered_workspaces_dispatch_in_both_directions_without_legacy_grants() {
     let f = Fixture::new();
     let conn = f.db.0.lock();
-    assert!(authorize(&conn, &[], &f.source, &f.target).is_err());
-    let value = prepare(&conn, &[], &f.request()).unwrap();
-    assert!(
-        load(&conn).unwrap().is_empty(),
-        "preparing/confirmation cancellation grants nothing"
-    );
-    commit(&conn, &[], &value).unwrap();
-    assert!(authorize(&conn, &[], &f.source, &f.target).is_ok());
-    assert!(authorize(&conn, &[], &f.target, &f.source).is_err());
-    assert_eq!(catalog(&conn, &[]).unwrap().grants.len(), 1);
-    let again = prepare(&conn, &[], &f.request()).unwrap();
-    commit(&conn, &[], &again).unwrap();
+    let authorize = |parent: &str, target: &str| {
+        crate::leader::authorize_task_workspace(&conn, &[], parent, target).unwrap();
+    };
+    authorize(&f.source, &f.target);
+    authorize(&f.target, &f.source);
+    // Old grants, including malformed/revoked data, have no bearing on dispatch.
+    conn.execute("INSERT INTO plugin_kv(plugin_id,key,value) VALUES('$ccgui-task-workspace-access','obsolete','invalid-json')", []).unwrap();
+    authorize(&f.source, &f.target);
     assert_eq!(
-        load(&conn).unwrap().len(),
-        1,
-        "repeated explicit grant keeps one pair"
+        conn.query_row(
+            "SELECT value FROM plugin_kv WHERE key='obsolete'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "invalid-json"
     );
-    conn.execute("DELETE FROM plugin_kv WHERE plugin_id=?1", [NAMESPACE])
-        .unwrap();
-    assert!(authorize(&conn, &[], &f.source, &f.target).is_err());
-    assert_eq!(
-        conn.query_row("SELECT COUNT(*) FROM workspaces", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        2
-    );
+    conn.execute(
+        "DELETE FROM plugin_kv WHERE plugin_id='$ccgui-task-workspace-access'",
+        [],
+    )
+    .unwrap();
+    authorize(&f.source, &f.target);
+    // Even absent legacy storage must not become a dispatch dependency.
+    conn.execute("DROP TABLE plugin_kv", []).unwrap();
+    authorize(&f.source, &f.target);
 }
 
 #[test]
-fn reference_members_and_registered_descendants_cannot_be_granted() {
+fn reference_members_and_registered_descendants_are_available_targets() {
     let f = Fixture::new();
     let mut conn = f.db.0.lock();
     crate::workspace_projects::save_inner(
@@ -90,88 +84,92 @@ fn reference_members_and_registered_descendants_cannot_be_granted() {
                     path: f.source.clone(),
                     label: "dev".into(),
                     role: crate::workspace_projects::MemberRole::Development,
+                    description: None,
                 },
                 crate::workspace_projects::ProjectMemberInput {
                     id: "ref".into(),
                     path: f.target.clone(),
                     label: "reference".into(),
                     role: crate::workspace_projects::MemberRole::Reference,
+                    description: None,
                 },
             ],
         },
         None,
     )
     .unwrap();
-    assert!(prepare(&conn, &[], &f.request()).is_err());
-    assert_eq!(
-        catalog(&conn, &[])
-            .unwrap()
-            .workspaces
-            .iter()
-            .find(|w| w.id == "target")
-            .unwrap()
-            .target_reason
-            .as_deref(),
-        Some("reference")
-    );
+    crate::leader::authorize_task_workspace(&conn, &[], &f.source, &f.target).unwrap();
     let nested = std::path::Path::new(&f.target).join("nested");
     std::fs::create_dir(&nested).unwrap();
+    let nested = nested.to_string_lossy();
+    assert!(crate::leader::authorize_task_workspace(&conn, &[], &f.source, &nested).is_err());
     conn.execute(
         "INSERT INTO workspaces(id,path,name) VALUES('nested',?1,'nested')",
-        [nested.to_string_lossy().as_ref()],
+        [nested.as_ref()],
     )
     .unwrap();
-    assert!(prepare(
-        &conn,
-        &[],
-        &GrantRequest {
-            parent_workspace_id: "source".into(),
-            target_workspace_id: "nested".into()
-        }
+    crate::leader::authorize_task_workspace(&conn, &[], &f.source, &nested).unwrap();
+    conn.execute(
+        "UPDATE plugin_kv SET value='invalid-json' WHERE plugin_id='$ccgui-workspace-projects'",
+        [],
     )
-    .is_err());
+    .unwrap();
+    crate::leader::authorize_task_workspace(&conn, &[], &f.source, &f.target).unwrap();
 }
 
 #[test]
-fn every_use_rechecks_registration_archive_remote_and_missing_directory() {
+fn every_cross_workspace_use_rechecks_registration_archive_transport_and_directory() {
     let f = Fixture::new();
     let conn = f.db.0.lock();
-    grant_for_test(&conn, "source", "target").unwrap();
     for archived in [vec!["source".into()], vec!["target".into()]] {
-        assert!(authorize(&conn, &archived, &f.source, &f.target).is_err());
+        assert!(
+            crate::leader::authorize_task_workspace(&conn, &archived, &f.source, &f.target)
+                .is_err()
+        );
     }
-    for meta in [
-        r#"{"remote":{}}"#,
-        r#"{"wsl":{}}"#,
-        "invalid",
-        "[]",
-        "42",
-        "null",
-        r#""text""#,
-    ] {
-        conn.execute("UPDATE workspaces SET meta=?1 WHERE id='target'", [meta])
+    for id in ["source", "target"] {
+        for meta in [
+            r#"{"remote":{}}"#,
+            r#"{"wsl":{}}"#,
+            "invalid",
+            "[]",
+            "42",
+            "null",
+            r#""text""#,
+        ] {
+            conn.execute(
+                "UPDATE workspaces SET meta=?1 WHERE id=?2",
+                params![meta, id],
+            )
             .unwrap();
-        assert!(authorize(&conn, &[], &f.source, &f.target).is_err());
+            assert!(
+                crate::leader::authorize_task_workspace(&conn, &[], &f.source, &f.target).is_err(),
+                "{id}: {meta}"
+            );
+        }
+        conn.execute("UPDATE workspaces SET meta=NULL WHERE id=?1", [id])
+            .unwrap();
     }
-    conn.execute("UPDATE workspaces SET meta=NULL WHERE id='target'", [])
-        .unwrap();
     std::fs::remove_dir(&f.target).unwrap();
-    assert!(authorize(&conn, &[], &f.source, &f.target).is_err());
+    assert!(crate::leader::authorize_task_workspace(&conn, &[], &f.source, &f.target).is_err());
     std::fs::create_dir(&f.target).unwrap();
     conn.execute("DELETE FROM workspaces WHERE id='target'", [])
         .unwrap();
-    assert_eq!(
-        catalog(&conn, &[]).unwrap().grants[0].reason.as_deref(),
-        Some("unregistered")
-    );
-    assert!(authorize(&conn, &[], &f.source, &f.target).is_err());
+    assert!(crate::leader::authorize_task_workspace(&conn, &[], &f.source, &f.target).is_err());
+    conn.execute(
+        "INSERT INTO workspaces(id,path,name) VALUES('target',?1,'target')",
+        [&f.target],
+    )
+    .unwrap();
+    conn.execute("DELETE FROM workspaces WHERE id='source'", [])
+        .unwrap();
+    assert!(crate::leader::authorize_task_workspace(&conn, &[], &f.source, &f.target).is_err());
 }
 
 #[test]
-fn confirmation_is_bound_to_the_previously_shown_paths_and_identities() {
+fn workspace_registration_change_cannot_retarget_a_reserved_path() {
     let f = Fixture::new();
     let conn = f.db.0.lock();
-    let prepared = prepare(&conn, &[], &f.request()).unwrap();
     let other = f.root.join("other");
     std::fs::create_dir(&other).unwrap();
     conn.execute(
@@ -179,41 +177,7 @@ fn confirmation_is_bound_to_the_previously_shown_paths_and_identities() {
         [other.to_string_lossy().as_ref()],
     )
     .unwrap();
-    assert!(commit(&conn, &[], &prepared).is_err());
-    assert!(load(&conn).unwrap().is_empty());
-    assert!(prepare(
-        &conn,
-        &[],
-        &GrantRequest {
-            parent_workspace_id: "source".into(),
-            target_workspace_id: "source".into()
-        }
-    )
-    .is_err());
-    assert!(prepare(
-        &conn,
-        &[],
-        &GrantRequest {
-            parent_workspace_id: "source".into(),
-            target_workspace_id: "not-registered".into()
-        }
-    )
-    .is_err());
-}
-
-#[test]
-fn malformed_grants_fail_closed_and_canonical_identity_is_never_sent_as_mutable_ui_state() {
-    let f = Fixture::new();
-    let conn = f.db.0.lock();
-    grant_for_test(&conn, "source", "target").unwrap();
-    let json = serde_json::to_value(catalog(&conn, &[]).unwrap()).unwrap();
-    assert!(json["workspaces"][0].get("identity").is_none());
-    assert!(json["grants"][0].get("parentIdentity").is_none());
-    conn.execute(
-        "UPDATE plugin_kv SET value='{}' WHERE plugin_id=?1",
-        [NAMESPACE],
-    )
-    .unwrap();
-    assert!(authorize(&conn, &[], &f.source, &f.target).is_err());
-    assert!(serde_json::from_value::<GrantRequest>(serde_json::json!({"parentWorkspaceId":"source","targetWorkspaceId":"target","approved":true})).is_err());
+    assert!(crate::leader::authorize_task_workspace(&conn, &[], &f.source, &f.target).is_err());
+    crate::leader::authorize_task_workspace(&conn, &[], &f.source, &other.to_string_lossy())
+        .unwrap();
 }

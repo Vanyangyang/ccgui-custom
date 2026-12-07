@@ -158,7 +158,7 @@ fn validate_lineage(inner: &Inner, root: &LeaderIdentity, ids: &[String]) -> Res
         }
     }
     if reached.len() != ids.len() {
-        return Err("Leader group crosses workspace ownership or has invalid parent lineage".into());
+        return Err("Leader group crosses workspace ownership or has invalid main session lineage".into());
     }
     Ok(())
 }
@@ -237,12 +237,20 @@ pub(super) fn session_meta(
             engine: member.engine.clone(), session_id: member.session_id.clone(), workspace_path:r.get(0)?,
             file_path:r.get(1)?,file_size:r.get(2)?,file_mtime_ms:r.get(3)?,title:r.get(4)?,preview:r.get(5)?,
             created_at:r.get(6)?,updated_at:r.get(7)?,message_count:r.get(8)?,pinned:r.get(9)?,custom_title:r.get(10)?,
-            model:r.get(11)?,effort:r.get(12)?,provider:r.get(13)?,claude_ultracode:r.get(14)?,remote:None,remote_path:None,
+            model:r.get(11)?,effort:r.get(12)?,provider:r.get(13)?,claude_ultracode:r.get(14)?,
+            codex_service_tier: None,remote:None,remote_path:None,
         }),
     ).optional().map_err(|e|e.to_string())?;
-    if let Some(saved) = saved {
+    if let Some(mut saved) = saved {
         if !same_workspace(&saved.workspace_path, &member.workspace_path) {
             return Err("Saved native chat belongs to another workspace".into());
+        }
+        if saved.engine == "codex" {
+            saved.codex_service_tier = crate::db::codex_session_service_tier::resolve_child(
+                conn,
+                fallback.map(|b| b.id.as_str()),
+                Some(&member.session_id),
+            )?;
         }
         return Ok(saved);
     }
@@ -291,6 +299,9 @@ pub(super) fn session_meta(
             conn.query_row("SELECT ultracode FROM session_claude_options WHERE session_id=?1",
                 [&member.session_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?
         } else { None },
+        codex_service_tier: if member.engine == "codex" {
+            crate::db::codex_session_service_tier::resolve_child(conn, Some(&branch.id), Some(&member.session_id))?
+        } else { None },
         remote: None,
         remote_path: None,
     })
@@ -329,7 +340,7 @@ impl LeaderManager {
                 && record.branch.session_id.as_deref() == Some(&root.session_id)
         }) {
             return Err(
-                "Whole-group actions require the topmost Leader root, not a child chat".into(),
+                "Whole-group actions require the topmost Leader root, not a collaboration session".into(),
             );
         }
         if !inner.leaders.contains_key(&key(root))
@@ -512,7 +523,7 @@ impl LeaderManager {
         branch_id: &str,
         expected: &GroupCleanupExpectation,
     ) -> Result<LeaderArchivedGroup, String> {
-        const CHANGED: &str = "CLEANUP_GROUP_CHANGED: Child task changed; review it again before archiving";
+        const CHANGED: &str = "CLEANUP_GROUP_CHANGED: Collaboration session changed; review it again before archiving";
         let mut inner = self.inner.lock();
         let branch = inner.branches.get(branch_id).map(|record| record.branch.clone()).ok_or(CHANGED)?;
         let session = branch.session_id.clone().ok_or(CHANGED)?;
@@ -676,7 +687,7 @@ impl LeaderManager {
             // A child archive returns beneath its parent, which must still be live.
             ensure_available(&inner, &top.parent_engine, &top.parent_session_id, None)?;
             if inner.retiring.contains(&(top.parent_engine.clone(), top.parent_session_id.clone())) {
-                return Err("Parent chat is being archived or deleted".into());
+                return Err("Main session is being archived or deleted".into());
             }
         } else {
             self.group_branches(&inner, root)?;
@@ -854,6 +865,24 @@ impl LeaderManager {
         self.emitter
             .emit_json(crate::event_sink::SESSIONS_CHANGED_EVENT, "null");
         Ok(())
+    }
+
+    pub(super) fn identities_idle(&self, members: &[LeaderIdentity]) -> Result<(), String> {
+        let inner = self.inner.lock();
+        let ids: Vec<String> = inner
+            .branches
+            .values()
+            .filter(|record| {
+                record.branch.state != "reclaimed"
+                    && members.iter().any(|m| {
+                        belongs(&record.branch, m)
+                            || (record.branch.engine == m.engine
+                                && record.branch.session_id.as_deref() == Some(&m.session_id))
+                    })
+            })
+            .map(|record| record.branch.id.clone())
+            .collect();
+        self.group_idle(&inner, members, &ids)
     }
 }
 

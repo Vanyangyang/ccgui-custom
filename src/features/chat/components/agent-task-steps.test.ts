@@ -1,7 +1,14 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import type { Message } from "@/lib/ipc";
-import { deriveAgentTaskSteps, deriveNativeTaskSteps, deriveTodoList, subagentRefsFromArgs } from "./agent-task-steps";
+import {
+  NATIVE_TASK_STALL_THRESHOLD_MS,
+  deriveAgentTaskSteps,
+  deriveNativeTaskSteps,
+  deriveTodoList,
+  getNativeStepSilence,
+  subagentRefsFromArgs,
+} from "./agent-task-steps";
 
 function tool(seq: number, text: string, args?: unknown, result?: unknown): Message {
   return { seq, role: "tool", text, ts: null, args, result } as Message;
@@ -437,5 +444,108 @@ describe("subagent counting", () => {
     ];
     const items = deriveTodoList(messages);
     expect(items).toEqual([{ content: "实现功能", status: "complete", phase: "impl", reason: undefined, detail: undefined }]);
+  });
+
+  it("derives timestamps and flags silence >= NATIVE_TASK_STALL_THRESHOLD_MS only for running non-ambient native tasks", () => {
+    const t0 = 1_700_000_000_000;
+    const steps = deriveNativeTaskSteps([
+      {
+        id: "task-453",
+        kind: "command",
+        description: "Run node tests",
+        status: "running",
+        summary: "node --test",
+        progress: "ok 12",
+        startedAt: t0,
+        lastProgressAt: t0 + 60_000,
+      },
+      {
+        id: "task-daemon",
+        kind: "command",
+        description: "Dev server",
+        status: "running",
+        ambient: true,
+        startedAt: t0,
+        lastProgressAt: t0,
+      },
+      {
+        id: "task-paused",
+        kind: "command",
+        description: "Paused",
+        status: "paused",
+        startedAt: t0,
+        lastProgressAt: t0,
+      },
+      {
+        id: "task-no-ts",
+        kind: "command",
+        description: "Legacy snapshot",
+        status: "running",
+      },
+    ], "run-1");
+
+    expect(NATIVE_TASK_STALL_THRESHOLD_MS).toBe(5 * 60_000);
+    expect(steps[0]).toMatchObject({
+      nativeStartedAt: t0,
+      nativeLastProgressAt: t0 + 60_000,
+      nativeSummary: "node --test",
+      nativeProgress: "ok 12",
+    });
+
+    // Under threshold (< 5m after lastProgressAt) -> not stalled.
+    expect(getNativeStepSilence(steps[0], t0 + 60_000 + NATIVE_TASK_STALL_THRESHOLD_MS - 1)).toEqual({
+      stalled: false,
+      quietMs: NATIVE_TASK_STALL_THRESHOLD_MS - 1,
+      quietMinutes: 4,
+      since: t0 + 60_000,
+    });
+
+    // At threshold (=== 5m) -> stalled.
+    expect(getNativeStepSilence(steps[0], t0 + 60_000 + NATIVE_TASK_STALL_THRESHOLD_MS)).toEqual({
+      stalled: true,
+      quietMs: NATIVE_TASK_STALL_THRESHOLD_MS,
+      quietMinutes: 5,
+      since: t0 + 60_000,
+    });
+
+    // 18 minutes silent -> quietMinutes = 18.
+    expect(getNativeStepSilence(steps[0], t0 + 60_000 + 18 * 60_000)).toMatchObject({
+      stalled: true,
+      quietMinutes: 18,
+    });
+
+    // Ambient, paused, and missing timestamps never trigger stalled.
+    expect(getNativeStepSilence(steps[1], t0 + 30 * 60_000).stalled).toBe(false);
+    expect(getNativeStepSilence(steps[2], t0 + 30 * 60_000).stalled).toBe(false);
+    expect(getNativeStepSilence(steps[3], t0 + 30 * 60_000).stalled).toBe(false);
+  });
+});
+
+describe("isSubagentToolLabel strict matching", () => {
+  it("excludes shell commands mentioning subagent/workflow and management tools", async () => {
+    const { isSubagentToolLabel } = await import("./agent-task-steps");
+
+    expect(
+      isSubagentToolLabel(
+        "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command \"python 'C:\\Projects\\sample-app\\scripts\\subagent_check.py'\"",
+      ),
+    ).toBe(false);
+    expect(isSubagentToolLabel("python C:/work/workflow_runner.py")).toBe(false);
+    expect(isSubagentToolLabel("grep subagent src/features")).toBe(false);
+    expect(isSubagentToolLabel("rg --type ts workflow")).toBe(false);
+    expect(isSubagentToolLabel("manage_subagents")).toBe(false);
+    expect(isSubagentToolLabel("mcp__ccgui__manage_subagents")).toBe(false);
+    expect(isSubagentToolLabel("list_workflows")).toBe(false);
+    expect(isSubagentToolLabel("kill_subagent")).toBe(false);
+    expect(isSubagentToolLabel("get_subagent_status")).toBe(false);
+
+    expect(isSubagentToolLabel("task · Explore codebase")).toBe(true);
+    expect(isSubagentToolLabel("Agent · Review diff")).toBe(true);
+    expect(isSubagentToolLabel("run_workflow")).toBe(true);
+    expect(isSubagentToolLabel("mcp__subagents__invoke_subagent")).toBe(true);
+    expect(isSubagentToolLabel("Run invoke_subagent")).toBe(true);
+    expect(isSubagentToolLabel("Subagent 1")).toBe(true);
+    expect(isSubagentToolLabel("Agent Swarm")).toBe(true);
+    expect(isSubagentToolLabel("Spawn Subagent · worker")).toBe(true);
   });
 });

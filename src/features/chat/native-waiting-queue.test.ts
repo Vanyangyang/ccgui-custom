@@ -14,7 +14,7 @@ import { hasAgentBlock } from "./components/agent-block";
 import { clearSelectedAgent, selectSelectedAgent } from "@/features/agents/selected-agent";
 import { publishCursorCatalog, writeCursorModelParams } from "@/components/application/ai-chat/cursor-models";
 
-/** Pins the interaction rules written in docs/ui-ux-spec.zh-CN.md (「Claude 原生
+/** Pins the interaction rules written in docs/specs/chat-and-streaming.md (「Claude 原生
  *  后台任务」): while a native run idles with background tasks still running, a
  *  typed message goes straight into the live CLI (as the native CLI takes it);
  *  a message typed while a reply generates queues and is released at the idle
@@ -475,7 +475,11 @@ describe("native run waiting for background tasks", () => {
       await state().setClaudeUltracode(true);
       await launch();
       enterWaiting();
+      const firstMode = event("claude_ultracode", { enabled: true, requested: true, available: true });
+      emit(firstMode);
       await state().setClaudeUltracode(false);
+      expect(session().claudeUltracode).toBe(false);
+      expect(session().claudeUltracodeApplied).toMatchObject({ runId: RUN, enabled: true, requested: true });
       expect(liveFollowUpBlocker(state(), TAB, session())).toBe("settings-changed");
       await state().sendWhileBusy("use the new switch", [], undefined, TAB);
       cliAnswers();
@@ -485,8 +489,30 @@ describe("native run waiting for background tasks", () => {
       await flush();
       expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ prompt: "use the new switch", claudeUltracode: false }));
       expect(session().liveLaunch?.claudeUltracode).toBe(false);
+      expect(session().claudeUltracodeApplied).toBeUndefined();
+      const nextRunId = vi.mocked(ipc.sendMessage).mock.calls.at(-1)![0].runId!;
+      emit(event("claude_ultracode", { enabled: true, requested: true }, firstMode.runId));
+      expect(session().claudeUltracodeApplied).toBeUndefined();
+      emit(event("claude_ultracode", { enabled: false, requested: false, available: true }, nextRunId));
+      expect(session().claudeUltracodeApplied).toMatchObject({ runId: nextRunId, enabled: false, requested: false });
+      expect(session().claudeUltracode).toBe(false);
     });
 
+    it("keeps a requested Ultracode setting separate from an unavailable applied mode", async () => {
+      await state().setClaudeUltracode(true);
+      await launch();
+      const earlier = event("claude_ultracode", { enabled: true, requested: true, available: true });
+      const unavailable = event("claude_ultracode", { enabled: false, requested: true, available: false });
+      emit(unavailable, earlier, event("claude_ultracode", { enabled: "true" }));
+      expect(session().claudeUltracode).toBe(true);
+      expect(session().claudeUltracodeApplied).toEqual({
+        runId: RUN, seq: unavailable.seq, enabled: false, requested: true, available: false,
+      });
+      emit(event("done", {}));
+      emit(event("claude_ultracode", { enabled: true }));
+      expect(session().streaming).toBe(false);
+      expect(session().claudeUltracodeApplied?.enabled).toBe(false);
+    });
     it("goes straight into the live CLI instead of queueing", async () => {
       await launch();
       enterWaiting();

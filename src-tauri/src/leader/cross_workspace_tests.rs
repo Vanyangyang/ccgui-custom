@@ -2,11 +2,15 @@ use super::*;
 use crate::workspace_projects::{MemberRole, ProjectInput, ProjectMemberInput};
 
 fn project_fixture() -> (Fixture, CostContextScratch, String, String) {
+    project_fixture_with_engine("claude")
+}
+
+fn project_fixture_with_engine(engine: &str) -> (Fixture, CostContextScratch, String, String) {
     let scratch = CostContextScratch::new();
     let parent = scratch.0.join("host").to_string_lossy().into_owned();
     let target = scratch.0.join("game").to_string_lossy().into_owned();
     let reference = scratch.0.join("reference").to_string_lossy().into_owned();
-    let mut f = basic();
+    let mut f = fixture_with_engine(Arc::new(|_, _, _| Ok(())), engine);
     for (index, path) in [&parent, &target, &reference].into_iter().enumerate() {
         std::fs::create_dir(path).unwrap();
         f.manager.db.0.lock().execute("INSERT INTO workspaces(id,path) VALUES(?1,?2)",
@@ -21,6 +25,7 @@ fn project_fixture() -> (Fixture, CostContextScratch, String, String) {
         members: [&parent, &target, &reference].into_iter().enumerate().map(|(index, path)| ProjectMemberInput {
             id: index.to_string(), path: path.clone(), label: index.to_string(),
             role: if index == 2 { MemberRole::Reference } else { MemberRole::Development },
+            description: None,
         }).collect(),
     }, None).unwrap();
     (f, scratch, target, reference)
@@ -30,80 +35,161 @@ fn cross_args(target: &str) -> SpawnArgs {
     SpawnArgs { workspace_path: Some(target.into()), ..args("cross-spawn") }
 }
 
+#[test]
+fn a_thin_main_can_reserve_an_independently_writable_visible_collaboration_session() {
+    let (f, _scratch, target, _) = project_fixture();
+    f.manager.inner.lock().runs.get_mut(&f.caller.run_id).unwrap().permission = "plan".into();
+    assert_eq!(f.manager.authorize(&f.manager.inner.lock(), &f.caller).unwrap().1,"plan");
+    let args = cross_args(&target);
+    let Reservation::Start((id, run_id)) = f.manager.reserve_workspace_assignment(
+        Some(&f.caller), &f.parent, &args, encoded(&args).unwrap(), None, None,
+    ).unwrap() else { panic!("expected a new collaboration session") };
+    assert_eq!(branch(&f,&id).workspace_path,target);
+    let permission = f.manager.inner.lock().runs[&run_id].permission.clone();
+    assert_eq!(permission,"auto");
+    crate::task_workspace_access::recheck_managed_launch(&f.manager.db,&run_id,"codex",&target).unwrap();
+    let caller = Caller {run_id,engine:"codex".into(),workspace_path:target.clone(),session_id:"collaboration".into()};
+    let result = crate::collaboration_policy::operate(&mut f.manager.db.0.lock(),&[],&caller,permission=="auto",
+        "workspace_write",&json!({"path":"implementation.rs","content":"verified"})).unwrap();
+    assert_eq!(result["status"],"written");
+    assert_eq!(std::fs::read_to_string(std::path::Path::new(&target).join("implementation.rs")).unwrap(),"verified");
+}
+
+#[test]
+fn trusted_bypass_is_preserved_in_the_collaboration_launch_and_snapshot() {
+    let (f, _scratch, target, _) = project_fixture();
+    f.manager.inner.lock().runs.get_mut(&f.caller.run_id).unwrap().permission = "bypass".into();
+    let args = SpawnArgs { engine: "claude".into(), ..cross_args(&target) };
+    let Reservation::Start((id, run_id)) = f.manager.reserve_workspace_assignment(
+        Some(&f.caller), &f.parent, &args, encoded(&args).unwrap(), None, None,
+    ).unwrap() else { panic!("expected a new collaboration session") };
+    assert_eq!(f.manager.inner.lock().runs[&run_id].permission, "bypass");
+    assert_eq!(f.manager.snapshot_memory().branch_permissions[&id], "bypass");
+    let stored: String = f.manager.db.0.lock().query_row(
+        "SELECT permission FROM leader_branches WHERE id=?1", [&id], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(stored, "bypass");
+}
+
+#[test]
+fn reviewed_dispatch_after_the_proposing_run_ends_retains_identity_and_launches_once() {
+    let (f, _scratch, target, _) = project_fixture();
+    let args = SpawnArgs {request_id:"collaboration-reviewed-card".into(), ..cross_args(&target)};
+    f.manager.inner.lock().runs.remove(&f.caller.run_id);
+    assert!(f.manager.reserve_workspace_assignment(Some(&f.caller),&f.parent,&args,encoded(&args).unwrap(),None,None).is_err());
+    let Reservation::Start((id, _)) = f.manager.reserve_workspace_assignment(
+        None,&f.parent,&args,encoded(&args).unwrap(),None,None,
+    ).unwrap() else { panic!("expected the human-reviewed reservation") };
+    let reserved = branch(&f,&id);
+    assert_eq!(reserved.parent_session_id,f.parent.session_id);
+    assert_eq!(reserved.workspace_path,target);
+    assert!(matches!(f.manager.reserve_workspace_assignment(None,&f.parent,&args,encoded(&args).unwrap(),None,None).unwrap(),Reservation::Replay(_)));
+    assert_eq!(f.manager.inner.lock().branches.len(),1);
+    let changed = SpawnArgs{task:"changed acceptance".into(),..args};
+    assert!(f.manager.reserve_workspace_assignment(None,&f.parent,&changed,encoded(&changed).unwrap(),None,None).is_err());
+}
+
+#[test]
+fn native_denial_events_for_a_main_session_route_by_location_and_keep_local_documents_in_place() {
+    let (f, _scratch, target, _) = project_fixture_with_engine("agy");
+    // Under default AUTO_NATIVE_ROLE_ISOLATION=false, ordinary permission_denied events
+    // are NOT hijacked or stripped by role isolation.
+    let mut passthrough = json!({"engine":f.caller.engine,"runId":f.caller.run_id,"sessionId":f.caller.session_id,
+        "kind":"permission_denied","seq":1,"data":{"tool":"fs/write_text_file","path":std::path::Path::new(&target).join("manifest.json"),"message":"fixture"}});
+    f.manager.observe(&mut passthrough);
+    assert!(!passthrough["data"]["path"].is_null());
+    assert!(passthrough["data"].get("collaboration").is_none());
+
+    // When role isolation is explicitly active, denial routing still resolves by concrete location.
+    let route = |tool: &str, path: Option<std::path::PathBuf>| {
+        crate::collaboration_policy::native_denial_when_isolated(
+            &f.manager.db,
+            &f.caller,
+            &json!({"tool":tool,"path":path,"message":"fixture"}),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let external = route("fs/write_text_file", Some(std::path::Path::new(&target).join("manifest.json")));
+    assert_eq!(external["targetWorkspace"], target);
+    assert_eq!(external["status"], "dispatchRequired");
+    let local = route("fs/write_text_file", Some(std::path::Path::new(&f.parent.workspace_path).join("acceptance.md")));
+    assert_eq!(local, json!({"status":"useWorkspaceTool","tool":"workspace_write"}));
+    let production = route("execute", None);
+    assert_eq!(production["status"], "dispatchRequired");
+    assert!(production["targetWorkspace"].is_null());
+}
+
 #[tokio::test]
-async fn external_workspace_grant_preserves_native_ownership_and_revocation_blocks_launch_and_send() {
+async fn external_workspace_dispatch_ignores_legacy_grants_and_preserves_ownership_and_cost_approval() {
     let (f, scratch, _, _) = project_fixture();
     let target = scratch.0.join("external-workbench").to_string_lossy().into_owned();
     std::fs::create_dir(&target).unwrap();
-    let parent_id: String = {
-        let conn = f.manager.db.0.lock();
-        conn.execute("INSERT INTO workspaces(id,path) VALUES('external-workbench',?1)", [&target]).unwrap();
-        conn.query_row("SELECT id FROM workspaces WHERE path=?1", [&f.parent.workspace_path], |r| r.get(0)).unwrap()
-    };
-    let args = cross_args(&target);
-    assert!(f.manager.reserve_spawn(&f.caller, &f.parent, "manual", &args, encoded(&args).unwrap(), None, None).is_err());
-    assert!(f.manager.inner.lock().branches.is_empty());
-    crate::task_workspace_access::grant_for_test(&f.manager.db.0.lock(), &parent_id, "external-workbench").unwrap();
-    let (id, run) = spawn_with_args(&f, &args);
+    f.manager.db.0.lock().execute("INSERT INTO workspaces(id,path) VALUES('external-workbench',?1)", [&target]).unwrap();
+    let (id, run) = spawn_with_args(&f, &cross_args(&target));
     assert_eq!(branch(&f, &id).workspace_path, target);
     assert_eq!(branch(&f, &id).parent_workspace(), f.parent.workspace_path);
     assert_eq!(f.manager.inner.lock().runs[&run].permission, "manual");
-    f.manager.db.0.lock().execute("DELETE FROM plugin_kv WHERE plugin_id='$ccgui-task-workspace-access'", []).unwrap();
-    assert!(f.manager.prepare(&run, "codex", None, &target, Some("manual")).is_err(), "launch rechecks a revoked grant");
-    crate::task_workspace_access::grant_for_test(&f.manager.db.0.lock(), &parent_id, "external-workbench").unwrap();
+    f.manager.db.0.lock().execute("INSERT INTO plugin_kv(plugin_id,key,value) VALUES('$ccgui-task-workspace-access','obsolete','bad-json')", []).unwrap();
     f.manager.prepare(&run, "codex", None, &target, Some("manual")).unwrap();
     crate::task_workspace_access::recheck_managed_launch(&f.manager.db, &run, "codex", &target).unwrap();
-    // Simulate revocation during an async launch-preparation wait. The final
-    // worker/process/turn boundary must read current policy, not admission data.
+    for (run_id, engine, cwd) in [("wrong-run", "codex", target.as_str()),
+        (run.as_str(), "claude", target.as_str()), (run.as_str(), "codex", f.parent.workspace_path.as_str())] {
+        assert!(crate::task_workspace_access::recheck_managed_launch(&f.manager.db, run_id, engine, cwd).is_err());
+    }
+    // Removing old permissions during asynchronous preparation has no effect.
     f.manager.db.0.lock().execute("DELETE FROM plugin_kv WHERE plugin_id='$ccgui-task-workspace-access'", []).unwrap();
-    assert!(crate::task_workspace_access::recheck_managed_launch(&f.manager.db, &run, "codex", &target).is_err());
-    crate::task_workspace_access::grant_for_test(&f.manager.db.0.lock(), &parent_id, "external-workbench").unwrap();
+    crate::task_workspace_access::recheck_managed_launch(&f.manager.db, &run, "codex", &target).unwrap();
     settle(&f, &id, &run, "external-child");
     let held = held_send(&f, &id, "external-held");
-    f.manager.db.0.lock().execute("DELETE FROM plugin_kv WHERE plugin_id='$ccgui-task-workspace-access'", []).unwrap();
-    assert!(f.manager.resolve_cost_approval(&f.parent, &id, &held.request_id, true, branch(&f, &id).model.as_deref()).is_err());
-    assert!(handoff(&f, &id, &held.request_id, "revoked-handoff", "summary").is_err());
     assert_eq!(branch(&f, &id).state, "awaiting_cost_approval");
-    assert_eq!(f.manager.views(&f.manager.inner.lock(), &f.parent, Some(&[id.clone()])).unwrap().len(), 1);
+    assert!(f.manager.prepare(&run, "codex", Some("external-child"), &target, Some("manual")).unwrap_err().contains("cost approval"));
+    assert!(crate::task_workspace_access::recheck_managed_launch(&f.manager.db, &run, "codex", &target).is_err());
+    let wrong_parent = identity(&f.parent.engine, &f.parent.session_id, &target);
+    assert!(f.manager.reserve_send(&f.caller, &wrong_parent, "manual", &held, encoded(&held).unwrap()).is_err());
+    assert!(f.manager.stop(&wrong_parent, &id).await.is_err());
     assert_eq!(f.manager.stop(&f.parent, &id).await.unwrap().state, "stopped");
     hot_send_cache(&f, &id);
-    let followup = SendArgs { images: vec![], branch_id: id.clone(), request_id: "revoked-followup".into(), message: "continue".into() };
-    assert!(f.manager.reserve_send(&f.caller, &f.parent, "manual", &followup, encoded(&followup).unwrap()).is_err());
-    assert_eq!(branch(&f, &id).workspace_path, target);
+    let followup = SendArgs { images: vec![], branch_id: id.clone(), request_id: "external-followup".into(), message: "continue".into(), delivery_mode: None };
+    let Reservation::Start((resumed, next_run)) = f.manager.reserve_send(&f.caller, &f.parent, "manual", &followup, encoded(&followup).unwrap()).unwrap()
+        else { panic!("follow-up should start without a workspace grant"); };
+    assert_eq!(resumed.workspace_path, target);
+    assert_eq!(resumed.parent_workspace(), f.parent.workspace_path);
+    crate::task_workspace_access::recheck_managed_launch(&f.manager.db, &next_run, "codex", &target).unwrap();
     assert!(f.manager.processes.get(&f.caller.run_id).is_some());
 }
 
 #[test]
-fn external_workspace_grant_rejects_retargeted_junction_and_reference_alias() {
-    let (f, scratch, target, reference) = project_fixture();
-    let alias = scratch.0.join("external-alias");
-    directory_alias(&scratch, &alias, &target);
-    let alias_path = alias.to_string_lossy().into_owned();
-    let conn = f.manager.db.0.lock();
-    conn.execute("INSERT INTO workspaces(id,path) VALUES('external-alias',?1)", [&alias_path]).unwrap();
-    let parent_id: String = conn.query_row("SELECT id FROM workspaces WHERE path=?1", [&f.parent.workspace_path], |r| r.get(0)).unwrap();
-    crate::task_workspace_access::grant_for_test(&conn, &parent_id, "external-alias").unwrap();
-    drop(conn);
-    assert!(f.manager.spawn_workspace(&f.parent, Some(&alias_path)).is_ok());
-    let (id, run) = spawn_with_args(&f, &cross_args(&alias_path));
-    f.manager.prepare(&run, "codex", None, &alias_path, Some("manual")).unwrap();
-    crate::task_workspace_access::recheck_managed_launch(&f.manager.db, &run, "codex", &alias_path).unwrap();
-    remove_alias(&alias);
-    let other = scratch.0.join("ungranted").to_string_lossy().into_owned();
-    std::fs::create_dir(&other).unwrap();
-    directory_alias(&scratch, &alias, &other);
-    assert!(crate::task_workspace_access::recheck_managed_launch(&f.manager.db, &run, "codex", &alias_path).is_err());
-    assert_eq!(branch(&f, &id).workspace_path, alias_path);
-    remove_alias(&alias);
-    directory_alias(&scratch, &alias, &reference);
-    assert!(f.manager.spawn_workspace(&f.parent, Some(&alias_path)).is_err());
-    assert!(crate::task_workspace_access::grant_for_test(&f.manager.db.0.lock(), &parent_id, "external-alias").is_err());
-    remove_alias(&alias);
+fn all_supported_parent_and_child_engines_dispatch_across_projects_without_grants() {
+    for parent_engine in ["claude", "codex", "agy", "cursor"] {
+        for child_engine in ["claude", "codex", "agy", "cursor"] {
+            let (f, _scratch, target, _) = project_fixture_with_engine(parent_engine);
+            {
+                let mut conn = f.manager.db.0.lock();
+                conn.execute("DELETE FROM plugin_kv WHERE plugin_id='$ccgui-workspace-projects'", []).unwrap();
+                for (index, path) in [&f.parent.workspace_path, &target].into_iter().enumerate() {
+                    crate::workspace_projects::save_inner(&mut conn, ProjectInput {
+                        id: None, name: format!("Independent project {index}"), default_path: path.clone(),
+                        members: vec![ProjectMemberInput { id: index.to_string(), path: path.clone(),
+                            label: index.to_string(), role: MemberRole::Development, description: None }],
+                    }, None).unwrap();
+                }
+            }
+            let args = SpawnArgs { engine: child_engine.into(), ..cross_args(&target) };
+            let (id, run) = spawn_with_args(&f, &args);
+            f.manager.prepare(&run, child_engine, None, &target, Some("manual")).unwrap();
+            crate::task_workspace_access::recheck_managed_launch(&f.manager.db, &run, child_engine, &target).unwrap();
+            assert_eq!(branch(&f, &id).parent_engine, parent_engine);
+            assert_eq!(branch(&f, &id).engine, child_engine);
+            assert_eq!(f.manager.inner.lock().runs[&run].permission, "manual");
+        }
+    }
 }
 
 #[test]
 fn native_handoff_cross_workspace_preserves_parent_and_execution_cwd() {
     let (f, _scratch, target, _) = project_fixture();
+    f.manager.db.0.lock().execute("DELETE FROM plugin_kv WHERE plugin_id='$ccgui-workspace-projects'", []).unwrap();
     let args = cross_args(&target);
     let Reservation::Start((id, run)) = f.manager.reserve_spawn(&f.caller, &f.parent, "manual",
         &args, encoded(&args).unwrap(), Some("test-model".into()), Some("high".into())).unwrap()
@@ -145,7 +231,7 @@ fn remove_alias(alias: &std::path::Path) {
 }
 
 #[test]
-fn registered_directory_alias_uses_member_identity_but_retargeting_cannot_gain_authority() {
+fn registered_directory_alias_needs_no_project_role_and_missing_targets_still_fail() {
     let (f, scratch, target, reference) = project_fixture();
     let alias = scratch.0.join("game-alias");
     directory_alias(&scratch, &alias, &target);
@@ -153,19 +239,16 @@ fn registered_directory_alias_uses_member_identity_but_retargeting_cannot_gain_a
     // Canonical equivalence alone cannot substitute for executable registration.
     assert!(f.manager.spawn_workspace(&f.parent, Some(&alias_path)).is_err());
     f.manager.db.0.lock().execute("INSERT INTO workspaces(id,path) VALUES('registered-alias',?1)", [&alias_path]).unwrap();
-    // Workspace registration alone does not assign this new alias a project role.
-    assert!(f.manager.spawn_workspace(&f.parent, Some(&alias_path)).is_err());
-    let project = crate::workspace_projects::list_inner(&f.manager.db.0.lock()).unwrap().remove(0);
-    crate::workspace_projects::save_inner(&mut f.manager.db.0.lock(), ProjectInput {
-        id: Some(project.id), name: project.name, default_path: project.default_path,
-        members: project.members.into_iter().map(|m| ProjectMemberInput {
-            id: m.id, path: if m.path == target { alias_path.clone() } else { m.path }, label: m.label, role: m.role,
-        }).collect(),
-    }, None).unwrap();
     assert_eq!(f.manager.spawn_workspace(&f.parent, Some(&alias_path)).unwrap(), alias_path);
+    let (id, run) = spawn_with_args(&f, &cross_args(&alias_path));
+    crate::task_workspace_access::recheck_managed_launch(&f.manager.db, &run, "codex", &alias_path).unwrap();
     remove_alias(&alias);
+    assert!(crate::task_workspace_access::recheck_managed_launch(&f.manager.db, &run, "codex", &alias_path).is_err());
     directory_alias(&scratch, &alias, &reference);
-    assert!(f.manager.spawn_workspace(&f.parent, Some(&alias_path)).is_err());
+    assert_eq!(f.manager.spawn_workspace(&f.parent, Some(&alias_path)).unwrap(), alias_path);
+    crate::task_workspace_access::recheck_managed_launch(&f.manager.db, &run, "codex", &alias_path).unwrap();
+    assert_eq!(branch(&f, &id).workspace_path, alias_path);
+    assert!(crate::task_workspace_access::recheck_managed_launch(&f.manager.db, &run, "codex", &reference).is_err());
     remove_alias(&alias);
 }
 
@@ -192,29 +275,32 @@ fn omitted_cwd_preserves_legacy_fingerprint_and_record_identity() {
 }
 
 #[test]
-fn native_project_authorization_rejects_reference_external_archived_missing_and_remote() {
+fn native_dispatch_accepts_reference_and_external_but_rejects_unavailable_workspaces() {
     let (f, scratch, target, reference) = project_fixture();
     assert_eq!(f.manager.spawn_workspace(&f.parent, Some(&target)).unwrap(), target);
-    assert!(f.manager.spawn_workspace(&f.parent, Some(&reference)).is_err());
+    assert_eq!(f.manager.spawn_workspace(&f.parent, Some(&reference)).unwrap(), reference);
     let external = scratch.0.join("external").to_string_lossy().into_owned();
     std::fs::create_dir(&external).unwrap();
     f.manager.db.0.lock().execute("INSERT INTO workspaces(id,path) VALUES('external',?1)", [&external]).unwrap();
-    assert!(f.manager.spawn_workspace(&f.parent, Some(&external)).is_err());
+    assert_eq!(f.manager.spawn_workspace(&f.parent, Some(&external)).unwrap(), external);
     let other_parent = identity(&f.parent.engine, &f.parent.session_id, &external);
-    assert!(f.manager.spawn_workspace(&other_parent, Some(&target)).is_err());
+    assert!(validate_parent(&f.manager.db, &other_parent, false).is_err());
+    let forged_caller = Caller { workspace_path: external.clone(), ..f.caller.clone() };
+    let args = cross_args(&target);
+    assert!(f.manager.reserve_spawn(&forged_caller, &other_parent, "manual", &args, encoded(&args).unwrap(), None, None).is_err());
     let nested = std::path::Path::new(&target).join("unregistered").to_string_lossy().into_owned();
     std::fs::create_dir(&nested).unwrap();
     assert!(f.manager.spawn_workspace(&f.parent, Some(&nested)).is_err());
     let id: String = f.manager.db.0.lock().query_row("SELECT id FROM workspaces WHERE path=?1", [&target], |r| r.get(0)).unwrap();
     assert!(validate_workspace_registration(&f.manager.db.0.lock(), &target, &[id], true).unwrap_err().contains("archived"));
-    for meta in [r#"{"remote":{}}"#, r#"{"wsl":{}}"#, "invalid-json"] {
+    for meta in [r#"{"remote":{}}"#, r#"{"wsl":{}}"#, "invalid-json", "[]", "null"] {
         f.manager.db.0.lock().execute("UPDATE workspaces SET meta=?1 WHERE path=?2", params![meta, target]).unwrap();
         assert!(f.manager.spawn_workspace(&f.parent, Some(&target)).is_err());
     }
     f.manager.db.0.lock().execute("UPDATE workspaces SET meta=NULL WHERE path=?1", [&target]).unwrap();
-    // The recorded member identity must still agree with the live directory.
+    // Project metadata no longer controls registered local dispatch.
     f.manager.db.0.lock().execute("UPDATE plugin_kv SET value=json_set(value,'$.projects[0].members[1].canonicalIdentity','stale') WHERE plugin_id='$ccgui-workspace-projects'", []).unwrap();
-    assert!(f.manager.spawn_workspace(&f.parent, Some(&target)).is_err());
+    assert_eq!(f.manager.spawn_workspace(&f.parent, Some(&target)).unwrap(), target);
     std::fs::remove_dir(&nested).unwrap();
     std::fs::remove_dir(&target).unwrap();
     assert!(f.manager.spawn_workspace(&f.parent, Some(&target)).is_err());
@@ -266,7 +352,7 @@ async fn cross_workspace_restart_retains_parent_controls_child_cwd_and_permissio
         assert_eq!(receipt["branch"]["parentWorkspacePath"], f.parent.workspace_path);
     }
     assert!(f.manager.stop(&impostor, &id).await.is_err());
-    let send = SendArgs { images: Vec::new(), branch_id: id.clone(), request_id: "follow-up".into(), message: "Continue".into() };
+    let send = SendArgs { images: Vec::new(), branch_id: id.clone(), request_id: "follow-up".into(), message: "Continue".into(), delivery_mode: None };
     assert!(f.manager.reserve_send(&f.caller, &impostor, "manual", &send, encoded(&send).unwrap()).is_err());
     let Reservation::Start((resumed, next_run)) = f.manager.reserve_send(&f.caller, &f.parent,
         "manual", &send, encoded(&send).unwrap()).unwrap() else { panic!("send did not start") };
@@ -340,4 +426,42 @@ async fn cross_workspace_subtree_deletion_preserves_parent_and_receipt_ownership
     assert_eq!(receipt["requestState"], "reclaimed");
     assert_eq!(receipt["branch"]["parentWorkspacePath"], f.parent.workspace_path);
     assert!(f.manager.processes.get(&f.caller.run_id).is_some());
+}
+
+#[test]
+fn reserved_workspace_assignment_persists_explicit_claude_provider_across_restart() {
+    let (f, _scratch, target, _) = project_fixture();
+    let mut args = cross_args(&target);
+    args.engine = "claude".into();
+    args.request_id = "claude-pinned-account".into();
+    let pinned = "__claude_profile__5baa9b66-3fce-402c-b6f2-eeef5f2e9a06".to_string();
+    let Reservation::Start((id, _)) = f
+        .manager
+        .reserve_workspace_assignment_with_provider(
+            Some(&f.caller),
+            &f.parent,
+            &args,
+            encoded(&args).unwrap(),
+            Some("sonnet".into()),
+            Some("high".into()),
+            Some(pinned.clone()),
+        )
+        .unwrap()
+    else {
+        panic!("expected start reservation");
+    };
+    assert_eq!(branch(&f, &id).provider_id.as_deref(), Some(pinned.as_str()));
+    let restarted = LeaderManager::with_services(
+        f.manager.db.clone(),
+        Arc::new(crate::engine::ProcessRegistry::default()),
+        f.emitter.clone(),
+        Arc::new(|| 1_000_001),
+        Arc::new(|_, _, _| Ok(())),
+    )
+    .unwrap();
+    let inner = restarted.inner.lock();
+    assert_eq!(
+        inner.branches[&id].branch.provider_id.as_deref(),
+        Some(pinned.as_str())
+    );
 }

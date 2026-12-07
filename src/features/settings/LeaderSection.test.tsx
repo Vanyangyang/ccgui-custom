@@ -4,10 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppSettings, EngineCatalog } from "@/lib/ipc";
 vi.mock("./TaskWorkspaceAccess", () => ({ TaskWorkspaceAccess: () => null }));
 
-const { refreshAppSettings, updateAppSettings, updateCursorModelSelection, listEngineModels, settingsListeners } = vi.hoisted(() => ({
-  refreshAppSettings: vi.fn(), updateAppSettings: vi.fn(), updateCursorModelSelection: vi.fn(), listEngineModels: vi.fn(), settingsListeners: new Set<() => void>(),
+const { refreshAppSettings, updateAppSettings, updateCursorModelSelection, listEngineModels, getCliConfig, settingsListeners } = vi.hoisted(() => ({
+  refreshAppSettings: vi.fn(), updateAppSettings: vi.fn(), updateCursorModelSelection: vi.fn(), listEngineModels: vi.fn(), getCliConfig: vi.fn(), settingsListeners: new Set<() => void>(),
 }));
-vi.mock("@/lib/ipc", () => ({ ipc: { refreshAppSettings, updateAppSettings, updateCursorModelSelection, listEngineModels } }));
+vi.mock("@/lib/ipc", () => ({ ipc: { refreshAppSettings, updateAppSettings, updateCursorModelSelection, listEngineModels, getCliConfig } }));
 vi.mock("@/lib/events", () => ({ listenSettingsChanged: async (callback: () => void) => {
   settingsListeners.add(callback); return () => settingsListeners.delete(callback);
 } }));
@@ -58,6 +58,10 @@ function choice(id: string) {
   if (!element) throw new Error(`missing choice ${id}`);
   return element;
 }
+function codexSpeed(model: string, speed: "Fast" | "Ultrafast") {
+  const label = i18n.t("settings.leaderCodexSpeedForModel", { model, speed });
+  return [...container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].find((input) => input.getAttribute("aria-label") === label);
+}
 function button(label: string) {
   const element = [...container.querySelectorAll<HTMLButtonElement>("button")].find((item) => item.textContent === label);
   if (!element) throw new Error(`missing button ${label}`);
@@ -77,12 +81,75 @@ beforeEach(() => {
     return cursor;
   });
   listEngineModels.mockReset().mockImplementation(async (engine: string) => catalog(engine === "claude" ? ["catalog-first", "default-claude"] : engine === "agy" ? ["gemini-3.8-flash-high", "claude-opus-4-6"] : ["codex-first", "codex-second"]));
+  getCliConfig.mockReset().mockResolvedValue({ claude: { current: null, providers: {}, claudeProfiles: [] } });
   container = document.createElement("div"); document.body.appendChild(container);
   root = createRoot(container); unmounted = false;
 });
 afterEach(() => { if (!unmounted) unmount(); container.remove(); vi.useRealTimers(); });
 
 describe("LeaderSection", () => {
+  it("shows and persists one supported speed per selected Codex model", async () => {
+    stored = makeSettings({
+      leaderAllowedModels: { codex: ["sol", "astra", "custom"] },
+      codexServiceTier: "priority",
+    });
+    listEngineModels.mockImplementation(async (engine: string) => engine === "codex" ? {
+      ...catalog(["sol", "astra", "custom", "unselected"]),
+      codexFastModels: ["sol", "astra", "unselected"], codexUltrafastModels: ["sol"],
+    } : catalog([]));
+    await render();
+    expect(codexSpeed("astra", "Fast")?.checked).toBe(false);
+    expect(codexSpeed("astra", "Ultrafast")).toBeUndefined();
+    expect(codexSpeed("custom", "Fast")).toBeUndefined();
+    expect(codexSpeed("unselected", "Fast")).toBeUndefined();
+    await click(codexSpeed("sol", "Fast")!);
+    await click(codexSpeed("sol", "Ultrafast")!);
+    expect(codexSpeed("sol", "Fast")?.checked).toBe(false);
+    expect(codexSpeed("sol", "Ultrafast")?.checked).toBe(true);
+    await click(codexSpeed("astra", "Fast")!);
+    await save();
+    expect(stored.leaderCodexServiceTiers).toEqual({ sol: "ultrafast", astra: "priority" });
+    expect(stored.codexServiceTier).toBe("priority");
+    expect(stored.leaderAllowedModels?.codex).toEqual(["sol", "astra", "custom"]);
+
+    unmount(); root = createRoot(container); unmounted = false;
+    await render();
+    expect(codexSpeed("sol", "Ultrafast")?.checked).toBe(true);
+    expect(codexSpeed("astra", "Fast")?.checked).toBe(true);
+    await click(codexSpeed("astra", "Fast")!);
+    await save();
+    expect(stored.leaderCodexServiceTiers).toEqual({ sol: "ultrafast" });
+    await click(mode("codex", "unrestricted"));
+    await save();
+    expect(stored.leaderCodexServiceTiers).toEqual({});
+  });
+
+  it("keeps pending speed edits on failure and merges other confirmed Codex choices", async () => {
+    stored = makeSettings({ leaderAllowedModels: { codex: ["sol", "astra"] } });
+    listEngineModels.mockImplementation(async (engine: string) => engine === "codex" ? {
+      ...catalog(["sol", "astra", "other"]), codexFastModels: ["sol", "astra", "other"], codexUltrafastModels: ["sol"],
+    } : catalog([]));
+    await render();
+    await click(codexSpeed("sol", "Ultrafast")!);
+    await act(async () => {
+      stored = { ...stored, leaderAllowedModels: { codex: ["sol", "astra", "other"] }, leaderCodexServiceTiers: { astra: "priority" } };
+      settingsListeners.forEach(callback => callback());
+    });
+    expect(codexSpeed("sol", "Ultrafast")?.checked).toBe(true);
+    expect(codexSpeed("astra", "Fast")?.checked).toBe(true);
+    expect(choice("other").checked).toBe(true);
+    updateAppSettings.mockRejectedValueOnce(new Error("write failed"));
+    await save();
+    expect(container.textContent).toContain("write failed");
+    expect(codexSpeed("sol", "Ultrafast")?.checked).toBe(true);
+    await save();
+    expect(stored.leaderCodexServiceTiers).toEqual({ sol: "ultrafast", astra: "priority" });
+    await click(choice("sol"));
+    await save();
+    expect(codexSpeed("sol", "Ultrafast")).toBeUndefined();
+    expect(stored.leaderCodexServiceTiers).toEqual({ astra: "priority" });
+  });
+
   it.each([undefined, null])("treats AGY %j as unrestricted without requiring or writing a policy", async (agy) => {
     stored = makeSettings({ leaderAllowedModels: agy === undefined ? {} : { agy } });
     await render();
@@ -506,5 +573,76 @@ describe("LeaderSection", () => {
     await save(); unmount();
     await act(async () => read.resolve(stored));
     expect(updateAppSettings).not.toHaveBeenCalled();
+  });
+
+  it("reports Cursor CLI re-login error when cursorModelCatalog rejects with auth required", async () => {
+    const { ipc } = await import("@/lib/ipc");
+    const spy = vi.fn(async (): Promise<Array<{ id: string; name: string; parameters: never[] }>> => {
+      throw "cursor_auth_required: Sign in to Cursor explicitly before refreshing models";
+    });
+    (ipc as unknown as { cursorModelCatalog?: typeof spy }).cursorModelCatalog = spy;
+    try {
+      await render();
+      expect(container.textContent).toContain(i18n.t("chat.cursorCatalogAuthRequired"));
+      spy.mockResolvedValueOnce([{ id: "grok-4.7", name: "Grok 4.7", parameters: [] }]);
+      const retryButtons = [...container.querySelectorAll<HTMLButtonElement>("button")].filter(
+        (item) => item.textContent === i18n.t("settings.leaderRetry"),
+      );
+      expect(retryButtons).toHaveLength(1);
+      await click(retryButtons[0]);
+      expect(spy).toHaveBeenLastCalledWith(true);
+      expect(container.textContent).not.toContain(i18n.t("chat.cursorCatalogAuthRequired"));
+    } finally {
+      delete (ipc as unknown as { cursorModelCatalog?: typeof spy }).cursorModelCatalog;
+    }
+  });
+
+  it("saves and restores an explicit Claude collaboration account and warns when a saved account is removed", async () => {
+    const profileId = "__claude_profile__5baa9b66-3fce-402c-b6f2-eeef5f2e9a06";
+    getCliConfig.mockResolvedValue({
+      claude: {
+        current: null,
+        providers: {},
+        claudeLocalAccountName: "Main Personal",
+        claudeProfiles: [{ id: profileId, name: "Collab Account", directory: "C:/profiles/collab" }],
+      },
+    });
+    await render();
+    const select = container.querySelector<HTMLSelectElement>(
+      `select[aria-label="${i18n.t("settings.leaderClaudeAccount")}"]`,
+    )!;
+    expect(select).not.toBeNull();
+    expect([...select.options].map((option) => option.text)).toEqual([
+      i18n.t("settings.leaderClaudeAccountDefault"),
+      "Main Personal",
+      "Collab Account",
+    ]);
+    expect(select.value).toBe("");
+    await act(async () => {
+      select.value = profileId;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await save();
+    expect(stored.leaderClaudeAccount).toBe(profileId);
+
+    // Reopen after the pinned account was removed from CCGUI: stays visible with warning.
+    unmount(); root = createRoot(container); unmounted = false;
+    getCliConfig.mockResolvedValue({
+      claude: { current: null, providers: {}, claudeProfiles: [] },
+    });
+    await render();
+    const reopened = container.querySelector<HTMLSelectElement>(
+      `select[aria-label="${i18n.t("settings.leaderClaudeAccount")}"]`,
+    )!;
+    expect(reopened.value).toBe(profileId);
+    expect(container.textContent).toContain(i18n.t("settings.leaderClaudeAccountMissing"));
+
+    // Reset back to following the default channel.
+    await act(async () => {
+      reopened.value = "";
+      reopened.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await save();
+    expect(stored.leaderClaudeAccount).toBeNull();
   });
 });

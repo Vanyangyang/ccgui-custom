@@ -45,7 +45,7 @@ fn validate_handoff_deletion(
                 || branch.parent_session != target.parent_session
                 || !same_workspace(branch.parent_workspace, target.parent_workspace)
             {
-                return Err(handoff_deletion_error("crosses parent ownership"));
+                return Err(handoff_deletion_error("crosses main session ownership"));
             }
             let reverse = if forward { target.from } else { target.to };
             if reverse != Some(branch.id) {
@@ -81,7 +81,7 @@ impl LeaderManager {
         ids: &[String],
     ) -> Result<Vec<LeaderIdentity>, String> {
         if inner.retiring.contains(&(parent.engine.clone(), parent.session_id.clone())) {
-            return Err("Parent chat is being archived or deleted".into());
+            return Err("Main session is being archived or deleted".into());
         }
         let parent_branch = inner.branches.values().find(|r| {
             r.branch.engine == parent.engine
@@ -91,7 +91,7 @@ impl LeaderManager {
             fenced(&r.branch.state) || r.stopping
                 || !same_workspace(&r.branch.workspace_path, &parent.workspace_path)
         }) {
-            return Err("Parent chat is unavailable or belongs to another workspace".into());
+            return Err("Main session is unavailable or belongs to another workspace".into());
         }
         let handoffs: Vec<_> = inner.branches.values().map(|record| {
             let branch = &record.branch;
@@ -196,7 +196,7 @@ mod tests {
                 "session" => successor.parent_session = "other-parent",
                 _ => successor.parent_workspace = "G:/other-workspace",
             }
-            rejected(&[branch("old", None, Some("new")), successor], &["old", "new"], "parent ownership");
+            rejected(&[branch("old", None, Some("new")), successor], &["old", "new"], "main session ownership");
         }
     }
 

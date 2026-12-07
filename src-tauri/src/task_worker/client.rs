@@ -32,7 +32,33 @@ pub(crate) fn process_identity(pid: u32) -> Result<(PathBuf, u64), WorkerError> 
     Ok((executable, process.start_time()))
 }
 
-fn validate_manifest(manifest: &WorkerManifest, profile: &Path) -> Result<(), WorkerError> {
+/// A socket error is never proof of process exit. On Windows, only the kernel's
+/// absent or signaled result, or a different creation identity, establishes it.
+pub(crate) fn worker_process_exited(manifest: &WorkerManifest) -> bool {
+    if manifest.pid == 0 { return false; }
+    #[cfg(windows)]
+    match crate::process_liveness::process_birth(manifest.pid) {
+        Ok(None) => return true,
+        Err(()) => return false,
+        Ok(Some(_)) => {}
+    }
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(manifest.pid) else { return false; };
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        }
+    }
+    match process_identity(manifest.pid) {
+        Ok((_, started)) => started != 0 && started != manifest.process_start_time,
+        Err(_) => false,
+    }
+}
+
+pub(crate) fn validate_manifest(
+    manifest: &WorkerManifest,
+    profile: &Path,
+) -> Result<(), WorkerError> {
     if manifest.protocol != PROTOCOL
         || manifest.profile != profile
         || !valid_id(&manifest.worker_id)
@@ -56,7 +82,7 @@ fn validate_manifest(manifest: &WorkerManifest, profile: &Path) -> Result<(), Wo
     Ok(())
 }
 
-fn read_manifest(path: &Path) -> Result<WorkerManifest, WorkerError> {
+pub(crate) fn read_manifest(path: &Path) -> Result<WorkerManifest, WorkerError> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|_| WorkerError::new("manifest_read", "Cannot inspect worker manifest"))?;
     if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 64 * 1024 {
@@ -162,6 +188,7 @@ pub(crate) async fn launch_with_context(
             uuid::Uuid::new_v4().simple()
         ),
         host_context,
+        cli_search_paths: crate::engine::resolve::snapshot_extra_search_paths(),
     };
     let mut command = tokio::process::Command::new(&executable);
     command

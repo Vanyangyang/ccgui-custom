@@ -126,6 +126,7 @@ fn hold_image(f: &Fixture, id: &str, request_id: &str, images: Vec<String>) -> S
         request_id: request_id.into(),
         message: "Preserve every requirement 中文 😀 and inspect the attached original.".into(),
         images,
+        delivery_mode: None,
     };
     let Reservation::Replay(receipt) = f
         .manager
@@ -180,6 +181,7 @@ fn image_spawn_and_hot_send_preserve_manifest_then_text_clears_it() {
         request_id: "hot-image".into(),
         message: "Second assignment".into(),
         images: vec![home.image("second.png")],
+        delivery_mode: None,
     };
     let Reservation::Start((sent, run)) = f
         .manager
@@ -203,6 +205,7 @@ fn image_spawn_and_hot_send_preserve_manifest_then_text_clears_it() {
         request_id: "text-after-image".into(),
         message: "Text only".into(),
         images: Vec::new(),
+        delivery_mode: None,
     };
     let Reservation::Start((sent, _)) = f
         .manager

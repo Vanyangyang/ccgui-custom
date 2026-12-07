@@ -1,10 +1,19 @@
 import { act, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import i18n from "@/lib/i18n";
 import { ipc } from "@/lib/ipc";
+import { runtimeCheckpoint } from "@/lib/runtime-checkpoint";
 import { useChatStore, sessionKey } from "./store";
-import { EMPTY_SESSION } from "./store/stream";
-import { replaceHandoffDraftSummary, useHandoffStore } from "./session-cleanup";
+import { adoptedDraftKeys, EMPTY_SESSION } from "./store/stream";
+import { firstLineTitle } from "./store/engine-events";
+import { claudeUltracodeWriteVersion } from "./store/claude-ultracode";
+import {
+  HANDOFF_LINEAGE_RECORDED_EVENT,
+  HANDOFF_PENDING_STORAGE_KEY,
+  replaceHandoffDraftSummary,
+  useHandoffStore,
+} from "./session-cleanup";
 import { HANDOFF_PREFERENCES_KEY } from "./handoff-preferences";
 import { useComposerActions } from "./components/use-composer-actions";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
@@ -26,6 +35,8 @@ function draft() { return useChatStore.getState().drafts[key]; }
 
 beforeEach(() => {
   vi.spyOn(ipc, "taskSnapshot").mockResolvedValue({ leaders: [], branches: [] });
+  vi.spyOn(ipc, "handoffFullHistorySupported").mockResolvedValue(true);
+  vi.spyOn(ipc, "cancelSessionHandoff").mockResolvedValue(true);
   localStorage.removeItem(HANDOFF_PREFERENCES_KEY);
   useHandoffStore.setState({ byWorkspace: {} });
   useChatStore.setState({ ...original, activeEngine: "codex", active: null, openTabs: [], drafts: {}, sessions: [], archivedSessionKeys: {}, streamingByKey: {} });
@@ -58,11 +69,12 @@ describe("handoff lifecycle ownership", () => {
     const summary = deferred<string>();
     vi.spyOn(ipc, "summarizeSessionHandoff").mockReturnValue(summary.promise);
     useHandoffStore.getState().startHandoff(args);
-    await Promise.resolve(); // Let the child snapshot start the model request.
+    await vi.waitFor(() => expect(ipc.summarizeSessionHandoff).toHaveBeenCalledOnce());
     const edited = draft().replace("original conclusion", "用户手工核实的结论，不可覆盖");
     useChatStore.getState().setDraft(key, edited);
     summary.resolve("background generated summary");
     await summary.promise;
+    await vi.waitFor(() => expect(useHandoffStore.getState().byWorkspace[workspacePath].compressionRunning).toBe(false));
     expect(draft()).toBe(edited);
     expect(useHandoffStore.getState().byWorkspace[workspacePath].grokStatus).toBe("done");
   });
@@ -87,21 +99,35 @@ describe("handoff lifecycle ownership", () => {
     history.resolve({ messages: state.messages } as Awaited<ReturnType<typeof ipc.loadSessionPage>>);
     await history.promise;
     expect(draft()).toContain("original conclusion");
+    await vi.waitFor(() => expect(ipc.summarizeSessionHandoff).toHaveBeenCalledOnce());
     if (manualEdit) useChatStore.getState().setDraft(key, draft().replace("original conclusion", "历史读入后的人工修改"));
     summary.resolve("new Grok summary");
     await summary.promise;
+    await vi.waitFor(() => expect(useHandoffStore.getState().byWorkspace[workspacePath].compressionRunning).toBe(false));
     expect(draft()).toContain(manualEdit ? "历史读入后的人工修改" : "new Grok summary");
     expect(useHandoffStore.getState().byWorkspace[workspacePath].grokStatus).toBe("done");
   });
 
-  it("ignores superseded Grok replies and errors, and keeps the selected local mode", async () => {
+  it.each([false, true])("ignores a superseded Grok result (failure=%s), keeps local mode, and permits a later request", async (failure) => {
     const first = deferred<string>(); const second = deferred<string>();
     vi.spyOn(ipc, "summarizeSessionHandoff").mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
     useHandoffStore.getState().startHandoff(args);
-    await Promise.resolve();
+    await vi.waitFor(() => expect(ipc.summarizeSessionHandoff).toHaveBeenCalledOnce());
     useHandoffStore.getState().retryGrok(workspacePath);
+    expect(ipc.summarizeSessionHandoff).toHaveBeenCalledOnce(); // The source remains single-flight.
+    useHandoffStore.getState().setCompressionMode(workspacePath, "local");
+    expect(ipc.cancelSessionHandoff).toHaveBeenCalledOnce();
+    if (failure) first.reject(new Error("stale failure"));
+    else first.resolve("stale summary");
+    await first.promise.catch(() => {});
+    await vi.waitFor(() => expect(useHandoffStore.getState().byWorkspace[workspacePath].compressionRunning).toBe(false));
+    expect(useHandoffStore.getState().byWorkspace[workspacePath]).toMatchObject({ mode: "local", grokStatus: "idle", grokError: null });
+    expect(draft()).toContain("original conclusion");
+    expect(draft()).not.toContain("stale summary");
+    useHandoffStore.getState().setCompressionMode(workspacePath, "grok");
+    await vi.waitFor(() => expect(ipc.summarizeSessionHandoff).toHaveBeenCalledTimes(2));
     second.resolve("latest summary"); await second.promise;
-    first.reject(new Error("stale failure")); await first.promise.catch(() => {});
+    await vi.waitFor(() => expect(useHandoffStore.getState().byWorkspace[workspacePath].compressionRunning).toBe(false));
     expect(useHandoffStore.getState().byWorkspace[workspacePath].grokStatus).toBe("done");
     expect(draft()).toContain("latest summary");
     useHandoffStore.getState().setCompressionMode(workspacePath, "local");
@@ -112,13 +138,13 @@ describe("handoff lifecycle ownership", () => {
     const first = deferred<string>(); const second = deferred<string>();
     vi.spyOn(ipc, "summarizeSessionHandoff").mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
     useHandoffStore.getState().startHandoff(args);
-    await Promise.resolve();
+    await vi.waitFor(() => expect(ipc.summarizeSessionHandoff).toHaveBeenCalledOnce());
     const before = draft();
     useHandoffStore.getState().dismissHandoff(workspacePath);
     first.resolve("dismissed result"); await first.promise;
     expect(draft()).toBe(before);
     useHandoffStore.getState().startHandoff(args);
-    await Promise.resolve();
+    await vi.waitFor(() => expect(ipc.summarizeSessionHandoff).toHaveBeenCalledTimes(2));
     const entry = useHandoffStore.getState().byWorkspace[workspacePath];
     useHandoffStore.getState().setSending(workspacePath, entry.id, true);
     useHandoffStore.getState().setCompressionMode(workspacePath, "detailed");
@@ -129,6 +155,7 @@ describe("handoff lifecycle ownership", () => {
     const otherKey = sessionKey("claude", null, "/other");
     useChatStore.setState({ activeEngine: "claude", active: { engine: "claude", sessionId: null, workspacePath: "/other" }, drafts: { ...useChatStore.getState().drafts, [otherKey]: "other workspace" } });
     second.resolve("submitted result"); await second.promise;
+    await vi.waitFor(() => expect(useHandoffStore.getState().byWorkspace[workspacePath].compressionRunning).toBe(false));
     expect(draft()).toBe(before + " during send");
     expect(useChatStore.getState().drafts[otherKey]).toBe("other workspace");
   });
@@ -305,9 +332,10 @@ describe("handoff lifecycle ownership", () => {
     expect(draft()).toContain("接下来请继续：继续检查\r\n接下来请继续：不要截断用户后续行");
 
     useHandoffStore.getState().setCompressionMode(workspacePath, "grok");
-    await Promise.resolve();
+    await vi.waitFor(() => expect(ipc.summarizeSessionHandoff).toHaveBeenCalledOnce());
     summary.resolve("- **目标与背景**：二次交接提炼完成");
     await summary.promise;
+    await vi.waitFor(() => expect(useHandoffStore.getState().byWorkspace[workspacePath].compressionRunning).toBe(false));
     expect(draft()).toContain("上一会话交接摘要（模型提炼）：\n> - **目标与背景**：二次交接提炼完成");
     expect(draft()).not.toContain("上一会话最后结论摘要：");
     expect(replaceHandoffDraftSummary(draft(), "")).not.toContain("\n\n\n接下来请继续：");
@@ -328,7 +356,7 @@ describe("handoff lifecycle ownership", () => {
     });
 
     useHandoffStore.getState().startHandoff(args);
-    await Promise.resolve();
+    await vi.waitFor(() => expect(ipc.summarizeSessionHandoff).toHaveBeenCalledOnce());
     // Simulate user clicking "View Source" while Grok distillation is still running
     useChatStore.setState({
       active: { engine: "codex", sessionId: "source-session", workspacePath },
@@ -336,6 +364,7 @@ describe("handoff lifecycle ownership", () => {
 
     summary.resolve("Grok summary while viewing source");
     await summary.promise;
+    await vi.waitFor(() => expect(useHandoffStore.getState().byWorkspace[workspacePath].compressionRunning).toBe(false));
 
     expect(draft()).toContain("Grok summary while viewing source");
     expect(useChatStore.getState().drafts[claudeDraftKey]).toBe("unrelated claude draft");
@@ -440,5 +469,346 @@ describe("handoff lifecycle ownership", () => {
     useChatStore.getState().startNewChat(workspacePath);
     expect(useHandoffStore.getState().byWorkspace[workspacePath]).toBeUndefined();
     expect(draft() ?? "").toBe("");
+  });
+
+  it("rolls back unaccepted optimistic user message and nativeTaskRunId on pre-launch error so workspace move remains unlocked", async () => {
+    vi.spyOn(ipc, "sendMessage").mockRejectedValue(new Error("CLI binary missing"));
+    useChatStore.setState({
+      workspaces: [
+        { id: "src", path: workspacePath, name: "src", sortOrder: 0, lastOpenedAt: 1, groupId: null },
+        { id: "dst", path: "/handoff-moved", name: "dst", sortOrder: 1, lastOpenedAt: 2, groupId: null },
+      ],
+    });
+    const claudeKey = sessionKey("claude", null, workspacePath);
+    useHandoffStore.getState().startHandoff({ ...args, targetEngine: "claude", initialMode: "local" });
+    const submitted = useChatStore.getState().drafts[claudeKey];
+    let submit!: (value: string) => void;
+    function Harness() {
+      const ref = useRef<ComposerInputHandle>(null);
+      submit = useComposerActions({
+        active: { engine: "claude", sessionId: null, workspacePath },
+        sessionKey: claudeKey,
+        streaming: false,
+        images: [],
+        clearImages: vi.fn(),
+        captureImageSubmission: () => vi.fn(),
+        importImageFiles: vi.fn(),
+        supportsImages: true,
+        composerInputRef: ref,
+      }).submit;
+      return null;
+    }
+    const root = createRoot(document.createElement("div"));
+    await act(async () => root.render(<Harness />));
+    try {
+      await act(async () => submit(submitted));
+      const session = useChatStore.getState().bySession[claudeKey];
+      expect(session?.messages ?? []).toEqual([]);
+      expect(session?.failedTurn ?? null).toBeNull();
+      expect(session?.nativeTaskRunId).toBeUndefined();
+      expect(session?.nativeTasks).toBeUndefined();
+      expect(session?.liveLaunch).toBeUndefined();
+      expect(session?.error).toContain("CLI binary missing");
+      expect(useChatStore.getState().drafts[claudeKey]).toBe(submitted);
+      expect(useHandoffStore.getState().moveHandoffToWorkspace(workspacePath, "/handoff-moved")).toBe(true);
+      expect(useHandoffStore.getState().byWorkspace["/handoff-moved"]).toBeDefined();
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it("inherits source permissionOverride into a fresh pending handoff tab even when bySession had no entry", () => {
+    expect(useChatStore.getState().bySession[key]).toBeUndefined();
+    useHandoffStore.getState().startHandoff({
+      ...args,
+      sourceState: { ...state, permissionOverride: "plan" },
+      initialMode: "local",
+    });
+    expect(useChatStore.getState().bySession[key]?.permissionOverride).toBe("plan");
+  });
+
+  it("tracks draftStructureDetached and restores summary via reinsertSummary and fallbackToDetailed", () => {
+    useHandoffStore.getState().startHandoff({ ...args, initialMode: "local" });
+    expect(useHandoffStore.getState().byWorkspace[workspacePath].draftStructureDetached).toBe(false);
+
+    useChatStore.getState().setDraft(key, "completely custom user note");
+    expect(useHandoffStore.getState().byWorkspace[workspacePath].draftStructureDetached).toBe(true);
+
+    useHandoffStore.getState().reinsertSummary(workspacePath);
+    expect(draft()).toContain("original conclusion");
+    expect(draft()).toContain("completely custom user note");
+    expect(useHandoffStore.getState().byWorkspace[workspacePath].draftStructureDetached).toBe(false);
+
+    useHandoffStore.getState().fallbackToDetailed(workspacePath);
+    expect(useHandoffStore.getState().byWorkspace[workspacePath].mode).toBe("detailed");
+    expect(draft()).toContain("上一会话多轮对话摘录：");
+  });
+
+  it("inherits source Claude Ultracode and isolates pending handoff Ultracode toggles from global defaults", () => {
+    const initialWriteVersion = claudeUltracodeWriteVersion();
+    useChatStore.setState({ defaultClaudeUltracode: true });
+    // 1. Cross-engine (codex -> claude) does NOT inherit global defaultClaudeUltracode=true.
+    useHandoffStore.getState().startHandoff({
+      ...args,
+      sourceEngine: "codex",
+      targetEngine: "claude",
+      initialMode: "local",
+    });
+    expect(useHandoffStore.getState().byWorkspace[workspacePath].targetClaudeUltracode).toBe(false);
+    expect(useChatStore.getState().active?.claudeUltracode).toBe(false);
+
+    // Toggling via chat store setClaudeUltracode on a pending handoff tab must NOT touch defaultClaudeUltracode.
+    useChatStore.setState({ defaultClaudeUltracode: false });
+    useChatStore.getState().setClaudeUltracode(true);
+    expect(useChatStore.getState().active?.claudeUltracode).toBe(true);
+    expect(useChatStore.getState().defaultClaudeUltracode).toBe(false);
+    expect(claudeUltracodeWriteVersion()).toBe(initialWriteVersion);
+    expect(useHandoffStore.getState().byWorkspace[workspacePath].targetClaudeUltracode).toBe(true);
+
+    // 2. Claude -> Claude inherits source session's claudeUltracode=true.
+    useHandoffStore.getState().dismissHandoff(workspacePath);
+    useHandoffStore.getState().startHandoff({
+      ...args,
+      sourceEngine: "claude",
+      targetEngine: "claude",
+      sourceState: { ...state, claudeUltracode: true },
+      initialMode: "local",
+    });
+    expect(useHandoffStore.getState().byWorkspace[workspacePath].targetClaudeUltracode).toBe(true);
+    expect(useChatStore.getState().active?.claudeUltracode).toBe(true);
+  });
+
+  it("extracts readable session titles from Chinese and English handoff prompts", () => {
+    const zhWithNotice = [
+      "【交接目录说明】源会话目录为 /a，当前目录为 /b。",
+      "",
+      "承接上一会话「修复认证流程」（claude/s-1）：",
+      "",
+      "上一会话最后结论摘要：",
+      "> 已完成排查",
+      "",
+      "接下来请继续：补充集成测试并推送",
+    ].join("\n");
+    expect(firstLineTitle(zhWithNotice)).toBe("补充集成测试并推送");
+
+    const zhNoTask = "承接上一会话「修复认证流程」（claude/s-1）：\n\n上一会话最后结论摘要：\n> 已完成\n\n接下来请继续：";
+    expect(firstLineTitle(zhNoTask)).toBe("承接：修复认证流程");
+
+    const enWithNotice = [
+      "[Handoff Directory Notice] Source workspace /a -> /b.",
+      "",
+      'Continuing from previous session "Fix Auth" (codex/s-2):',
+      "",
+      "Next task: ship regression suite",
+    ].join("\n");
+    expect(firstLineTitle(enWithNotice)).toBe("ship regression suite");
+
+    const enNoTask = 'Continuing from previous session "Fix Auth" (codex/s-2):\n\nNext task: ';
+    expect(firstLineTitle(enNoTask)).toBe("Handoff: Fix Auth");
+  });
+
+  it("generates English handoff drafts and sanitizes <recovery> and <task-notification> frames", async () => {
+    const origLang = i18n.language;
+    await i18n.changeLanguage("en");
+    try {
+      const messyState = {
+        ...EMPTY_SESSION,
+        messages: [
+          {
+            seq: 1,
+            ts: "1",
+            role: "user" as const,
+            text: "<recovery>internal state dump</recovery>\n<task-notification><status>completed</status><summary>build green</summary></task-notification>",
+          },
+          {
+            seq: 2,
+            ts: "2",
+            role: "assistant" as const,
+            text: "Ready for release <recovery>secret</recovery>.",
+          },
+        ],
+      };
+      useHandoffStore.getState().startHandoff({
+        ...args,
+        sourceState: messyState,
+        initialMode: "detailed",
+        nextTask: "deploy release",
+      });
+      expect(draft()).toContain('Continuing from previous session "Source"');
+      expect(draft()).toContain("Next task: deploy release");
+      expect(draft()).not.toContain("<recovery>");
+      expect(draft()).not.toContain("internal state dump");
+      expect(draft()).toContain("[Workflow Result]");
+      expect(draft()).toContain("build green");
+    } finally {
+      await i18n.changeLanguage(origLang);
+    }
+  });
+
+  it("records handoff lineage immediately or deferred when native sessionId arrives later", async () => {
+    const recordLineage = vi.spyOn(ipc, "recordSessionHandoffLineage").mockResolvedValue();
+    vi.spyOn(ipc, "sendMessage").mockResolvedValueOnce({ runId: "run-async", sessionId: null });
+    useChatStore.setState({ refreshSessionUsage: vi.fn().mockResolvedValue(undefined) });
+    useHandoffStore.getState().startHandoff({ ...args, initialMode: "local" });
+    const submitted = draft();
+    let submit!: (value: string) => void;
+    function Harness() {
+      const ref = useRef<ComposerInputHandle>(null);
+      submit = useComposerActions({
+        active: { engine: "codex", sessionId: null, workspacePath },
+        sessionKey: key,
+        streaming: false,
+        images: [],
+        clearImages: vi.fn(),
+        captureImageSubmission: () => vi.fn(),
+        importImageFiles: vi.fn(),
+        supportsImages: true,
+        composerInputRef: ref,
+      }).submit;
+      return null;
+    }
+    const root = createRoot(document.createElement("div"));
+    await act(async () => root.render(<Harness />));
+    try {
+      await act(async () => submit(submitted));
+      expect(recordLineage).not.toHaveBeenCalled();
+
+      // Simulate native sessionId adoption
+      const lineageEvents: Array<{ sourceSessionId: string; targetSessionId: string }> = [];
+      const onLineageRecorded = (ev: Event) => {
+        lineageEvents.push((ev as CustomEvent<{ sourceSessionId: string; targetSessionId: string }>).detail);
+      };
+      window.addEventListener(HANDOFF_LINEAGE_RECORDED_EVENT, onLineageRecorded);
+      try {
+        adoptedDraftKeys.set(key, "codex/adopted-sess-9");
+        act(() => {
+          useChatStore.setState({
+            openTabs: [{ engine: "codex", sessionId: "adopted-sess-9", workspacePath }],
+            active: { engine: "codex", sessionId: "adopted-sess-9", workspacePath },
+          });
+        });
+        await vi.waitFor(() => {
+          expect(recordLineage).toHaveBeenCalledWith(expect.objectContaining({
+            sourceSessionId: "source-session",
+            sourceEngine: "codex",
+            targetSessionId: "adopted-sess-9",
+            targetEngine: "codex",
+            targetWorkspacePath: workspacePath,
+          }));
+          expect(lineageEvents).toEqual([
+            { sourceSessionId: "source-session", targetSessionId: "adopted-sess-9" },
+          ]);
+        });
+      } finally {
+        window.removeEventListener(HANDOFF_LINEAGE_RECORDED_EVENT, onLineageRecorded);
+      }
+    } finally {
+      adoptedDraftKeys.delete(key);
+      await act(async () => root.unmount());
+    }
+  });
+
+  it("validates /handoff preconditions, parses flags, flags active workflows, and preserves attached images", async () => {
+    const sourceKey = sessionKey("codex", "source-session", workspacePath);
+    const clearImages = vi.fn();
+    let submit!: (value: string) => void;
+    function Harness({ images }: { images: { id: string; path: string; previewUrl: string }[] }) {
+      const ref = useRef<ComposerInputHandle>(null);
+      submit = useComposerActions({
+        active: { engine: "codex", sessionId: "source-session", workspacePath },
+        sessionKey: sourceKey,
+        streaming: false,
+        images: images as never,
+        clearImages,
+        captureImageSubmission: () => vi.fn(),
+        importImageFiles: vi.fn(),
+        supportsImages: true,
+        composerInputRef: ref,
+      }).submit;
+      return null;
+    }
+    const root = createRoot(document.createElement("div"));
+
+    // 1. Rejects empty loaded session
+    await act(async () => {
+      useChatStore.setState({
+        active: { engine: "codex", sessionId: "source-session", workspacePath },
+        openTabs: [{ engine: "codex", sessionId: "source-session", workspacePath }],
+        bySession: { [sourceKey]: { ...EMPTY_SESSION, messages: [], loading: false } },
+      });
+      root.render(<Harness images={[]} />);
+    });
+    await act(async () => submit("/handoff continue"));
+    expect(useHandoffStore.getState().byWorkspace[workspacePath]).toBeUndefined();
+    expect(useChatStore.getState().bySession[sourceKey]?.error).toBeTruthy();
+
+    // 2. Rejects session with pending approval/question
+    await act(async () => {
+      useChatStore.setState({
+        bySession: {
+          [sourceKey]: {
+            ...state,
+            error: null,
+            messages: [
+              ...state.messages,
+              { seq: 2, ts: "2", role: "assistant", text: "", question: { id: "q1", status: "pending", questions: [] } } as never,
+            ],
+          },
+        },
+      });
+    });
+    await act(async () => submit("/handoff continue"));
+    expect(useHandoffStore.getState().byWorkspace[workspacePath]).toBeUndefined();
+    expect(useChatStore.getState().bySession[sourceKey]?.error).toBeTruthy();
+
+    // 3. Succeeds with flags + attached images preserved + activeWorkflowWarning detected
+    await act(async () => {
+      useChatStore.setState({
+        bySession: {
+          [sourceKey]: {
+            ...state,
+            error: null,
+            nativeTasks: [{ id: "wf-1", kind: "local_workflow", status: "running", description: "nightly" }],
+          },
+        },
+      });
+      root.render(<Harness images={[{ id: "img-1", path: "/tmp/a.png", previewUrl: "blob:1" }]} />);
+    });
+    await act(async () => submit("/handoff --mode detailed --to claude --archive review diff"));
+    const pending = useHandoffStore.getState().byWorkspace[workspacePath];
+    expect(pending).toMatchObject({
+      mode: "detailed",
+      targetEngine: "claude",
+      archiveSourceOnSend: true,
+      activeWorkflowWarning: true,
+    });
+    expect(clearImages).not.toHaveBeenCalled();
+    expect(useChatStore.getState().drafts[sessionKey("claude", null, workspacePath)]).toContain("review diff");
+    await act(async () => root.unmount());
+  });
+
+  it("persists pending handoff metadata to sessionStorage and exposes a clean runtimeCheckpoint projection", async () => {
+    sessionStorage.removeItem(HANDOFF_PENDING_STORAGE_KEY);
+    useHandoffStore.getState().startHandoff({ ...args, initialMode: "local" });
+    const raw = sessionStorage.getItem(HANDOFF_PENDING_STORAGE_KEY);
+    expect(raw).toBeTruthy();
+    expect(JSON.parse(raw!)[workspacePath]).toMatchObject({
+      sourceSessionId: "source-session",
+      mode: "local",
+    });
+
+    const captured = runtimeCheckpoint.captureParticipant("session-handoff") as {
+      version: number;
+      byWorkspace: Record<string, { sourceSessionId: string; mode: string; grokStatus: string; compressionRunning: boolean; sourceState?: unknown }>;
+    };
+    expect(captured.version).toBe(1);
+    expect(captured.byWorkspace[workspacePath]).toMatchObject({
+      sourceSessionId: "source-session",
+      mode: "local",
+      grokStatus: "idle",
+      compressionRunning: false,
+    });
+    expect(captured.byWorkspace[workspacePath].sourceState).toBeUndefined();
+    sessionStorage.removeItem(HANDOFF_PENDING_STORAGE_KEY);
   });
 });

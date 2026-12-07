@@ -6,6 +6,48 @@ import type { LeaderBranch } from "./types";
 
 export const LEADER_HIGH_CONTEXT_PERCENT = 50;
 
+const TERMINAL_BRANCH_STATES = new Set<LeaderBranch["state"]>([
+  "completed",
+  "failed",
+  "stopped",
+  "handed_off",
+  "unknown",
+  "reclaimed",
+]);
+
+export function effectiveBranchState(branch: Pick<LeaderBranch, "state" | "delegation">): LeaderBranch["state"] {
+  return branch.delegation?.state ?? branch.state;
+}
+
+export function isTerminalBranchState(state: LeaderBranch["state"]): boolean {
+  return TERMINAL_BRANCH_STATES.has(state);
+}
+
+export function branchPendingAttention(branch: Pick<LeaderBranch, "state" | "delegation" | "pendingQuestions">): {
+  hasApproval: boolean;
+  hasQuestion: boolean;
+} {
+  const effectiveState = effectiveBranchState(branch);
+  const questions = branch.pendingQuestions ?? [];
+  const hasNonApprovalQuestion = questions.some((q) => !q.isApproval);
+  const hasApproval =
+    effectiveState === "awaiting_cost_approval" ||
+    questions.some((q) => q.isApproval) ||
+    (effectiveState === "waiting" && !hasNonApprovalQuestion);
+  return {
+    hasApproval,
+    hasQuestion: hasNonApprovalQuestion,
+  };
+}
+
+export function isActiveBranchExpired(
+  branch: Pick<LeaderBranch, "state" | "delegation" | "deadlineAt" | "expired">,
+  now = Date.now(),
+): boolean {
+  if (isTerminalBranchState(effectiveBranchState(branch))) return false;
+  return leaderDeadlineInfo(branch, now).expired;
+}
+
 export interface LeaderUsageSample {
   usage: unknown;
   model?: string | null;

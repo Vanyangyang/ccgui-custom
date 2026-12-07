@@ -9,6 +9,7 @@ import {
   HANDOFF_PREFERENCES_KEY,
   LEGACY_HANDOFF_PREFERENCES_KEY,
   readHandoffCompressionPreferences,
+  recommendHandoffCompressionSelection,
 } from "./handoff-preferences";
 
 const original = useChatStore.getState();
@@ -113,7 +114,7 @@ describe("optional handoff model compression", () => {
     expect(entry()).toMatchObject({ mode: "local", grokStatus: "idle", grokSummary: null });
   });
 
-  it.each(["disabled", "dismissed"] as const)("does not start another generation while the %s call is still alive", async abandoned => {
+  it.each(["disabled", "dismissed"] as const)("preserves single-flight while %s call is alive and auto-starts queued rerun on dismissed restart", async abandoned => {
     const first = deferred(), second = deferred();
     const summarize = vi.spyOn(ipc, "summarizeSessionHandoff").mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
     useHandoffStore.getState().startHandoff({ ...args, initialMode: "grok" }); await nativeStarted();
@@ -122,6 +123,7 @@ describe("optional handoff model compression", () => {
       useHandoffStore.getState().dismissHandoff(workspacePath);
       useHandoffStore.getState().startHandoff({ ...args, initialMode: "grok" });
       await vi.waitFor(() => expect(entry().childrenStatus).toBe("ready"));
+      expect(entry().queuedRerunPending).toBe(true);
     }
     expect(entry().compressionRunning).toBe(true);
     useHandoffStore.getState().setCompressionModel(workspacePath, "opus-4.6");
@@ -130,12 +132,19 @@ describe("optional handoff model compression", () => {
     expect(summarize).toHaveBeenCalledTimes(1);
     expect(entry().compressionModel).toBe(DEFAULT_HANDOFF_COMPRESSION_MODEL);
     const untouched = draft();
-    first.resolve("abandoned late summary"); await settled();
-    expect(draft()).toBe(untouched); expect(entry().grokSummary).toBeNull();
-    expect(summarize).toHaveBeenCalledTimes(1);
-    if (entry().mode !== "grok") useHandoffStore.getState().setCompressionMode(workspacePath, "grok");
-    else useHandoffStore.getState().retryGrok(workspacePath);
-    await nativeStarted(2);
+    first.resolve("abandoned late summary");
+    if (abandoned === "disabled") {
+      await settled();
+      expect(draft()).toBe(untouched); expect(entry().grokSummary).toBeNull();
+      expect(summarize).toHaveBeenCalledTimes(1);
+      useHandoffStore.getState().setCompressionMode(workspacePath, "grok");
+      await nativeStarted(2);
+    } else {
+      // Dismissed -> immediate restart automatically drains the queued rerun once the cancelled flight settles.
+      await nativeStarted(2);
+      expect(draft()).toBe(untouched);
+      expect(entry().queuedRerunPending).toBe(false);
+    }
     second.resolve("explicit replacement summary"); await settled();
     expect(draft()).toContain("explicit replacement summary");
   });
@@ -276,11 +285,13 @@ describe("optional handoff model compression", () => {
     expect(JSON.parse(localStorage.getItem(HANDOFF_PREFERENCES_KEY)!).selection.engine).toBe("claude");
   });
 
-  it("persists full routing, uses it for new handoffs, and never changes the destination settings", async () => {
+  it.each([
+    { engine: "claude" as const, model: "relay/opus[1m]", providerId: "custom-relay", effort: "high" },
+    { engine: "agy" as const, model: "gemini-4-neon-medium", providerId: "__local_settings_json__" },
+  ])("persists $engine routing without changing the destination settings", async selection => {
     const summarize = vi.spyOn(ipc, "summarizeSessionHandoff").mockResolvedValue("Selected provider summary");
     useHandoffStore.getState().startHandoff(args);
     const chat = useChatStore.getState();
-    const selection = { engine: "claude" as const, model: "relay/opus[1m]", providerId: "custom-relay", effort: "high" };
     useHandoffStore.getState().setCompressionSelection(workspacePath, selection);
     expect(summarize).not.toHaveBeenCalled();
     useHandoffStore.getState().setCompressionMode(workspacePath, "grok");
@@ -326,5 +337,90 @@ describe("optional handoff model compression", () => {
   it("rejects corrupt structured preferences instead of enabling an unintended route", () => {
     localStorage.setItem(HANDOFF_PREFERENCES_KEY, JSON.stringify({ enabled: true, model: "old-cursor", selection: { engine: "unknown", model: "valid" } }));
     expect(readHandoffCompressionPreferences().enabled).toBe(false);
+  });
+
+  it("allows changing model after stopCompression and queues explicit retry with bypassCache", async () => {
+    const first = deferred(); const second = deferred();
+    const cancel = vi.spyOn(ipc, "cancelSessionHandoff").mockResolvedValue(true);
+    const summarize = vi.spyOn(ipc, "summarizeSessionHandoff")
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    useHandoffStore.getState().startHandoff({ ...args, initialMode: "grok" });
+    await nativeStarted(1);
+
+    useHandoffStore.getState().stopCompression(workspacePath);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(entry().compressionStopped).toBe(true);
+
+    // After stopCompression, switching model is unlocked even while the cancelled flight winds down.
+    const nextSelection = { engine: "claude" as const, model: "sonnet", providerId: "__local_settings_json__", effort: "low" };
+    useHandoffStore.getState().setCompressionSelection(workspacePath, nextSelection);
+    expect(entry().compressionSelection).toEqual(nextSelection);
+
+    // Explicit retry while old flight is winding down queues a rerun instead of silently dropping.
+    useHandoffStore.getState().retryGrok(workspacePath);
+    expect(entry().queuedRerunPending).toBe(true);
+    expect(summarize).toHaveBeenCalledTimes(1);
+
+    first.resolve("abandoned summary");
+    await nativeStarted(2);
+    expect(summarize).toHaveBeenLastCalledWith(expect.objectContaining({
+      compressionSelection: nextSelection,
+      bypassCache: true,
+    }));
+    second.resolve("fresh retried summary");
+    await settled();
+    expect(entry()).toMatchObject({ grokStatus: "done", queuedRerunPending: false });
+    expect(draft()).toContain("fresh retried summary");
+  });
+
+  it("cancels the previous workspace source flight when overwriting with a different source session", async () => {
+    const first = deferred(); const second = deferred();
+    const cancel = vi.spyOn(ipc, "cancelSessionHandoff").mockResolvedValue(true);
+    vi.spyOn(ipc, "summarizeSessionHandoff")
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    useHandoffStore.getState().startHandoff({ ...args, sourceSessionId: "source-a", initialMode: "grok" });
+    await nativeStarted(1);
+
+    useHandoffStore.getState().startHandoff({ ...args, sourceSessionId: "source-b", initialMode: "grok" });
+    expect(cancel).toHaveBeenCalledOnce();
+    await nativeStarted(2);
+    first.resolve("stale source-a summary");
+    second.resolve("fresh source-b summary");
+    await settled();
+    expect(entry().sourceSessionId).toBe("source-b");
+    expect(draft()).toContain("fresh source-b summary");
+    expect(draft()).not.toContain("stale source-a summary");
+  });
+
+  it("recommends an installed non-Cursor compression engine without mutating saved preferences", () => {
+    const engines = [
+      { id: "cursor", available: false, enabled: true },
+      { id: "claude", available: true, enabled: true },
+      { id: "codex", available: true, enabled: true },
+    ];
+    const rec = recommendHandoffCompressionSelection(engines, {
+      claude: [{ id: "claude-opus-4-6" }, { id: "claude-sonnet-4-6" }],
+    });
+    expect(rec).toEqual({
+      engine: "claude",
+      model: "claude-sonnet-4-6",
+      providerId: "__local_settings_json__",
+      effort: "medium",
+    });
+    expect(localStorage.getItem(HANDOFF_PREFERENCES_KEY)).toBeNull();
+
+    // startHandoff picks up the recommendation automatically when Cursor is absent and no explicit pref exists.
+    useChatStore.setState({
+      engines: [
+        { id: "cursor", available: false, enabled: true, name: "Cursor", binary: "cursor" } as never,
+        { id: "claude", available: true, enabled: true, name: "Claude", binary: "claude" } as never,
+      ],
+    });
+    useHandoffStore.getState().startHandoff(args);
+    expect(entry().mode).toBe("local");
+    expect(entry().compressionSelection?.engine).toBe("claude");
+    expect(localStorage.getItem(HANDOFF_PREFERENCES_KEY)).toBeNull();
   });
 });

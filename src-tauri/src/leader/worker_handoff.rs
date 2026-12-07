@@ -31,7 +31,7 @@ impl ManagedWorkerRegistration {
         }
         supported(&branch.parent_engine)?;
         text_limit(&branch.id, "worker branch_id", 128)?;
-        text_limit(&branch.parent_session_id, "worker parent session_id", 256)?;
+        text_limit(&branch.parent_session_id, "worker main session session_id", 256)?;
         text_limit(&branch.title, "worker branch title", 256)?;
         text_limit(&branch.task, "worker branch task", MAX_INPUT_CHARS)?;
         if branch.run_id.as_deref() != Some(&saved.run_id)
@@ -183,7 +183,7 @@ pub(super) fn detached_worker_presentation(
     }
     projection.branches.insert(branch.id.clone(), BranchRecord {
         branch, permission: String::new(), output: Output::default(),
-        questions: HashSet::new(), plans: HashSet::new(), stopping: false, dirty: false,
+        questions: BTreeMap::new(), plans: HashSet::new(), stopping: false, awaiting_children: false, dirty: false,
     });
     delegation_storage::hydrate(&mut projection, 0)?;
     let branch = &projection.branches[branch_id].branch;
@@ -273,7 +273,7 @@ impl LeaderManager {
             Some(ManagedWorkerRegistration {
                 branch,
                 output: record.output.clone(),
-                questions: record.questions.clone(),
+                questions: record.questions.keys().cloned().collect(),
                 plans: record.plans.clone(),
                 stopping: record.stopping,
                 launch_pending: run.launch_pending,
@@ -527,9 +527,27 @@ impl LeaderManager {
             branch: managed.branch.clone(),
             permission: saved.permission.clone(),
             output: managed.output.clone(),
-            questions: managed.questions.clone(),
+            questions: {
+                let mut map: BTreeMap<String, PendingChildQuestion> = managed
+                    .branch
+                    .pending_questions
+                    .iter()
+                    .cloned()
+                    .map(|q| (q.request_id.clone(), q))
+                    .collect();
+                for qid in &managed.questions {
+                    map.entry(qid.clone()).or_insert_with(|| PendingChildQuestion {
+                        request_id: qid.clone(),
+                        questions: json!([]),
+                        asked_at: managed.branch.updated_at,
+                        is_approval: true,
+                    });
+                }
+                map
+            },
             plans: managed.plans.clone(),
             stopping: managed.stopping,
+            awaiting_children: false,
             dirty: false,
         };
         // A committed first identity and a user's TTL renewal are independent
@@ -538,7 +556,7 @@ impl LeaderManager {
         record.branch.handoff_to = branch.handoff_to.clone();
         record.branch.handoff_from = branch.handoff_from.clone();
         record.branch.deadline_at = branch.deadline_at;
-        record.branch.expired = (self.clock)() >= branch.deadline_at;
+        record.branch.expired = is_branch_expired(&record.branch, (self.clock)());
         record.branch.delegation = delegation::restore_host_projection(inner, branch, &record.branch, &managed.last_seq, &managed.settled_turns);
         let restored_run = Run {
             engine: saved.engine.clone(),
@@ -654,6 +672,7 @@ mod tests {
             model: None,
             effort: None,
             ttl_seconds: None,
+            service_tier: None,
         };
         let Reservation::Start((branch, run)) = manager
             .reserve_spawn(

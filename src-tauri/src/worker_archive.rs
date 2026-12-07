@@ -3,15 +3,16 @@
 //! validated snapshot at open; reads fail if any archive file subsequently changes.
 
 use crate::runtime_events::{EventEnvelope, ReplayBatch};
-use crate::task_worker::{Command, Outcome, WorkerError, WorkerManifest, PROTOCOL};
+use crate::task_worker::{Command, EngineCursor, Outcome, WorkerError, WorkerManifest, PROTOCOL};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, Metadata};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 const MANIFEST_BYTES: usize = 64 * 1024;
 const EVENT_BYTES: usize = 128 * 1024 * 1024 + 1024;
@@ -24,7 +25,9 @@ const MAX_RUN_ALIASES: usize = 16384;
 // Every command writes accepted + completed; retirement legitimately repeats
 // its completed receipt after atomically retiring the manifest.
 const MAX_RECEIPT_RECORDS: usize = MAX_REQUESTS * 3;
-const MAX_WORKERS: usize = 4096;
+const MAX_WORKERS: usize = 65_536;
+const MAX_CLEANUP_SCAN: usize = 131_072;
+const MAX_INDEXED_PROFILES: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +36,131 @@ pub(crate) struct TerminalOutcome {
     pub run_id: String,
     pub engine: String,
     pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TerminalLookup {
+    Outcome(TerminalOutcome),
+    /// The unique retired archive for this run passed full integrity validation
+    /// and contains no valid matching terminal event; retired archives are
+    /// immutable so retrying cannot produce one.
+    RetiredWithoutTerminal,
+    /// No retired archive definitively settles this run (e.g., worker is still
+    /// live, or no archive directory exists for this run).
+    NotFound,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CleanupPolicy {
+    pub dead_manifest_grace: Duration,
+    pub max_archive_age: Duration,
+    pub max_retained_archives: usize,
+    pub min_protected_age: Duration,
+}
+
+impl Default for CleanupPolicy {
+    fn default() -> Self {
+        Self {
+            dead_manifest_grace: Duration::from_secs(10 * 60),
+            max_archive_age: Duration::from_secs(14 * 24 * 3600),
+            max_retained_archives: 1000,
+            min_protected_age: Duration::from_secs(24 * 3600),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct CleanupReport {
+    pub retired_dead_manifests: usize,
+    pub removed_archives: usize,
+}
+
+struct IndexedLive {
+    base_run_id: String,
+    stamp: Stamp,
+}
+
+#[derive(Default)]
+struct ProfileInventory {
+    retired: HashMap<String, String>,
+    by_run: HashMap<String, Vec<String>>,
+    live: HashMap<String, IndexedLive>,
+    live_by_run: HashMap<String, Vec<String>>,
+}
+
+impl ProfileInventory {
+    fn push_index(map: &mut HashMap<String, Vec<String>>, run_id: &str, worker_id: &str) {
+        let entry = map.entry(run_id.to_owned()).or_default();
+        if !entry.iter().any(|existing| existing == worker_id) {
+            entry.push(worker_id.to_owned());
+        }
+    }
+
+    fn remove_index(map: &mut HashMap<String, Vec<String>>, run_id: &str, worker_id: &str) {
+        if let Some(list) = map.get_mut(run_id) {
+            list.retain(|existing| existing != worker_id);
+            if list.is_empty() {
+                map.remove(run_id);
+            }
+        }
+    }
+
+    fn insert_retired(&mut self, worker_id: String, base_run_id: String) {
+        self.remove_live(&worker_id);
+        if let Some(prev_run) = self.retired.insert(worker_id.clone(), base_run_id.clone()) {
+            if prev_run != base_run_id {
+                Self::remove_index(&mut self.by_run, &prev_run, &worker_id);
+            }
+        }
+        Self::push_index(&mut self.by_run, &base_run_id, &worker_id);
+    }
+
+    fn insert_live(&mut self, worker_id: String, base_run_id: String, stamp: Stamp) {
+        if let Some(prev) = self.live.insert(
+            worker_id.clone(),
+            IndexedLive {
+                base_run_id: base_run_id.clone(),
+                stamp,
+            },
+        ) {
+            if prev.base_run_id != base_run_id {
+                Self::remove_index(&mut self.live_by_run, &prev.base_run_id, &worker_id);
+            }
+        }
+        Self::push_index(&mut self.live_by_run, &base_run_id, &worker_id);
+    }
+
+    fn remove_live(&mut self, worker_id: &str) {
+        if let Some(prev) = self.live.remove(worker_id) {
+            Self::remove_index(&mut self.live_by_run, &prev.base_run_id, worker_id);
+        }
+    }
+
+    fn remove_retired(&mut self, worker_id: &str) {
+        if let Some(prev_run) = self.retired.remove(worker_id) {
+            Self::remove_index(&mut self.by_run, &prev_run, worker_id);
+        }
+    }
+
+    fn remove_worker(&mut self, worker_id: &str) {
+        self.remove_live(worker_id);
+        self.remove_retired(worker_id);
+    }
+}
+
+static RUN_INDEX: LazyLock<Mutex<HashMap<PathBuf, ProfileInventory>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn invalidate_index_profile(workers: &Path) {
+    let mut guard = RUN_INDEX.lock().unwrap_or_else(|p| p.into_inner());
+    guard.remove(workers);
+}
+
+fn invalidate_index_worker(workers: &Path, worker_id: &str) {
+    let mut guard = RUN_INDEX.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(inv) = guard.get_mut(workers) {
+        inv.remove_worker(worker_id);
+    }
 }
 
 fn belongs_to_run(original: &str, requested: &str) -> bool {
@@ -47,6 +175,134 @@ fn belongs_to_run(original: &str, requested: &str) -> bool {
             })
 }
 
+fn candidate_base_run_ids(requested: &str) -> [Option<&str>; 2] {
+    let base = requested.rsplit_once("-c").and_then(|(prefix, number)| {
+        (!prefix.is_empty()
+            && !number.is_empty()
+            && !number.starts_with('0')
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+            && number.parse::<u64>().is_ok())
+        .then_some(prefix)
+    });
+    [Some(requested), base]
+}
+
+fn read_manifest_for_index(path: &Path) -> Result<(Stamp, WorkerManifest), String> {
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|_| "Read archive manifest metadata failed")?;
+    if !meta.is_file() || redirected(&meta) {
+        return Err("Archive manifest must be a regular, non-redirected file".into());
+    }
+    let stamp = Stamp::from(&meta)?;
+    if stamp.length > MANIFEST_BYTES as u64 {
+        return Err("Retired worker manifest exceeds its size limit".into());
+    }
+    let mut file = File::open(path).map_err(|_| "Open archive manifest failed")?;
+    if Stamp::from(
+        &file
+            .metadata()
+            .map_err(|_| "Read open archive manifest metadata failed")?,
+    )? != stamp
+    {
+        return Err("Archive manifest changed while opening".into());
+    }
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(MANIFEST_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Read retired worker manifest failed")?;
+    if bytes.len() > MANIFEST_BYTES {
+        return Err("Retired worker manifest exceeds its size limit".into());
+    }
+    let manifest: WorkerManifest =
+        serde_json::from_slice(&bytes).map_err(|_| "Retired worker manifest is invalid")?;
+    let after = std::fs::symlink_metadata(path)
+        .map_err(|_| "Verify archive manifest metadata failed")?;
+    if !after.is_file() || redirected(&after) || Stamp::from(&after)? != stamp {
+        return Err("Archive manifest changed while reading".into());
+    }
+    Ok((stamp, manifest))
+}
+
+fn sync_inventory(workers: &Path, inv: &mut ProfileInventory) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for (index, entry) in std::fs::read_dir(workers)
+        .map_err(|_| "Read worker archive inventory failed")?
+        .enumerate()
+    {
+        if index >= MAX_WORKERS {
+            return Err("Worker archive inventory exceeds its limit".into());
+        }
+        let entry = entry.map_err(|_| "Read worker archive entry failed")?;
+        let Some(id) = entry
+            .file_name()
+            .to_str()
+            .map(str::to_owned)
+            .filter(|id| valid_id(id))
+        else {
+            continue;
+        };
+        seen.insert(id.clone());
+        // Already-indexed retired workers are immutable; skip all per-directory
+        // syscalls until a specific run actually matches this worker.
+        if inv.retired.contains_key(&id) {
+            continue;
+        }
+        let dir = workers.join(&id);
+        let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
+            inv.remove_live(&id);
+            continue;
+        };
+        if !dir_meta.is_dir() || redirected(&dir_meta) {
+            inv.remove_live(&id);
+            continue;
+        }
+        let live_path = dir.join("manifest.json");
+        match std::fs::symlink_metadata(&live_path) {
+            Ok(meta) => {
+                if meta.is_file() && !redirected(&meta) {
+                    if let Ok(stamp) = Stamp::from(&meta) {
+                        if inv.live.get(&id).is_some_and(|existing| existing.stamp == stamp) {
+                            continue;
+                        }
+                    }
+                    if let Ok((stamp, manifest)) = read_manifest_for_index(&live_path) {
+                        if valid_id(&manifest.run_id) {
+                            inv.insert_live(id, manifest.run_id, stamp);
+                        }
+                    }
+                }
+                continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                inv.remove_live(&id);
+            }
+            Err(_) => continue,
+        }
+        let retired_path = dir.join("manifest.retired.json");
+        if let Ok(meta) = std::fs::symlink_metadata(&retired_path) {
+            if meta.is_file() && !redirected(&meta) {
+                if let Ok((_, manifest)) = read_manifest_for_index(&retired_path) {
+                    if valid_id(&manifest.run_id) {
+                        inv.insert_retired(id, manifest.run_id);
+                    }
+                }
+            }
+        }
+    }
+    let stale: Vec<String> = inv
+        .retired
+        .keys()
+        .chain(inv.live.keys())
+        .filter(|id| !seen.contains(*id))
+        .cloned()
+        .collect();
+    for id in stale {
+        inv.remove_worker(&id);
+    }
+    Ok(())
+}
+
 /// Old journals do not persist workspace identity. The caller must independently
 /// verify session ownership; this result attests only the identities it returns.
 pub(crate) fn terminal_outcome(
@@ -56,6 +312,19 @@ pub(crate) fn terminal_outcome(
     session_id: &str,
     workspace_path: &str,
 ) -> Result<Option<TerminalOutcome>, String> {
+    match lookup_terminal_outcome(profile, run_id, engine, session_id, workspace_path)? {
+        TerminalLookup::Outcome(outcome) => Ok(Some(outcome)),
+        TerminalLookup::RetiredWithoutTerminal | TerminalLookup::NotFound => Ok(None),
+    }
+}
+
+pub(crate) fn lookup_terminal_outcome(
+    profile: &Path,
+    run_id: &str,
+    engine: &str,
+    session_id: &str,
+    workspace_path: &str,
+) -> Result<TerminalLookup, String> {
     if !valid_id(run_id)
         || engine.is_empty()
         || engine.len() > 64
@@ -77,19 +346,188 @@ pub(crate) fn terminal_outcome(
     let workers = runtime.join("task-workers");
     for directory in [&runtime, &workers] {
         match std::fs::symlink_metadata(directory) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(TerminalLookup::NotFound);
+            }
             _ => checked_directory(directory)?,
         }
     }
-    let mut candidate = None;
+
+    let candidates = candidate_base_run_ids(run_id);
+    for attempt in 0..2 {
+        let (live_ids, retired_ids) = {
+            let mut guard = RUN_INDEX.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.len() >= MAX_INDEXED_PROFILES && !guard.contains_key(&workers) {
+                if let Some(evict) = guard.keys().next().cloned() {
+                    guard.remove(&evict);
+                }
+            }
+            let inv = guard.entry(workers.clone()).or_default();
+            sync_inventory(&workers, inv)?;
+            let mut live_ids = Vec::new();
+            let mut retired_ids = Vec::new();
+            for key in candidates.iter().flatten() {
+                if let Some(ids) = inv.live_by_run.get(*key) {
+                    live_ids.extend(ids.iter().cloned());
+                }
+                if let Some(ids) = inv.by_run.get(*key) {
+                    retired_ids.extend(ids.iter().cloned());
+                }
+            }
+            (live_ids, retired_ids)
+        };
+
+        let mut stale_detected = false;
+        for id in &live_ids {
+            match std::fs::symlink_metadata(workers.join(id).join("manifest.json")) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    invalidate_index_worker(&workers, id);
+                    stale_detected = true;
+                }
+                _ => return Ok(TerminalLookup::NotFound),
+            }
+        }
+        if stale_detected && attempt == 0 {
+            continue;
+        }
+
+        let mut verified_retired = Vec::new();
+        for id in retired_ids {
+            let dir = workers.join(&id);
+            match std::fs::symlink_metadata(dir.join("manifest.json")) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Ok(TerminalLookup::NotFound),
+            }
+            match std::fs::symlink_metadata(dir.join("manifest.retired.json")) {
+                Ok(_) => {
+                    if !verified_retired.iter().any(|existing| existing == &id) {
+                        verified_retired.push(id);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    invalidate_index_worker(&workers, &id);
+                    stale_detected = true;
+                }
+                Err(_) => return Err("Read retired worker manifest failed".into()),
+            }
+        }
+        if stale_detected && attempt == 0 {
+            continue;
+        }
+
+        if verified_retired.len() > 1 {
+            return Err("Worker terminal run has ambiguous archives".into());
+        }
+        let Some(id) = verified_retired.into_iter().next() else {
+            return Ok(TerminalLookup::NotFound);
+        };
+        let archive = open(profile, &id)?;
+        if !belongs_to_run(&archive.manifest.run_id, run_id) {
+            invalidate_index_worker(&workers, &id);
+            if attempt == 0 {
+                continue;
+            }
+            return Ok(TerminalLookup::NotFound);
+        }
+        return match archive.terminal_outcome(run_id, engine, session_id)? {
+            Some(outcome) => Ok(TerminalLookup::Outcome(outcome)),
+            None => Ok(TerminalLookup::RetiredWithoutTerminal),
+        };
+    }
+    Ok(TerminalLookup::NotFound)
+}
+
+fn latest_worker_activity(directory: &Path) -> Option<SystemTime> {
+    let mut latest: Option<SystemTime> = None;
+    for filename in [
+        "manifest.json",
+        "manifest.retired.json",
+        "events.jsonl",
+        "receipts.jsonl",
+    ] {
+        if let Ok(meta) = std::fs::symlink_metadata(directory.join(filename)) {
+            if let Ok(modified) = meta.modified() {
+                latest = Some(latest.map_or(modified, |prev| prev.max(modified)));
+            }
+        }
+    }
+    if latest.is_none() {
+        latest = std::fs::symlink_metadata(directory)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+    }
+    latest
+}
+
+fn remove_retired_worker_dir(directory: &Path) -> bool {
+    if checked_directory(directory).is_err() {
+        return false;
+    }
+    match std::fs::symlink_metadata(directory.join("manifest.json")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
+    for filename in [
+        "manifest.retired.json",
+        "manifest.pending",
+        "events.jsonl",
+        "receipts.jsonl",
+    ] {
+        let path = directory.join(filename);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if !meta.is_file() || redirected(&meta) {
+                    return false;
+                }
+                if std::fs::remove_file(&path).is_err() {
+                    return false;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    std::fs::remove_dir(directory).is_ok()
+}
+
+/// Retire stale manifests belonging to confirmed dead worker processes and prune
+/// expired retired archive directories beyond the retention policy.
+/// Never touches live workers, protected worker IDs, redirected paths, or
+/// directories containing unexpected files.
+pub(crate) fn cleanup_task_workers(
+    profile: &Path,
+    protected_worker_ids: &HashSet<String>,
+    policy: CleanupPolicy,
+    now: SystemTime,
+) -> Result<CleanupReport, String> {
+    if !plain_absolute(profile) {
+        return Err("Invalid cleanup profile".into());
+    }
+    for ancestor in profile.ancestors() {
+        checked_directory(ancestor)?;
+    }
+    let runtime = profile.join("runtime");
+    let workers = runtime.join("task-workers");
+    for directory in [&runtime, &workers] {
+        match std::fs::symlink_metadata(directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(CleanupReport::default());
+            }
+            _ => checked_directory(directory)?,
+        }
+    }
+
+    let mut report = CleanupReport::default();
+    let mut retired_entries: Vec<(String, PathBuf, SystemTime)> = Vec::new();
+
     for (index, entry) in std::fs::read_dir(&workers)
         .map_err(|_| "Read worker archive inventory failed")?
         .enumerate()
     {
-        if index >= MAX_WORKERS {
-            return Err("Worker archive inventory exceeds its limit".into());
+        if index >= MAX_CLEANUP_SCAN {
+            break;
         }
-        let entry = entry.map_err(|_| "Read worker archive entry failed")?;
+        let Ok(entry) = entry else { continue };
         let Some(id) = entry
             .file_name()
             .to_str()
@@ -98,41 +536,84 @@ pub(crate) fn terminal_outcome(
         else {
             continue;
         };
-        checked_directory(&entry.path())?;
-        for filename in ["manifest.json", "manifest.retired.json"] {
-            let retired = entry.path().join(filename);
-            match std::fs::symlink_metadata(&retired) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                _ => {}
+        if protected_worker_ids.contains(&id) {
+            continue;
+        }
+        let dir = workers.join(&id);
+        let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !dir_meta.is_dir() || redirected(&dir_meta) {
+            continue;
+        }
+        let Some(activity) = latest_worker_activity(&dir) else {
+            continue;
+        };
+        let age = now.duration_since(activity).unwrap_or_default();
+        let live_path = dir.join("manifest.json");
+        let retired_path = dir.join("manifest.retired.json");
+        let has_live = matches!(std::fs::symlink_metadata(&live_path), Ok(_));
+        let mut has_retired = matches!(std::fs::symlink_metadata(&retired_path), Ok(_));
+
+        if has_live {
+            if !has_retired && age >= policy.dead_manifest_grace {
+                if checked_directory(&dir).is_ok() {
+                    if let Ok(manifest) = crate::task_worker::read_manifest(&live_path) {
+                        if manifest.protocol == PROTOCOL
+                            && manifest.profile == profile
+                            && manifest.worker_id == id
+                        {
+                            if let Err(error) =
+                                crate::task_worker::validate_manifest(&manifest, profile)
+                            {
+                                if matches!(
+                                    error.code.as_str(),
+                                    "worker_not_running" | "worker_identity"
+                                ) && matches!(
+                                    std::fs::symlink_metadata(&retired_path),
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                                ) && std::fs::rename(&live_path, &retired_path).is_ok()
+                                {
+                                    report.retired_dead_manifests += 1;
+                                    has_retired = true;
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            let (guard, mut file) = GuardedFile::open(retired)?;
-            if guard.stamp.length > MANIFEST_BYTES as u64 {
-                return Err("Retired worker manifest exceeds its size limit".into());
-            }
-            let mut bytes = Vec::new();
-            (&mut file)
-                .take(MANIFEST_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| "Read retired worker manifest failed")?;
-            let manifest: WorkerManifest =
-                serde_json::from_slice(&bytes).map_err(|_| "Retired worker manifest is invalid")?;
-            guard.verify()?;
-            if !belongs_to_run(&manifest.run_id, run_id) {
+            if !has_retired {
                 continue;
             }
-            if filename == "manifest.json" {
-                return Ok(None);
+            if matches!(std::fs::symlink_metadata(&live_path), Ok(_)) {
+                continue;
             }
-            if candidate.replace(id.clone()).is_some() {
-                return Err("Worker terminal run has ambiguous archives".into());
+        }
+
+        if has_retired {
+            retired_entries.push((id, dir, activity));
+        }
+    }
+
+    // Newest retired archives stay first so oldest ones are pruned once either
+    // age or count budget is exceeded.
+    retired_entries.sort_by(|a, b| b.2.cmp(&a.2));
+    for (rank, (_id, dir, activity)) in retired_entries.into_iter().enumerate() {
+        let age = now.duration_since(activity).unwrap_or_default();
+        if age < policy.min_protected_age {
+            continue;
+        }
+        if age > policy.max_archive_age || rank >= policy.max_retained_archives {
+            if remove_retired_worker_dir(&dir) {
+                report.removed_archives += 1;
             }
         }
     }
-    let Some(id) = candidate else {
-        return Ok(None);
-    };
-    let archive = open(profile, &id)?;
-    archive.terminal_outcome(run_id, engine, session_id)
+
+    if report.retired_dead_manifests > 0 || report.removed_archives > 0 {
+        invalidate_index_profile(&workers);
+    }
+    Ok(report)
 }
 
 fn valid_id(value: &str) -> bool {
@@ -284,9 +765,20 @@ pub struct Archive {
     receipts: HashMap<String, ReceiptIndex>,
     session_id: Option<String>,
     run_ids: BTreeSet<String>,
+    engine_cursor: Option<EngineCursor>,
 }
 
 pub fn open(profile: &Path, worker_id: &str) -> Result<Archive, String> {
+    open_archive(profile, worker_id, false)
+}
+
+/// A worker can die before it renames its manifest or finishes the very last
+/// write. Replay the complete prefix without altering either original journal.
+pub(crate) fn open_finished(profile: &Path, worker_id: &str) -> Result<Archive, String> {
+    open_archive(profile, worker_id, true)
+}
+
+fn open_archive(profile: &Path, worker_id: &str, allow_exited: bool) -> Result<Archive, String> {
     if !valid_id(worker_id) || !plain_absolute(profile) {
         return Err("Invalid archive profile or worker identifier".into());
     }
@@ -303,8 +795,11 @@ pub fn open(profile: &Path, worker_id: &str) -> Result<Archive, String> {
         checked_directory(&path)?;
     }
 
-    let (manifest_file, mut manifest_reader) =
-        GuardedFile::open(directory.join("manifest.retired.json"))?;
+    let retired = directory.join("manifest.retired.json");
+    let live_manifest = allow_exited && matches!(std::fs::symlink_metadata(&retired),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+    let manifest_path = if live_manifest { directory.join("manifest.json") } else { retired };
+    let (manifest_file, mut manifest_reader) = GuardedFile::open(manifest_path)?;
     if manifest_file.stamp.length > MANIFEST_BYTES as u64 {
         return Err("Retired worker manifest exceeds its size limit".into());
     }
@@ -329,6 +824,10 @@ pub fn open(profile: &Path, worker_id: &str) -> Result<Archive, String> {
     {
         return Err("Retired worker manifest identity or protocol is invalid".into());
     }
+    let exited = allow_exited && crate::task_worker::worker_process_exited(&manifest);
+    if live_manifest && !exited {
+        return Err("Worker process exit is unconfirmed".into());
+    }
     // The schema can belong to an older host, and the executable may be gone.
     // Neither changes the meaning of the versioned immutable journal protocol.
     manifest_file.verify()?;
@@ -340,7 +839,8 @@ pub fn open(profile: &Path, worker_id: &str) -> Result<Archive, String> {
     let mut offset = 0u64;
     let mut session_id = None;
     let mut run_ids = BTreeSet::from([manifest.run_id.clone()]);
-    while read_line(&mut reader, &mut line, EVENT_BYTES)? {
+    let mut engine_cursor = None;
+    while read_line(&mut reader, &mut line, EVENT_BYTES, exited)? {
         if events.len() >= MAX_EVENTS
             || (events.len() + 1) * std::mem::size_of::<Record>() > INDEX_BYTES
         {
@@ -356,6 +856,11 @@ pub fn open(profile: &Path, worker_id: &str) -> Result<Archive, String> {
         }
         update_session(&event, &mut session_id);
         collect_run_ids(&event, &mut run_ids)?;
+        if event.name == crate::event_sink::ENGINE_EVENT_NAME {
+            for update in event.payload.as_array().into_iter().flatten() {
+                EngineCursor::observe(&mut engine_cursor, update);
+            }
+        }
         if events.len() == events.capacity() {
             // Explicit growth stops at one million 16-byte records (16 MB),
             // rather than allowing a final geometric allocation past the cap.
@@ -384,7 +889,7 @@ pub fn open(profile: &Path, worker_id: &str) -> Result<Archive, String> {
             .checked_add(line.len() as u64)
             .ok_or("Worker archive offset overflow")?;
     }
-    if offset != events_file.stamp.length {
+    if offset.checked_add(line.len() as u64) != Some(events_file.stamp.length) {
         return Err("Worker event archive changed during indexing".into());
     }
     events_file.verify()?;
@@ -397,7 +902,7 @@ pub fn open(profile: &Path, worker_id: &str) -> Result<Archive, String> {
     let mut offset = 0u64;
     // Release any event-sized allocation before scanning much smaller receipts.
     let mut line = Vec::new();
-    while read_line(&mut reader, &mut line, RECEIPT_BYTES)? {
+    while read_line(&mut reader, &mut line, RECEIPT_BYTES, exited)? {
         count += 1;
         if count > MAX_RECEIPT_RECORDS {
             return Err("Worker archive receipt record capacity exceeded".into());
@@ -446,7 +951,7 @@ pub fn open(profile: &Path, worker_id: &str) -> Result<Archive, String> {
             .checked_add(line.len() as u64)
             .ok_or("Worker archive offset overflow")?;
     }
-    if offset != receipts_file.stamp.length {
+    if offset.checked_add(line.len() as u64) != Some(receipts_file.stamp.length) {
         return Err("Worker receipt archive changed during indexing".into());
     }
     let archive = Archive {
@@ -460,6 +965,7 @@ pub fn open(profile: &Path, worker_id: &str) -> Result<Archive, String> {
         receipts,
         session_id,
         run_ids,
+        engine_cursor,
     };
     archive.verify()?;
     Ok(archive)
@@ -574,6 +1080,10 @@ impl Archive {
         self.run_ids.iter().cloned().collect()
     }
 
+    pub(crate) fn engine_cursor(&self) -> Option<&EngineCursor> {
+        self.engine_cursor.as_ref()
+    }
+
     fn verify(&self) -> Result<(), String> {
         for ancestor in self.directory.ancestors() {
             checked_directory(ancestor)?;
@@ -679,14 +1189,14 @@ impl Archive {
 
 /// A bounded line reader rejects partial tails, blank records, and oversized
 /// lines without allocating an unbounded read_until buffer.
-fn read_line<R: BufRead>(reader: &mut R, line: &mut Vec<u8>, max: usize) -> Result<bool, String> {
+fn read_line<R: BufRead>(reader: &mut R, line: &mut Vec<u8>, max: usize, allow_partial_tail: bool) -> Result<bool, String> {
     line.clear();
     loop {
         let available = reader
             .fill_buf()
             .map_err(|_| "Read archive journal failed")?;
         if available.is_empty() {
-            return if line.is_empty() {
+            return if line.is_empty() || allow_partial_tail {
                 Ok(false)
             } else {
                 Err("Worker archive has a partial final record".into())
@@ -838,7 +1348,7 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             // Delete only this fixture's fixed files, then empty fixed directories.
-            for file in ["manifest.retired.json", "events.jsonl", "receipts.jsonl"] {
+            for file in ["manifest.json", "manifest.retired.json", "events.jsonl", "receipts.jsonl"] {
                 let _ = std::fs::remove_file(self.directory.join(file));
             }
             let _ = std::fs::remove_dir(&self.directory);
@@ -846,6 +1356,54 @@ mod tests {
             let _ = std::fs::remove_dir(self.profile.join("runtime"));
             let _ = std::fs::remove_dir(&self.profile);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn crashed_worker_replays_complete_records_and_preserves_torn_tails() {
+        use std::os::windows::process::CommandExt;
+        let fixture = Fixture::new();
+        let live = fixture.directory.join("manifest.json");
+        let retired = fixture.directory.join("manifest.retired.json");
+        let mut manifest = crate::task_worker::read_manifest(&retired).unwrap();
+        std::fs::remove_file(retired).unwrap();
+        manifest.pid = std::process::id();
+        let (exe, born) = crate::task_worker::process_identity(manifest.pid).unwrap();
+        manifest.executable = exe;
+        manifest.process_start_time = born;
+        std::fs::write(&live, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(open_finished(&fixture.profile, "worker-test").err().unwrap().contains("exit is unconfirmed"));
+
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "exit 259"])
+            .creation_flags(0x0800_0000)
+            .spawn().unwrap();
+        manifest.pid = child.id();
+        assert_eq!(child.wait().unwrap().code(), Some(259));
+        std::fs::write(&live, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let partial_output = json!([{
+            "runId":"run-test", "engine":"agy", "sessionId":"session-test",
+            "seq":1, "kind":"delta", "data":"已收到的文本🧭"
+        }]);
+        fixture.event(1, partial_output.clone());
+        for path in ["events.jsonl", "receipts.jsonl"] {
+            std::fs::OpenOptions::new().append(true).open(fixture.directory.join(path))
+                .unwrap().write_all(b"{\"unfinished\":").unwrap();
+        }
+        assert!(fixture.open().is_err());
+        let archive = open_finished(&fixture.profile, "worker-test").unwrap();
+        let replay = archive.replay(0, 64).unwrap();
+        assert_eq!(archive.head(), 1);
+        assert_eq!(replay.events[0].payload, partial_output);
+        let cursor = archive.engine_cursor().unwrap();
+        assert_eq!((cursor.seq, cursor.terminal), (1, false));
+        assert_eq!(cursor.engine.as_deref(), Some("agy"));
+        assert!(std::fs::read(fixture.directory.join("events.jsonl")).unwrap().ends_with(b"{\"unfinished\":"));
+        drop(archive);
+        std::fs::rename(live, fixture.directory.join("manifest.retired.json")).unwrap();
+        assert!(fixture.open().is_err(), "the strict proof API still rejects a torn tail");
+        assert_eq!(open_finished(&fixture.profile, "worker-test").unwrap().head(), 1);
     }
 
     #[test]
@@ -1290,9 +1848,9 @@ mod tests {
     #[test]
     fn bounded_line_reader_rejects_oversize_without_consuming_unbounded_input() {
         let mut reader = BufReader::new(&b"12345\n"[..]);
-        assert!(read_line(&mut reader, &mut Vec::new(), 4).is_err());
+        assert!(read_line(&mut reader, &mut Vec::new(), 4, false).is_err());
         let mut reader = BufReader::new(&b"1234\n"[..]);
-        assert!(read_line(&mut reader, &mut Vec::new(), 4).unwrap());
+        assert!(read_line(&mut reader, &mut Vec::new(), 4, false).unwrap());
     }
 
     #[cfg(unix)]
@@ -1303,5 +1861,173 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(fixture.directory.join("receipts.jsonl"), &path).unwrap();
         assert!(fixture.open().is_err());
+    }
+
+    #[test]
+    fn lookup_distinguishes_retired_without_terminal_from_live_and_absent() {
+        let fixture = Fixture::new();
+        // Progress-only retired archive (no done/error terminal event): definitive.
+        fixture.event(
+            1,
+            json!([{"runId":"run-test","engine":"agy","seq":1,"sessionId":"session-test","kind":"throughput","data":{"status":"streaming"}}]),
+        );
+        assert_eq!(
+            lookup_terminal_outcome(
+                &fixture.profile,
+                "run-test",
+                "agy",
+                "session-test",
+                "workspace"
+            )
+            .unwrap(),
+            TerminalLookup::RetiredWithoutTerminal
+        );
+        // Unknown run_id with no archive directory is NotFound, not RetiredWithoutTerminal.
+        assert_eq!(
+            lookup_terminal_outcome(
+                &fixture.profile,
+                "run-never-existed",
+                "agy",
+                "session-test",
+                "workspace"
+            )
+            .unwrap(),
+            TerminalLookup::NotFound
+        );
+        // Re-adding a live manifest must switch lookup back to NotFound even after indexing.
+        std::fs::copy(
+            fixture.directory.join("manifest.retired.json"),
+            fixture.directory.join("manifest.json"),
+        )
+        .unwrap();
+        assert_eq!(
+            lookup_terminal_outcome(
+                &fixture.profile,
+                "run-test",
+                "agy",
+                "session-test",
+                "workspace"
+            )
+            .unwrap(),
+            TerminalLookup::NotFound
+        );
+        std::fs::remove_file(fixture.directory.join("manifest.json")).unwrap();
+        // Adding a duplicate retired archive after indexing must still fail as ambiguous.
+        let duplicate = fixture.directory.parent().unwrap().join("worker-duplicate-idx");
+        std::fs::create_dir(&duplicate).unwrap();
+        std::fs::copy(
+            fixture.directory.join("manifest.retired.json"),
+            duplicate.join("manifest.retired.json"),
+        )
+        .unwrap();
+        assert!(lookup_terminal_outcome(
+            &fixture.profile,
+            "run-test",
+            "agy",
+            "session-test",
+            "workspace"
+        )
+        .is_err());
+        let _ = std::fs::remove_file(duplicate.join("manifest.retired.json"));
+        let _ = std::fs::remove_dir(&duplicate);
+    }
+
+    #[test]
+    fn candidate_base_run_ids_matches_belongs_to_run() {
+        for (original, requested) in [
+            ("run-1", "run-1"),
+            ("run-1", "run-1-c1"),
+            ("run-1", "run-1-c42"),
+            ("run-1", "run-1-c01"),
+            ("run-1", "run-1-c"),
+            ("run-1", "run-1-c1-c2"),
+            ("run-1-c1", "run-1-c1-c2"),
+            ("run-2", "run-1-c1"),
+        ] {
+            let candidates = candidate_base_run_ids(requested);
+            let indexed_match = candidates.iter().flatten().any(|base| *base == original);
+            assert_eq!(
+                indexed_match,
+                belongs_to_run(original, requested),
+                "mismatch for original={original} requested={requested}"
+            );
+        }
+    }
+
+    #[test]
+    fn cleanup_retires_dead_manifests_prunes_old_archives_and_respects_protections() {
+        let fixture = Fixture::new();
+        let workers = fixture.profile.join("runtime/task-workers");
+        let make_worker = |id: &str, run_id: &str, retired: bool, extra_file: Option<&str>| {
+            let dir = workers.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let manifest = WorkerManifest {
+                protocol: PROTOCOL,
+                worker_id: id.into(),
+                run_id: run_id.into(),
+                profile: fixture.profile.clone(),
+                executable: fixture.profile.join("dead-worker.exe"),
+                pid: u32::MAX - 1,
+                process_start_time: 1,
+                port: 1,
+                token: "a".repeat(64),
+                schema_hash: "b".repeat(64),
+            };
+            let manifest_name = if retired {
+                "manifest.retired.json"
+            } else {
+                "manifest.json"
+            };
+            std::fs::write(dir.join(manifest_name), serde_json::to_vec(&manifest).unwrap())
+                .unwrap();
+            std::fs::write(dir.join("events.jsonl"), []).unwrap();
+            std::fs::write(dir.join("receipts.jsonl"), []).unwrap();
+            if let Some(extra) = extra_file {
+                std::fs::write(dir.join(extra), b"keep").unwrap();
+            }
+            dir
+        };
+
+        // 1. Dead live manifest -> retired (and pruned once past max_archive_age).
+        let dead_dir = make_worker("worker-dead", "run-dead", false, None);
+        // 2. Protected dead manifest -> untouched.
+        let protected_dir = make_worker("worker-protected", "run-protected", false, None);
+        // 3. Retired archive containing an unexpected user file -> not removed.
+        let extra_dir = make_worker("worker-extra", "run-extra", true, Some("notes.txt"));
+        // 4. Plain retired archive -> pruned by age.
+        let old_dir = make_worker("worker-old", "run-old", true, None);
+
+        let future_now = SystemTime::now() + Duration::from_secs(20 * 24 * 3600);
+        let protected = HashSet::from(["worker-protected".to_string(), "worker-test".to_string()]);
+        let policy = CleanupPolicy {
+            dead_manifest_grace: Duration::from_secs(60),
+            max_archive_age: Duration::from_secs(14 * 24 * 3600),
+            max_retained_archives: 100,
+            min_protected_age: Duration::from_secs(24 * 3600),
+        };
+
+        let report = cleanup_task_workers(&fixture.profile, &protected, policy, future_now).unwrap();
+        assert_eq!(report.retired_dead_manifests, 1);
+        // dead_dir (now retired & old) + old_dir should be removed; extra_dir stays because of notes.txt.
+        assert_eq!(report.removed_archives, 2);
+        assert!(!dead_dir.exists());
+        assert!(!old_dir.exists());
+        assert!(protected_dir.join("manifest.json").is_file());
+        assert!(extra_dir.join("notes.txt").is_file());
+        assert!(fixture.directory.join("manifest.retired.json").is_file());
+
+        // Cleanup remaining test dirs so Fixture::drop cleanly removes parent dirs.
+        for dir in [&protected_dir, &extra_dir] {
+            for f in [
+                "manifest.json",
+                "manifest.retired.json",
+                "events.jsonl",
+                "receipts.jsonl",
+                "notes.txt",
+            ] {
+                let _ = std::fs::remove_file(dir.join(f));
+            }
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 }

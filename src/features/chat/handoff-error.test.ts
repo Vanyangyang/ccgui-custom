@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import i18n from "@/lib/i18n";
-import { formatHandoffError } from "./handoff-error";
+import { formatHandoffError, parseHandoffError } from "./handoff-error";
 
 const language = i18n.language;
 afterEach(async () => { await i18n.changeLanguage(language); });
@@ -39,6 +39,40 @@ describe("handoff timeout feedback", () => {
   it("leaves unrelated errors unchanged", () => {
     expect(formatHandoffError(new Error("HTTP 503 unavailable"))).toBe("HTTP 503 unavailable");
     expect(formatHandoffError("other task timed out")).toBe("other task timed out");
+  });
+  it.each([
+    "full handoff source changed while reading; retry after the session stops writing",
+    "full handoff source kept changing during the bounded history read",
+    "full handoff source identity changed",
+  ])("does not infer live activity from a storage consistency error: %s", async raw => {
+    await i18n.changeLanguage("zh");
+    const message = formatHandoffError(raw);
+    expect(message).toContain("不代表旧会话仍在运行");
+    expect(message).toContain("所选协作会话");
+    expect(message.endsWith(raw)).toBe(true);
+    expect(formatHandoffError(message)).toBe(message);
+  });
+  it("distinguishes a proven visible-history change and retains the affected child identity", async () => {
+    await i18n.changeLanguage("en");
+    const raw = "selected handoff child agy/child-fixture: full handoff visible history changed during compression";
+    const message = formatHandoffError(raw);
+    expect(message).toContain("Visible history changed during compression");
+    expect(message).toContain("main session or selected collaboration session");
+    expect(message.endsWith(raw)).toBe(true);
+    expect(formatHandoffError(message)).toBe(message);
+  });
+  it.each(["oauth_token_mismatch", "oauth_account_changed"])("explains the specific authentication failure %s without claiming other segments were not sent", async stage => {
+    const raw = `Full handoff segment 1/9: codex handoff provider/model unavailable [stage=${stage}; diagnostic_id=auth-fixture]`;
+    await i18n.changeLanguage("zh");
+    const chinese = formatHandoffError(raw);
+    expect(chinese).toContain("该分段尚未发送给模型");
+    expect(chinese).toContain("原始草稿已保留");
+    expect(chinese.endsWith(raw)).toBe(true);
+    expect(formatHandoffError(chinese)).toBe(chinese);
+    await i18n.changeLanguage("en");
+    expect(formatHandoffError(chinese)).toBe(chinese);
+    expect(formatHandoffError(raw)).toContain("segment");
+    expect(formatHandoffError(raw)).not.toContain("No compression model was called");
   });
   it("explains the old intermediate rejection without discarding its diagnostic", async () => {
     await i18n.changeLanguage("zh");
@@ -80,5 +114,34 @@ describe("handoff timeout feedback", () => {
     expect(english).toContain("readable text exceeds 8 MiB");
     expect(english).toContain("No compression model was called");
     expect(english.endsWith(raw)).toBe(true);
+  });
+
+  it.each([
+    { raw: "codex failed [stage=rate_limit; http_status=429]", category: "quota" },
+    { raw: "claude failed: 401 unauthorized [http_status=401]", category: "auth" },
+    { raw: "cursor failed [stage=transport_error]: ECONNREFUSED", category: "network" },
+    { raw: "session history is empty: no visible messages", category: "empty" },
+    { raw: "codex failed [stage=cli_exit_nonzero]: process exited with status 1", category: "cli" },
+  ] as const)("classifies and splits %s errors via formatHandoffError + parseHandoffError", async ({ raw, category }) => {
+    await i18n.changeLanguage("en");
+    const formatted = formatHandoffError(raw);
+    expect(formatted.endsWith(raw)).toBe(true);
+    expect(formatHandoffError(formatted)).toBe(formatted);
+    const parsed = parseHandoffError(formatted);
+    expect(parsed.category).toBe(category);
+    expect(parsed.detail).toBe(raw);
+    expect(parsed.summary.length).toBeGreaterThan(0);
+    expect(parsed.summary).not.toContain(`[handoff-${category}]`);
+  });
+
+  it("does not misclassify stage=auth_snapshot as auth_failed", async () => {
+    await i18n.changeLanguage("en");
+    const raw = "codex handoff summary failed [stage=auth_snapshot; diagnostic_id=retry-fixture]";
+    expect(formatHandoffError(raw)).toBe(raw);
+    expect(parseHandoffError(raw)).toEqual({
+      summary: "codex handoff summary failed",
+      detail: raw,
+      category: "generic",
+    });
   });
 });

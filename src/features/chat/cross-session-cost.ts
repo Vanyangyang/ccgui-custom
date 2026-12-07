@@ -8,7 +8,7 @@ import { runsModel } from "./store/live-follow-up";
 import { resolveSessionModel, type SessionState } from "./store/stream";
 import { resolveContextMaxInfo } from "./context-window-memory";
 import { hasReadableUsage, parseUsage, selectCursorContext } from "./usage";
-import { readAgyReferenceWindow, selectAgyContext } from "./components/agy-context";
+import { selectAgyContext } from "./components/agy-context";
 import { getSessionCacheHeat, promptCacheForEngine, usesUnlimitedPromptCache, type CacheHeat } from "./prompt-cache";
 import { estimatePendingRequestCost } from "./pending-request-cost";
 
@@ -81,15 +81,14 @@ export function crossSessionCostReview(
     kind: "unknown", reference: false, modelMismatch, usageModel,
   };
   if (meta.engine === "agy") {
-    const selection = selectAgyContext(usage, readAgyReferenceWindow(), window.known ? window.max : undefined);
+    const selection = selectAgyContext(usage, window.known ? window.max : undefined);
     context.used = finiteTokens(selection.total);
-    context.reference = selection.noteKey === "chat.agyReferenceWindowNote";
+    context.reference = false;
     if (!modelMismatch && !unattributedTaskUsage) {
       context.max = selection.max;
       context.capacityKnown = selection.capacityKnown;
     }
-    // A last-prompt sample is still not measured current occupancy, even when
-    // a user reference window permits the normal gauge to show a percentage.
+    // A last-prompt sample is still not measured current occupancy.
     const current = usage && typeof usage === "object" && "context_usage_kind" in usage &&
       usage.context_usage_kind === "current_context";
     context.kind = context.used === undefined ? "unknown" : current && !modelMismatch ? "current_context" : "last_request";

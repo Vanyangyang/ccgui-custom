@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { invoke, isWeb } from "@/lib/transport";
+import { performanceRecorder } from "@/lib/performance-diagnostics";
 import { errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
 import { archivedBranchIds, archivedGroupBranches, isDirectChild, leaderBranchSubtree, leaderGroupRoot, leaderGroupBranches, parentWorkspacePath, sameIdentity, type GroupCleanupExpectation, type LeaderBranch, type LeaderIdentity, type LeaderSnapshot } from "./types";
@@ -7,11 +8,13 @@ import { useChatStore, sessionKey } from "@/features/chat/store";
 import { ipc } from "@/lib/ipc";
 import { removeLeaderSessions } from "./session-cleanup";
 import { sameLeaderWorkspace } from "./workspace-path";
+import { registerLeaderBranchesReader } from "@/features/chat/components/child-service-tier";
 
 interface LeaderStore {
   snapshot: LeaderSnapshot;
   error: string | null;
   managing: LeaderIdentity | null;
+  focusedBranchId: string | null;
   deletingBranch: { parent: LeaderIdentity; branchId: string } | null;
   busy: boolean;
   refresh: () => Promise<void>;
@@ -40,12 +43,21 @@ export function branchDeletionState(snapshot: LeaderSnapshot, branchId: string, 
 
 let revision = 0;
 export const useLeaderStore = create<LeaderStore>((set, get) => ({
-  snapshot: { leaders: [], branches: [] }, error: null, managing: null, deletingBranch: null, busy: false,
+  snapshot: { leaders: [], branches: [] }, error: null, managing: null, focusedBranchId: null, deletingBranch: null, busy: false,
   refresh: async () => {
     const ticket = ++revision;
     try {
-      const snapshot = await invoke<LeaderSnapshot>("task_snapshot", {});
-      if (ticket === revision) set({ snapshot, error: null });
+      const requestedAt = performanceRecorder.isEnabled() ? performance.now() : null;
+      let snapshot: LeaderSnapshot;
+      try {
+        snapshot = await invoke<LeaderSnapshot>("task_snapshot", {});
+      } finally {
+        if (requestedAt !== null) performanceRecorder.duration("leaderSnapshotWait", performance.now() - requestedAt);
+      }
+      if (ticket !== revision) return;
+      const start = requestedAt === null ? null : performance.now();
+      try { set({ snapshot, error: null }); }
+      finally { if (start !== null) performanceRecorder.duration("leaderSnapshotPublish", performance.now() - start); }
     } catch (error) { if (ticket === revision) set({ error: errorText(error) }); }
   },
   act: async (parent, branchId, action, ttlSeconds) => {
@@ -191,7 +203,7 @@ export const useLeaderStore = create<LeaderStore>((set, get) => ({
       })) : undefined;
       if (!committed) {
         set({ snapshot });
-        throw new Error("CLEANUP_GROUP_CHANGED: Child task archive was not present in the returned snapshot");
+        throw new Error("CLEANUP_GROUP_CHANGED: The collaboration session archive was missing from the returned snapshot");
       }
       // Clear exactly what the native transaction committed, including any
       // nested archive it absorbed.
@@ -202,7 +214,12 @@ export const useLeaderStore = create<LeaderStore>((set, get) => ({
   },
 }));
 
-export function manageLeader(parent: LeaderIdentity) {
-  useLeaderStore.setState({ managing: parent, error: null });
+registerLeaderBranchesReader(
+  () => useLeaderStore.getState().snapshot.branches,
+  (id) => useLeaderStore.getState().snapshot.branchPermissions?.[id],
+);
+
+export function manageLeader(parent: LeaderIdentity, focusBranchId: string | null = null) {
+  useLeaderStore.setState({ managing: parent, focusedBranchId: focusBranchId, error: null });
   void useLeaderStore.getState().refresh();
 }

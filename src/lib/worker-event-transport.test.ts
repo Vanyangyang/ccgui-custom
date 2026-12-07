@@ -38,6 +38,53 @@ function fixture(options: WorkerEventOptions = {}) {
 }
 
 describe("WorkerEventTransport", () => {
+  it.each([true, false])("delivers a confirmed exit once after replay or an unreadable tail (%s)", async (readable) => {
+    const f = fixture();
+    f.adapter.restoreCursors({ "worker-a": 1 });
+    f.archives.set("worker-a", [event(1), event(2)]);
+    const normal = f.rawInvoke.getMockImplementation()!;
+    const exitEvent = {
+      runId: "run-worker-a", sourceRunId: "run-worker-a", engine: "agy",
+      sessionId: "native-a", seq: 3, kind: "error",
+      data: "NATIVE_WORKER_EXITED: No terminal result", workerExited: true,
+    };
+    // A still-live source can temporarily be unreachable and continues to
+    // reconcile without an exit event.
+    await f.adapter.start();
+    expect(f.deliver.mock.calls.map(call => call[0])).toEqual(["chat://delta"]);
+    f.deliver.mockClear();
+    f.archives.get("worker-a")!.push(event(3));
+    f.rawInvoke.mockImplementation(async (command, args) => {
+      if (command === "runtime_worker_sources") return [{
+        streamId: "worker-a", runId: "run-worker-a", head: 3, active: false, exitEvent,
+      }];
+      if (!readable) throw new Error("Cannot read the last persisted records");
+      return normal(command, args);
+    });
+    await f.adapter.reconnect();
+    await f.adapter.reconnect();
+    expect(f.deliver.mock.calls.map(call => call[0])).toEqual(readable
+      ? ["chat://delta", "engine://event"] : ["engine://event"]);
+    expect(f.deliver.mock.calls.at(-1)?.[1]).toEqual([exitEvent]);
+    expect(f.adapter.captureCursors()).toEqual({ "worker-a": readable ? 3 : 2 });
+  });
+
+  it("preserves a restored cursor ahead of a crashed worker's durable prefix", async () => {
+    const f = fixture();
+    f.adapter.restoreCursors({ "worker-a": 3 });
+    f.rawInvoke.mockResolvedValueOnce([{
+      streamId: "worker-a", runId: "run-worker-a", head: 2, active: false, replayOnly: true,
+      exitEvent: {
+        runId: "run-worker-a", sourceRunId: "run-worker-a", engine: "",
+        sessionId: null, seq: 3, workerExited: true, kind: "error", data: "exit",
+      },
+    }]);
+    await f.adapter.start();
+    expect(f.deliver).toHaveBeenCalledExactlyOnceWith("engine://event",
+      [expect.objectContaining({ workerExited: true })], { streamId: "worker-exit:worker-a", seq: 1 });
+    expect(f.adapter.captureCursors()).toEqual({ "worker-a": 3 });
+  });
+
   it("quarantines a failed restored source while replaying healthy sources and reports it once", async () => {
     vi.useFakeTimers();
     const f = fixture();
@@ -483,6 +530,51 @@ describe("WorkerEventTransport", () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(f.deliver).toHaveBeenLastCalledWith("engine://event", { type: "done" }, { streamId: "worker-a", seq: 2 });
     expect(f.adapter.captureCursors()).toEqual({ "worker-a": 2 });
+  });
+
+  it("polls known worker watermarks without reopening archives and loads only missing sources", async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    const retired = Array.from({ length: 6 }, (_, index) => `retired-${index}`);
+    const registered = new Set(["worker-a"]);
+    const cursors = Object.fromEntries(["worker-a", ...retired].map(id => [id, 1]));
+    for (const id of Object.keys(cursors)) f.archives.set(id, [event(1, id)]);
+    const replay = f.rawInvoke.getMockImplementation()!;
+    f.rawInvoke.mockImplementation(async (command, args) => {
+      if (command !== "runtime_worker_sources") return replay(command, args);
+      for (const id of (args?.streamIds as string[] | undefined) ?? []) {
+        if (f.archives.has(id)) registered.add(id);
+      }
+      return [...registered].map(id => ({
+        streamId: id,
+        runId: `run-${id}`,
+        head: f.archives.get(id)!.at(-1)!.seq,
+        replayOnly: id !== "worker-a",
+      }));
+    });
+
+    f.adapter.restoreCursors(cursors);
+    await f.adapter.start();
+    expect(f.rawInvoke).toHaveBeenCalledExactlyOnceWith("runtime_worker_sources", { streamIds: Object.keys(cursors) });
+    f.rawInvoke.mockClear();
+
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(f.rawInvoke.mock.calls).toEqual([["runtime_worker_sources"], ["runtime_worker_sources"]]);
+    expect(f.adapter.captureCursors()).toEqual(cursors);
+    expect(f.deliver).not.toHaveBeenCalled();
+    f.rawInvoke.mockClear();
+
+    registered.delete(retired[0]);
+    f.archives.get("worker-a")!.push(event(2));
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(f.rawInvoke.mock.calls).toEqual([
+      ["runtime_worker_sources"],
+      ["runtime_worker_sources", { streamIds: [retired[0]] }],
+      ["runtime_worker_events", { streamId: "worker-a", after: 1, limit: 256 }],
+    ]);
+    expect(f.adapter.captureCursors()).toEqual({ ...cursors, "worker-a": 2 });
+    expect(f.deliver).toHaveBeenCalledExactlyOnceWith("chat://delta", "片段2😀", { streamId: "worker-a", seq: 2 });
+    expect(f.onError).not.toHaveBeenCalled();
   });
 
   it("repairs a queue-overflow final event from its recorded replay target", async () => {
