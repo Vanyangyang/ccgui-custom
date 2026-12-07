@@ -265,15 +265,15 @@ function CliMenuTrigger({
       ref={triggerRef}
       isDisabled={disabled}
       aria-label={`${engineName}${modelLabel ? ` / ${modelLabel}` : ""}${hasEffort ? ` · ${t(EFFORT_LABEL_KEYS[displayEffort])}` : ""}${ultracodeLabel ? ` · ${ultracodeLabel}` : ""}${showUltrafast ? ` · ${t("chat.codexUltrafast")}` : ""}`}
-      style={lockedMinWidth ? { minWidth: lockedMinWidth } : undefined}
-      className="group flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+      style={lockedMinWidth ? { minWidth: `min(100%, ${lockedMinWidth}px)` } : undefined}
+      className="group flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
     >
       <EngineIcon engine={engine} size={16} className="shrink-0 text-foreground-icon-secondary" />
-      <span className="flex min-w-0 items-center gap-1 text-body-2-medium whitespace-nowrap text-text-secondary transition-colors duration-150 ease group-hover:text-text-primary">
-        <span className="shrink-0 max-md:hidden">{engineName}</span>
+      <span className="flex min-w-0 items-center gap-1 overflow-hidden text-body-2-medium whitespace-nowrap text-text-secondary transition-colors duration-150 ease group-hover:text-text-primary">
+        <span className="conversation-composer-detail shrink-0 max-md:hidden">{engineName}</span>
         {model && (
           <>
-            <span aria-hidden className="shrink-0 text-text-tertiary max-md:hidden">
+            <span aria-hidden className="conversation-composer-detail shrink-0 text-text-tertiary max-md:hidden">
               /
             </span>
             <span className="max-w-44 truncate max-md:max-w-28">{modelLabel}</span>
@@ -281,11 +281,11 @@ function CliMenuTrigger({
         )}
         {hasEffort && (
           <>
-            <span aria-hidden className={cx("shrink-0 text-text-tertiary", !encodedEffort && "max-md:hidden")}>
+            <span aria-hidden className={cx("shrink-0 text-text-tertiary", !encodedEffort && "conversation-composer-detail max-md:hidden")}>
               ·
             </span>
             {/* Reserve the widest localized level so the right-aligned popover stays put. */}
-            <span className={cx("inline-grid shrink-0", !encodedEffort && "max-md:hidden")}>
+            <span className={cx("inline-grid shrink-0", !encodedEffort && "conversation-composer-detail max-md:hidden")}>
               {displayEffortLevels.map(level => (
                 <span key={level} aria-hidden={level !== displayEffort} className={cx("col-start-1 row-start-1", level !== displayEffort && "invisible")}>
                   {t(EFFORT_LABEL_KEYS[level])}

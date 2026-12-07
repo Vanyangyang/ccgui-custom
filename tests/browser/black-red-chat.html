@@ -21,6 +21,10 @@
         values.set("ccgui-next.theme-preset:v1", params.get("preset") || "black-red");
         values.set("ccgui-next.accent-color:v1", params.get("accent") || "blue");
         values.set("ccgui-next.sidebarChatListMode:v1", "workspace");
+        if (params.has("layoutSample")) {
+          values.set("ccgui-next.sidebarWidth", "480");
+          values.set("ccgui-next.panelCollapsed", "1");
+        }
       }
       Object.defineProperty(window, name, { value: {
         get length() { return values.size; },

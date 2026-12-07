@@ -317,8 +317,8 @@ export function useTailPin({
 
   // Rows re-measure after mount (tool calls render taller than the 72px
   // estimate); each measurement grows the virtual total height after the
-  // count/items effects above already ran. Follow those late size changes
-  // so the tail stays pinned while tools appear.
+  // count/items effects above already ran. The footer or a split resize can
+  // also move the viewport edge while the rows keep the same height.
   useLayoutEffect(() => {
     const el = scrollRef.current;
     const inner = el?.querySelector<HTMLElement>("[data-virtual-inner]");
@@ -327,6 +327,7 @@ export function useTailPin({
       if (isFollowing()) scrollToBottom();
     });
     observer.observe(inner);
+    observer.observe(el);
     return () => {
       observer.disconnect();
     };

@@ -668,83 +668,137 @@ input[type="password"]::-ms-clear {
   box-shadow: none !important;
 }
 
-/* Wide-container conversation layout: center column stays locked at 50rem
- * (48rem content + 2rem horizontal padding) while stackable composer-adjacent
- * cards (MessageQueue, CrossSessionQueue, SessionSendCostApproval, BtwOverlayCard)
- * move into the right 1fr margin on wide panes (>= 1420px) via pure CSS @container.
- * Single DOM node -> zero JS measurement, zero remount, zero horizontal shift. */
+/* All widths are relative to the pane, including when a split or sidechat
+ * takes space. Leave room for scrollbars and message anchors at every width. */
 .conversation-layout {
   container-name: conversation-pane;
   container-type: inline-size;
+  --conversation-gutter: clamp(1.5rem, 2.2cqi, 2.25rem);
+  --conversation-target-width: min(calc(33rem + 42cqi), 100rem);
+  --conversation-inset: max(var(--conversation-gutter), calc((100cqi - var(--conversation-target-width)) / 2));
+  --conversation-column-width: calc(100cqi - 2 * var(--conversation-inset));
   display: grid;
-  grid-template-columns: 1fr minmax(0, 50rem) 1fr;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr) auto auto;
 }
 
 .conversation-body {
-  grid-column: 1 / -1;
   grid-row: 1;
 }
 
+.conversation-column {
+  inline-size: var(--conversation-column-width, min(48rem, calc(100% - 3rem)));
+  /* Align with the dock even if a classic scrollbar takes space from the
+   * timeline's scrollport. The scrollbar lives in the end gutter. */
+  margin-inline: var(--conversation-inset, auto) auto;
+}
+
+/* Let prose reflow at a readable measure while tables, code and interactive
+ * blocks use the full column. Lists containing wide blocks may use it too. */
+.conversation-transcript .prose-chat > :where(p, ul, ol, blockquote, h1, h2, h3, h4, h5, h6):not(:has(:where(pre, table, .katex-display))) {
+  max-inline-size: 112ch;
+}
+
+.conversation-anchor-rail {
+  --anchor-inset: var(--conversation-inset, 1.5rem);
+  inset-inline-start: max(0.25rem, calc(var(--anchor-inset) - 3rem));
+  inline-size: min(2.5rem, calc(var(--anchor-inset) - 0.5rem));
+}
+
+.conversation-anchor-preview {
+  inset-inline-start: 100%;
+  inline-size: min(26rem, var(--conversation-column-width, calc(100vw - 3rem)));
+}
+
+.conversation-timeline-search {
+  inset-inline-end: var(--conversation-inset, 1rem);
+  max-inline-size: calc(100% - 2 * var(--conversation-inset, 1rem));
+}
+
+.conversation-scroll-control {
+  inset-inline-end: var(--conversation-inset, 1rem);
+}
+
 .conversation-rail {
-  grid-column: 2;
   grid-row: 2;
   display: flex;
   flex-direction: column;
   gap: 0.625rem;
-  min-width: 0;
-  padding: 0.625rem 1rem 0;
+  max-block-size: min(35dvh, 20rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding-block: 0.25rem;
+}
+
+.conversation-rail > * {
+  flex-shrink: 0;
 }
 
 .conversation-rail:empty {
   display: none;
 }
 
+/* Animate the extra draft width so pane resizes keep the dock in sync with
+ * the transcript on every frame. */
+@property --conversation-draft-expansion {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
 .conversation-footer {
-  grid-column: 1 / -1;
+  --conversation-draft-expansion: 0px;
+  display: grid;
   grid-row: 3;
-  --conversation-composer-max-w: 48rem;
+  grid-template-columns: minmax(0, calc(var(--conversation-column-width, 48rem) + var(--conversation-draft-expansion)));
+  justify-content: center;
+  padding-inline: var(--conversation-gutter, 1rem);
+  transition: --conversation-draft-expansion 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .conversation-footer:has([data-composer-expanded="true"]) {
-  --conversation-composer-max-w: 72rem;
+  --conversation-draft-expansion: 8rem;
 }
 
-.conversation-composer-slot {
-  max-width: var(--conversation-composer-max-w, 48rem);
-  transition: max-width 220ms cubic-bezier(0.22, 1, 0.36, 1);
+/* Dock and rail children also have standalone mounts with their own caps. */
+.conversation-layout :is(.conversation-footer, .conversation-rail) > * {
+  min-inline-size: 0;
+  max-inline-size: 100%;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .conversation-composer-slot {
+  .conversation-footer {
     transition: none;
   }
 }
 
-@container conversation-pane (min-width: 1420px) {
+@container conversation-pane (max-width: 36rem) {
+  .conversation-composer-toolbar {
+    gap: 0.25rem;
+  }
+
+  .conversation-composer-toolbar .conversation-composer-detail {
+    display: none;
+  }
+}
+
+/* At 112rem the gutter can fit the rail and its padding. An empty rail
+ * never changes the transcript width or moves the resting composer. */
+@container conversation-pane (min-width: 112rem) {
   .conversation-rail {
-    grid-column: 3;
-    grid-row: 1 / -1;
-    align-self: end;
-    justify-self: start;
-    width: 100%;
-    max-width: 24rem;
-    min-height: 0;
-    max-height: calc(100% - 1rem);
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    padding: 0.75rem 1rem 0.5rem 0.25rem;
+    grid-row: auto;
+    position: absolute;
+    inset-block-end: 0.5rem;
+    inset-inline-start: calc(100cqi - var(--conversation-inset) + 0.75rem);
+    inline-size: min(24rem, calc(var(--conversation-inset) - 1.5rem));
+    max-block-size: calc(100% - 1rem);
+    margin-inline: 0;
+    padding-inline: 0.25rem;
     z-index: 10;
   }
 
-  /* Keep composer at 48rem when wide right-rail holds active cards so
-   * expanded composer never overlaps column 3. */
   .conversation-rail:not(:empty) + .conversation-footer {
-    --conversation-composer-max-w: 48rem;
-  }
-
-  .conversation-scroll-control {
-    right: auto;
-    left: calc(50% + 24rem - 2rem);
+    --conversation-draft-expansion: 0px;
+    transition: none;
   }
 }

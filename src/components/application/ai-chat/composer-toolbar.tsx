@@ -40,52 +40,50 @@ export function ComposerToolbar({
 }) {
   const { t } = useTranslation();
   return (
-    <div className={cx("flex items-center gap-2 select-none", streaming && onQueue && "flex-wrap")}>
+    <div className="conversation-composer-toolbar flex flex-wrap items-center gap-2 select-none">
       {addMenu}
-
       {cliMenu}
-
       {permissionMenu}
 
-      <div aria-hidden className="min-w-0 flex-1" />
-
-      {streaming && onQueue && (
-        <div className="ml-auto flex shrink-0 items-center gap-2">
-          <Button size="small" variant="secondary" disabled={disabled} title={t("chat.queueTooltip")} onClick={onQueue} data-composer-followup="queue">
-            {t("chat.queue")}
-          </Button>
-          <Button size="small" disabled={disabled} title={t("chat.steerTooltip")} onClick={onSend} data-composer-followup="steer">
-            {t("chat.steer")}
-          </Button>
-        </div>
-      )}
-      {streaming ? (
-        <button
-          type="button"
-          aria-label={t("chat.stop")}
-          title={t("chat.stop")}
-          data-composer-action="stop"
-          onClick={() => onStop?.()}
-          className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-button-primary p-2 transition-opacity duration-200 ease"
-        >
-          <CircleStop className="size-5 text-text-white" aria-hidden />
-        </button>
-      ) : (
-        <button
-          type="button"
-          aria-label={t("chat.send")}
-          title={t("chat.send")}
-          data-composer-action="send"
-          disabled={disabled}
-          onClick={onSend}
-          className={cx(
-            "flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-button-primary p-2 transition-opacity duration-200 ease",
-            disabled && "cursor-not-allowed opacity-40",
-          )}
-        >
-          <ArrowUp className="size-5 text-text-white" aria-hidden />
-        </button>
-      )}
+      <div className="ms-auto flex max-w-full flex-wrap items-center justify-end gap-2">
+        {streaming && onQueue && (
+          <>
+            <Button size="small" variant="secondary" disabled={disabled} title={t("chat.queueTooltip")} onClick={onQueue} data-composer-followup="queue">
+              {t("chat.queue")}
+            </Button>
+            <Button size="small" disabled={disabled} title={t("chat.steerTooltip")} onClick={onSend} data-composer-followup="steer">
+              {t("chat.steer")}
+            </Button>
+          </>
+        )}
+        {streaming ? (
+          <button
+            type="button"
+            aria-label={t("chat.stop")}
+            title={t("chat.stop")}
+            data-composer-action="stop"
+            onClick={() => onStop?.()}
+            className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-button-primary p-2 transition-opacity duration-200 ease"
+          >
+            <CircleStop className="size-5 text-text-white" aria-hidden />
+          </button>
+        ) : (
+          <button
+            type="button"
+            aria-label={t("chat.send")}
+            title={t("chat.send")}
+            data-composer-action="send"
+            disabled={disabled}
+            onClick={onSend}
+            className={cx(
+              "flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-button-primary p-2 transition-opacity duration-200 ease",
+              disabled && "cursor-not-allowed opacity-40",
+            )}
+          >
+            <ArrowUp className="size-5 text-text-white" aria-hidden />
+          </button>
+        )}
+      </div>
     </div>
   );
 }

@@ -147,7 +147,7 @@ function AttachmentChips({
 }) {
   if (images.length === 0) return null;
   return (
-    <div className="conversation-composer-slot mx-auto w-full">
+    <div className="min-w-0">
       <div className="flex flex-wrap gap-1.5">
         {images.map((path) => (
           <AttachmentChip
@@ -166,7 +166,7 @@ function AttachmentChips({
 /** Active session's run status; renders idle placeholders with no session. */
 function ActiveRunStatus({ active }: { active: ActiveSession | null }) {
   return (
-    <div className="conversation-composer-slot mx-auto w-full">
+    <div className="min-w-0">
       <RunStatusStrip
         sessionKey={active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : ""}
         engine={active?.engine ?? ""}
@@ -230,7 +230,7 @@ function FooterComposer({
   const key = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "";
   const draft = useChatStore((s) => s.drafts[key] ?? "");
   return (
-    <div className="conversation-composer-slot mx-auto w-full">
+    <div className="min-w-0">
       <Composer
         value={draft}
         onValueChange={onDraftChange}
@@ -421,7 +421,7 @@ function FooterStatusBar({
   }, [active, activeMeta, streaming, sessionKeyValue]);
 
   return (
-    <div className="conversation-composer-slot mx-auto w-full">
+    <div className="min-w-0">
       <StatusBar
         branch={branch}
         branches={branches}
@@ -705,7 +705,7 @@ export function ConversationFooter({
   return (
     <>
       {dropHint && hintHost ? createPortal(dropHint, hintHost) : null}
-      <div data-conversation-rail="" className="conversation-rail">
+      <div data-conversation-rail="" className="conversation-column conversation-rail">
         <MessageQueue
           queue={queue}
           onRemove={onRemoveQueued}
@@ -716,12 +716,12 @@ export function ConversationFooter({
           onClear={onClearQueued}
           workspacePath={active?.workspacePath}
           engine={active?.engine}
-          className="mx-auto w-full max-w-3xl"
+          className="w-full"
         />
-        <ChildPendingQuestionsBar active={active} className="mx-auto w-full max-w-3xl" />
-        <CollaborationDispatchCards active={active} className="mx-auto w-full max-w-3xl" />
-        <CrossSessionQueue active={active} className="mx-auto w-full max-w-3xl" />
-        <SessionSendCostApproval active={active} className="mx-auto w-full max-w-3xl" />
+        <ChildPendingQuestionsBar active={active} className="w-full" />
+        <CollaborationDispatchCards active={active} className="w-full" />
+        <CrossSessionQueue active={active} className="w-full" />
+        <SessionSendCostApproval active={active} className="w-full" />
         <BtwOverlayCard
           sessionKey={active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : ""}
         />
@@ -729,18 +729,18 @@ export function ConversationFooter({
       <div
         ref={dropRef}
         data-conversation-footer=""
-        className="conversation-footer relative flex w-full flex-col gap-2.5 bg-transparent px-4 pt-2.5 pb-2"
+        className="conversation-footer relative w-full gap-2.5 bg-transparent pt-2.5 pb-2"
       >
         {dropHint && !hintHost ? dropHint : null}
         <ErrorBanner
           message={imageError}
           onDismiss={onDismissImageError}
-          className="mx-auto w-full max-w-3xl"
+          className="w-full"
         />
         <ErrorBanner
           message={branchError}
           onDismiss={onDismissBranchError}
-          className="mx-auto w-full max-w-3xl"
+          className="w-full"
         />
         <AttachmentChips
           images={images}

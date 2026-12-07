@@ -80,6 +80,10 @@ const LONG_REPLY = [
   "",
   "我会把**斜切**和**网点**放在导航与按钮上，给正文留出阅读空间 🧩。本轮核对：",
   "",
+  ...(params.has("layoutSample") ? [
+    "这轮检查覆盖消息列表、任务队列和底部输入区。打开右侧文件面板时，消息会跟随中间剩余的宽度重新排版。分屏时，每一格按自己的空间展示回复，窄格里的长命令可以在代码块内部滚动。在宽屏上，表格有足够空间同时比较参数、两种主题下的取值以及使用位置，正文的长段落也能保持稳定的阅读节奏。调整窗口尺寸后，可以继续从原来的输入位置编辑当前草稿。",
+    "",
+  ] : []),
   "1. 侧栏「新建会话」是朱红斜切块，带硬投影和一小段网点；",
   "2. 当前页签是反色斜切卡片，下面压一块朱红硬投影；",
   "3. 发送按钮是朱红斜切块，运行中换成反色的停止块；",
@@ -235,6 +239,7 @@ window.__BLACK_RED_INVOKE__ = async (command, args = {}) => {
   }
   if (command === "list_sessions") return sessionsSeed.map((s) => s.meta);
   if (command === "list_archived_sessions") return [];
+  if (command === "collaboration_dispatch_cards") return [];
   if (command === "list_engines") return engines;
   if (command === "list_engine_models") return { models: [{ id: "fixture-model", name: `${String(args.engine)} fixture model` }], authoritative: true };
   if (command === "get_cli_config") return {};
@@ -585,6 +590,8 @@ function describe(element: Element | null): string {
 const root = createRoot(document.getElementById("fixture")!);
 if (params.has("productionShell")) {
   void import("@/features/chat/ChatPage").then(({ default: ChatPage }) => {
+    // ChatPage is mounted directly in the fixture, without App's shortcut effect.
+    window.addEventListener("pagehide", startShortcutRuntime(), { once: true });
     root.render(<HashRouter><ChatPage /></HashRouter>);
   });
 } else {

@@ -106,7 +106,7 @@ export function ScrollControl({
         hide();
         onJump(edge);
       }}
-      className="conversation-scroll-control absolute right-4 bottom-4 z-10 shadow-dropdown"
+      className="conversation-scroll-control absolute bottom-4 z-10 shadow-dropdown"
     />
   );
 }

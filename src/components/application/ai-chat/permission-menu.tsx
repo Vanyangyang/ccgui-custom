@@ -131,9 +131,8 @@ export function PermissionMenu({
           )}
           aria-hidden
         />
-        {/* Icon-only below md (aria-label on the trigger carries the mode);
-            keeps the composer toolbar within narrow widths. */}
-        <span className="text-body-medium whitespace-nowrap text-text-secondary max-md:hidden">
+        {/* The trigger's accessible label includes the mode in compact panes. */}
+        <span className="conversation-composer-detail text-body-medium whitespace-nowrap text-text-secondary max-md:hidden">
           {label(current)}
         </span>
       </AriaButton>

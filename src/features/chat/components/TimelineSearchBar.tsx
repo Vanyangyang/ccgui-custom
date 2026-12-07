@@ -48,7 +48,7 @@ export const TimelineSearchBar = memo(function TimelineSearchBar({
   return (
     <search
       onKeyDown={handleKeyDown}
-      className="absolute top-2 right-4 z-20 flex max-w-[calc(100%-2rem)] items-center gap-1 rounded-lg border border-border-button-default bg-background-primary-default py-1 pr-1 pl-2 shadow-lg"
+      className="conversation-timeline-search absolute top-2 z-20 flex items-center gap-1 rounded-lg border border-border-button-default bg-background-primary-default py-1 pr-1 pl-2 shadow-lg"
     >
       <Search className="size-3.5 shrink-0 text-foreground-icon-tertiary" aria-hidden />
       <input
@@ -57,9 +57,9 @@ export const TimelineSearchBar = memo(function TimelineSearchBar({
         onChange={(event) => onQueryChange(event.target.value)}
         placeholder={t("chat.searchPlaceholder")}
         aria-label={t("chat.searchPlaceholder")}
-        className="w-44 min-w-0 bg-transparent text-body-2-regular text-text-primary outline-none placeholder:text-text-tertiary"
+        className="w-44 min-w-8 bg-transparent text-body-2-regular text-text-primary outline-none placeholder:text-text-tertiary"
       />
-      <span className="min-w-10 text-center text-caption-1-regular whitespace-nowrap text-text-tertiary">
+      <span className="min-w-6 truncate text-center text-caption-1-regular text-text-tertiary">
         {hasQuery
           ? total > 0
             ? `${current + 1}/${total}`

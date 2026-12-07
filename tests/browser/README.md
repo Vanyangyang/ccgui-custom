@@ -77,8 +77,12 @@ and shortcut runtime, ShortcutsGuideModal, and the real GeneralSection behind
 placeholder reply and `interrupt` only clears the simulated running state, so no
 model request or engine run happens.
 
-Thirteen scenarios cover the production main window and the synthetic theme
-fixture. The conversation status check uses `?statusSample=1` to compare the
+The browser scenarios cover the production main window and the synthetic theme
+fixture. The adaptive conversation check uses `?layoutSample=1` for a 2560px
+window, a 390px phone viewport and the 220px divider limit. It checks matching
+message/composer/status edges, prose measure, code and table width, queue placement,
+draft retention across resize, and compact send and search controls.
+The conversation status check uses `?statusSample=1` to compare the
 session strip with a rounded turn summary in light and dark mode. It checks
 full metric wrapping at 390 px and keyboard access to context details. The main window starts with its tabs collapsed, opens them below the
 conversation, supports keyboard selection and focus return, and keeps the left

@@ -1,7 +1,5 @@
 import { act, createRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
 import { computeComposerExpanded } from "@/components/application/ai-chat/composer-auto-width";
@@ -331,19 +329,5 @@ describe("Conversation margin rail & composer auto-grow layout", () => {
       grip.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
     });
     expect(host.querySelector<HTMLElement>(".composer-editable")!.style.height).toBe("");
-  });
-
-  it("defines pure-CSS @container 3-column grid and elastic composer rules in globals.css", () => {
-    const css = readFileSync(resolve(process.cwd(), "src/styles/globals.css"), "utf8");
-    expect(css).toContain("container-name: conversation-pane;");
-    expect(css).toContain("container-type: inline-size;");
-    expect(css).toContain("grid-template-columns: 1fr minmax(0, 50rem) 1fr;");
-    expect(css).toContain(".conversation-rail:empty");
-    expect(css).toContain('.conversation-footer:has([data-composer-expanded="true"])');
-    expect(css).toContain("--conversation-composer-max-w: 72rem;");
-    expect(css).toContain(".conversation-composer-slot");
-    expect(css).toContain("@container conversation-pane (min-width: 1420px)");
-    expect(css).toContain(".conversation-rail:not(:empty) + .conversation-footer");
-    expect(css).toContain(".conversation-scroll-control");
   });
 });

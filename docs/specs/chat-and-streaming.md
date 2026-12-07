@@ -7,7 +7,7 @@
 - **并发流式刷新**：当前会话优先合入、后台分批追赶，遮挡由计时器续刷；插工具或终态前须结清较早文字，切会话与恢复禁丢字、乱序或改原文。守卫：`stream.test.ts`
 - **斜杠激活胶囊三态**：句首 `/name` 仅命中可用命令/技能/指令点亮；输入跟空白点亮、删空白解纯文本，队列快照仅切引擎重算，已发气泡读快照防改历史；CLI 原文、复制与 `⌘F` 须 1:1 无损对齐。守卫：`slash-activation.test.ts`、`slash-bubble.test.tsx`
 - **分屏作用域隔离**：树摊平绝对定位使增删格不重挂，剩一格回单栏清 `splitLayout:v1`；聚焦格同步页签，各格独立发/排/停与审批卡，`/mcp` 全局单例，关页签只移格不关他会话。守卫：`split/SplitLayout.test.tsx`
-- **宽屏边轨与输入框**：中栏输入框不跨位重挂，手动高度不跨重启持久化且发/排/切清零，右轨非空避让扩宽；叠加卡收归 `[data-conversation-rail]` 纯 CSS 切右轨（0px 抖动），旁白/交接/审批留底栏。守卫：`conversation-rail.test.tsx`
+- **对话幅宽与边轨**：消息、默认输入框与状态条按格对齐；正文限行长，代码表格用整栏，窄格工具栏可换行；叠加卡经 CSS 在输入框上方与右轨切换，右轨不挪消息列并限制长稿扩宽；旁白/交接/原生审批留底栏。输入框不跨位重挂，手动高度不持久化且发/排/切清零。守卫：`conversation-rail.test.tsx`、`scripts/test-black-red-chat.mjs`
 - **拖放与链接安全**：桌面拖放须订 webview `onDragDropEvent`；`ccgui://chat/...` 归档/歧义报错不恢复；`file:///` 点击解析、单次解码、拒 UNC 与导航；`.html` 唤 Chrome、视频双击只启一次。守卫：`use-composer-file-drop.desktop.test.tsx`、`fileLinks.test.ts`、`Markdown.chat-links.test.tsx`
 - **缓存回收与分页**：仅回收可重载消息，禁丢打开/运行/排队/审批/停止意图/失败草稿及未持久化插件讨论，禁截短原文；`ProcessDisclosure` 翻旧页不被抢回，`⌘F` 定位；多选删排草稿/运行/受管任务。守卫：`session-memory-cache.test.ts`
 

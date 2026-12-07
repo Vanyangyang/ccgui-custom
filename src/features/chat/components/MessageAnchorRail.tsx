@@ -26,16 +26,6 @@ type MessageAnchorRailProps = {
 const MAX_VISIBLE_ANCHOR_DASHES = 32;
 /** Edge rows flip the preview card so it never clips outside the rail. */
 const PREVIEW_EDGE_ROW_COUNT = 6;
-/**
- * Horizontal band the rail occupies, as the timeline's left padding class.
- * The rail is absolutely positioned (`left-3` = 12px offset + `w-[52px]` dash
- * width = 64px) so it claims no layout space of its own; the timeline pads its
- * scroll container by that footprint plus an 8px gutter. Without it a narrow
- * window slides the centered message column under the dashes and message text
- * renders over the quick-jump targets. Keep in sync with the `nav` classes below.
- */
-export const MESSAGE_ANCHOR_RAIL_BAND_CLASS = "pl-[72px]";
-
 function getVisibleAnchorDashes(
   anchors: MessageAnchor[],
   activeAnchorId: string | null,
@@ -125,7 +115,7 @@ export function MessageAnchorRail({
     <nav
       aria-label={navigationLabel}
       onMouseLeave={() => setPreviewAnchorId(null)}
-      className="pointer-events-none absolute top-[66px] bottom-4 left-3 z-10 flex w-[52px] flex-col items-start gap-0.5"
+      className="conversation-anchor-rail pointer-events-none absolute top-[66px] bottom-4 z-10 flex flex-col items-start gap-0.5"
     >
       {visibleAnchors.map(({ anchor, originalIndex, placement }, visibleIndex) => {
         const isActive = activeAnchorId === anchor.id;
@@ -136,7 +126,7 @@ export function MessageAnchorRail({
             : Math.abs(visibleIndex - previewAnchorIndex);
         const label = anchor.title.trim() || getFallbackTitle(originalIndex);
         return (
-          <div key={anchor.id} className="pointer-events-auto relative h-2 w-[52px] shrink-0">
+          <div key={anchor.id} className="pointer-events-auto relative h-2 w-full shrink-0">
             <button
               type="button"
               onMouseEnter={() => setPreviewAnchorId(anchor.id)}
@@ -149,15 +139,15 @@ export function MessageAnchorRail({
               aria-label={label}
               title={label}
               data-anchor-id={anchor.id}
-              className="relative block h-2 w-[52px] cursor-pointer appearance-none rounded border-0 bg-transparent p-0 outline-none focus-visible:shadow-[0_0_0_1px_var(--color-accent-500)]"
+              className="relative block h-2 w-full cursor-pointer appearance-none rounded border-0 bg-transparent p-0 outline-none focus-visible:shadow-[0_0_0_1px_var(--color-accent-500)]"
             >
               <span
                 aria-hidden
                 className={cx(
-                  "absolute top-1/2 left-0 h-0.5 -translate-y-1/2 rounded-full transition-[width,background-color] duration-150 motion-reduce:transition-none",
+                  "absolute top-1/2 left-0 h-0.5 max-w-[calc(100%-2px)] -translate-y-1/2 rounded-full transition-[width,background-color] duration-150 motion-reduce:transition-none",
                   previewDistance >= 0 && previewDistance <= 3
                     ? PROXIMITY_WIDTHS[previewDistance]
-                    : "w-[13px]",
+                    : "w-2.5",
                   isActive
                     ? "bg-text-primary"
                     : previewDistance === 0
@@ -171,7 +161,7 @@ export function MessageAnchorRail({
                 id={previewId}
                 role="tooltip"
                 className={cx(
-                  "absolute left-9 z-10 grid w-[clamp(240px,42vw,420px)] gap-1.5 rounded-[10px] border border-separator-border bg-background-primary-default px-3 py-2.5 shadow-[0_8px_22px_rgba(0,0,0,0.16)]",
+                  "conversation-anchor-preview absolute z-10 grid gap-1.5 rounded-[10px] border border-separator-border bg-background-primary-default px-3 py-2.5 shadow-[0_8px_22px_rgba(0,0,0,0.16)]",
                   placement === "down" && "top-[-2px]",
                   placement === "up" && "bottom-[-2px]",
                   placement === "center" && "top-1/2 -translate-y-1/2",

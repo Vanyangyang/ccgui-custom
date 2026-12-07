@@ -219,7 +219,7 @@ function ConversationBody({
     <>
       {sessionError && (
         <ErrorBanner
-          className="mx-4 mt-3"
+          className="conversation-column mt-3"
           message={localizeRunError(sessionError, t)}
           onDismiss={onDismissError}
         />

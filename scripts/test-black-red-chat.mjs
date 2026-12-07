@@ -122,6 +122,140 @@ try {
   const snapshot = (page) => page.evaluate(() => window.__blackRedFixture.snapshot());
   const composer = (page) => page.locator('[data-onboarding-target="composer"] [contenteditable="true"]').first();
 
+  {
+    const check = scenario("adaptive conversation across desktop, splits and phone");
+    const page = await open("adaptive conversation", "productionShell=1&layoutSample=1", {
+      width: 2560, height: 1392, reducedMotion: "reduce",
+    });
+    page.setDefaultTimeout(10_000);
+    const panes = page.locator("[data-conversation-file-drop]");
+    const measure = () => panes.evaluateAll((elements) => elements.map((pane) => {
+      const rect = (element) => {
+        const { left, right, width, top, bottom } = element.getBoundingClientRect();
+        return { left, right, width, top, bottom };
+      };
+      const box = (selector) => {
+        const element = pane.querySelector(selector);
+        return element ? rect(element) : null;
+      };
+      const timeline = pane.querySelector("[data-virtual-inner]");
+      const rail = pane.querySelector("[data-conversation-rail]");
+      const toolbar = pane.querySelector(".conversation-composer-toolbar");
+      return {
+        pane: rect(pane), timeline: rect(timeline), anchors: box(".conversation-anchor-rail"),
+        composer: box('[data-onboarding-target="composer"]'), status: box("[data-conversation-status]"),
+        send: box('[data-composer-action="send"]'), toolbarOverflow: toolbar.scrollWidth - toolbar.clientWidth,
+        prose: box(".prose-chat > p"), code: box(".md-codeblock"), table: box(".prose-chat table"),
+        codeScrolls: [...pane.querySelectorAll(".md-codeblock pre")].some((pre) => pre.scrollWidth > pre.clientWidth),
+        scrollOverflow: timeline.parentElement.scrollWidth - timeline.parentElement.clientWidth,
+        rail: { ...rect(rail), display: getComputedStyle(rail).display, position: getComputedStyle(rail).position },
+      };
+    }));
+    const within = (actual, expected) => Math.abs(actual - expected) <= 1;
+    const aligned = (layout) => {
+      const { timeline, composer: editor, status, pane, anchors, send } = layout;
+      assert(within(timeline.left, editor.left) && within(timeline.right, editor.right), JSON.stringify(layout));
+      assert(within(status.left, editor.left) && within(status.right, editor.right), JSON.stringify(layout));
+      assert(editor.left > pane.left && editor.right < pane.right && layout.scrollOverflow <= 1, JSON.stringify(layout));
+      assert(!anchors || anchors.right < timeline.left, `anchor rail overlaps the timeline: ${JSON.stringify(layout)}`);
+      assert(send.right <= editor.right + 1 && layout.toolbarOverflow <= 1,
+        `composer actions must fit even in a compact split: ${JSON.stringify(layout)}`);
+    };
+    const setQueue = (count) => page.evaluate(async (count) => {
+      const { useChatStore, sessionKey } = await import("/src/features/chat/store.ts");
+      const { active } = useChatStore.getState();
+      const key = sessionKey(active.engine, active.sessionId, active.workspacePath);
+      const queue = Array.from({ length: count }, (_, index) => ({
+        id: `layout-${index}`, text: `复核修改并整理结果 ${index + 1}`, images: [], queuedAt: index + 1,
+      }));
+      useChatStore.setState((state) => ({ bySession: {
+        ...state.bySession, [key]: { ...state.bySession[key], queue },
+      } }));
+    }, count);
+
+    const [wide] = await measure();
+    aligned(wide);
+    assert(wide.timeline.width >= 1300 && wide.timeline.width / wide.pane.width >= 0.65, JSON.stringify(wide));
+    assert(wide.prose.width > 750 && wide.prose.width < wide.code.width - 160, JSON.stringify(wide));
+    assert(within(wide.table.width, wide.code.width) && wide.code.width >= wide.timeline.width - 48, JSON.stringify(wide));
+    assert.equal(wide.rail.display, "none");
+    await setQueue(2);
+    await page.locator("[data-conversation-rail]").waitFor({ state: "visible" });
+    const [withQueue] = await measure();
+    aligned(withQueue);
+    assert(within(withQueue.timeline.left, wide.timeline.left) && within(withQueue.timeline.right, wide.timeline.right),
+      "the rail appearing does not shift the transcript horizontally");
+    assert(withQueue.rail.position === "absolute" && withQueue.rail.left > wide.timeline.right && withQueue.rail.right < wide.pane.right,
+      JSON.stringify(withQueue));
+    check("desktop geometry and side rail", { pane: wide.pane.width, timeline: wide.timeline.width, prose: wide.prose.width, rail: withQueue.rail.width });
+    await page.locator("[data-virtual-inner]").evaluate((el) => { el.parentElement.scrollTop = 0; });
+    await shot(page, "conversation-wide-2560.png");
+
+    const draft = "复核版式后记录结果。\n比较长回复和表格。\n复核分屏。\n检查宽屏任务队列。";
+    const editable = composer(page);
+    const editorHandle = await editable.elementHandle();
+    await editable.fill(draft);
+    await page.locator('[data-composer-expanded="true"]').waitFor();
+    assert(within((await measure())[0].composer.width, wide.composer.width), "a long draft stays inside the column alongside the rail");
+    await setQueue(0);
+    await page.locator("[data-conversation-rail]").waitFor({ state: "hidden" });
+    assert((await measure())[0].composer.width > wide.composer.width + 60, "a long draft can widen into the free gutters");
+
+    await page.getByRole("button", { name: "展开右侧面板" }).click();
+    const [filesOpen] = await measure();
+    assert(filesOpen.pane.width < wide.pane.width - 250 && filesOpen.timeline.width < wide.timeline.width - 100,
+      "opening files reflows the transcript to the reduced pane width");
+    await page.getByRole("button", { name: "收起右侧面板" }).click();
+    await page.getByRole("button", { name: "收起侧边栏", exact: true }).click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    const [narrow] = await measure();
+    aligned(narrow);
+    assert(narrow.timeline.width >= narrow.pane.width - 50 && narrow.codeScrolls, JSON.stringify(narrow));
+    assert.equal(await editable.evaluate((el, before) => el === before, editorHandle), true, "resizing preserves the editor node");
+    assert.match(await editable.innerText(), /检查宽屏任务队列/);
+    await editable.fill("");
+    await setQueue(1);
+    await page.locator("[data-conversation-rail]").waitFor({ state: "visible" });
+    await page.waitForFunction(() => {
+      const scroller = document.querySelector("[data-virtual-inner]").parentElement;
+      return scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1;
+    }, null, { timeout: 3000 });
+    const [stacked] = await measure();
+    aligned(stacked);
+    assert(stacked.rail.position === "static" && within(stacked.rail.width, stacked.timeline.width)
+      && stacked.rail.bottom <= stacked.composer.top, JSON.stringify(stacked));
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+    check("390px phone keeps the queued card above the aligned composer", { timeline: narrow.timeline.width });
+    await shot(page, "conversation-narrow-390.png");
+
+    await setQueue(0);
+    await page.setViewportSize({ width: 1824, height: 1080 });
+    await page.evaluate(async () => {
+      const { useChatStore } = await import("/src/features/chat/store.ts");
+      const { useSplitStore } = await import("/src/features/chat/split/store.ts");
+      useSplitStore.getState().dropSession("solo", "right", useChatStore.getState().openTabs[1]);
+    });
+    await panes.nth(1).locator("[data-virtual-inner]").waitFor();
+    const divider = await page.locator("[data-split-divider]").boundingBox();
+    const middle = divider.y + divider.height / 2;
+    await page.mouse.move(divider.x + divider.width / 2, middle);
+    await page.mouse.down();
+    await page.mouse.move(40, middle, { steps: 6 });
+    await page.mouse.up();
+    const [smallSplit, largeSplit] = await measure();
+    aligned(smallSplit);
+    aligned(largeSplit);
+    assert(within(smallSplit.pane.width, 220) && smallSplit.timeline.width >= 170, JSON.stringify(smallSplit));
+    assert(largeSplit.timeline.width > 1100 && largeSplit.pane.width > 1590, JSON.stringify(largeSplit));
+    await panes.first().locator(".composer-editable").click();
+    await page.keyboard.press("Control+f");
+    const search = panes.first().getByRole("search");
+    await search.getByRole("textbox").fill("样式");
+    assert(await search.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), "search fits in the smallest split");
+    check("splits use their own widths in the same window", [smallSplit.timeline.width, largeSplit.timeline.width]);
+    await page.context().close();
+  }
+
   // Session status is displayed as one strip. Per-turn summaries keep their
   // compact chips so the two sets of information can be read at a glance.
   {

@@ -27,7 +27,7 @@ import { QuestionRecord } from "./QuestionCard";
 import { AutoReviewCard } from "./AutoReviewCard";
 import { CodexApprovalCard } from "./CodexApprovalCard";
 import { PlanReviewCard } from "./PlanReviewCard";
-import { MESSAGE_ANCHOR_RAIL_BAND_CLASS, MessageAnchorRail } from "./MessageAnchorRail";
+import { MessageAnchorRail } from "./MessageAnchorRail";
 import { createAnchorRowsBuilder } from "./timeline-anchors";
 import { buildRows, collectToolKeys, rowKey, type TimelineRow } from "./timeline-rows";
 import { TurnSummaryBar } from "./TurnSummaryBar";
@@ -137,7 +137,7 @@ export function HandoffLineageBanner({
   return (
     <div
       data-testid="handoff-lineage-banner"
-      className="mx-auto mt-2 mb-1 flex max-w-[750px] flex-wrap items-center gap-2 rounded-lg border border-border-button-default bg-background-secondary-default/80 px-2.5 py-1.5 text-caption-1-regular text-text-secondary"
+      className="conversation-column mt-2 mb-1 flex flex-wrap items-center gap-2 rounded-lg border border-border-button-default bg-background-secondary-default/80 px-2.5 py-1.5 text-caption-1-regular text-text-secondary"
     >
       {lineage.from && (
         <button
@@ -1090,16 +1090,11 @@ export const MessageTimeline = memo(function MessageTimeline({
           inputRef={searchInputRef}
         />
       )}
-      {/* The rail is absolutely positioned, so its band must be reserved here or
-          a narrow window slides the centered column under the dashes. Only when
-          the rail actually renders (anchors present) — otherwise the padding
-          would be lopsided for no reason. */}
       <div
         ref={scrollRef}
         className={cx(
-          "min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4",
+          "min-h-0 flex-1 overflow-y-auto overflow-x-hidden",
           searchOpen && "mt-11",
-          anchors.length > 0 && MESSAGE_ANCHOR_RAIL_BAND_CLASS,
         )}
       >
         <div data-sentinel className="h-px" />
@@ -1116,7 +1111,7 @@ export const MessageTimeline = memo(function MessageTimeline({
         <div
           data-virtual-inner
           style={{ height: virtualizer.getTotalSize(), position: "relative" }}
-          className="mx-auto max-w-[750px]"
+          className="conversation-column conversation-transcript"
         >
           {virtualizer.getVirtualItems().map((item) => {
             const isTail = item.index >= rows.length;
