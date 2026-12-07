@@ -63,17 +63,17 @@ test('external frontend and its exact native contract are covered by the release
   const { root, options } = fixture(t);
   const frontend = path.join(root, 'dist'); fs.mkdirSync(frontend);
   fs.writeFileSync(path.join(frontend, 'index.html'), '<html>新界面🙂</html>');
-  fs.writeFileSync(path.join(frontend, 'cursor.html'), '<html>cursor</html>');
   const frontendFingerprint = 'b'.repeat(64);
   const result = packageLocal({ ...options, frontend, frontendFingerprint });
   const manifest = JSON.parse(fs.readFileSync(path.join(result.output, 'manifest.json')));
   assert.equal(manifest.manifestVersion, 1, 'old hosts can stage the existing manifest contract');
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(result.output, 'frontend-manifest.json'))), { formatVersion: 1, nativeFingerprint: frontendFingerprint });
-  for (const relative of ['frontend-manifest.json', 'frontend/index.html', 'frontend/cursor.html']) {
+  for (const relative of ['frontend-manifest.json', 'frontend/index.html']) {
     const entry = manifest.files.find(file => file.path === relative);
     const bytes = fs.readFileSync(path.join(result.output, relative));
     assert.equal(entry.sha256, digest(bytes)); assert.equal(entry.bytes, bytes.length);
   }
+  assert.ok(!manifest.files.some(file => file.path === 'frontend/cursor.html'));
   assert.deepEqual(parseArgs(['--frontend', frontend, '--frontend-fingerprint', frontendFingerprint]), { frontend, frontendFingerprint });
 });
 
@@ -85,8 +85,7 @@ test('external frontend rejects incomplete contract, old installer attestations 
     assert.throws(() => packageLocal({ ...options, ...extra }), /explicit directory and native fingerprint/);
   }
   assert.throws(() => packageLocal({ ...options, frontend, frontendFingerprint, mode: 'verified-head' }), /installer reports/);
-  fs.writeFileSync(path.join(frontend, 'index.html'), 'index');
-  assert.throws(() => packageLocal({ ...options, frontend, frontendFingerprint }), /index.html and cursor.html/);
+  assert.throws(() => packageLocal({ ...options, frontend, frontendFingerprint }), /requires index.html/);
   assert.equal(fs.existsSync(options.output), false);
 });
 
@@ -106,7 +105,6 @@ test('external frontend refuses junction inputs and counts its metadata in the f
   const { root, options } = fixture(t);
   const frontend = path.join(root, 'dist'); fs.mkdirSync(frontend);
   fs.writeFileSync(path.join(frontend, 'index.html'), 'index');
-  fs.writeFileSync(path.join(frontend, 'cursor.html'), 'cursor');
   const frontendFingerprint = 'b'.repeat(64);
   assert.throws(() => packageLocal({ ...options, frontend, frontendFingerprint, limits: { maxFiles: 4 } }), /limit/);
   const alias = path.join(root, 'alias');

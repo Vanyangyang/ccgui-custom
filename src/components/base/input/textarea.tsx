@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode, Ref } from "react";
+import { forwardRef, type ReactNode } from "react";
 import {
   Group as AriaGroup,
   TextArea as AriaTextArea,
@@ -18,7 +18,7 @@ import { Label } from "./label";
  */
 
 export interface TextAreaProps
-  extends Omit<TextFieldProps, "children" | "spellCheck">,
+  extends Omit<TextFieldProps, "children" | "spellCheck" | "ref">,
     Pick<AriaTextAreaProps, "rows" | "placeholder" | "spellCheck"> {
   label?: ReactNode;
   hint?: ReactNode;
@@ -29,23 +29,24 @@ export interface TextAreaProps
   fieldClassName?: string;
   /** Class for the <textarea> element itself. */
   inputClassName?: string;
-  ref?: Ref<HTMLTextAreaElement>;
 }
 
-export function TextArea({
-  label,
-  hint,
-  tooltip,
-  placeholder,
-  mono = false,
-  fieldClassName,
-  inputClassName,
-  className,
+export const TextArea = forwardRef<HTMLTextAreaElement, TextAreaProps>(function TextArea(
+  {
+    label,
+    hint,
+    tooltip,
+    placeholder,
+    mono = false,
+    fieldClassName,
+    inputClassName,
+    className,
+    rows = 6,
+    spellCheck,
+    ...textFieldProps
+  },
   ref,
-  rows = 6,
-  spellCheck,
-  ...textFieldProps
-}: TextAreaProps) {
+) {
   return (
     <TextField
       {...textFieldProps}
@@ -97,6 +98,6 @@ export function TextArea({
       )}
     </TextField>
   );
-}
+});
 
 TextArea.displayName = "TextArea";

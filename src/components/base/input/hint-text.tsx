@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode, Ref } from "react";
+import { forwardRef, type ReactNode } from "react";
 import type { TextProps as AriaTextProps } from "react-aria-components";
 import { Text as AriaText } from "react-aria-components";
 import { cx } from "@/utils/cx";
@@ -16,19 +16,18 @@ import { cx } from "@/utils/cx";
  *   - 1px top padding to align with the field's bottom edge
  */
 
-export interface HintTextProps extends AriaTextProps {
+export interface HintTextProps extends Omit<AriaTextProps, "ref"> {
   children: ReactNode;
   isInvalid?: boolean;
-  ref?: Ref<HTMLElement>;
 }
 
-export function HintText({
-  isInvalid = false,
-  className,
-  ...props
-}: HintTextProps) {
+export const HintText = forwardRef<HTMLElement, HintTextProps>(function HintText(
+  { isInvalid = false, className, ...props },
+  ref,
+) {
   return (
     <AriaText
+      ref={ref}
       slot={isInvalid ? "errorMessage" : "description"}
       {...props}
       className={cx(
@@ -38,4 +37,5 @@ export function HintText({
       )}
     />
   );
-}
+});
+HintText.displayName = "HintText";

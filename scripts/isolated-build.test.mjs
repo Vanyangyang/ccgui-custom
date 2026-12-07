@@ -50,7 +50,7 @@ test('the isolated root is a short sibling directory that never overlaps the che
   assert.throws(() => root({ CCGUI_ISOLATED_ROOT: container }), /contain each other/);
   assert.throws(() => root({ CCGUI_ISOLATED_ROOT: '../a=b' }), /"="/);
   assert.throws(() => isolatedRoot(path.resolve('/ccgui-custom'), { CCGUI_ISOLATED_ROOT: `../${'x'.repeat(80)}` }), /shorter/);
-  assert.equal(isolatedRoot(path.resolve('/VibeProj/ccgui-custom'), {}), path.resolve('/VibeProj/ccgui-iso'));
+  assert.equal(isolatedRoot(path.resolve('/Projects/ccgui-custom'), {}), path.resolve('/Projects/ccgui-iso'));
 });
 
 test('literal path lists reject anything outside the repository or interpreted by git', () => {

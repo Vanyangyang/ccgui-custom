@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode, Ref } from "react";
+import { forwardRef, type ReactNode } from "react";
 import { Switch as AriaSwitch } from "react-aria-components";
 import type { SwitchProps as AriaSwitchProps } from "react-aria-components";
 import { cx } from "@/utils/cx";
@@ -104,14 +104,16 @@ export function SwitchTrack({
   );
 }
 
-export interface SwitchProps extends Omit<AriaSwitchProps, "children"> {
+export interface SwitchProps extends Omit<AriaSwitchProps, "children" | "ref"> {
   children?: ReactNode;
   size?: SwitchSize;
   shape?: SwitchShape;
-  ref?: Ref<HTMLLabelElement>;
 }
 
-export function Switch({ className, children, size = "md", shape = "pill", ref, ...props }: SwitchProps) {
+export const Switch = forwardRef<HTMLLabelElement, SwitchProps>(function Switch(
+  { className, children, size = "md", shape = "pill", ...props },
+  ref,
+) {
   return (
     <AriaSwitch
       ref={ref}
@@ -134,4 +136,5 @@ export function Switch({ className, children, size = "md", shape = "pill", ref, 
       )}
     </AriaSwitch>
   );
-}
+});
+Switch.displayName = "Switch";

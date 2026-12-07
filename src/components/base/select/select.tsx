@@ -1,7 +1,7 @@
 "use client";
 
-import { createContext, useContext, useRef, useState } from "react";
-import type { ReactNode, Ref } from "react";
+import { createContext, forwardRef, useContext, useRef, useState } from "react";
+import type { ForwardedRef, ReactNode, Ref } from "react";
 import {
   Button as AriaButton,
   ListBox as AriaListBox,
@@ -48,7 +48,7 @@ export type SelectSize = "sm" | "md";
 const SelectSizeContext = createContext<SelectSize>("md");
 
 export interface SelectProps<T extends object>
-  extends Omit<AriaSelectProps<T>, "children"> {
+  extends Omit<AriaSelectProps<T>, "children" | "ref"> {
   /** Trigger width. Defaults to hug content; the menu uses the shared 266px width. */
   className?: string;
   triggerClassName?: string;
@@ -61,20 +61,21 @@ export interface SelectProps<T extends object>
   /** Customise the trigger's rendered value (e.g. a compact flag + dial code).
    *  Falls back to the selected item's own content when omitted. */
   renderValue?: ReactNode | ((values: AriaSelectValueRenderProps<T>) => ReactNode);
-  ref?: Ref<HTMLDivElement>;
 }
 
-export function Select<T extends object>({
-  className,
-  triggerClassName,
-  popoverClassName,
-  size = "md",
-  children,
-  items,
-  renderValue,
-  ref,
-  ...props
-}: SelectProps<T>) {
+function SelectInner<T extends object>(
+  {
+    className,
+    triggerClassName,
+    popoverClassName,
+    size = "md",
+    children,
+    items,
+    renderValue,
+    ...props
+  }: SelectProps<T>,
+  ref: ForwardedRef<HTMLDivElement>,
+) {
   // The popover is `isNonModal`: react-aria's modal scroll lock puts
   // `overflow: hidden` on <html>, which — with this app's `h-full` root —
   // collapses the page scroll position and visibly yanks the sticky
@@ -157,6 +158,11 @@ export function Select<T extends object>({
     </AriaSelect>
   );
 }
+
+export const Select = forwardRef(SelectInner) as (<T extends object>(
+  props: SelectProps<T> & { ref?: Ref<HTMLDivElement> },
+) => ReactNode) & { displayName?: string };
+Select.displayName = "Select";
 
 export interface SelectItemProps extends Omit<AriaListBoxItemProps, "children"> {
   children?: ReactNode;

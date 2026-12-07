@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode, Ref } from "react";
+import { forwardRef, type ReactNode } from "react";
 import Info from "lucide-react/dist/esm/icons/info";
 import type { LabelProps as AriaLabelProps } from "react-aria-components";
 import { Label as AriaLabel } from "react-aria-components";
@@ -21,27 +21,23 @@ import { cx } from "@/utils/cx";
  * wire up here).
  */
 
-export interface LabelProps extends AriaLabelProps {
+export interface LabelProps extends Omit<AriaLabelProps, "ref"> {
   children: ReactNode;
   isRequired?: boolean;
   /** Reserved for invalid-aware styling (asterisk color, etc.) once we need it. */
   isInvalid?: boolean;
   /** Show the info icon next to the label. */
   tooltip?: boolean | string;
-  ref?: Ref<HTMLLabelElement>;
 }
 
-export function Label({
-  isRequired = false,
-  isInvalid: _isInvalid,
-  tooltip,
-  className,
-  children,
-  ...props
-}: LabelProps) {
+export const Label = forwardRef<HTMLLabelElement, LabelProps>(function Label(
+  { isRequired = false, isInvalid: _isInvalid, tooltip, className, children, ...props },
+  ref,
+) {
   void _isInvalid;
   return (
     <AriaLabel
+      ref={ref}
       data-label="true"
       {...props}
       className={cx(
@@ -67,4 +63,5 @@ export function Label({
       )}
     </AriaLabel>
   );
-}
+});
+Label.displayName = "Label";

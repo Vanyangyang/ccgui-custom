@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -79,5 +79,36 @@ describe("内置插件开发 skill", () => {
     const sdkDoc = buildCreatorSkillFiles(repoRoot).find((f) => f.path.endsWith("sdk-api.md"));
     expect(sdkDoc, "sdk-api.md 生成物缺失").toBeDefined();
     expect(sdkDoc!.content).not.toMatch(/20\d\d-\d\d-\d\dT\d\d:/);
+  });
+});
+
+describe("随包内置 skills 契约", () => {
+  const bundledRoot = path.join(repoRoot, "src-tauri/resources/skills");
+  const skillDirs = readdirSync(bundledRoot, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+
+  it("包含必需的内置 skill 目录", () => {
+    expect(skillDirs).toEqual(
+      expect.arrayContaining(["ccgui-collab", "ccgui-plugin-creator", "ccgui-self-update"]),
+    );
+  });
+
+  it.each(skillDirs)("%s/SKILL.md 拥有合法单行 frontmatter 且 name 与目录名一致", (skillId) => {
+    const file = path.join(bundledRoot, skillId, "SKILL.md");
+    expect(existsSync(file), `缺少 ${skillId}/SKILL.md`).toBe(true);
+    const content = readFileSync(file, "utf8");
+    const frontmatter = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    expect(frontmatter, `${skillId}/SKILL.md 缺少 YAML frontmatter`).not.toBeNull();
+    const meta = frontmatter![1]!;
+    const nameMatch = meta.match(/^name:\s*(.+?)\s*$/m);
+    expect(nameMatch?.[1], `${skillId}/SKILL.md frontmatter name 必须等于目录名`).toBe(skillId);
+    const descMatch = meta.match(/^description:\s*(.+?)\s*$/m);
+    expect(descMatch?.[1], `${skillId}/SKILL.md 缺少 description`).toBeTruthy();
+    expect(
+      descMatch![1]!.startsWith("|") || descMatch![1]!.startsWith(">"),
+      `${skillId}/SKILL.md description 必须单行书写，避免 CLI 逐行解析截断`,
+    ).toBe(false);
   });
 });

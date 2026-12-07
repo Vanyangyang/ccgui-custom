@@ -2,6 +2,7 @@
 
 import {
   createContext,
+  forwardRef,
   useContext,
   useMemo,
   useState,
@@ -115,7 +116,7 @@ TextField.displayName = "TextField";
 /*  InputBase                                                                  */
 /* -------------------------------------------------------------------------- */
 
-export interface InputBaseProps extends Omit<AriaInputProps, "size" | "className"> {
+export interface InputBaseProps extends Omit<AriaInputProps, "size" | "className" | "ref"> {
   size?: InputSize;
   className?: string;
   leadingIcon?: IconComponent;
@@ -124,8 +125,6 @@ export interface InputBaseProps extends Omit<AriaInputProps, "size" | "className
   leadingAddon?: ReactNode;
   /** Class for the field shell. */
   fieldClassName?: string;
-  /** Ref to the <input> element. */
-  ref?: Ref<HTMLInputElement>;
   /** Ref to the field shell wrapper. */
   groupRef?: Ref<HTMLDivElement>;
 }
@@ -166,17 +165,19 @@ const inputStyles = sortCx({
   icon: "size-5 shrink-0",
 });
 
-export function InputBase({
-  size: sizeProp,
-  leadingIcon: Leading,
-  trailingIcon: Trailing,
-  leadingAddon,
-  fieldClassName,
-  className,
+export const InputBase = forwardRef<HTMLInputElement, InputBaseProps>(function InputBase(
+  {
+    size: sizeProp,
+    leadingIcon: Leading,
+    trailingIcon: Trailing,
+    leadingAddon,
+    fieldClassName,
+    className,
+    groupRef,
+    ...inputProps
+  },
   ref,
-  groupRef,
-  ...inputProps
-}: InputBaseProps) {
+) {
   const ctx = useContext(TextFieldContext);
   const { t } = useTranslation();
   const size: InputSize = sizeProp ?? ctx.size ?? "medium";
@@ -256,7 +257,7 @@ export function InputBase({
       </div>
     </AriaGroup>
   );
-}
+});
 
 InputBase.displayName = "InputBase";
 
@@ -265,7 +266,7 @@ InputBase.displayName = "InputBase";
 /* -------------------------------------------------------------------------- */
 
 export interface InputProps
-  extends Omit<TextFieldProps, "children">,
+  extends Omit<TextFieldProps, "children" | "ref">,
     Pick<
       InputBaseProps,
       | "leadingIcon"
@@ -274,7 +275,6 @@ export interface InputProps
       | "list"
       | "fieldClassName"
       | "groupRef"
-      | "ref"
     > {
   label?: ReactNode;
   hint?: ReactNode;
@@ -283,21 +283,23 @@ export interface InputProps
   placeholder?: string;
 }
 
-export function Input({
-  label,
-  hint,
-  tooltip,
-  placeholder,
-  leadingIcon,
-  trailingIcon,
-  leadingAddon,
-  list,
-  fieldClassName,
+export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
+  {
+    label,
+    hint,
+    tooltip,
+    placeholder,
+    leadingIcon,
+    trailingIcon,
+    leadingAddon,
+    list,
+    fieldClassName,
+    groupRef,
+    className,
+    ...textFieldProps
+  },
   ref,
-  groupRef,
-  className,
-  ...textFieldProps
-}: InputProps) {
+) {
   return (
     <TextField
       {...textFieldProps}
@@ -339,6 +341,6 @@ export function Input({
       )}
     </TextField>
   );
-}
+});
 
 Input.displayName = "Input";

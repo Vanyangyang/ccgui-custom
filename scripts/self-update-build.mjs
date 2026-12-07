@@ -307,7 +307,9 @@ async function buildLocked(options, hooks) {
   const manifest = json(path.join(root, '.custom/manifest.json'));
   if (!Number.isSafeInteger(manifest.patchRevision) || manifest.patchRevision < 0) throw new Error('Invalid custom patch revision');
   const version = `${json(path.join(root, 'package.json')).version}+protected.${manifest.patchRevision}`;
-  const env = buildEnvironment(hooks.env ?? process.env);
+  const hostEnv = hooks.env ?? process.env;
+  const env = buildEnvironment(hostEnv);
+  const legacyCursorPlaceholder = hostEnv.CCGUI_SELF_UPDATE_FRONTEND_INDEX_ONLY !== '1';
   const run = hooks.run ?? execute;
   const timings = { typecheck: 0, frontend: 0, native: 0, probe: 0, verifyProbe: 0, package: 0, cacheValidation: 0 };
   const stage = async (name, callback) => {
@@ -425,7 +427,12 @@ async function buildLocked(options, hooks) {
   const resources = path.join(cacheRoot, `.resources-${randomUUID()}`);
   fs.mkdirSync(resources);
   copyTree(path.join(checkSource, 'src-tauri/resources'), resources);
-  const result = await stage('package', () => packageLocal({ mode: 'working-tree', exe: executable, resources, frontend: path.join(frontend.directory, 'payload'), frontendFingerprint: nativeFingerprint, output, releaseId: options.releaseId, version, schemaHash: probe.schemaHash, batchFile: frozenBatchFile }));
+  const result = await stage('package', () => packageLocal({
+    mode: 'working-tree', exe: executable, resources,
+    frontend: path.join(frontend.directory, 'payload'), frontendFingerprint: nativeFingerprint,
+    legacyCursorPlaceholder, output, releaseId: options.releaseId, version,
+    schemaHash: probe.schemaHash, batchFile: frozenBatchFile,
+  }));
   unchanged();
   verifyArtifact(native.directory, nativeFingerprint);
   verifyArtifact(frontend.directory, frontendFingerprint);

@@ -215,11 +215,22 @@ export function packageLocal(options) {
     if (!plain(frontend).isDirectory()) throw new Error('Frontend must be an explicit directory');
     const previousTotal = total;
     walk(frontend, 'frontend');
-    if (!sources.has('frontend/index.html') || !sources.has('frontend/cursor.html')) throw new Error('Frontend requires index.html and cursor.html');
+    if (!sources.has('frontend/index.html')) throw new Error('Frontend requires index.html');
+    const retiredEntryPoint = 'frontend/cursor.html';
+    if (options.legacyCursorPlaceholder && !sources.has(retiredEntryPoint)) {
+      if ([...folded.keys()].some(key => key === retiredEntryPoint || key.startsWith(retiredEntryPoint + '/'))) {
+        throw new Error('Legacy frontend entry point collides with an input path');
+      }
+      // Older hosts require this manifest member to stage the candidate.
+      // The native Cua Driver owns its cursor and never opens this page.
+      const data = Buffer.from('<!doctype html>\n');
+      total += data.length;
+      sources.set(retiredEntryPoint, { data, bytes: data.length, sha256: hash(data) });
+    }
     if (total - previousTotal > 128 * 1024 * 1024) throw new Error('Frontend exceeds the native 128 MiB snapshot limit');
     const data = Buffer.from(`${JSON.stringify({ formatVersion: 1, nativeFingerprint: options.frontendFingerprint }, null, 2)}\n`);
     total += data.length;
-    if (sources.size + 2 > limits.maxFiles || total > limits.maxBytes) throw new Error('Package exceeds file count or total bytes limit');
+    if (sources.size + 3 > limits.maxFiles || total > limits.maxBytes) throw new Error('Package exceeds file count or total bytes limit');
     sources.set('frontend-manifest.json', { data, bytes: data.length, sha256: hash(data) });
   }
   // Reject case aliases of directory prefixes even on a case-sensitive host.

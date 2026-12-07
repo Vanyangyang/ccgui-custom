@@ -1,8 +1,8 @@
-import type {
-  ButtonHTMLAttributes,
-  ComponentType,
-  ReactNode,
-  Ref,
+import {
+  forwardRef,
+  type ButtonHTMLAttributes,
+  type ComponentType,
+  type ReactNode,
 } from "react";
 import { cx, sortCx } from "@/utils/cx";
 
@@ -62,7 +62,6 @@ export interface ButtonProps
   leadingIcon?: IconComponent;
   trailingIcon?: IconComponent;
   children?: ReactNode;
-  ref?: Ref<HTMLButtonElement>;
 }
 
 const styles = sortCx({
@@ -133,18 +132,20 @@ const styles = sortCx({
   },
 });
 
-export function Button({
-  variant = "primary",
-  size = "medium",
-  iconOnly = false,
-  leadingIcon: Leading,
-  trailingIcon: Trailing,
-  children,
-  className,
-  type = "button",
+export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
+  {
+    variant = "primary",
+    size = "medium",
+    iconOnly = false,
+    leadingIcon: Leading,
+    trailingIcon: Trailing,
+    children,
+    className,
+    type = "button",
+    ...props
+  },
   ref,
-  ...props
-}: ButtonProps) {
+) {
   return (
     <button
       ref={ref}
@@ -171,4 +172,5 @@ export function Button({
       ) : null}
     </button>
   );
-}
+});
+Button.displayName = "Button";

@@ -66,7 +66,6 @@ function fixture(t) {
       const destination = args[args.indexOf('--outDir') + 1];
       assert.ok(path.isAbsolute(destination)); assert.ok(pathIdentity(destination).startsWith(pathIdentity(path.join(fs.realpathSync.native(root), '.artifacts/self-update-cache/.building-frontend-'))));
       fs.writeFileSync(path.join(destination, 'index.html'), '<html>fixture</html>');
-      fs.writeFileSync(path.join(destination, 'cursor.html'), '<html>cursor</html>');
       put('dist/index.html', '<html>unrelated concurrent build</html>');
     }
     return '';
@@ -116,6 +115,21 @@ test('verified cache reuses bytes but records the current frozen batch', async t
   assert.ok(second.totalMs >= 0); assert.ok(second.timings.cacheValidation >= 0);
   assert.equal(second.timings.native, 0); assert.equal(second.timings.frontend, 0);
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, '.artifacts/self-update-cache/tauri-self-update.json'))).build.frontendDist, '../scripts/self-update-shell');
+});
+test('only an older update host gets a generated empty cursor entry', async t => {
+  const f = fixture(t);
+  const first = await buildSelfUpdate(f.options(), f.hooks);
+  const cursor = 'frontend/cursor.html';
+  const bytes = fs.readFileSync(path.join(first.packageRoot, cursor), 'utf8');
+  const manifest = JSON.parse(fs.readFileSync(path.join(first.packageRoot, 'manifest.json'), 'utf8'));
+  assert.equal(bytes, '<!doctype html>\n');
+  assert.equal(manifest.files.find(file => file.path === cursor).bytes, Buffer.byteLength(bytes));
+  f.hooks.env = { CCGUI_SELF_UPDATE_FRONTEND_INDEX_ONLY: '1' };
+  const second = await buildSelfUpdate(f.options(), f.hooks);
+  assert.equal(second.cacheHit, true, 'the compatibility entry must not contaminate compiled assets');
+  assert.equal(fs.existsSync(path.join(second.packageRoot, cursor)), false);
+  const current = JSON.parse(fs.readFileSync(path.join(second.packageRoot, 'manifest.json'), 'utf8'));
+  assert.ok(!current.files.some(file => file.path === cursor));
 });
 test('content changes, new untracked files, deletions and tool versions invalidate cache', async t => {
   const f = fixture(t);

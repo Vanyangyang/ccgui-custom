@@ -1,8 +1,8 @@
-import type {
-  ButtonHTMLAttributes,
-  ComponentType,
-  ReactNode,
-  Ref,
+import {
+  forwardRef,
+  type ButtonHTMLAttributes,
+  type ComponentType,
+  type ReactNode,
 } from "react";
 import { cx, sortCx } from "@/utils/cx";
 
@@ -37,7 +37,6 @@ export interface IconButtonProps
   children?: ReactNode;
   /** Accessible name — required since there is no visible label. */
   "aria-label": string;
-  ref?: Ref<HTMLButtonElement>;
 }
 
 const styles = sortCx({
@@ -62,15 +61,10 @@ const styles = sortCx({
   },
 });
 
-export function IconButton({
-  icon: Icon,
-  size = "medium",
-  className,
-  type = "button",
-  children,
+export const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(function IconButton(
+  { icon: Icon, size = "medium", className, type = "button", children, ...props },
   ref,
-  ...props
-}: IconButtonProps) {
+) {
   return (
     <button
       ref={ref}
@@ -81,4 +75,5 @@ export function IconButton({
       {children ?? <Icon className={styles.icon[size]} aria-hidden />}
     </button>
   );
-}
+});
+IconButton.displayName = "IconButton";

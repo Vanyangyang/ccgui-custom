@@ -180,10 +180,20 @@ test('the declared verification stages are consistent', () => {
   const library = stages.find(item => item.id === 'native-library');
   assert.deepEqual(library.args.slice(library.args.indexOf('--') + 1), [...NATIVE_TEST_AREAS, '--skip', 'assistant_notices']);
   assert.deepEqual(stages.find(item => item.id === 'native-assistant-notices').args.slice(2), ['assistant_notices', '--lib', '--', '--test-threads=1']);
-  // Every test file the verification relies on is executed by some stage.
-  const executed = stages.flatMap(item => item.args).filter(arg => /^(?:scripts|tests)\/.*\.test\.(?:mjs|ts)$/.test(arg));
-  const maintenanceTests = fs.readdirSync(path.dirname(fileURLToPath(import.meta.url))).filter(name => /^custom-maintain.*\.test\.mjs$/.test(name)).map(name => `scripts/${name}`);
-  for (const file of [...maintenanceTests, 'scripts/self-update-build.test.mjs', 'scripts/release-compiler.test.mjs', 'scripts/check-stages.test.mjs', 'scripts/isolated-build.test.mjs', 'scripts/native-path-scan.test.mjs', 'tests/privacy-boundary.test.ts']) assert.ok(executed.includes(file), file);
+  // Every test file under tests/ and scripts/ is executed by some stage so no
+  // orphan test silently stops running.
+  const executed = new Set(stages.flatMap(item => item.args).filter(arg => /^(?:scripts|tests)\/.*\.test\.(?:mjs|ts)$/.test(arg)));
+  const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
+  const repoRoot = path.resolve(scriptsDir, '..');
+  const scriptTests = fs.readdirSync(scriptsDir, { recursive: true, encoding: 'utf8' })
+    .filter(name => name.endsWith('.test.mjs'))
+    .map(name => `scripts/${name.replace(/\\/g, '/')}`);
+  const rootContractTests = fs.readdirSync(path.join(repoRoot, 'tests'), { encoding: 'utf8' })
+    .filter(name => name.endsWith('.test.ts'))
+    .map(name => `tests/${name}`);
+  assert.ok(scriptTests.length >= 16);
+  assert.ok(rootContractTests.length >= 9);
+  for (const file of [...scriptTests, ...rootContractTests]) assert.ok(executed.has(file), `orphan test not wired into checkStages: ${file}`);
 });
 
 test('scheduling defaults scale with the machine and respect explicit settings', () => {
@@ -257,6 +267,11 @@ test('installer config skips only the standard duplicate typecheck and preserves
   assert.deepEqual(installerBuildConfig(directory, { typesVerified: true }), {
     ...config, version: '1.1.1+protected.42', build: { ...config.build, beforeBuildCommand: 'node node_modules/vite/bin/vite.js build' },
   });
+  write('package.json', { ...pkg, scripts: { build: 'tsc --noEmit && tsc --noEmit -p packages/plugin-sdk/tsconfig.json && tsc --noEmit -p packages/plugin-ui/tsconfig.json && vite build' } });
+  assert.deepEqual(installerBuildConfig(directory, { typesVerified: true }), {
+    ...config, version: '1.1.1+protected.42', build: { ...config.build, beforeBuildCommand: 'node node_modules/vite/bin/vite.js build' },
+  });
+  write('package.json', pkg);
   for (const hook of ['node custom-build.mjs', null]) {
     write('.custom/tauri.json', { ...config, build: { ...config.build, beforeBuildCommand: hook } });
     assert.equal(installerBuildConfig(directory, { typesVerified: true }).build.beforeBuildCommand, hook);

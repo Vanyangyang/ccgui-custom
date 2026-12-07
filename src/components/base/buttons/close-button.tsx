@@ -1,4 +1,4 @@
-import type { ButtonHTMLAttributes, Ref } from "react";
+import { forwardRef, type ButtonHTMLAttributes } from "react";
 import { cx, sortCx } from "@/utils/cx";
 
 /**
@@ -34,7 +34,6 @@ export interface CloseButtonProps
   size?: CloseButtonSize;
   /** Accessible name — required since there is no visible label. */
   "aria-label": string;
-  ref?: Ref<HTMLButtonElement>;
 }
 
 const GLYPH_SIZE: Record<CloseButtonSize, number> = {
@@ -77,13 +76,10 @@ const styles = sortCx({
   },
 });
 
-export function CloseButton({
-  size = "xs",
-  className,
-  type = "button",
+export const CloseButton = forwardRef<HTMLButtonElement, CloseButtonProps>(function CloseButton(
+  { size = "xs", className, type = "button", ...props },
   ref,
-  ...props
-}: CloseButtonProps) {
+) {
   const glyph = GLYPH_SIZE[size];
   const strokeWidth = STROKE_WIDTH[size];
   const inset = GLYPH_INSET[size];
@@ -111,4 +107,5 @@ export function CloseButton({
       </svg>
     </button>
   );
-}
+});
+CloseButton.displayName = "CloseButton";

@@ -108,9 +108,13 @@ export function checkStages(workers = vitestWorkers()) {
   return [
     { id: 'privacy-boundary', label: 'privacy boundary', phase: 'quick', scope: 'all', always: true, exe: node, args: ['--experimental-strip-types', '--test', 'tests/privacy-boundary.test.ts'] },
     { id: 'native-build-paths', label: 'native build paths', phase: 'quick', scope: 'all', always: true, exe: node, args: ['scripts/native-path-scan.mjs'] },
+    { id: 'platform-contracts', label: 'platform and release contracts', phase: 'quick', scope: 'all', exe: node, args: ['--experimental-strip-types', '--test', 'tests/platform-build.test.ts', 'tests/release-version-sync.test.ts', 'tests/doc-spec-contract.test.ts'] },
+    { id: 'frontend-contracts', label: 'frontend contracts', phase: 'quick', scope: 'frontend', exe: node, args: ['--experimental-strip-types', '--test', 'tests/cached-highlight.test.ts', 'tests/chat-performance.test.ts', 'tests/codex-desktop-outcome.test.ts', 'tests/mission-conditions.test.ts', 'tests/relay-profile-worker.test.ts', 'tests/stream-reveal.test.ts', 'tests/throttled-text.test.ts'] },
     { id: 'release-compiler', label: 'release compiler privacy', phase: 'quick', scope: 'scripts', exe: node, args: ['--test', 'scripts/release-compiler.test.mjs'] },
     { id: 'self-update-build', label: 'self-update build safety', phase: 'quick', scope: 'scripts', exe: node, args: ['--test', 'scripts/self-update-build.test.mjs', 'scripts/native-path-scan.test.mjs'] },
     { id: 'types', label: 'types', phase: 'quick', scope: 'frontend', exe: node, args: ['node_modules/typescript/bin/tsc', '--noEmit', '--incremental', '--tsBuildInfoFile', 'artifacts/types.tsbuildinfo'] },
+    { id: 'plugin-sdk-types', label: 'plugin-sdk types', phase: 'quick', scope: 'frontend', exe: node, args: ['node_modules/typescript/bin/tsc', '--noEmit', '-p', 'packages/plugin-sdk/tsconfig.json'] },
+    { id: 'plugin-ui-types', label: 'plugin-ui types', phase: 'quick', scope: 'frontend', exe: node, args: ['node_modules/typescript/bin/tsc', '--noEmit', '-p', 'packages/plugin-ui/tsconfig.json'] },
     // The database contract fails fastest here; an incompatible schema needs an
     // offline installation, so it must not surface only after packaging.
     cargo('native-schema-contract', 'native schema contract', ['task_worker::tests::schema_', '--lib']),
@@ -123,6 +127,8 @@ export function checkStages(workers = vitestWorkers()) {
     { id: 'vitest', label: 'vitest', phase: 'full', scope: 'frontend', exe: node, args: [...vitest, '--maxWorkers', workers], keyArgs: vitest },
     // Node runs these files in parallel; tests inside one file run one after another.
     { id: 'maintenance', label: 'maintenance safety', phase: 'full', scope: 'tooling', exe: node, args: ['--test', 'scripts/custom-maintain.test.mjs', 'scripts/custom-maintain-install.test.mjs', 'scripts/custom-maintain-install-failures.test.mjs', 'scripts/check-stages.test.mjs', 'scripts/isolated-build.test.mjs'] },
+    { id: 'script-tests', label: 'script safety', phase: 'full', scope: 'scripts', exe: node, args: ['--test', 'scripts/agy-vertex-credits.test.mjs', 'scripts/live-update-package.test.mjs', 'scripts/sync-agy-models.test.mjs', 'scripts/live-update-smoke-mcp.test.mjs', 'scripts/live-update-smoke-remote.test.mjs', 'scripts/test-live-update-smoke.test.mjs', 'scripts/test-plugin-management.test.mjs', 'scripts/test-plugin-update-close.test.mjs', 'scripts/test-plugin-window-smoke.test.mjs'] },
+    { id: 'task-replay', label: 'task replay', phase: 'full', scope: 'tooling', exe: node, args: ['--test', 'scripts/task-replay/api.test.mjs', 'scripts/task-replay/cli.test.mjs', 'scripts/task-replay/report.test.mjs', 'scripts/task-replay/runner.test.mjs', 'scripts/task-replay/schema.test.mjs', 'scripts/task-replay/snapshot.test.mjs', 'scripts/task-replay/tools.test.mjs'] },
   ];
 }
 // One cache per checkout; both phases of a release share it.
@@ -196,7 +202,11 @@ export function installerBuildConfig(root = ROOT, { typesVerified = false } = {}
   let hook = base.build?.beforeBuildCommand;
   for (const overlay of overlays) if (Object.hasOwn(overlay.build ?? {}, 'beforeBuildCommand')) hook = overlay.build.beforeBuildCommand;
   const lifecycleHooks = Object.hasOwn(pkg.scripts ?? {}, 'prebuild') || Object.hasOwn(pkg.scripts ?? {}, 'postbuild');
-  if (typesVerified && hook === 'npm run build' && pkg.scripts?.build === 'tsc --noEmit && vite build' && !lifecycleHooks) {
+  const standardBuildScripts = new Set([
+    'tsc --noEmit && vite build',
+    'tsc --noEmit && tsc --noEmit -p packages/plugin-sdk/tsconfig.json && tsc --noEmit -p packages/plugin-ui/tsconfig.json && vite build',
+  ]);
+  if (typesVerified && hook === 'npm run build' && standardBuildScripts.has(pkg.scripts?.build) && !lifecycleHooks) {
     config.build = { ...config.build, beforeBuildCommand: 'node node_modules/vite/bin/vite.js build' };
   }
   return config;
@@ -226,8 +236,8 @@ async function buildArtifacts(jobs, { typesVerified = false } = {}) {
 async function build() {
   const head = verifiedHead(ROOT);
   const session = verificationSession(production, head, false);
-  const types = checkStages().find(stage => stage.id === 'types');
-  const built = await buildArtifacts(undefined, { typesVerified: verificationStageReusable(session, types) });
+  const typeStages = checkStages().filter(stage => ['types', 'plugin-sdk-types', 'plugin-ui-types'].includes(stage.id));
+  const built = await buildArtifacts(undefined, { typesVerified: typeStages.length > 0 && typeStages.every(stage => verificationStageReusable(session, stage)) });
   const report = recordBuild(production, built.version, built.startedAt);
   console.log(JSON.stringify({ built: true, version: built.version, commit: head, report: report.reportPath, log: built.logPath }));
 }
@@ -238,7 +248,10 @@ async function build() {
 // check has passed.
 export async function orchestrateRelease({ runQuick, runFull, startBuild, finish, record, parallel = true, announce = event => console.log(JSON.stringify(event)) }) {
   const quick = await runQuick();
-  const buildOptions = { typesVerified: quick.some(stage => stage.id === 'types' && (stage.status === 'ran' || stage.status === 'reused')) };
+  const typeIds = ['types', 'plugin-sdk-types', 'plugin-ui-types'];
+  const presentTypes = quick.filter(stage => typeIds.includes(stage.id));
+  const passed = stage => stage.status === 'ran' || stage.status === 'reused';
+  const buildOptions = { typesVerified: presentTypes.some(stage => stage.id === 'types') && presentTypes.every(passed) };
   if (!parallel) {
     finish([...quick, ...await runFull()]);
     return record(await startBuild(buildOptions));

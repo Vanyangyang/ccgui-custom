@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { ComponentType, HTMLAttributes, ReactNode, Ref } from "react";
+import { forwardRef, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { ComponentType, HTMLAttributes, ReactNode } from "react";
 import { useSettingsAnchorFlash } from "@/components/application/settings/settings-rows";
 import { cx, sortCx } from "@/utils/cx";
 
@@ -69,11 +69,12 @@ type Thumb = {
   variant: PillTabVariant;
 };
 
-export interface PillTabListProps extends HTMLAttributes<HTMLDivElement> {
-  ref?: Ref<HTMLDivElement>;
-}
+export interface PillTabListProps extends HTMLAttributes<HTMLDivElement> {}
 
-export function PillTabList({ children, className, ref, ...props }: PillTabListProps) {
+export const PillTabList = forwardRef<HTMLDivElement, PillTabListProps>(function PillTabList(
+  { children, className, ...props },
+  ref,
+) {
   const innerRef = useRef<HTMLDivElement | null>(null);
   const [thumb, setThumb] = useState<Thumb | null>(null);
 
@@ -156,7 +157,8 @@ export function PillTabList({ children, className, ref, ...props }: PillTabListP
       {children}
     </div>
   );
-}
+});
+PillTabList.displayName = "PillTabList";
 
 export function PillTab({
   variant = "blue",
