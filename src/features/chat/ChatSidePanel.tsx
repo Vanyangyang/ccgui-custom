@@ -2,6 +2,7 @@ import { useTranslation } from "react-i18next";
 import { PluginBoundary } from "@/features/plugins/boundary/PluginBoundary";
 import { pluginIdFromRegistryKey } from "@ccgui/plugin-sdk";
 import { cx } from "@/utils/cx";
+import { ChatPanelHeader } from "./ChatPanelHeader";
 import { ChangesTab } from "./panel-tabs";
 import { resolveActivePanelTab, useSortedPanelTabs } from "./use-panel-tabs";
 import type { ActiveSession } from "./store";
@@ -13,6 +14,7 @@ export function ChatSidePanel({
   panelCollapsed,
   dragging,
   panelTab,
+  onPanelTabChange,
   onResizeStart,
   overlay = false,
 }: {
@@ -22,6 +24,7 @@ export function ChatSidePanel({
   panelCollapsed: boolean;
   dragging: "sidebar" | "panel" | null;
   panelTab: string;
+  onPanelTabChange: (tab: string) => void;
   onResizeStart: (e: React.PointerEvent) => void;
   overlay?: boolean;
 }) {
@@ -34,6 +37,8 @@ export function ChatSidePanel({
   return (
     <div
       ref={panelRef}
+      aria-hidden={panelCollapsed || undefined}
+      {...(panelCollapsed ? { inert: "" } : {})}
       className={cx(
         overlay
           ? "absolute inset-y-0 right-0 z-20 max-w-full shadow-xl"
@@ -74,6 +79,7 @@ export function ChatSidePanel({
           !panelCollapsed && "border-l",
         )}
       >
+        <ChatPanelHeader panelTab={panelTab} onPanelTabChange={onPanelTabChange} />
         {panelTabs.map((tab) => {
           const TabComponent = tab.component;
           const panel = tab.id === "changes" && TabComponent === ChangesTab ? (

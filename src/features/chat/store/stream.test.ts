@@ -1,7 +1,10 @@
 // @vitest-environment node
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Message } from "@/lib/ipc";
-import { appendToolMessage, applyStreamParts, settleLiveRows, EMPTY_SESSION, type BySessionSlice } from "./stream";
+import {
+  appendToolMessage, applyStreamParts, bufferStreamPart, captureStreamRuntime, EMPTY_SESSION,
+  restoreStreamRuntime, scheduleDeltaFlush, settleLiveRows, type BySessionSlice,
+} from "./stream";
 
 function harness() {
   let state: BySessionSlice = { bySession: { k: { ...EMPTY_SESSION, messages: [] } } };
@@ -11,6 +14,7 @@ function harness() {
   return {
     set,
     messages: () => state.bySession.k.messages,
+    sessions: () => state.bySession,
   };
 }
 
@@ -92,5 +96,56 @@ describe("applyStreamParts / settleLiveRows contract", () => {
   it("settleLiveRows clears every live flag", () => {
     const result = applyStreamParts([], [{ kind: "delta", text: "hello" }], null);
     expect(settleLiveRows(result).every((m) => !m.live)).toBe(true);
+  });
+});
+
+describe("stream flush scheduling", () => {
+  function controlFrames() {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
+    return frames;
+  }
+
+  afterEach(() => {
+    restoreStreamRuntime({ routes: [], activity: [], pending: [] });
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("prioritizes the selected conversation and yields with background work still queued", () => {
+    const frames = controlFrames();
+    const h = harness();
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => (now += 10));
+    for (const key of ["one", "two", "three", "active"]) {
+      bufferStreamPart(key, "delta", key, null);
+    }
+    scheduleDeltaFlush(h.set, () => "active");
+    frames.shift()!(0);
+    expect(Object.keys(h.sessions()).slice(1, 2)).toEqual(["active"]);
+    expect(captureStreamRuntime().pending.length).toBeGreaterThan(0);
+    // Another foreground delta must not starve the oldest pending background session.
+    bufferStreamPart("active", "delta", " again", null);
+    for (const frame of frames.splice(0)) frame(16);
+    expect(h.sessions().active.messages[0].text).toBe("active again");
+    expect(h.sessions().one.messages[0].text).toBe("one");
+    for (let step = 0; step < 4 && frames.length; step++) frames.shift()!(32 + 16 * step);
+    expect(captureStreamRuntime().pending).toEqual([]);
+    expect(h.sessions().three.messages[0].text).toBe("three");
+  });
+
+  it("keeps tool boundaries and exact Unicode text when the fallback timer drains the queue", () => {
+    controlFrames();
+    const h = harness();
+    bufferStreamPart("k", "delta", "你好👩‍🚀", null);
+    scheduleDeltaFlush(h.set, () => null);
+    appendToolMessage(h.set, "k", "Read", null);
+    bufferStreamPart("k", "delta", "完整输出😀", null);
+    vi.runOnlyPendingTimers();
+    expect(h.messages().map(message => [message.role, message.text])).toEqual([
+      ["assistant", "你好👩‍🚀"], ["tool", "Read"], ["assistant", "完整输出😀"],
+    ]);
   });
 });

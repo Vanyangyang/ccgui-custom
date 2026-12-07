@@ -13,7 +13,18 @@ const PANEL_COLLAPSED_KEY = "ccgui-next.panelCollapsed";
 const SIDEBAR_COLLAPSED_KEY = "ccgui-next.sidebarCollapsed";
 const PANEL_WIDTH_KEY = "ccgui-next.panelWidth";
 const SIDEBAR_WIDTH_KEY = "ccgui-next.sidebarWidth";
-let checkpointPanelTab = "files";
+export const PANEL_TAB_KEY = "ccgui-next.panelTab:v1";
+
+function readStoredPanelTab(): string {
+  try {
+    const raw = localStorage.getItem(PANEL_TAB_KEY)?.trim();
+    return raw ? raw : "files";
+  } catch {
+    return "files";
+  }
+}
+
+let checkpointPanelTab = readStoredPanelTab();
 let checkpointDragging = false;
 const panelListeners = new Set<() => void>();
 const panelGuards = new Set<(value: string) => void>();
@@ -27,6 +38,7 @@ export function setLayoutPanelRuntime(value: string | ((previous: string) => str
   for (const guard of panelGuards) guard(next);
   if (next === checkpointPanelTab) return;
   checkpointPanelTab = next;
+  writeStored(PANEL_TAB_KEY, next);
   for (const listener of panelListeners) listener();
 }
 
@@ -87,7 +99,6 @@ export function useLayoutPanels() {
   const dragStartX = useRef(0);
   const dragWidth = useRef(PANEL_DEFAULT_WIDTH);
   const panelRef = useRef<HTMLDivElement>(null);
-  const panelHeaderRef = useRef<HTMLDivElement>(null);
   const sidebarRef = useRef<HTMLElement>(null);
   const sidebarResizerRef = useRef<HTMLDivElement>(null);
 
@@ -109,9 +120,6 @@ export function useLayoutPanels() {
     const isPanel = dragging === "panel";
     const sized = isPanel ? panelRef.current : sidebarRef.current;
     const resizer = isPanel ? null : sidebarResizerRef.current;
-    // The panel's titlebar header tracks live drags so its border never
-    // lags the panel edge on pointerup.
-    const header = isPanel ? panelHeaderRef.current : null;
     const min = isPanel ? PANEL_MIN_WIDTH : SIDEBAR_MIN_WIDTH;
     const max = isPanel ? PANEL_MAX_WIDTH : SIDEBAR_MAX_WIDTH;
     const onMove = (e: PointerEvent) => {
@@ -123,7 +131,6 @@ export function useLayoutPanels() {
       dragWidth.current = next;
       if (sized) sized.style.width = `${next}px`;
       if (resizer) resizer.style.left = `${next}px`;
-      if (header) header.style.width = `${next}px`;
     };
     const onUp = () => {
       checkpointDragging = false;
@@ -160,7 +167,6 @@ export function useLayoutPanels() {
     dragging,
     handleResizeStart,
     panelRef,
-    panelHeaderRef,
     sidebarRef,
     sidebarResizerRef,
   };

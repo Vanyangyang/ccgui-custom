@@ -12,10 +12,12 @@ import type { ComposerPickers } from "@/components/application/ai-chat/use-compo
 export function ComposerPickerMenus({
   isCollapsed,
   workspacePath,
+  engine,
   pickers,
 }: {
   isCollapsed: boolean;
   workspacePath?: string;
+  engine?: string;
   pickers: ComposerPickers;
 }) {
   if (isCollapsed || !workspacePath) return null;
@@ -52,6 +54,7 @@ export function ComposerPickerMenus({
       {slash && (
         <SlashCommandMenu
           root={workspacePath}
+          engine={engine}
           query={slash.query}
           left={slash.left}
           onSelect={handleSlashSelect}

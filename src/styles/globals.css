@@ -1,6 +1,8 @@
 @import "tailwindcss";
 @import "./theme.css";
 @import "./typography.css";
+/* 黑红剪贴（原型）: scoped chat-shell chrome; inert under every other preset. */
+@import "./black-red.css";
 /* Streamdown markdown renderer (file preview): let Tailwind see the utility
  * classes inside the installed packages. Paths resolve from this file to the
  * root node_modules (pnpm symlinks direct deps there). */
@@ -150,6 +152,191 @@
 }
 .composer-file-tag-close:hover {
   color: var(--color-text-primary);
+}
+
+/* Active leading slash command / skill pills (Codex-style highlighted token).
+ * `.composer-slash-tag` lives inside the composer's contentEditable DOM;
+ * `.slash-command-pill` renders inside React surfaces (queue & user bubbles). */
+.composer-slash-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  margin: 0 2px 0 0;
+  background: color-mix(in srgb, var(--color-accent-500) 13%, var(--color-background-primary-default));
+  border: 1px solid color-mix(in srgb, var(--color-accent-500) 36%, transparent);
+  border-radius: 6px;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  color: var(--color-accent-700);
+  user-select: none;
+  vertical-align: middle;
+}
+.composer-slash-tag-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  color: var(--color-accent-600);
+}
+.composer-slash-tag-icon svg {
+  width: 100%;
+  height: 100%;
+}
+.composer-slash-tag-text {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.composer-slash-tag-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  margin-left: 1px;
+  border-radius: 3px;
+  cursor: pointer;
+  color: color-mix(in srgb, var(--color-accent-700) 68%, transparent);
+  transition: color 150ms, background-color 150ms;
+}
+.composer-slash-tag-close:hover {
+  color: var(--color-accent-800);
+  background: color-mix(in srgb, var(--color-accent-500) 16%, transparent);
+}
+
+.dark .composer-slash-tag {
+  background: color-mix(in srgb, var(--color-accent-400) 18%, var(--color-background-tertiary-default));
+  border-color: color-mix(in srgb, var(--color-accent-400) 44%, transparent);
+  color: var(--color-accent-300);
+}
+.dark .composer-slash-tag-icon {
+  color: var(--color-accent-400);
+}
+.dark .composer-slash-tag-close {
+  color: color-mix(in srgb, var(--color-accent-300) 72%, transparent);
+}
+.dark .composer-slash-tag-close:hover {
+  color: var(--color-accent-200);
+  background: color-mix(in srgb, var(--color-accent-400) 20%, transparent);
+}
+
+.slash-command-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  margin-right: 1px;
+  background: color-mix(in srgb, var(--color-accent-500) 13%, var(--color-background-primary-default));
+  border: 1px solid color-mix(in srgb, var(--color-accent-500) 36%, transparent);
+  border-radius: 6px;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-size: 0.86em;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--color-accent-700);
+  vertical-align: baseline;
+}
+.slash-command-pill-compact {
+  padding: 0 5px;
+  border-radius: 5px;
+  font-size: 12px;
+  line-height: 16px;
+  vertical-align: middle;
+}
+.slash-command-pill-icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  color: var(--color-accent-600);
+}
+.slash-command-pill-compact .slash-command-pill-icon {
+  width: 12px;
+  height: 12px;
+}
+.slash-command-pill-text {
+  white-space: nowrap;
+}
+
+.dark .slash-command-pill {
+  background: color-mix(in srgb, var(--color-accent-400) 18%, var(--color-background-tertiary-default));
+  border-color: color-mix(in srgb, var(--color-accent-400) 44%, transparent);
+  color: var(--color-accent-300);
+}
+.dark .slash-command-pill-icon {
+  color: var(--color-accent-400);
+}
+
+/* Inside filled accent user bubbles (mist / warm / aurora / classic), use a
+ * crisp translucent light pill so it stands out against `--color-bubble-user`. */
+.slash-command-pill[data-surface="bubble"] {
+  background: rgb(255 255 255 / 0.20);
+  border-color: rgb(255 255 255 / 0.44);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.10);
+  color: var(--color-bubble-user-foreground);
+}
+.slash-command-pill[data-surface="bubble"] .slash-command-pill-icon {
+  color: var(--color-bubble-user-foreground);
+}
+.dark .slash-command-pill[data-surface="bubble"] {
+  background: rgb(255 255 255 / 0.18);
+  border-color: rgb(255 255 255 / 0.38);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.18);
+}
+
+/* 黑红剪贴（原型）: user bubbles are paper (light) / warm charcoal (dark) rather
+ * than a solid accent fill, so all three surfaces share the vermilion pill. */
+html[data-theme-preset="black-red"]:not(.dark) .composer-slash-tag,
+html[data-theme-preset="black-red"]:not(.dark) .slash-command-pill,
+html[data-theme-preset="black-red"]:not(.dark) .slash-command-pill[data-surface="bubble"] {
+  background: color-mix(in srgb, var(--collage-vermilion) 12%, #fffaf2);
+  border-color: color-mix(in srgb, var(--collage-vermilion) 44%, transparent);
+  box-shadow: none;
+  color: #9e1c15;
+}
+html[data-theme-preset="black-red"]:not(.dark) .composer-slash-tag-icon,
+html[data-theme-preset="black-red"]:not(.dark) .slash-command-pill-icon,
+html[data-theme-preset="black-red"]:not(.dark) .slash-command-pill[data-surface="bubble"] .slash-command-pill-icon {
+  color: var(--collage-vermilion);
+}
+html[data-theme-preset="black-red"]:not(.dark) .composer-slash-tag-close {
+  color: color-mix(in srgb, #9e1c15 70%, transparent);
+}
+html[data-theme-preset="black-red"]:not(.dark) .composer-slash-tag-close:hover {
+  color: #7c130d;
+  background: color-mix(in srgb, var(--collage-vermilion) 16%, transparent);
+}
+
+html.dark[data-theme-preset="black-red"] .composer-slash-tag,
+html.dark[data-theme-preset="black-red"] .slash-command-pill,
+html.dark[data-theme-preset="black-red"] .slash-command-pill[data-surface="bubble"] {
+  background: color-mix(in srgb, var(--collage-vermilion) 24%, #221c1e);
+  border-color: color-mix(in srgb, var(--collage-vermilion) 60%, transparent);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
+  color: #ffe2dc;
+}
+html.dark[data-theme-preset="black-red"] .composer-slash-tag-icon,
+html.dark[data-theme-preset="black-red"] .slash-command-pill-icon,
+html.dark[data-theme-preset="black-red"] .slash-command-pill[data-surface="bubble"] .slash-command-pill-icon {
+  color: #ff7b70;
+}
+html.dark[data-theme-preset="black-red"] .composer-slash-tag-close {
+  color: rgb(255 226 220 / 0.72);
+}
+html.dark[data-theme-preset="black-red"] .composer-slash-tag-close:hover {
+  color: #ffffff;
+  background: color-mix(in srgb, var(--collage-vermilion) 28%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer-slash-tag-close {
+    transition: none;
+  }
 }
 
 /* Reset + base */
@@ -474,9 +661,90 @@ input[type="password"]::-ms-clear {
  * stylesheet that lands after the host's — a plugin's `ctx.theme.injectCss` is
  * unlayered by design and outranks every layer — wins a normal declaration
  * here. The important flags keep the field flat; nothing else on these three
- * inputs paints an outline or a shadow. See docs/ui-ux-spec.zh-CN.md. */
+ * inputs paints an outline or a shadow. See docs/specs/app-shell-and-themes.md. */
 .palette-search-field:focus,
 .palette-search-field:focus-visible {
   outline: none !important;
   box-shadow: none !important;
+}
+
+/* Wide-container conversation layout: center column stays locked at 50rem
+ * (48rem content + 2rem horizontal padding) while stackable composer-adjacent
+ * cards (MessageQueue, CrossSessionQueue, SessionSendCostApproval, BtwOverlayCard)
+ * move into the right 1fr margin on wide panes (>= 1420px) via pure CSS @container.
+ * Single DOM node -> zero JS measurement, zero remount, zero horizontal shift. */
+.conversation-layout {
+  container-name: conversation-pane;
+  container-type: inline-size;
+  display: grid;
+  grid-template-columns: 1fr minmax(0, 50rem) 1fr;
+  grid-template-rows: minmax(0, 1fr) auto auto;
+}
+
+.conversation-body {
+  grid-column: 1 / -1;
+  grid-row: 1;
+}
+
+.conversation-rail {
+  grid-column: 2;
+  grid-row: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  min-width: 0;
+  padding: 0.625rem 1rem 0;
+}
+
+.conversation-rail:empty {
+  display: none;
+}
+
+.conversation-footer {
+  grid-column: 1 / -1;
+  grid-row: 3;
+  --conversation-composer-max-w: 48rem;
+}
+
+.conversation-footer:has([data-composer-expanded="true"]) {
+  --conversation-composer-max-w: 72rem;
+}
+
+.conversation-composer-slot {
+  max-width: var(--conversation-composer-max-w, 48rem);
+  transition: max-width 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .conversation-composer-slot {
+    transition: none;
+  }
+}
+
+@container conversation-pane (min-width: 1420px) {
+  .conversation-rail {
+    grid-column: 3;
+    grid-row: 1 / -1;
+    align-self: end;
+    justify-self: start;
+    width: 100%;
+    max-width: 24rem;
+    min-height: 0;
+    max-height: calc(100% - 1rem);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 0.75rem 1rem 0.5rem 0.25rem;
+    z-index: 10;
+  }
+
+  /* Keep composer at 48rem when wide right-rail holds active cards so
+   * expanded composer never overlaps column 3. */
+  .conversation-rail:not(:empty) + .conversation-footer {
+    --conversation-composer-max-w: 48rem;
+  }
+
+  .conversation-scroll-control {
+    right: auto;
+    left: calc(50% + 24rem - 2rem);
+  }
 }

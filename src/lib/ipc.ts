@@ -1,6 +1,10 @@
 // Transport picks Tauri IPC natively and the web-access WS bridge in browsers.
 import { invoke, listen } from "./transport";
+import { isWeb } from "./transport";
+import { invoke as invokeNative } from "@tauri-apps/api/core";
 import type { NativePerformanceDiagnostics } from "./performance-types";
+import type { RendererSample } from "./performance-diagnostics";
+import type { CodexAcceleratedTier, CodexServiceTier } from "./codex-service-tier";
 import { withGrantRetry } from "./grant";
 import type { LeaderSnapshot } from "@/features/leader/types";
 import { withHandoffProgress, type HandoffProgressCallback } from "./handoff-progress";
@@ -84,7 +88,7 @@ export interface AgyQuotaSnapshot {
   status: "ready" | "unavailable" | "stale";
   groups: Array<{ id: "gemini" | "gemini_argon" | "third_party"; windows: ClaudeQuotaSnapshot["windows"] }>;
   collectedAt?: number;
-  source?: "agy_usage" | "agy_quota_api";
+  source?: "agy_usage";
   /** AI credits from native `/credits`; absent when the query failed. */
   credits?: { remaining: number };
   errorCode?: string;
@@ -129,7 +133,7 @@ export interface SessionMeta {
   /** Sidebar-only grouping override; workspacePath remains the execution cwd. */
   sidebarWorkspacePath?: string | null;
   promptCache?: PromptCacheWindow | null;
-  auxiliaryKind?: "cursor_cce" | "cursor_do" | null;
+  auxiliaryKind?: "cursor_cce" | "cursor_do" | "agy_workflow" | "agy_probe" | "agy_subagent" | null;
   engine: string;
   sessionId: string;
   workspacePath: string;
@@ -151,6 +155,8 @@ export interface SessionMeta {
   effort?: string | null;
   /** Claude's independent dynamic-workflow preference; false is an explicit choice. */
   claudeUltracode?: boolean | null;
+  /** Per-session Codex service tier override ("default" | "priority" | "ultrafast"). */
+  codexServiceTier?: "default" | "priority" | "ultrafast" | null;
   /** No local transcript (plugin session source, e.g. a WSL distro CLI):
    *  history replay routes through load_remote_session_page instead. */
   remote?: boolean;
@@ -239,6 +245,9 @@ export interface Message {
   seq: number;
   role: string; // "user" | "assistant" | "tool" | "thinking"
   text: string;
+  /** Snapshot of leading slash command/skill activation at send time;
+   *  `null` means verified inactive when sent, `undefined` means legacy/external row. */
+  slashActivation?: { name: string; kind: SlashEntryKind; rawToken?: string; description?: string } | null;
   /** Display provenance of a host-attested internal input; never grants authority. */
   internalSource?: { engine: string; sessionId: string; workspacePath?: string };
   /** Target file of a tool call (read/edit/write/...); renders as a file chip. */
@@ -255,6 +264,8 @@ export interface Message {
   effort?: string | null;
   /** Turn duration in milliseconds (measured from prompt send to turn completion) */
   durationMs?: number | null;
+  /** Client-observed time from sending the prompt to receiving the first assistant text. */
+  firstTextMs?: number;
   /** True while the row belongs to the in-flight stream and may still grow. */
   live?: boolean;
   /** Permission-denial card state (role "grant"): the CLI denied a tool call
@@ -262,8 +273,10 @@ export interface Message {
    * directory a grant would cover (grant_scope preview). Grant rows are
    * ephemeral UI — they are not part of the CLI's session history. */
   grant?: {
-    status: "pending" | "granted" | "declined";
+    status: "pending" | "granted" | "declined" | "blocked";
     dir?: string | null;
+    tool?: string;
+    runId?: string;
   };
   /** AskUserQuestion card state (role "question"): the CLI parked the ask on
    * the control protocol; `pending` until the user picks or skips. `runId`
@@ -541,6 +554,8 @@ export interface EngineModel {
 /** An engine's model catalog plus how much trust the list deserves. */
 export interface EngineCatalog {
   models: EngineModel[];
+  codexFastModels?: string[];
+  codexUltrafastModels?: string[];
   /**
    * True when `models` is exactly what the CLI's model flag resolves
    * (config/registry/binary-derived): a stored pick outside it cannot
@@ -570,10 +585,37 @@ export interface AutoTitleModel {
 
 /** Independent routing for one handoff compression, never the destination chat. */
 export interface HandoffCompressionSelection {
-  engine: "claude" | "codex" | "pi" | "cursor";
+  engine: "claude" | "codex" | "pi" | "cursor" | "agy";
   model: string;
   providerId?: string;
   effort?: string;
+}
+
+/** Read-only preflight estimate before/during `/handoff` compression. */
+export interface HandoffPreflightInfo {
+  messageCount: number;
+  visibleBytes: number;
+  budgetBytes: number;
+  estimatedSegments: number;
+  nearBudgetLimit: boolean;
+  exceedsBudget: boolean;
+  hasWorkflowRuns: boolean;
+  workflowRunCount: number;
+  sourceClaudeUltracode: boolean | null;
+  warnings: string[];
+}
+
+export interface SessionHandoffLink {
+  sessionId: string;
+  engine: string;
+  workspacePath: string;
+  title: string;
+  createdAt: number;
+}
+
+export interface SessionHandoffLineage {
+  from: SessionHandoffLink | null;
+  to: SessionHandoffLink[];
 }
 
 export interface AppCacheSummary {
@@ -600,7 +642,29 @@ export interface SendResult {
   sessionId: string | null;
 }
 
+export interface ClaudeProfile { id: string; name: string; directory: string }
+export interface ClaudeProfileCandidate { directory: string; name: string; hasLoginFile: boolean; registeredId?: string }
+export interface ClaudeProfileDiscoverResult {
+  existing?: { directory: string; hasSettings: boolean; hasHistory: boolean; hasLoginFile: boolean };
+  candidates: ClaudeProfileCandidate[];
+}
+export interface ClaudeProfileScanResult {
+  directory: string;
+  candidates: ClaudeProfileCandidate[];
+  canCreate: boolean;
+  truncated: boolean;
+}
+
+function claudeProfileCommand<T>(command: string, args: Record<string, string | boolean>): Promise<T> {
+  if (isWeb) return Promise.reject(new Error("Claude account management requires the native protected app"));
+  return invokeNative<T>(command, args);
+}
+
 export interface ProviderSection {
+  claudeProfiles?: ClaudeProfile[];
+  claudeLocalAccountName?: string | null;
+  claudeAccountDrafts?: ClaudeProfile[];
+  claudeProfileScanRoot?: string | null;
   providers: Record<string, unknown>;
   current: string | null;
   /** Provider parked when the engine was disabled via the enable switch. */
@@ -650,10 +714,63 @@ export interface CliConfig {
   cursor: ProviderSection;
 }
 
+export interface ChatBackdropSettings {
+  preset: string;
+  opacity: number;
+  speed: number;
+  scale: number;
+  scrim: number;
+  colorMode: string;
+  colorPalette: string;
+  customColor: string;
+  customSecondaryColor: string;
+  imageFile: string;
+  blur: number;
+  fit: string;
+  parallax: boolean;
+  /** Full-window immersive glass shell ("window") or conversation-only ("conversation"). */
+  scope?: string;
+  /** Adaptive glass material tier ("clear" | "frosted" | "velvet"). */
+  glassStyle?: string;
+  /** Focal point X% (0..100) for custom wallpapers. */
+  positionX?: number;
+  /** Focal point Y% (0..100) for custom wallpapers. */
+  positionY?: number;
+  /** Custom wallpaper scale % (100..180). */
+  zoom?: number;
+  /** Custom wallpaper optical exposure % (50..140). */
+  brightness?: number;
+  /** Custom wallpaper contrast % (70..140). */
+  contrast?: number;
+  /** Custom wallpaper color saturation % (50..160). */
+  saturation?: number;
+  /** Cinematic radial optical vignette % (0..100). */
+  vignette?: number;
+  /** Extract ambient tint from wallpaper into glass rims and focus glow. */
+  adaptiveTint?: boolean;
+  /** Render translucent reading cards behind assistant prose/code over wallpapers. */
+  readingSurface?: boolean;
+  /** Up to 12 recently picked local wallpaper paths for one-click gallery switching. */
+  recentImages?: string[];
+}
+
+export interface BackdropImageData {
+  mime: string;
+  dataBase64: string;
+}
+
 export interface AppSettings {
   theme: string;
-  /** Windows 标题栏样式："native" | "mac"（仿 mac 自绘标题栏）。仅 Windows 生效，
-   *  改动需重启应用；macOS 恒为系统原生红绿灯。 */
+  /** Visual style preset ("mist" | "warm" | "aurora" | "classic"); absent/null = "mist". */
+  themePreset?: string | null;
+  /** Accent color ramp ("blue" | "indigo" | "violet" | "teal" | "emerald" | "amber"); absent/null = "blue". */
+  accentColor?: string | null;
+  /** 主对话画布背景预设与 DIY 配置；缺省为默认清透科技像素波。 */
+  chatBackdrop?: ChatBackdropSettings | null;
+  /** 黑红剪贴（`black-red`）侧栏选中任务/会话行的本地随机背景图路径列表。 */
+  blackRedSelectedRowImages?: string[] | null;
+  /** Windows 标题栏样式："native"（系统原生）| "mac"（自定义窗口控件，沿用旧值）。
+   *  切换模式需重启应用。 */
   titlebar: string;
   /** Sidebar workspace groups (工作区二级分类), ordered by sortOrder then name.
    *  The assignment lives on each workspace (`Workspace.groupId`). */
@@ -662,6 +779,8 @@ export interface AppSettings {
   workspaceAliases: Record<string, string>;
   /** Ids of workspaces hidden into the sidebar's collapsible 已归档 section. */
   archivedWorkspaces: string[];
+  /** Per-workspace denied engines (`workspaceId -> engineId[]`). */
+  workspaceDeniedEngines?: Record<string, string[]>;
   language: string;
   claudeBin: string | null;
   kimiBin: string | null;
@@ -682,12 +801,16 @@ export interface AppSettings {
   customModelLabels?: Record<string, Record<string, string>>;
   /** Model policy: missing/null is unrestricted except Cursor; Cursor sends require saved selections. */
   leaderAllowedModels?: Record<string, string[] | null>;
+  /** Starting speed by allowed model for new native Codex collaboration tasks. */
+  leaderCodexServiceTiers?: Record<string, CodexAcceleratedTier>;
+  /** Explicit Claude account for new collaboration tasks and session_create chats. */
+  leaderClaudeAccount?: string | null;
   defaultEfforts: Record<string, string>;
   /** Starting Ultracode choice for new Claude chats; existing sessions keep their own. */
   defaultClaudeUltracode?: boolean;
   ompOpenaiServiceTier?: "default" | "priority" | null;
   /** Codex Fast override; null preserves ~/.codex/config.toml. */
-  codexServiceTier?: "default" | "priority" | null;
+  codexServiceTier?: CodexServiceTier;
   /** Codex config/session home (`CODEX_HOME`); null uses ~/.codex. */
   codexHome?: string | null;
   /** Allow writer-conflict routing to Codex Desktop. Legacy absent = off. */
@@ -719,6 +842,7 @@ export interface AppSettings {
   toggleTerminalShortcut?: string | null;
   toggleSidebarShortcut?: string | null;
   toggleSidePanelShortcut?: string | null;
+  openSwarmBoardShortcut?: string | null;
   saveFileShortcut?: string | null;
   openSettingsShortcut?: string | null;
   increaseUiScaleShortcut?: string | null;
@@ -737,6 +861,8 @@ export interface AppSettings {
   autoTitleModel?: string | null;
   /** Independent naming effort; null/absent = legacy "low". */
   autoTitleEffort?: string | null;
+  /** Independent Codex model for composer prediction; null/absent follows Codex config. */
+  composerPredictionModel?: string | null;
   /** Beta entry points (设置 → 其他 → 内测功能): feature id -> enabled.
    *  Missing/false = the entry stays hidden (default off). */
   betaFeatures?: Record<string, boolean> | null;
@@ -749,6 +875,8 @@ export interface AppSettings {
 
   /** Auto-adopt-or-spawn the DSH host on app start (default true). */
   dshAutoStart?: boolean | null;
+  /** Allow agents to start independent root chats via host `session_create` (default true). */
+  sessionCreateEnabled?: boolean | null;
   /** Global network proxy switch; spawned children inherit the proxy env. */
   systemProxyEnabled: boolean;
   /** Proxy URL (http/https/socks5); null = unset. */
@@ -859,9 +987,12 @@ export interface SlashCommandEntry {
   name: string;
   description?: string | null;
   argumentHint?: string | null;
-  /** "workspace" (project `.claude/`) or "global" (CLI home). */
+  /** "workspace" (project `.claude/`), "global" (CLI home), "plugin", or
+   *  "engine" (runtime commands advertised by an engine such as AGY ACP). */
   source: string;
   kind: SlashEntryKind;
+  /** Optional engine scope (e.g. `"agy"`). Absent means shared across engines. */
+  engine?: string;
 }
 /** A user-defined agent persona (`agent_list`): picked in the composer `#`
  *  menu, its prompt appended to the outgoing message. Stored in
@@ -1134,6 +1265,131 @@ export interface CliVersionStatus {
   updateKind: "npm" | "native" | null;
 }
 /** Confirm-dialog execution plan for a one-click install/update. */
+export interface SwarmGoal {
+  title: string;
+  line: string;
+}
+
+export interface SwarmThread {
+  id: string;
+  title: string;
+  goal: string;
+  tasks: string[];
+}
+
+export interface SwarmPlan {
+  goal: SwarmGoal | null;
+  tasks: Record<string, string>;
+  threads: SwarmThread[];
+}
+
+export interface SwarmChannel {
+  name: string;
+  topic: string | null;
+  archived: boolean;
+  postCount: number;
+  subscriberCount: number;
+}
+
+export interface SwarmScreenshot {
+  path: string;
+  caption: string;
+}
+
+export interface SwarmPost {
+  seq: number;
+  agent: string;
+  text: string;
+  time: string;
+  kind: string | null;
+  channel: string;
+  mentions: string[];
+  isDone: boolean;
+  isStall: boolean;
+  screenshots: SwarmScreenshot[];
+}
+
+export interface SwarmMemberSnapshot {
+  name: string;
+  conversationId: string;
+  role: string;
+  state: "working" | "waiting" | "stopped" | "killed" | string;
+  wakeMode: string;
+  phase: string;
+  killed: boolean;
+  model: string | null;
+  modelDisplayName: string | null;
+  workspaceMode: string | null;
+  workspacePath: string | null;
+  channels: string[];
+  lastReadSeq: number;
+  waitSince: number;
+  postCount: number;
+  lastPostSeq: number | null;
+  lastPostTime: string | null;
+  isDone: boolean;
+  isAuxiliaryRole: boolean;
+  taskSummary: string | null;
+  currentAction: string | null;
+  stepCount: number;
+}
+
+export interface SwarmSummary {
+  activeWorkers: number;
+  waitingWorkers: number;
+  stoppedWorkers: number;
+  killedWorkers: number;
+  totalWorkers: number;
+  postCount: number;
+  latestSeq: number;
+  latestAgent: string | null;
+  latestTime: string | null;
+  latestPreview: string | null;
+  completedTasks: number;
+  totalTasks: number;
+  stalled: boolean;
+  isActive: boolean;
+  isDone: boolean;
+}
+
+export interface SwarmSnapshot {
+  swarmId: string;
+  coordinatorSessionId: string;
+  title: string;
+  backend: string;
+  createdAt: string | null;
+  updatedAtMs: number;
+  plan: SwarmPlan | null;
+  channels: SwarmChannel[];
+  members: SwarmMemberSnapshot[];
+  posts: SwarmPost[];
+  postsTruncated: boolean;
+  summary: SwarmSummary;
+}
+
+export interface SwarmMemberTranscriptStep {
+  stepIndex: number | null;
+  kind: "tool" | "message" | "error" | "system" | string;
+  status: string;
+  createdAt: string | null;
+  summary: string;
+  tools: string[];
+}
+
+export interface SwarmMemberDetail {
+  swarmId: string;
+  name: string;
+  conversationId: string;
+  role: string;
+  state: string;
+  model: string | null;
+  workspaceMode: string | null;
+  workspacePath: string | null;
+  taskSummary: string | null;
+  steps: SwarmMemberTranscriptStep[];
+  totalStepsSeen: number;
+}
+
 export interface CliUpdatePlan {
   engine: string;
   action: "install" | "update";
@@ -1327,6 +1583,17 @@ export const ipc = {
   developmentProfileActive: () => invoke<boolean>("development_profile_active"),
   claudeQuotaRead: (options: { force?: boolean; cacheOnly?: boolean; providerId?: string; workspacePath?: string } = {}) =>
     invoke<ClaudeQuotaSnapshot>("claude_quota_read", options),
+  claudeProfileCreate: (name: string) => claudeProfileCommand<ClaudeProfile>("claude_profile_create", { name }),
+  claudeProfileCheckLogin: (id: string) => claudeProfileCommand<boolean>("claude_profile_check_login", { id }),
+  claudeProfileDiscover: () => claudeProfileCommand<ClaudeProfileDiscoverResult>("claude_profile_discover", {}),
+  claudeProfileScan: (directory: string) => claudeProfileCommand<ClaudeProfileScanResult>("claude_profile_scan", { directory }),
+  claudeProfileRegister: (directory: string, name: string, create: boolean) =>
+    claudeProfileCommand<ClaudeProfile>("claude_profile_register", { directory, name, create }),
+  claudeProfileOpenPowershell: (id: string, action?: "setup-token") => claudeProfileCommand<void>("claude_profile_open_powershell", { id, ...(action ? { action } : {}) }),
+  claudeProfileLoginCommand: (id: string) => claudeProfileCommand<string>("claude_profile_login_command", { id }),
+  claudeProfileRename: (id: string, name: string) => claudeProfileCommand<void>("claude_profile_rename", { id, name }),
+  claudeProfileForget: (id: string) => claudeProfileCommand<void>("claude_profile_forget", { id }),
+  claudeProfileDiscardDraft: (id: string) => claudeProfileCommand<void>("claude_profile_discard_draft", { id }),
   codexQuotaRead: (options: { force?: boolean; cacheOnly?: boolean; providerId?: string; workspacePath?: string } = {}) =>
     invoke<CodexQuotaSnapshot>("codex_quota_read", options),
   codexContextWindowRead: (options: { providerId?: string; workspacePath?: string } = {}) =>
@@ -1413,6 +1680,8 @@ export const ipc = {
   /** Raw bytes of an uploaded font file, base64-encoded (设置 → 外观): the
    *  webview cannot read the native dialog's file itself. */
   readFontFile: (path: string) => invoke<string>("read_font_file", { path }),
+  /** User-picked custom chat backdrop image validated by magic bytes. */
+  readBackdropImage: (path: string) => invoke<BackdropImageData>("read_backdrop_image", { path }),
   importPet: (path: string) => invoke<PetSummary>("pet_import", { path }),
   removePet: (id: string) => invoke<void>("pet_remove", { id }),
   getPetPackage: (id: string) => invoke<PetPackage>("pet_get_package", { id }),
@@ -1460,7 +1729,7 @@ export const ipc = {
     /** Session-only native subagent definition; false/omitted keeps the existing strategy. */
     claudeHaikuAssist?: boolean;
     /** Per-launch Codex tier; omission inherits the global preference. */
-    codexServiceTierOverride?: "default" | "priority";
+    codexServiceTierOverride?: "default" | "priority" | "ultrafast";
     permission: string | null;
     providerId: string | null;
     /** 电脑操控: hand the agent the app's screenshot/input driver for this
@@ -1551,7 +1820,8 @@ export const ipc = {
       invoke<EngineCatalog>("list_engine_models", { engine, workspace: workspace ?? null }),
     ),
   /** Cursor 基础模型及上下文、推理、Fast 参数。远程工作区不使用这份本机目录。 */
-  cursorModelCatalog: () => invoke<CursorCatalogModel[]>("cursor_model_catalog"),
+  cursorModelCatalog: (force?: boolean) =>
+    invoke<CursorCatalogModel[]>("cursor_model_catalog", force ? { force: true } : undefined),
   // history
   listSessions: () => invoke<SessionMeta[]>("list_sessions"),
   assignSessionSidebarWorkspaces: (requestId: string, assignments: SessionSidebarWorkspaceAssignment[]) =>
@@ -1612,14 +1882,55 @@ export const ipc = {
   suggestSessionTitle: (engine: string, sessionId: string) =>
     invoke<SuggestedSessionTitle>("suggest_session_title", { engine, sessionId }),
   autoTitleModels: () => invoke<AutoTitleModel[]>("auto_title_models"),
-  predictNextPrompt: (turns: PredictionTurn[]) =>
-    invoke<string | null>("predict_next_prompt", { turns }),
+  predictNextPrompt: (turns: PredictionTurn[], workspacePath?: string) =>
+    invoke<string | null>("predict_next_prompt", {
+      turns,
+      ...(workspacePath ? { workspacePath } : {}),
+    }),
   taskSnapshot: () => invoke<LeaderSnapshot>("task_snapshot", {}),
   /** Main-window-only observation; never opens, restores or runs the source. */
   taskSessionLifecycle: (ref: { engine: string; sessionId: string; workspacePath: string }) =>
     invoke<{ engine: string; sessionId: string; workspacePath: string; archived: boolean; idle: boolean }>("task_session_lifecycle", ref),
   handoffFullHistorySupported: () => invoke<boolean>("handoff_full_history_supported", {}),
   cancelSessionHandoff: (requestId: string) => invoke<boolean>("cancel_session_handoff", { requestId }),
+  inspectSessionHandoff: (args: {
+    engine: string;
+    sessionId: string;
+    workspacePath: string;
+    childBranchIds?: string[] | null;
+  }) => invoke<HandoffPreflightInfo>("inspect_session_handoff", args),
+  recordSessionHandoffLineage: (args: {
+    sourceSessionId: string;
+    sourceEngine: string;
+    sourceWorkspacePath: string;
+    sourceTitle: string;
+    targetSessionId: string;
+    targetEngine: string;
+    targetWorkspacePath: string;
+  }) => invoke<void>("record_session_handoff_lineage", args),
+  getSessionHandoffLineage: (sessionId: string) =>
+    invoke<SessionHandoffLineage>("get_session_handoff_lineage", { sessionId }),
+  taskResolveHandoffSelection: (args: {
+    selection: { engine: string; model: string; providerId?: string; effort?: string };
+    claudeUltracode?: boolean | null;
+  }) => invoke<{ engine: string; model: string; providerId?: string; effort?: string }>(
+    "task_resolve_handoff_selection",
+    args,
+  ),
+  taskHandoffChild: (args: {
+    parentEngine: string;
+    parentSessionId: string;
+    workspacePath: string;
+    branchId: string;
+    requestId: string;
+    sourceSessionId: string;
+    reviewedModel: string | null;
+    operationId: string;
+    summary: string;
+    targetSelection?: { engine: string; model: string; providerId?: string; effort?: string };
+    codexServiceTier?: CodexServiceTier;
+    claudeUltracode?: boolean | null;
+  }) => invoke<LeaderSnapshot>("task_handoff_child", args),
   summarizeSessionHandoff: (args: {
     requestId?: string | null;
     engine: string;
@@ -1635,9 +1946,18 @@ export const ipc = {
     /** Legacy Cursor selector; new callers send the complete selection. */
     compressionModel?: string | null;
     compressionSelection?: HandoffCompressionSelection | null;
-  }, onProgress?: HandoffProgressCallback) => withHandoffProgress(progress => invoke<string>("summarize_session_handoff", {
-    ...args, ...(progress ? { progress } : {}),
-  }), onProgress),
+    /** Bypass in-process segment cache and force fresh model distillation. */
+    bypassCache?: boolean | null;
+    /** Prompt language preference for generated handoff summaries. */
+    locale?: "zh" | "en" | null;
+    onProgress?: HandoffProgressCallback;
+  }, onProgressArg?: HandoffProgressCallback) => {
+    const { onProgress: inlineOnProgress, ...invokeArgs } = args;
+    const onProgress = inlineOnProgress ?? onProgressArg;
+    return withHandoffProgress(progress => invoke<string>("summarize_session_handoff", {
+      ...invokeArgs, ...(progress ? { progress } : {}),
+    }), onProgress);
+  },
   inspectAppCache: () => invoke<AppCacheSummary>("inspect_app_cache"),
   pruneAppCache: () => invoke<PruneAppCacheResult>("prune_app_cache"),
   /** Remember the model id this session ran ("provider/model", as the picker
@@ -1651,6 +1971,8 @@ export const ipc = {
     invoke<void>("remember_session_effort", { engine, sessionId, effort }),
   rememberClaudeUltracode: (sessionId: string, enabled: boolean) =>
     invoke<void>("remember_claude_ultracode", { sessionId, enabled }),
+  rememberCodexSessionServiceTier: (sessionId: string, tier: "default" | "priority" | "ultrafast" | null) =>
+    invoke<void>("remember_codex_session_service_tier", { sessionId, tier }),
   /** Remember the in-app channel a session ran, so reopening it keeps that
    *  channel without rewriting the CLI's own config file. */
   rememberSessionProvider: (engine: string, sessionId: string, providerId: string) =>
@@ -1882,6 +2204,8 @@ export const ipc = {
     invoke<string | null>("get_program_icon", { executablePath }),
   revealInFileManager: (path: string) =>
     invoke<void>("reveal_in_file_manager", { path }),
+  openLocalVideo: (path: string, chooseApp: boolean) =>
+    invoke<void>("open_local_video", { path, chooseApp }),
   /** Desktop only: native save dialog, then writes the image (copied from a
    *  confined `sourcePath`, else decoded from `dataUrl`); null = cancelled. */
   saveImageAs: (fileName: string, image: { dataUrl?: string; sourcePath?: string }) =>
@@ -1889,6 +2213,7 @@ export const ipc = {
   // metrics
   appMetrics: () => invoke<AppMetrics>("app_metrics"),
   performanceDiagnostics: () => invoke<NativePerformanceDiagnostics>("performance_diagnostics"),
+  performanceDiagnosticsCheckpoint: (sample: RendererSample) => invoke<void>("performance_diagnostics_checkpoint", { sample }),
   performanceDiagnosticsEnabled: () => invoke<boolean>("performance_diagnostics_enabled"),
   performanceDiagnosticsSetEnabled: (enabled: boolean) => invoke<boolean>("performance_diagnostics_set_enabled", { enabled }),
   // plugins
@@ -1974,4 +2299,13 @@ export const ipc = {
     invoke<CliUpdatePlan>("cli_update_plan", { engine }),
   cliUpdate: (engine: string, runId: string) =>
     invoke<{ ok: boolean; version: string | null }>("cli_update", { engine, runId }),
+  // Antigravity CLI native `/swarm` live board
+  agySwarmSnapshot: (sessionId: string) =>
+    invoke<SwarmSnapshot | null>("agy_swarm_snapshot", { sessionId }),
+  agySwarmMemberTranscript: (sessionId: string, memberConversationId: string, limit?: number) =>
+    invoke<SwarmMemberDetail>("agy_swarm_member_transcript", {
+      sessionId,
+      memberConversationId,
+      ...(limit !== undefined ? { limit } : {}),
+    }),
 };

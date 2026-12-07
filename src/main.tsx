@@ -39,6 +39,11 @@ async function boot() {
       if (!bootDisposed) startPluginWindowApp();
       return;
     }
+    if (getCurrentWindow().label === "assistant-notice-debate") {
+      const { startAssistantNoticesApp } = await import("./features/assistant-notices/bootstrap");
+      if (!bootDisposed) startAssistantNoticesApp(true);
+      return;
+    }
     if (/^#\/assistant-notices(?:[/?]|$)/.test(window.location.hash)
       || getCurrentWindow().label === "assistant-notices") {
       const { startAssistantNoticesApp } = await import("./features/assistant-notices/bootstrap");

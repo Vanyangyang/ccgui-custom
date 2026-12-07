@@ -53,6 +53,82 @@ const LEGACY_OPEN_TABS_KEY = "ccgui-next.openTabs";
 const LEGACY_ACTIVE_SESSION_KEY = "ccgui-next.activeSession";
 export const ENGINE_PREF_KEY = "ccgui-next.enginePref";
 export const PERMISSION_PREF_KEY = "ccgui-next.permissionPref";
+export const CHAT_DRAFTS_KEY = "ccgui-next.chatDrafts:v1";
+
+const MAX_PERSISTED_DRAFTS = 100;
+const MAX_PERSISTED_DRAFT_CHARS = 64_000;
+const DRAFT_PERSIST_DEBOUNCE_MS = 250;
+
+let draftPersistTimer: ReturnType<typeof setTimeout> | undefined;
+let pendingDraftsToPersist: Record<string, string> | null = null;
+
+function sanitizeDrafts(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const entries = Object.entries(raw as Record<string, unknown>).filter(
+    (entry): entry is [string, string] =>
+      entry[0].length > 0 &&
+      typeof entry[1] === "string" &&
+      entry[1].trim().length > 0,
+  );
+  const limited =
+    entries.length > MAX_PERSISTED_DRAFTS
+      ? entries.slice(entries.length - MAX_PERSISTED_DRAFTS)
+      : entries;
+  const out: Record<string, string> = {};
+  for (const [key, value] of limited) {
+    out[key] =
+      value.length > MAX_PERSISTED_DRAFT_CHARS
+        ? value.slice(0, MAX_PERSISTED_DRAFT_CHARS)
+        : value;
+  }
+  return out;
+}
+
+export function readPersistedDrafts(): Record<string, string> {
+  return (
+    readStoredJson(CHAT_DRAFTS_KEY, (raw) =>
+      raw && typeof raw === "object" && !Array.isArray(raw)
+        ? sanitizeDrafts(raw)
+        : null,
+    ) ?? {}
+  );
+}
+
+export function persistDraftsNow(drafts: Record<string, string>): void {
+  if (draftPersistTimer !== undefined) {
+    clearTimeout(draftPersistTimer);
+    draftPersistTimer = undefined;
+  }
+  pendingDraftsToPersist = null;
+  const cleaned = sanitizeDrafts(drafts);
+  if (Object.keys(cleaned).length === 0) {
+    try {
+      localStorage.removeItem(CHAT_DRAFTS_KEY);
+    } catch {
+      // Storage unavailable is non-fatal.
+    }
+    return;
+  }
+  writeStored(CHAT_DRAFTS_KEY, JSON.stringify(cleaned));
+}
+
+export function schedulePersistDrafts(drafts: Record<string, string>): void {
+  pendingDraftsToPersist = drafts;
+  if (draftPersistTimer !== undefined) {
+    clearTimeout(draftPersistTimer);
+  }
+  draftPersistTimer = setTimeout(() => {
+    const latest = pendingDraftsToPersist;
+    draftPersistTimer = undefined;
+    pendingDraftsToPersist = null;
+    if (latest) persistDraftsNow(latest);
+  }, DRAFT_PERSIST_DEBOUNCE_MS);
+}
+
+export function flushPersistedDrafts(): void {
+  if (pendingDraftsToPersist === null) return;
+  persistDraftsNow(pendingDraftsToPersist);
+}
 
 export function sameTab(
   tab: ActiveSession,

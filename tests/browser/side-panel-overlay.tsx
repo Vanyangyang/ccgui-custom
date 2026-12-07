@@ -5,7 +5,7 @@
 // visible"). A stub panel tab stands in for files/changes so nothing calls
 // IPC. No app, no backend, no saved state.
 import { createRoot } from "react-dom/client";
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { panelTabRegistry } from "@ccgui/plugin-sdk";
 import "../../src/index.css";
 import "../../src/lib/i18n";
@@ -32,6 +32,7 @@ const active: ActiveSession = {
 
 function Fixture() {
   const panelRef = useRef<HTMLDivElement>(null);
+  const [panelTab, setPanelTab] = useState("files");
   // 412px: a phone viewport. The overlay panel must not exceed this row.
   return (
     <div
@@ -45,7 +46,8 @@ function Fixture() {
         panelWidth={412}
         panelCollapsed={false}
         dragging={null}
-        panelTab="files"
+        panelTab={panelTab}
+        onPanelTabChange={setPanelTab}
         onResizeStart={() => {}}
         overlay
       />

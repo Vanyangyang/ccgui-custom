@@ -1,10 +1,12 @@
-import type { Message, TodosPayload } from "@/lib/ipc";
-import type { NativeActivity, NativeTask } from "@/lib/events";
+import type { Message, SlashEntryKind, TodosPayload } from "@/lib/ipc";
+import type { ClaudeUltracodeState, NativeActivity, NativeTask } from "@/lib/events";
 import type { LiveLaunch } from "./live-follow-up";
+import type { ComposerPermission } from "@/components/application/ai-chat/permission-menu";
 import type { ThroughputState } from "../throughput";
 import type { HostTaskOrigin } from "./host-pending-chat";
+import type { CodexServiceTier } from "@/lib/codex-service-tier";
 import { normalizeEffortLevel } from "@/components/application/ai-chat/effort-levels";
-import { encodedModelEffort } from "@/components/application/ai-chat/model-effort";
+import { supportsIndependentModelEffort } from "@/components/application/ai-chat/model-effort";
 
 /**
  * Streaming buffers and bySession write helpers. Leaf module: functions are
@@ -17,6 +19,9 @@ export interface QueuedMessage {
   text: string;
   images: string[];
   queuedAt: number;
+  /** Snapshot of leading slash activation captured when queued, paired with queuedEngine. */
+  slashActivation?: { name: string; kind: SlashEntryKind; rawToken?: string; description?: string } | null;
+  queuedEngine?: string;
   /** Computer-use send: the flag rides the queue so the drained turn still
    *  mounts the driver instead of silently running text-only. */
   computerUse?: boolean;
@@ -79,6 +84,10 @@ export interface SessionState {
    *  into that process while the session still resolves to the same values.
    *  Unknown for a run this client did not launch. */
   liveLaunch?: LiveLaunch;
+  /** Read back from the running CLI. The persisted switch is for the next launch. */
+  claudeUltracodeApplied?: ClaudeUltracodeState & { runId: string; seq: number };
+  /** A human choice for the next send in this managed conversation. */
+  permissionOverride?: ComposerPermission;
   /** Locally launched Codex transport owner; never inferred from telemetry. */
   codexRunId?: string;
   /** When a message was last handed to the live CLI while it idled. Guards the
@@ -98,9 +107,12 @@ export interface SessionState {
    * indicator's elapsed timer so it survives the indicator's unmount/remount
    * cycle (idle ↔ growing) instead of restarting from 0 every pause. */
   turnStartedAt: number | null;
+  /** The locally sent reply eligible for first-text timing. Observed runs lack a send time. */
+  firstTextTiming?: { runId: string; elapsedMs?: number };
   activeModel?: string | null;
   activeEffort?: string | null;
   claudeUltracode?: boolean;
+  codexServiceTier?: CodexServiceTier;
   /** In-app channel this session runs; spawn injects its env. */
   activeProvider?: string | null;
   /** Whether the turn currently running was sent with 电脑操控; read by
@@ -116,6 +128,9 @@ export interface SessionState {
   /** Bounded terminal-run history; late events must not revive a finished turn. */
   settledRunIds?: string[];
   error: string | null;
+  /** Failed user turn anchored inline in the timeline (persists until retry,
+   *  new turn, or manual dismiss; never auto-cleared by the 5s ErrorBanner). */
+  failedTurn?: { userSeq: number; error: string } | null;
   /** Live provider-retry progress for the running turn ("重试中 2/5"). The
    * CLI is backing off and will re-issue the request, so this is progress,
    * not a failure: it clears on the next content event or when the turn
@@ -147,6 +162,34 @@ export function isUnloadedHistory(session: Pick<SessionState, "historyReloadRequ
   return !!session?.historyReloadRequired && !session.messages.length && !session.subagentHistory?.length;
 }
 
+export function findLastTurnUserSeq(messages: readonly Message[]): number | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === "user" && !messages[i].steer) return messages[i].seq;
+  }
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === "user") return messages[i].seq;
+  }
+  return null;
+}
+
+export function findLastTurnAssistantIndex(messages: readonly Message[]): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const row = messages[i];
+    if (row.role === "assistant") return i;
+    if (row.role === "user" && !row.steer) break;
+  }
+  return -1;
+}
+
+export function hasInlineTurnError(
+  session: Pick<SessionState, "streaming" | "failedTurn" | "messages"> | undefined,
+): boolean {
+  if (!session || session.streaming || !session.failedTurn) return false;
+  return session.messages.some(
+    (m) => m.role === "user" && m.seq === session.failedTurn!.userSeq,
+  );
+}
+
 export const EMPTY_SESSION: SessionState = {
   messages: [],
   subagentHistory: [],
@@ -161,6 +204,7 @@ export const EMPTY_SESSION: SessionState = {
   turnUsage: null,
   throughput: null,
   error: null,
+  failedTurn: null,
   retry: null,
   compaction: null,
   queue: [],
@@ -233,13 +277,13 @@ export function resolveSessionEffort(
 ): string | undefined {
   if (!tab) return engineDefault;
   const model = resolveSessionModel(tab, session, modelDefault);
-  if (model && encodedModelEffort(tab.engine, model)) return undefined;
+  if (model && !supportsIndependentModelEffort(tab.engine, model)) return undefined;
   if (tab.sessionId === null && tab.effort) return normalizeEffortLevel(tab.engine, tab.effort);
   if (session?.activeEffort) return normalizeEffortLevel(tab.engine, session.activeEffort);
   const messages = session?.messages;
   if (messages) {
     for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].model && encodedModelEffort(tab.engine, messages[i].model!)) return undefined;
+      if (messages[i].model && !supportsIndependentModelEffort(tab.engine, messages[i].model!)) return undefined;
       const effort = messages[i].effort;
       if (effort) return normalizeEffortLevel(tab.engine, effort);
     }
@@ -383,9 +427,22 @@ interface PendingStream {
 }
 /** sessionKey -> ordered stream chunks not yet flushed into rows */
 const pendingStreams = new Map<string, PendingStream>();
-let rafScheduled = false;
-let fallbackScheduled = false;
-let streamGeneration = 0;
+const STREAM_FLUSH_BUDGET_MS = 4;
+const MAX_BACKGROUND_SESSIONS_PER_FLUSH = 4;
+interface ScheduledStreamFlush {
+  frame?: number;
+  timer?: ReturnType<typeof setTimeout>;
+}
+let scheduledFlush: ScheduledStreamFlush | undefined;
+
+function cancelScheduledFlush() {
+  const task = scheduledFlush;
+  scheduledFlush = undefined;
+  if (task?.timer !== undefined) clearTimeout(task.timer);
+  if (task?.frame !== undefined && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(task.frame);
+  }
+}
 
 export const adoptedDraftKeys = new Map<string, string>();
 
@@ -451,9 +508,7 @@ export function captureStreamRuntime(): StreamRuntimeCheckpoint {
 }
 
 export function restoreStreamRuntime(snapshot: StreamRuntimeCheckpoint): void {
-  streamGeneration++;
-  rafScheduled = false;
-  fallbackScheduled = false;
+  cancelScheduledFlush();
   runRouting.clear(); runActivity.clear(); pendingStreams.clear(); adoptedDraftKeys.clear();
   for (const [id, key] of snapshot.routes) runRouting.set(id, key);
   for (const [id, activity] of snapshot.activity) runActivity.set(id, activity);
@@ -737,49 +792,74 @@ export function patchSession<T extends BySessionSlice>(
     bySession: {
       ...s.bySession,
       [key]: { ...(s.bySession[key] ?? EMPTY_SESSION), ...patch,
-        // Observed native activity likewise supersedes any old history error.
-        ...(patch.streaming === true ? { historyReloadError: undefined } : {}) },
+        // Observed native activity likewise supersedes any old history error or failed turn.
+        ...(patch.streaming === true
+          ? {
+              historyReloadError: undefined,
+              ...(!("failedTurn" in patch) ? { failedTurn: null } : {}),
+            }
+          : {}) },
     },
   }) as Partial<T>);
 }
 
-export function flushPendingStreams<T extends BySessionSlice>(set: SetFn<T>) {
+function applyPendingStreams<T extends BySessionSlice>(
+  set: SetFn<T>,
+  slice?: { preferredKey: string | null; deadline: number },
+) {
   if (pendingStreams.size === 0) return;
   set((s) => {
     const bySession = { ...s.bySession };
-    for (const [key, pending] of pendingStreams) {
+    const applied: string[] = [];
+    const append = (key: string, pending: PendingStream) => {
       const prev = bySession[key] ?? EMPTY_SESSION;
       bySession[key] = {
         ...prev,
         messages: applyStreamParts(prev.messages, pending.parts, pending.model, pending.effort),
       };
+      applied.push(key);
+    };
+    const preferredKey = slice?.preferredKey;
+    const preferred = preferredKey != null ? pendingStreams.get(preferredKey) : undefined;
+    if (preferredKey != null && preferred) append(preferredKey, preferred);
+    let background = 0;
+    for (const [key, pending] of pendingStreams) {
+      if (key === preferredKey) continue;
+      // One background session makes progress even while the foreground is
+      // continuously busy. Yield between sessions once the slice is spent.
+      if (slice && background > 0 &&
+          (background >= MAX_BACKGROUND_SESSIONS_PER_FLUSH || performance.now() >= slice.deadline)) break;
+      append(key, pending);
+      background++;
     }
+    // Remove exactly this commit before notifying synchronous store subscribers.
+    for (const key of applied) pendingStreams.delete(key);
     return { bySession } as Partial<T>;
   });
-  pendingStreams.clear();
 }
 
-export function scheduleDeltaFlush<T extends BySessionSlice>(set: SetFn<T>) {
-  const generation = streamGeneration;
-  // rAF stalls while the webview is occluded or the tab is backgrounded;
-  // the timer guarantees buffered deltas still land within ~100ms. The
-  // structural paths (tool row / done / error) drain the map directly, so a
-  // late fallback flush is a harmless no-op.
-  if (!fallbackScheduled) {
-    fallbackScheduled = true;
-    setTimeout(() => {
-      if (generation !== streamGeneration) return;
-      fallbackScheduled = false;
-      flushPendingStreams(set);
-    }, 100);
-  }
-  if (rafScheduled) return;
-  rafScheduled = true;
-  requestAnimationFrame(() => {
-    if (generation !== streamGeneration) return;
-    rafScheduled = false;
-    flushPendingStreams(set);
-  });
+export function flushPendingStreams<T extends BySessionSlice>(set: SetFn<T>) {
+  cancelScheduledFlush();
+  applyPendingStreams(set);
+}
+
+export function scheduleDeltaFlush<T extends BySessionSlice>(
+  set: SetFn<T>,
+  preferredKey: () => string | null,
+) {
+  if (scheduledFlush || !pendingStreams.size) return;
+  const task: ScheduledStreamFlush = {};
+  scheduledFlush = task;
+  const run = () => {
+    if (scheduledFlush !== task) return;
+    cancelScheduledFlush();
+    applyPendingStreams(set, { preferredKey: preferredKey(), deadline: performance.now() + STREAM_FLUSH_BUDGET_MS });
+    if (pendingStreams.size) scheduleDeltaFlush(set, preferredKey);
+  };
+  // rAF pauses while occluded. Its fallback runs the same bounded slice,
+  // and the first callback to fire cancels the other.
+  task.timer = setTimeout(run, 100);
+  if (typeof requestAnimationFrame === "function") task.frame = requestAnimationFrame(run);
 }
 
 /** Write one session's streaming flag into the flat map ChatPage subscribes.

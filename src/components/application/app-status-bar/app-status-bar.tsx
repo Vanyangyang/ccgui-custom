@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { getAppVersion, isWeb } from "@/lib/platform";
 import Activity from "lucide-react/dist/esm/icons/activity";
@@ -17,6 +17,7 @@ import { useReleaseNotesTabStore } from "@/features/update/notes-tab";
 import { SelfUpdateStatusChip } from "@/features/update/SelfUpdateStatusChip";
 import { registerShortcutHandler } from "@/features/shortcuts/runtime";
 import { PerformanceDiagnosticsDialog } from "@/features/settings/PerformanceDiagnostics";
+import { TaskShutdownControl } from "@/features/task-shutdown/TaskShutdownControl";
 
 import { applyZoom, changeZoom, onZoomChange, readZoomPct, ZOOM_STEP } from "@/lib/zoom";
 
@@ -36,7 +37,11 @@ function formatMb(bytes: number): number {
  * after the sync status, before the version, each inside a PluginBoundary.
  * zone:"start" entries (SDK 0.3.8) render left-aligned ahead of the cluster.
  */
-export function AppStatusBar() {
+export function AppStatusBar({
+  navigation,
+}: {
+  navigation?: ReactNode;
+} = {}) {
   const { t } = useTranslation();
   const [metrics, setMetrics] = useState<AppMetrics | null>(null);
   const [zoomPct, setZoomPct] = useState(readZoomPct);
@@ -116,10 +121,18 @@ export function AppStatusBar() {
   return (
     <div
       data-onboarding-target="status-bar"
-      className="flex h-7 shrink-0 items-center justify-end border-t border-separator-border bg-background-primary-default px-3 text-caption-1-medium text-text-tertiary select-none max-md:hidden"
+      className={cx(
+        "flex shrink-0 items-center gap-3 border-t border-separator-border bg-background-primary-default px-3 text-caption-1-medium text-text-tertiary select-none",
+        navigation ? "h-8 max-md:h-9" : "h-7 max-md:hidden",
+      )}
     >
+      {navigation && (
+        <div className="flex h-full shrink-0 items-center gap-1">
+          {navigation}
+        </div>
+      )}
       {startItems.length > 0 && (
-        <div className="me-auto flex min-w-0 items-center gap-3">
+        <div className="me-auto hidden min-w-0 items-center gap-3 md:flex">
           {[...startItems].sort(compareByOrder).map((def, i) => {
             const pluginId = pluginIdFromRegistryKey(def.id);
             const Chip = def.component;
@@ -134,7 +147,8 @@ export function AppStatusBar() {
           })}
         </div>
       )}
-      <div className="flex min-w-0 items-center gap-3">
+      <div className="ms-auto hidden min-w-0 items-center gap-3 md:flex">
+        <TaskShutdownControl />
         <button
           type="button"
           onClick={() => setShowDiagnostics(true)}

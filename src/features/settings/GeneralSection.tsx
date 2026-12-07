@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Key, KeyboardEvent } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import Check from "lucide-react/dist/esm/icons/check";
 import Upload from "lucide-react/dist/esm/icons/upload";
 
 import { Select, SelectItem } from "@/components/base/select/select";
@@ -13,9 +14,24 @@ import {
   SettingsRow,
   SettingsSectionLabel,
 } from "@/components/application/settings/settings-rows";
+import { cx } from "@/utils/cx";
 import { ipc, type AppSettings, type AutoTitleModel } from "@/lib/ipc";
 import { IS_WINDOWS, isWeb, pickFile } from "@/lib/platform";
-import { applyTheme } from "./theme";
+import type { ChatBackdropSettings } from "@/lib/ipc";
+import {
+  applyAppearanceFromSettings,
+  applyAppearanceTokens,
+  applyTheme,
+  normalizeAccentColor,
+  normalizeThemePreset,
+  type AccentColor,
+  type ThemePreset,
+} from "./theme";
+import {
+  beginBackdropPersist,
+  endBackdropPersist,
+  hasPendingBackdropPersist,
+} from "./backdrop";
 import {
   applyFontPreferences,
   CUSTOM_FONT_VALUE,
@@ -34,6 +50,9 @@ import {
 } from "./PromptHistorySettings";
 import { useChatStore } from "@/features/chat/store";
 import { AutoTitleModelSettings } from "./AutoTitleModelSettings";
+import { BlackRedRowImagesRow } from "./BlackRedRowImagesRow";
+import { ChatBackdropSection } from "./ChatBackdropSettings";
+import { ComposerPredictionModelSettings } from "./ComposerPredictionModelSettings";
 import { useOnboardingStore } from "@/features/onboarding/store";
 
 export const LANGUAGE_STORAGE_KEY = "ccgui-next.language";
@@ -52,6 +71,43 @@ for (let v = ZOOM_MIN; v <= ZOOM_MAX; v += ZOOM_STEP) ZOOM_PRESETS.push(v);
 /** Extensions offered by the font file dialog; the backend additionally
  *  checks the first bytes, so a renamed file still fails with a clear error. */
 const FONT_FILE_EXTENSIONS = ["ttf", "otf", "ttc", "woff", "woff2"];
+
+const THEME_PRESET_OPTIONS: ReadonlyArray<{
+  id: ThemePreset;
+  labelKey: string;
+  sidebarBg: string;
+  mainBg: string;
+}> = [
+  { id: "mist", labelKey: "settings.themePresetMist", sidebarBg: "#e9eff8", mainBg: "#ffffff" },
+  { id: "warm", labelKey: "settings.themePresetWarm", sidebarBg: "#ebe2d4", mainBg: "#fbf8f2" },
+  {
+    id: "aurora",
+    labelKey: "settings.themePresetAurora",
+    sidebarBg: "linear-gradient(135deg, #dce8ff 0%, #ede4ff 100%)",
+    mainBg: "#ffffff",
+  },
+  { id: "classic", labelKey: "settings.themePresetClassic", sidebarBg: "#ededed", mainBg: "#ffffff" },
+  {
+    id: "black-red",
+    labelKey: "settings.themePresetBlackRed",
+    // Same ink / vermilion / paper as the preset tokens in theme.css.
+    sidebarBg: "linear-gradient(135deg, #171315 65%, #cc2b22 65%)",
+    mainBg: "#f6efe3",
+  },
+];
+
+const ACCENT_COLOR_OPTIONS: ReadonlyArray<{
+  id: AccentColor;
+  labelKey: string;
+  swatch: string;
+}> = [
+  { id: "blue", labelKey: "settings.accentBlue", swatch: "#2563eb" },
+  { id: "indigo", labelKey: "settings.accentIndigo", swatch: "#4f46e5" },
+  { id: "violet", labelKey: "settings.accentViolet", swatch: "#7c3aed" },
+  { id: "teal", labelKey: "settings.accentTeal", swatch: "#0d9488" },
+  { id: "emerald", labelKey: "settings.accentEmerald", swatch: "#059669" },
+  { id: "amber", labelKey: "settings.accentAmber", swatch: "#d97706" },
+];
 
 /** AppSettings → the four font fields applyFontPreferences persists. */
 function fontPreferencesOf(settings: AppSettings): FontPreferences {
@@ -77,7 +133,7 @@ function useGeneralSettingsState() {
   const [decorated, setDecorated] = useState<boolean | null>(null);
   const [restartPending, setRestartPending] = useState(false);
   const restartInFlight = useRef(false);
-  const namingSaveQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const backgroundSaveQueue = useRef<Promise<unknown>>(Promise.resolve());
 
   useEffect(() => {
     let cancelled = false;
@@ -86,7 +142,7 @@ function useGeneralSettingsState() {
       .then((s) => {
         if (cancelled) return;
         setSettings(s);
-        applyTheme(s.theme);
+        applyAppearanceFromSettings(s);
       })
       .catch((e) => {
         if (!cancelled) setError(String(e));
@@ -122,6 +178,24 @@ function useGeneralSettingsState() {
     setSettings({ ...settings, theme });
     applyTheme(theme);
     void save({ theme });
+  };
+
+  const onThemePresetChange = (themePreset: ThemePreset) => {
+    if (!settings) return;
+    setSettings({ ...settings, themePreset });
+    applyAppearanceTokens({ themePreset, accentColor: settings.accentColor });
+    void save({ themePreset });
+  };
+
+  const onAccentColorChange = (accentColor: AccentColor) => {
+    if (!settings) return;
+    setSettings({ ...settings, accentColor });
+    applyAppearanceTokens({ themePreset: settings.themePreset, accentColor });
+    void save({ accentColor });
+  };
+  const onBlackRedRowImagesChange = (blackRedSelectedRowImages: string[]): Promise<boolean> => {
+    if (!settings) return Promise.resolve(false);
+    return save({ blackRedSelectedRowImages });
   };
 
   // 「窗口现在有没有系统装饰」= 当前实际生效的标题栏样式，用来判断设置是否
@@ -216,23 +290,62 @@ function useGeneralSettingsState() {
     useChatStore.getState().setThinkingAutoCollapse(autoCollapse);
     void save({ thinkingAutoCollapse: autoCollapse });
   };
+  // Read natively on each session_create call; no store mirror.
+  const onSessionCreateChange = (sessionCreateEnabled: boolean) => {
+    if (!settings) return;
+    setSettings({ ...settings, sessionCreateEnabled });
+    void save({ sessionCreateEnabled });
+  };
   // Only the host reads these (after each turn), so no store mirror.
-  const saveNaming = (patch: Partial<AppSettings>) => {
-    // Serialize rapid naming picks: each merge reads the preceding saved value.
-    namingSaveQueue.current = namingSaveQueue.current.then(() => save(patch));
+  const saveBackground = (patch: Partial<AppSettings>) => {
+    // Serialize naming and prediction picks: each merge reads the preceding save.
+    backgroundSaveQueue.current = backgroundSaveQueue.current.then(() => save(patch));
   };
   const onAutoTitleEnabledChange = (autoTitleEnabled: boolean) => {
     if (!settings) return;
-    saveNaming({ autoTitleEnabled });
+    saveBackground({ autoTitleEnabled });
   };
   const onAutoTitleModelChange = (model: AutoTitleModel) => {
     if (!settings) return;
-    saveNaming({ autoTitleEngine: model.engine, autoTitleModel: model.id });
+    saveBackground({ autoTitleEngine: model.engine, autoTitleModel: model.id });
   };
   const onAutoTitleEffortChange = (key: Key | null) => {
     if (!settings || key == null) return;
     const autoTitleEffort = String(key);
-    saveNaming({ autoTitleEffort });
+    saveBackground({ autoTitleEffort });
+  };
+  const onComposerPredictionModelChange = (composerPredictionModel: string | null) => {
+    if (!settings) return;
+    saveBackground({ composerPredictionModel });
+  };
+  const onChatBackdropChange = (chatBackdrop: ChatBackdropSettings) => {
+    if (!settings) return;
+    setSettings((prev) => (prev ? { ...prev, chatBackdrop } : prev));
+    beginBackdropPersist();
+    backgroundSaveQueue.current = backgroundSaveQueue.current.then(async () => {
+      let next: AppSettings | null = null;
+      try {
+        const latest = await ipc.getAppSettings();
+        next = { ...latest, chatBackdrop };
+        await ipc.updateAppSettings(next);
+        setError(null);
+      } catch (e) {
+        setError(String(e));
+      } finally {
+        endBackdropPersist();
+      }
+      if (next) {
+        const saved = next;
+        setSettings((prev) =>
+          prev
+            ? {
+                ...saved,
+                chatBackdrop: hasPendingBackdropPersist() ? prev.chatBackdrop : saved.chatBackdrop,
+              }
+            : saved,
+        );
+      }
+    });
   };
   /** Font mode commits (默认 / 系统 / 自定义): apply to the document root at
    *  once (bootstrap re-reads the mirror on the next launch) and persist.
@@ -279,11 +392,15 @@ function useGeneralSettingsState() {
   return {
     settings,
     error,
+    setError,
     limitText,
     decorated,
     restartPending,
     fontBusy,
     onThemeChange,
+    onThemePresetChange,
+    onAccentColorChange,
+    onBlackRedRowImagesChange,
     onTitlebarChange,
     onRestart,
     onLanguageChange,
@@ -292,9 +409,12 @@ function useGeneralSettingsState() {
     onThreadLimitKeyDown,
     onSendShortcutChange,
     onThinkingAutoCollapseChange,
+    onSessionCreateChange,
     onAutoTitleEnabledChange,
     onAutoTitleModelChange,
     onAutoTitleEffortChange,
+    onComposerPredictionModelChange,
+    onChatBackdropChange,
     onFontModeChange,
     onFontFilePick,
   };
@@ -308,6 +428,10 @@ function AppearanceCard({
   restartPending,
   fontBusy,
   onThemeChange,
+  onThemePresetChange,
+  onAccentColorChange,
+  onBlackRedRowImagesChange,
+  onError,
   onTitlebarChange,
   onRestart,
   onLanguageChange,
@@ -323,6 +447,10 @@ function AppearanceCard({
   restartPending: boolean;
   fontBusy: FontField | null;
   onThemeChange: (key: Key | null) => void;
+  onThemePresetChange: (preset: ThemePreset) => void;
+  onAccentColorChange: (accent: AccentColor) => void;
+  onBlackRedRowImagesChange: (images: string[]) => Promise<boolean>;
+  onError: (msg: string | null) => void;
   onTitlebarChange: (key: Key | null) => void;
   onRestart: () => Promise<void>;
   onLanguageChange: (key: Key | null) => void;
@@ -333,6 +461,8 @@ function AppearanceCard({
   onThreadLimitKeyDown: (event: KeyboardEvent) => void;
 }) {
   const { t } = useTranslation();
+  const activePreset = normalizeThemePreset(settings.themePreset);
+  const activeAccent = normalizeAccentColor(settings.accentColor);
   return (
     <div className="flex w-full flex-col gap-2">
       <SettingsSectionLabel>{t("settings.appearance")}</SettingsSectionLabel>
@@ -349,6 +479,81 @@ function AppearanceCard({
             <SelectItem id="dark">{t("settings.themeDark")}</SelectItem>
           </Select>
         </SettingsRow>
+        <SettingsRow
+          anchor="themePreset"
+          label={t("settings.themePreset")}
+          description={t("settings.themePresetDesc")}
+        >
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
+            {THEME_PRESET_OPTIONS.map((option) => {
+              const selected = activePreset === option.id;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => onThemePresetChange(option.id)}
+                  className={cx(
+                    "flex cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1 text-caption-1-medium transition-all duration-150",
+                    selected
+                      ? "border-accent-500 bg-pill-tab-blue-selected-background text-text-primary ring-1 ring-accent-500/30"
+                      : "border-border-button-default bg-background-primary-default text-text-secondary hover:border-border-button-hover hover:bg-background-primary-hover hover:text-text-primary",
+                  )}
+                >
+                  <span
+                    aria-hidden
+                    className="flex h-3.5 w-5 shrink-0 overflow-hidden rounded-[4px] border border-separator-border-strong/70"
+                  >
+                    <span className="h-full w-2" style={{ background: option.sidebarBg }} />
+                    <span className="h-full flex-1" style={{ background: option.mainBg }} />
+                  </span>
+                  <span className="whitespace-nowrap">{t(option.labelKey)}</span>
+                  {/* Non-color selected cue for every preset. Exactly one
+                      preset is selected, so the row's total width (and its
+                      wrapping) stays the same whichever one it is. */}
+                  {selected && <Check className="size-3 shrink-0" aria-hidden />}
+                </button>
+              );
+            })}
+          </div>
+        </SettingsRow>
+        {activePreset === "black-red" && (
+          <BlackRedRowImagesRow
+            settings={settings}
+            onSaveImages={onBlackRedRowImagesChange}
+            onError={onError}
+          />
+        )}
+        <SettingsRow
+          anchor="accentColor"
+          label={t("settings.accentColor")}
+          description={t(activePreset === "black-red" ? "settings.accentColorBlackRedDesc" : "settings.accentColorDesc")}
+        >
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {ACCENT_COLOR_OPTIONS.map((option) => {
+              const selected = activeAccent === option.id;
+              const label = t(option.labelKey);
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  aria-label={label}
+                  title={label}
+                  aria-pressed={selected}
+                  onClick={() => onAccentColorChange(option.id)}
+                  style={{ backgroundColor: option.swatch }}
+                  className={cx(
+                    "flex size-6 cursor-pointer items-center justify-center rounded-full border border-black/10 text-white transition-transform duration-150 hover:scale-105",
+                    selected &&
+                      "ring-2 ring-text-primary ring-offset-2 ring-offset-background-primary-default",
+                  )}
+                >
+                  {selected && <Check className="size-3.5 stroke-[2.5]" aria-hidden />}
+                </button>
+              );
+            })}
+          </div>
+        </SettingsRow>
       {IS_WINDOWS && !isWeb && (
           <SettingsRow
             anchor="titlebar"
@@ -363,7 +568,8 @@ function AppearanceCard({
                 triggerClassName={SELECT_TRIGGER}
               >
                 <SelectItem id="native">{t("settings.titlebarNative")}</SelectItem>
-                <SelectItem id="mac">{t("settings.titlebarMac")}</SelectItem>
+                {/* Keep the stored value used by existing undecorated windows. */}
+                <SelectItem id="mac">{t("settings.titlebarCustom")}</SelectItem>
               </Select>
               <Button
                 size="small"
@@ -583,16 +789,20 @@ function BehaviorCard({
   settings,
   onSendShortcutChange,
   onThinkingAutoCollapseChange,
+  onSessionCreateChange,
   onAutoTitleEnabledChange,
   onAutoTitleModelChange,
   onAutoTitleEffortChange,
+  onComposerPredictionModelChange,
 }: {
   settings: AppSettings;
   onSendShortcutChange: (key: Key | null) => void;
   onThinkingAutoCollapseChange: (autoCollapse: boolean) => void;
+  onSessionCreateChange: (enabled: boolean) => void;
   onAutoTitleEnabledChange: (enabled: boolean) => void;
   onAutoTitleModelChange: (model: AutoTitleModel) => void;
   onAutoTitleEffortChange: (key: Key | null) => void;
+  onComposerPredictionModelChange: (model: string | null) => void;
 }) {
   const { t } = useTranslation();
   const autoTitleEnabled = settings.autoTitleEnabled ?? false;
@@ -632,6 +842,19 @@ function BehaviorCard({
         </SettingsRow>
 
         <SettingsRow
+          anchor="sessionCreate"
+          label={t("settings.sessionCreate")}
+          description={t("settings.sessionCreateDesc")}
+        >
+          <Switch
+            size="sm"
+            aria-label={t("settings.sessionCreate")}
+            isSelected={settings.sessionCreateEnabled !== false}
+            onChange={onSessionCreateChange}
+          />
+        </SettingsRow>
+
+        <SettingsRow
           anchor="autoTitle"
           label={t("settings.autoTitle")}
           description={t("settings.autoTitleDesc")}
@@ -646,6 +869,7 @@ function BehaviorCard({
         <AutoTitleModelSettings settings={settings}
           onModelChange={onAutoTitleModelChange} onEffortChange={onAutoTitleEffortChange} />
         <ComposerPredictionToggleRow />
+        <ComposerPredictionModelSettings settings={settings} onModelChange={onComposerPredictionModelChange} />
         <PromptHistoryToggleRow />
       </SettingsCard>
     </div>
@@ -659,10 +883,14 @@ export function GeneralSection() {
   const {
     settings,
     error,
+    setError,
     limitText,
     decorated,
     restartPending,
     onThemeChange,
+    onThemePresetChange,
+    onAccentColorChange,
+    onBlackRedRowImagesChange,
     onTitlebarChange,
     onRestart,
     onLanguageChange,
@@ -671,9 +899,12 @@ export function GeneralSection() {
     onThreadLimitKeyDown,
     onSendShortcutChange,
     onThinkingAutoCollapseChange,
+    onSessionCreateChange,
     onAutoTitleEnabledChange,
     onAutoTitleModelChange,
     onAutoTitleEffortChange,
+    onComposerPredictionModelChange,
+    onChatBackdropChange,
     fontBusy,
     onFontModeChange,
     onFontFilePick,
@@ -697,6 +928,10 @@ export function GeneralSection() {
           restartPending={restartPending}
           fontBusy={fontBusy}
           onThemeChange={onThemeChange}
+          onThemePresetChange={onThemePresetChange}
+          onAccentColorChange={onAccentColorChange}
+          onBlackRedRowImagesChange={onBlackRedRowImagesChange}
+          onError={setError}
           onTitlebarChange={onTitlebarChange}
           onRestart={onRestart}
           onLanguageChange={onLanguageChange}
@@ -708,13 +943,22 @@ export function GeneralSection() {
         />
       )}
       {settings && (
+        <ChatBackdropSection
+          settings={settings}
+          onSaveBackdrop={onChatBackdropChange}
+          onError={setError}
+        />
+      )}
+      {settings && (
         <BehaviorCard
           settings={settings}
           onSendShortcutChange={onSendShortcutChange}
           onThinkingAutoCollapseChange={onThinkingAutoCollapseChange}
+          onSessionCreateChange={onSessionCreateChange}
           onAutoTitleEnabledChange={onAutoTitleEnabledChange}
           onAutoTitleModelChange={onAutoTitleModelChange}
           onAutoTitleEffortChange={onAutoTitleEffortChange}
+          onComposerPredictionModelChange={onComposerPredictionModelChange}
         />
       )}
       {settings && <PromptHistoryManager />}

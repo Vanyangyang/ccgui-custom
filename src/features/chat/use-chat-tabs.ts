@@ -171,7 +171,7 @@ export function useChatTabs({
           : undefined;
         return {
           key: sessionKey(tab.engine, tab.sessionId, tab.workspacePath),
-          // 会话身份随页签带下去：向下拖出页签条即分屏（split/drag.tsx）。
+          // 会话身份供向上拖出底部页签条时分屏（split/drag.tsx）。
           session: tab,
           engine: tab.engine,
           label: meta?.customTitle || meta?.title || t("chat.newChat"),

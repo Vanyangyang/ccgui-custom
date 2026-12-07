@@ -1,6 +1,7 @@
 import type { HostLaunchChoices } from "./host-task-selection";
 import type { EffortLevel } from "@/components/application/ai-chat/effort-levels";
 import { writeStored } from "@/lib/storage";
+import { pickAllowedEngineForWorkspace } from "@/lib/workspace-engine-access";
 import {
   ENGINE_PREF_KEY,
   persistTabs,
@@ -211,7 +212,17 @@ export function createTabActions(
       // piling up empty "new" tabs.
       set((s) => {
         // Reveal the exact engine without migrating another pending draft.
-        const targetEngine = engine ?? s.activeEngine;
+        // If the preferred engine is restricted for this workspace, fall back
+        // to an allowed engine without overwriting the user's global preference.
+        const preferred = engine ?? s.activeEngine;
+        const targetEngine = pickAllowedEngineForWorkspace(
+          preferred,
+          workspacePath,
+          s.engines,
+          s.workspaces,
+          s.workspaceDeniedEngines,
+        );
+        const redirectedByRestriction = targetEngine !== preferred;
         const existing = s.openTabs.find(
           (t) =>
             t.sessionId === null &&
@@ -225,10 +236,16 @@ export function createTabActions(
         };
         const openTabs = existing ? s.openTabs : [...s.openTabs, tab];
         persistTabs(openTabs, tab);
-        if (targetEngine !== s.activeEngine) writeStored(ENGINE_PREF_KEY, targetEngine);
+        if (!redirectedByRestriction && targetEngine !== s.activeEngine) {
+          writeStored(ENGINE_PREF_KEY, targetEngine);
+        }
         const key = sessionKey(tab.engine, null, workspacePath);
         adoptedDraftKeys.delete(key);
-        return { openTabs, active: tab, activeEngine: targetEngine };
+        return {
+          openTabs,
+          active: tab,
+          activeEngine: redirectedByRestriction ? s.activeEngine : targetEngine,
+        };
       });
     },
 

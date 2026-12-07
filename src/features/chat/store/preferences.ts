@@ -1,4 +1,6 @@
 import { ipc } from "@/lib/ipc";
+import i18n from "@/lib/i18n";
+import { isClaudeProfile } from "../claude-quota";
 import { errorText } from "@/lib/errors";
 import { writeStored } from "@/lib/storage";
 import {
@@ -11,8 +13,11 @@ import { patchSession, resolveLiveSessionTab } from "./stream";
 import { notifyCliConfigChanged } from "@/features/settings/providers";
 import { persistSettings } from "./settings-persist";
 import { persistClaudeUltracode } from "./claude-ultracode";
+import { isPendingHandoffTab } from "../handoff-preferences";
+import { persistCodexSessionServiceTier } from "./codex-service-tier";
+import { normalizeCodexServiceTier } from "@/lib/codex-service-tier";
 import { normalizeEffortLevel } from "@/components/application/ai-chat/effort-levels";
-import { encodedModelEffort } from "@/components/application/ai-chat/model-effort";
+import { supportsIndependentModelEffort } from "@/components/application/ai-chat/model-effort";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
 
@@ -35,6 +40,7 @@ export function createPreferenceActions(
   | "setPermission"
   | "setOmpServiceTier"
   | "setCodexServiceTier"
+  | "setSessionCodexServiceTier"
   | "setEffort"
   | "setClaudeUltracode"
   | "setClaudeHaikuAssist"
@@ -48,7 +54,11 @@ export function createPreferenceActions(
   const { set, get, stampActiveTab } = deps;
 
   return {
-    setPermission: (permission) => {
+    setPermission: (permission, key) => {
+      if (key) {
+        patchSession(set, key, { permissionOverride: permission });
+        return;
+      }
       writeStored(PERMISSION_PREF_KEY, permission);
       set({ permission });
     },
@@ -61,6 +71,19 @@ export function createPreferenceActions(
       const settings = await ipc.getAppSettings();
       await ipc.updateAppSettings({ ...settings, codexServiceTier: tier });
       set({ codexServiceTier: tier });
+    },
+    setSessionCodexServiceTier: async (sessionId, workspacePath, tier) => {
+      const normalized = normalizeCodexServiceTier(tier) ?? "default";
+      const key = sessionKey("codex", sessionId, workspacePath);
+      patchSession(set, key, { codexServiceTier: normalized });
+      set((s) => ({
+        sessions: s.sessions.map((session) =>
+          session.engine === "codex" && session.sessionId === sessionId
+            ? { ...session, codexServiceTier: normalized }
+            : session,
+        ),
+      }));
+      await persistCodexSessionServiceTier(set, sessionId, normalized);
     },
     setEffort: async (engine, effort) => {
       effort = normalizeEffortLevel(engine, effort);
@@ -90,6 +113,11 @@ export function createPreferenceActions(
         patchSession(set, sessionKey("claude", active.sessionId, active.workspacePath), { claudeUltracode: enabled });
         stampActiveTab({ claudeUltracode: undefined });
         await persistClaudeUltracode(set, enabled, active.sessionId);
+      } else if (active?.engine === "claude" && isPendingHandoffTab(active.workspacePath, "claude")) {
+        // Keep handoff draft Ultracode overrides scoped to this pending tab;
+        // never rewrite the user's global default for future chats.
+        stampActiveTab({ claudeUltracode: enabled });
+        patchSession(set, sessionKey("claude", null, active.workspacePath), { claudeUltracode: enabled });
       } else {
         set({ defaultClaudeUltracode: enabled });
         if (active?.engine === "claude") {
@@ -137,7 +165,7 @@ export function createPreferenceActions(
         stampActiveTab({ model: model || undefined });
         if (active.sessionId && model) {
           const key = sessionKey(engine, active.sessionId, active.workspacePath);
-          if (encodedModelEffort(engine, model) && get().bySession[key]?.activeEffort) {
+          if (!supportsIndependentModelEffort(engine, model) && get().bySession[key]?.activeEffort) {
             patchSession(set, key, { activeEffort: null });
           }
           // Remember the chosen model on the session immediately so switching
@@ -146,7 +174,7 @@ export function createPreferenceActions(
           // in sync with remember_session_effort before the next send.
           patchSession(set, key, { activeModel: model });
           set((s) => ({ sessions: s.sessions.map((session) => session.engine === engine && session.sessionId === active.sessionId
-            ? { ...session, model, ...(encodedModelEffort(engine, model) ? { effort: null } : {}) } : session) }));
+            ? { ...session, model, ...(!supportsIndependentModelEffort(engine, model) ? { effort: null } : {}) } : session) }));
           await ipc.rememberSessionModel(engine, active.sessionId, model);
         }
       }
@@ -155,11 +183,23 @@ export function createPreferenceActions(
       const active = get().active;
       try {
         if (active?.engine === engine && active.sessionId) {
+          const currentProvider = get().bySession[sessionKey(engine, active.sessionId, active.workspacePath)]?.activeProvider;
+          if (engine === "claude" && providerId !== currentProvider && (isClaudeProfile(providerId) || isClaudeProfile(currentProvider))) {
+            throw new Error(i18n.t("chat.claudeProfileNewSession"));
+          }
           await ipc.rememberSessionProvider(engine, active.sessionId, providerId);
           const key = sessionKey(engine, active.sessionId, active.workspacePath);
           patchSession(set, key, { activeProvider: providerId });
           if (get().active === active) stampActiveTab({ provider: undefined });
         } else {
+          if (engine === "claude" && (isClaudeProfile(providerId) || (active?.engine === "claude" && isClaudeProfile(active.provider)))) {
+            if (active?.engine !== "claude" || active.sessionId) {
+              throw new Error(i18n.t("chat.claudeProfileDraftRequired"));
+            }
+            stampActiveTab({ provider: providerId || undefined });
+            set({ actionError: null });
+            return;
+          }
           await ipc.setCurrentProvider(engine, providerId);
           set({ providers: { ...get().providers, [engine]: providerId } });
           if (get().active === active && active?.engine === engine) {

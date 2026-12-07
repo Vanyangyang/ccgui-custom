@@ -2,6 +2,10 @@ import { matchesHostTaskSelection, type HostLaunchChoices } from "./host-task-se
 import { ipc } from "@/lib/ipc";
 import { cursorLaunchModel, cursorRememberedModel } from "@/components/application/ai-chat/cursor-models";
 import { engineSupportsCompact } from "@/components/application/ai-chat/app-commands";
+import {
+  captureCommittedSlashActivation,
+  captureQueuedSlashActivation,
+} from "@/components/application/ai-chat/slash-activation";
 import { abortAutoReviews } from "./auto-review";
 import { errorText } from "@/lib/errors";
 import { isDeliveryOutcomeUnknown } from "@/lib/delivery-outcome";
@@ -36,6 +40,8 @@ import {
   setStreamingFlag,
   settleLiveRows,
   untrackRun,
+  findLastTurnAssistantIndex,
+  findLastTurnUserSeq,
   type QueuedMessage,
   type SessionState,
 } from "./stream";
@@ -43,6 +49,9 @@ import { latestMessageUsage, mergeUsage, parseUsage } from "../usage";
 import { crossSessionCostReview, requiresQueueDrainCostApproval, sameSessionCostWorkspace, useSessionSendCostGuardStore } from "../cross-session-cost";
 import { settleThroughput } from "../throughput";
 import { persistClaudeUltracode } from "./claude-ultracode";
+import { getRegisteredLeaderBranches, isManagedCodexChild } from "../components/child-service-tier";
+import { isPseudoProvider } from "@/features/settings/providers";
+import { getHandoffResendHooks } from "../handoff-preferences";
 import { resolveClaudeHaikuAssist } from "../claude-haiku-assist";
 import { beginRuntimeOperation, guardRuntimeActions, isRuntimeSubmissionPaused } from "@/lib/runtime-checkpoint";
 import {
@@ -64,7 +73,7 @@ import { ASK_OTHER_OPTION, askLoops, beginAskSubmit, revertAskSubmit } from "./a
 import { engineSupportsComputerUse } from "../computer-use";
 import { HostChatBusyError, type SendOptions } from "./types";
 import { patchPlanReview } from "./plan-review";
-import { effectivePermission } from "./permissions";
+import { resolveSessionPermission } from "./permissions";
 import {
   buildAgentBlock,
   hasAgentBlock,
@@ -75,7 +84,8 @@ import {
   migrateSelectedAgent,
 } from "@/features/agents/selected-agent";
 import { appendCommittedRows } from "./session-utils";
-import { beginNativeRun } from "./native-tasks";
+import { beginNativeRun, supportsNativeTasks } from "./native-tasks";
+import { staleAcpContextUsage } from "../usage";
 import {
   INTERRUPT_GRACE_MS,
   followUpGuardActive,
@@ -213,6 +223,29 @@ export function createMessagingActions(
     finally { done(); }
   }
 
+  function buildQueuedItem(
+    tab: ActiveSession,
+    text: string,
+    images: string[],
+    options?: SendOptions,
+  ): QueuedMessage {
+    const slashActivation = captureQueuedSlashActivation(
+      tab.workspacePath,
+      tab.engine,
+      text,
+    );
+    return {
+      id: newId(),
+      text,
+      images,
+      queuedAt: Date.now(),
+      ...(slashActivation !== undefined
+        ? { slashActivation, queuedEngine: tab.engine }
+        : {}),
+      ...(options?.computerUse === true ? { computerUse: true } : {}),
+    };
+  }
+
   async function sendPromptUntracked(
     tab: ActiveSession,
     prompt: string,
@@ -226,7 +259,7 @@ export function createMessagingActions(
       // module's counter starts fresh in the replacement renderer.
       nextCodexSteerOrder = Math.max(nextCodexSteerOrder, ...(get().bySession[key]?.queue.map((item) => item.steerOrder ?? 0) ?? []));
       const delivery: LiveDelivery = { ...live, item: {
-        ...(live.item ?? { id: newId(), text: prompt, images, queuedAt: Date.now(), computerUse: options?.computerUse }),
+        ...(live.item ?? buildQueuedItem(tab, prompt, images, options)),
         steerOrder: ++nextCodexSteerOrder,
       } };
       codexSteersInFlight.set(key, (codexSteersInFlight.get(key) ?? 0) + 1);
@@ -365,9 +398,7 @@ export function createMessagingActions(
           if (options?.hostContinuation) throw new HostChatBusyError("Host continuation stopped during preparation");
           patchSession(set, preparation.key, { followUpAt: null });
           const putBack = tab.engine === "codex" ? requeueCodexInput : requeueFirst;
-          putBack(preparation.key, live!.item ?? {
-            id: newId(), text: typedPrompt, images, queuedAt: Date.now(), computerUse: options?.computerUse,
-          });
+          putBack(preparation.key, live!.item ?? buildQueuedItem(tab, typedPrompt, images, options));
           return;
         }
       } else if (selectedAgent.prompt) {
@@ -475,10 +506,12 @@ export function createMessagingActions(
         rememberProviderForRun(key, provider);
       }
     }
-    const permission = effectivePermission(
+    const permissionOverride = get().bySession[key]?.permissionOverride;
+    const permission = resolveSessionPermission(
       get().engines,
-      engine,
+      currentTab,
       get().permission,
+      permissionOverride,
     );
     // The CLI behind this session is alive and idle: the message goes into
     // that process, no launch.
@@ -499,6 +532,12 @@ export function createMessagingActions(
     set((s) => ({
       streamingByKey: setStreamingFlag(s.streamingByKey, key, true),
     }));
+    const committedSlashActivation = captureCommittedSlashActivation(
+      tab.workspacePath,
+      engine,
+      prompt,
+      options?.queuedSlash,
+    );
     appendCommittedRows(
       set,
       key,
@@ -508,12 +547,17 @@ export function createMessagingActions(
           text: prompt,
           ts: new Date().toISOString(),
           images: images.length ? [...images] : undefined,
+          ...(committedSlashActivation !== undefined
+            ? { slashActivation: committedSlashActivation }
+            : {}),
         },
       ],
       {
+        ...(supportsNativeTasks(engine)
+          ? beginNativeRun(get().bySession[key] ?? EMPTY_SESSION, requestedRunId)
+          : {}),
         ...(engine === "claude"
           ? {
-              ...beginNativeRun(get().bySession[key] ?? EMPTY_SESSION, requestedRunId),
               // The CLI fixes these at launch: a later live follow-up compares.
               liveLaunch: { model, effort, provider, permission, claudeUltracode, claudeHaikuAssist },
             }
@@ -521,8 +565,10 @@ export function createMessagingActions(
         ...(engine === "codex" ? { codexRunId: requestedRunId, liveLaunch: { model, effort, provider, permission } } : {}),
         streaming: true,
         error: null,
+        failedTurn: null,
         interrupted: false,
         turnStartedAt: Date.now(),
+        firstTextTiming: { runId: requestedRunId },
         activeModel: model,
         activeEffort: effort,
         ...(engine === "claude" ? { claudeUltracode } : {}),
@@ -535,6 +581,7 @@ export function createMessagingActions(
         turnUsage: null,
         throughput: startThroughput(requestedRunId),
       },
+      { replaceTrailingUserSeq: options?.replaceTrailingUserSeq },
     );
     // Refresh independently: a slow history read must not delay sending or Stop.
     const hostUserRow = get().bySession[key]?.messages.at(-1);
@@ -560,11 +607,17 @@ export function createMessagingActions(
       // failed spawn), so the system-wide hotkey never outlives the run.
       void ipc.computerUseSetActive?.(true)?.catch(() => {});
     }
-    const nativeLaunch = engine === "claude"
+    const nativeLaunch = supportsNativeTasks(engine)
       ? { runId: requestedRunId, ready: false, retryInterrupt: false }
       : undefined;
     if (nativeLaunch) pendingNativeLaunches.set(requestedRunId, nativeLaunch);
+    const rollbackOnPreLaunchError =
+      tab.sessionId === null &&
+      Boolean(options?.onRunStarted) &&
+      !options?.onCommitted &&
+      !options?.requestedRunId;
     let nativeInvoked = false;
+    let nativeAccepted = false;
     try {
       if (options?.hostUserRow && hostUserRow?.role === "user") {
         await options.hostUserRow({ runId: requestedRunId, seq: hostUserRow.seq, ts: hostUserRow.ts, text: hostUserRow.text, ...(hostUserRow.images ? { images: [...hostUserRow.images] } : {}) });
@@ -578,13 +631,25 @@ export function createMessagingActions(
         if ((!independent && !get().openTabs.some(t => t.engine === tab.engine && t.sessionId === tab.sessionId && t.workspacePath === tab.workspacePath)) ||
           runRouting.get(requestedRunId) !== key || current?.interrupted || current?.queueParked ||
           (options?.hostContinuation && (!current || current.settledRunIds?.includes(requestedRunId) ||
-            (engine === "claude" ? current.nativeTaskRunId !== requestedRunId : engine === "codex" ? current.codexRunId !== requestedRunId : current.throughput?.runId !== requestedRunId)))) {
+            (supportsNativeTasks(engine) ? current.nativeTaskRunId !== requestedRunId : engine === "codex" ? current.codexRunId !== requestedRunId : current.throughput?.runId !== requestedRunId)))) {
           throw new HostChatBusyError("Exact host delivery was stopped during row persistence");
         }
       }
       if (finalSelection) assertHostSelection(tab, finalSelection);
       if (draftLaunch) draftLaunch.invoked = true;
       nativeInvoked = true;
+      const managedCodexChild = engine === "codex" && !!tab.sessionId
+        && isManagedCodexChild(getRegisteredLeaderBranches(), tab);
+      const codexServiceTierOverride = options?.hostLaunch?.codexServiceTierOverride !== undefined
+        ? options.hostLaunch.codexServiceTierOverride
+        : managedCodexChild
+          ? (() => {
+              const stored = get().bySession[key]?.codexServiceTier
+                ?? get().sessions?.find((s) => s.engine === "codex" && s.sessionId === tab.sessionId)?.codexServiceTier
+                ?? "default";
+              return stored === "ultrafast" && provider && !isPseudoProvider(provider) ? "default" : stored;
+            })()
+          : undefined;
       const result = await ipc.sendMessage({
         runId: requestedRunId,
         engine,
@@ -595,12 +660,13 @@ export function createMessagingActions(
         model: launchModel,
         effort,
         ...(engine === "claude" ? { claudeUltracode, claudeHaikuAssist } : {}),
-        ...(options?.hostLaunch?.codexServiceTierOverride !== undefined
-          ? { codexServiceTierOverride: options.hostLaunch.codexServiceTierOverride } : {}),
+        ...(codexServiceTierOverride !== undefined
+          ? { codexServiceTierOverride } : {}),
         permission,
         providerId: provider,
         computerUse: options?.computerUse === true,
       });
+      nativeAccepted = true;
       if (options?.hostIndependentDraft && result.runId !== requestedRunId) {
         throw Object.assign(new Error("Independent task run identity was not acknowledged"), { outcomeUnknown: true, nativeIdentityMismatch: true });
       }
@@ -611,6 +677,9 @@ export function createMessagingActions(
       }
       options?.onRunStarted?.(result);
       options?.hostContinuation?.onReceived("turn", result.runId);
+      if (permissionOverride && get().bySession[key]?.permissionOverride === permissionOverride) {
+        patchSession(set, key, { permissionOverride: undefined });
+      }
       // Older backends choose their own id. Retire the provisional route.
       if (result.runId !== requestedRunId) {
         runRouting.delete(requestedRunId);
@@ -748,9 +817,17 @@ export function createMessagingActions(
       if (result.runId !== requestedRunId && get().bySession[liveKey]?.codexRunId === requestedRunId) {
         patchSession(set, liveKey, { codexRunId: result.runId });
       }
+      const firstTextTiming = get().bySession[liveKey]?.firstTextTiming;
+      if (result.runId !== requestedRunId && firstTextTiming?.runId === requestedRunId && !settled) {
+        patchSession(set, liveKey, { firstTextTiming: { ...firstTextTiming, runId: result.runId } });
+      }
       const liveState = get().bySession[liveKey];
       const ownsIndependentTurn = !options?.hostIndependentDraft ||
-        (engine === "claude" ? liveState?.nativeTaskRunId : engine === "codex" ? liveState?.codexRunId : liveState?.throughput?.runId) === result.runId;
+        ((supportsNativeTasks(engine) ? liveState?.nativeTaskRunId : engine === "codex" ? liveState?.codexRunId : liveState?.throughput?.runId) === result.runId &&
+          // Native task catalogs retain their owner after settlement. A newer
+          // turn's throughput or route overrides that retained identity.
+          (!liveState?.throughput?.runId || liveState.throughput.runId === result.runId) &&
+          ![...runRouting].some(([runId, routed]) => routed === liveKey && runId !== result.runId));
       if (ownsIndependentTurn && liveState?.interrupted && !usesNativeInterrupt(liveKey)) {
         patchSession(set, liveKey, { settledRunIds: rememberSettledRun(get().bySession[liveKey], result.runId) });
         runRouting.delete(result.runId);
@@ -762,9 +839,14 @@ export function createMessagingActions(
             ? [ipc.interruptSession(result.sessionId).catch(() => false)]
             : []),
         ]);
-      } else if (nativeLaunch?.retryInterrupt && get().bySession[liveKey]?.nativeTaskRunId === result.runId &&
-        shouldInterruptTurn(get().bySession[liveKey], liveKey)) {
-        await interruptReplyOnly(liveKey, get().bySession[liveKey]?.queueParked === true, true);
+      } else if (ownsIndependentTurn && nativeLaunch?.retryInterrupt && get().bySession[liveKey]?.nativeTaskRunId === result.runId &&
+        get().bySession[liveKey]?.streaming && !get().bySession[liveKey]?.settledRunIds?.includes(result.runId)) {
+        if (usesNativeInterrupt(liveKey)) {
+          if (shouldInterruptTurn(get().bySession[liveKey], liveKey))
+            await interruptReplyOnly(liveKey, get().bySession[liveKey]?.queueParked === true, true);
+        } else {
+          await killByKey(liveKey, get().bySession[liveKey]?.queueParked === true);
+        }
       }
     } catch (error) {
       if (options?.hostIndependentDraft && !nativeInvoked) {
@@ -781,7 +863,7 @@ export function createMessagingActions(
         set((s) => {
           const current = s.bySession[key];
           if (!current) return {};
-          const ownsRun = engine === "claude" ? current.nativeTaskRunId === requestedRunId
+          const ownsRun = supportsNativeTasks(engine) ? current.nativeTaskRunId === requestedRunId
             : engine === "codex" ? current.codexRunId === requestedRunId
             : current.throughput?.runId === requestedRunId;
           const restored = { ...current, messages: current.messages.filter(row => row !== hostUserRow) };
@@ -819,7 +901,7 @@ export function createMessagingActions(
       ) ?? key;
       if (isDeliveryOutcomeUnknown(error)) {
         const current = get().bySession[failedKey];
-        const ownsRun = engine === "claude" ? current?.nativeTaskRunId === requestedRunId
+        const ownsRun = supportsNativeTasks(engine) ? current?.nativeTaskRunId === requestedRunId
           : engine === "codex" ? current?.codexRunId === requestedRunId
           : runRouting.get(requestedRunId) === failedKey;
         if (current && ownsRun && !current.settledRunIds?.includes(requestedRunId)) {
@@ -834,7 +916,7 @@ export function createMessagingActions(
       untrackRun(requestedRunId);
       dropRunUsage(requestedRunId);
       const failed = get().bySession[failedKey];
-      if (engine === "claude" && (!failed || failed.nativeTaskRunId !== requestedRunId ||
+      if (supportsNativeTasks(engine) && (!failed || failed.nativeTaskRunId !== requestedRunId ||
         failed.settledRunIds?.includes(requestedRunId))) {
         // A native event already settled/replaced this launch. Its late IPC
         // error must not clear the new run or drain a second process into it.
@@ -852,10 +934,55 @@ export function createMessagingActions(
       set((s) => ({
         streamingByKey: setStreamingFlag(s.streamingByKey, failedKey, false),
       }));
+      if (rollbackOnPreLaunchError && !nativeAccepted && hostUserRow) {
+        // Pre-launch rejection on a pending handoff draft: roll back the
+        // unaccepted optimistic user row and any provisional run markers so the
+        // composer draft stays the single editable source of truth and
+        // workspace switching stays unlocked.
+        const rollbackMessage = errorText(error);
+        set((s) => {
+          const cur = s.bySession[failedKey];
+          if (!cur) return {};
+          const clearsNativeRun = cur.nativeTaskRunId === requestedRunId;
+          const clearsCodexRun = cur.codexRunId === requestedRunId;
+          return {
+            bySession: {
+              ...s.bySession,
+              [failedKey]: {
+                ...cur,
+                messages: cur.messages.filter((row) => row !== hostUserRow),
+                error: rollbackMessage,
+                failedTurn: null,
+                streaming: false,
+                turnStartedAt: null,
+                firstTextTiming: undefined,
+                liveLaunch: undefined,
+                ...(clearsNativeRun
+                  ? {
+                      nativeTaskRunId: undefined,
+                      nativeTasks: undefined,
+                      nativeTaskSeq: undefined,
+                      nativeActivity: null,
+                    }
+                  : {}),
+                ...(clearsCodexRun ? { codexRunId: undefined } : {}),
+                throughput: settleThroughput(cur.throughput, requestedRunId, true),
+              },
+            },
+          };
+        });
+        void get().refreshSessionUsage(failedKey);
+        if (options?.requestedRunId) throw error;
+        return;
+      }
+      const failedMessage = String(error);
+      const failedUserSeq = findLastTurnUserSeq(get().bySession[failedKey]?.messages ?? []);
       patchSession(set, failedKey, {
-        error: String(error),
+        error: failedMessage,
+        failedTurn: failedUserSeq !== null && failedMessage ? { userSeq: failedUserSeq, error: failedMessage } : null,
         streaming: false,
         turnStartedAt: null,
+        firstTextTiming: undefined,
         throughput: settleThroughput(get().bySession[failedKey]?.throughput, requestedRunId, true),
       });
       // The send never became a turn, so no engine event will report one:
@@ -945,6 +1072,10 @@ export function createMessagingActions(
     }));
     void sendPrompt(tab, head.text, head.images, {
       computerUse: head.computerUse,
+      queuedSlash:
+        head.slashActivation !== undefined
+          ? { slashActivation: head.slashActivation, queuedEngine: head.queuedEngine }
+          : undefined,
     });
   }
 
@@ -1007,6 +1138,7 @@ export function createMessagingActions(
     options?: SendOptions,
   ) {
     const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+    const queuedItem = buildQueuedItem(tab, text, images, options);
     set((s) => {
       const prev = s.bySession[key] ?? EMPTY_SESSION;
       return {
@@ -1014,16 +1146,7 @@ export function createMessagingActions(
           ...s.bySession,
           [key]: {
             ...prev,
-            queue: [
-              ...prev.queue,
-              {
-                id: newId(),
-                text,
-                images,
-                queuedAt: Date.now(),
-                computerUse: options?.computerUse === true,
-              },
-            ],
+            queue: [...prev.queue, queuedItem],
           },
         },
       };
@@ -1100,9 +1223,7 @@ export function createMessagingActions(
     live: LiveDelivery,
     agentResolveError: string | null,
   ) {
-    const item: QueuedMessage = live.item ?? {
-      id: newId(), text: typedPrompt, images, queuedAt: Date.now(), computerUse: options?.computerUse,
-    };
+    const item: QueuedMessage = live.item ?? buildQueuedItem(tab, typedPrompt, images, options);
     const current = get().bySession[key];
     const runId = current?.codexRunId;
     if (!current || !runId || codexSteerBlocker(get(), tab, current, options)) {
@@ -1123,9 +1244,18 @@ export function createMessagingActions(
         ? applyStreamParts(current.messages, pending.parts, pending.model, pending.effort)
         : current.messages,
     });
+    const steerSlashActivation = captureCommittedSlashActivation(
+      tab.workspacePath,
+      tab.engine,
+      prompt,
+      item,
+    );
     appendCommittedRows(set, key, [{
       role: "user", text: prompt, ts: new Date().toISOString(), steer: true,
       images: images.length ? [...images] : undefined,
+      ...(steerSlashActivation !== undefined
+        ? { slashActivation: steerSlashActivation }
+        : {}),
     }], { error: agentResolveError });
     const userSeq = get().bySession[key]?.messages.at(-1)?.seq;
     const hostUserRow = get().bySession[key]?.messages.at(-1);
@@ -1205,14 +1335,26 @@ export function createMessagingActions(
       await options.hostContinuation.beforeDelivery("live", runId);
       if (get().bySession[key]?.nativeTaskRunId !== runId || liveFollowUpBlocker(get(), tab, get().bySession[key], options)) throw new HostChatBusyError();
     }
+    // The durable fence can yield while a newer usage snapshot arrives.
+    const liveSession = get().bySession[key];
+    if (!liveSession || liveSession.nativeTaskRunId !== runId) throw new HostChatBusyError();
     const claimedAt = Date.now();
+    const staleUsage = staleAcpContextUsage(liveSession.usage);
     const before = {
-      activity: cur.nativeActivity ?? null,
-      turnStartedAt: cur.turnStartedAt,
-      turnUsage: cur.turnUsage,
-      throughput: cur.throughput,
-      error: cur.error,
+      activity: liveSession.nativeActivity ?? null,
+      turnStartedAt: liveSession.turnStartedAt,
+      firstTextTiming: liveSession.firstTextTiming,
+      turnUsage: liveSession.turnUsage,
+      usage: liveSession.usage,
+      throughput: liveSession.throughput,
+      error: liveSession.error,
     };
+    const liveSlashActivation = captureCommittedSlashActivation(
+      tab.workspacePath,
+      tab.engine,
+      prompt,
+      live.item,
+    );
     appendCommittedRows(
       set,
       key,
@@ -1222,6 +1364,9 @@ export function createMessagingActions(
           text: prompt,
           ts: new Date().toISOString(),
           images: images.length ? [...images] : undefined,
+          ...(liveSlashActivation !== undefined
+            ? { slashActivation: liveSlashActivation }
+            : {}),
         },
       ],
       {
@@ -1231,7 +1376,9 @@ export function createMessagingActions(
         // tail already reads "running" and the next typed message queues.
         nativeActivity: "running",
         turnStartedAt: claimedAt,
+        firstTextTiming: { runId },
         turnUsage: null,
+        usage: staleUsage,
         throughput: startThroughput(runId),
         // An explicit send is the user's next move: it lifts a Stop's park.
         queueParked: false,
@@ -1248,7 +1395,7 @@ export function createMessagingActions(
       set((s) => {
         const session = s.bySession[key];
         if (!session) return {};
-        const untouched = session.followUpAt === claimedAt;
+        const untouched = session.nativeTaskRunId === runId && session.followUpAt === claimedAt;
         return {
           bySession: {
             ...s.bySession,
@@ -1262,7 +1409,9 @@ export function createMessagingActions(
                     followUpAt: null,
                     nativeActivity: before.activity,
                     turnStartedAt: before.turnStartedAt,
+                    firstTextTiming: before.firstTextTiming,
                     turnUsage: before.turnUsage,
+                    ...(session.usage === staleUsage ? { usage: before.usage } : {}),
                     throughput: before.throughput,
                     error: before.error,
                   }
@@ -1301,7 +1450,7 @@ export function createMessagingActions(
       // at every idle boundary; the final done sends it the ordinary way.
       requeueFirst(
         key,
-        { ...(live.item ?? { id: newId(), text: typedPrompt, images, queuedAt: Date.now() }), noLive: true },
+        { ...(live.item ?? buildQueuedItem(tab, typedPrompt, images, options)), noLive: true },
         { error: errorText(error) },
       );
       // The run may have ended while the write was failing (the broken pipe is
@@ -1317,7 +1466,7 @@ export function createMessagingActions(
       // would have shown twice is taken back first.
       rollback();
       if (options?.hostContinuation) throw new HostChatBusyError("Native process did not accept the continuation");
-      const item = live.item ?? { id: newId(), text: typedPrompt, images, queuedAt: Date.now() };
+      const item = live.item ?? buildQueuedItem(tab, typedPrompt, images, options);
       if (get().bySession[key]?.interrupted || get().bySession[key]?.queueParked) {
         // Stop may have interrupted the reply while the write was pending.
         // A failed delivery must not launch the turn the user just stopped.
@@ -1423,11 +1572,18 @@ export function createMessagingActions(
     const pending = drainPending(key);
     set((s) => {
       const cur = s.bySession[key] ?? EMPTY_SESSION;
-      const messages = settleLiveRows(
+      let messages = settleLiveRows(
         pending
           ? applyStreamParts(cur.messages, pending.parts, pending.model)
           : cur.messages,
       );
+      const timing = cur.firstTextTiming;
+      if (timing?.elapsedMs !== undefined && runRouting.get(timing.runId) === key) {
+        const i = findLastTurnAssistantIndex(messages);
+        if (i >= 0) {
+          messages = [...messages.slice(0, i), { ...messages[i], firstTextMs: timing.elapsedMs }, ...messages.slice(i + 1)];
+        }
+      }
       return {
         bySession: {
           ...s.bySession,
@@ -1436,6 +1592,9 @@ export function createMessagingActions(
             messages: abortAutoReviews(messages),
             streaming: false,
             interrupted: true,
+            // The kill can retire the run before its final done arrives, so
+            // local settlement must clear its waiting/action indicator too.
+            nativeActivity: null,
             // The run is retired: no interrupt or delivery remains pending;
             // `interrupted` is what parks the queue now.
             followUpAt: null,
@@ -1443,6 +1602,7 @@ export function createMessagingActions(
             interruptRequestedAt: null,
             lastInterruptAt: null,
             turnStartedAt: null,
+            firstTextTiming: undefined,
             throughput: settleThroughput(cur.throughput, undefined, true),
             retry: null,
             // A stop ends following a Codex Desktop turn here, even before
@@ -1487,8 +1647,60 @@ export function createMessagingActions(
   }
 
   /** Stop that ends the run: kill the process tree (and with it any background
-   *  task) and park the queue. */
-  async function killByKey(key: string) {
+   *  task). Native cancellation owns its queue release and returns true;
+   *  legacy process-stop callers retain their existing drain path. */
+  async function killByKey(key: string, parkQueue = true): Promise<boolean> {
+    const session = get().bySession[key];
+    const nativeRunId = session?.nativeTaskRunId;
+    if (nativeRunId && session.streaming && !usesNativeInterrupt(key) && runRouting.get(nativeRunId) === key) {
+      // Virtual native runs accept cancellation before their worker is reaped.
+      // Keep the busy state and terminal route until Done/Error confirms that
+      // cleanup. Stop parks input; Send Now leaves it eligible for that terminal.
+      // Preserve a newer Stop even when this is a launch-registration retry.
+      const requested = Date.now();
+      patchSession(set, key, { queueParked: parkQueue || session.queueParked === true, interruptRequestedAt: requested });
+      if (interruptsInFlight.has(nativeRunId)) return true;
+      const request = { at: requested };
+      const launch = pendingNativeLaunches.get(nativeRunId);
+      interruptsInFlight.set(nativeRunId, request);
+      const ownerKey = () => {
+        const runId = launch?.ready ? launch.runId : nativeRunId;
+        const routed = runRouting.get(runId);
+        const current = routed ? get().bySession[routed] : undefined;
+        return routed && current?.streaming && current.nativeTaskRunId === runId ? routed : undefined;
+      };
+      try {
+        const accepted = await ipc.interruptSession(nativeRunId);
+        const currentKey = ownerKey();
+        if (accepted || !currentKey) return true;
+        if (launch && !launch.ready) {
+          launch.retryInterrupt = true;
+        } else if (launch?.ready && launch.runId !== nativeRunId) {
+          // Only a remapped registration needs another address. Retrying the
+          // same registered ID after false cannot discover a different run.
+          interruptsInFlight.delete(nativeRunId);
+          await killByKey(currentKey, get().bySession[currentKey]?.queueParked === true);
+        } else {
+          // False confirms no live registered run; no terminal event is owed.
+          const parked = get().bySession[currentKey]?.queueParked === true;
+          settleStopped(currentKey);
+          patchSession(set, currentKey, {
+            settledRunIds: rememberSettledRun(get().bySession[currentKey], nativeRunId),
+            interrupted: parked,
+          });
+          runRouting.delete(nativeRunId);
+          untrackRun(nativeRunId);
+          dropRunUsage(nativeRunId);
+          drainWhenRunEnded(currentKey);
+        }
+      } catch (error) {
+        const currentKey = ownerKey();
+        if (currentKey) patchSession(set, currentKey, { error: i18n.t("chat.interruptFailed", { error: errorText(error) }) });
+      } finally {
+        if (interruptsInFlight.get(nativeRunId) === request) interruptsInFlight.delete(nativeRunId);
+      }
+      return true;
+    }
     const deadRunIds = [...runRouting].filter(([, routed]) => routed === key).map(([runId]) => runId);
     // Settle locally FIRST: the killed run's done event can arrive while
     // the kill IPCs below are still in flight, and onDone drains the queue
@@ -1536,6 +1748,7 @@ export function createMessagingActions(
     // backoff, and Stop must complete immediately (every other caller
     // fires and forgets).
     void get().refreshSessionUsage(key);
+    return false;
   }
 
   /** A granted directory is stored for the NEXT launch: `--add-dir` is a launch
@@ -1706,18 +1919,33 @@ export function createMessagingActions(
 
     resendLastUser: async (key) => {
       const s = get();
-      if (s.streamingByKey[key]) return; // a turn is already running
+      if (s.streamingByKey[key] || s.bySession[key]?.draftLaunching) return; // a turn is already running
       const messages = s.bySession[key]?.messages ?? [];
       const lastUser = [...messages].reverse().find((m) => m.role === "user");
       if (!lastUser) return;
       const tab =
         s.openTabs.find(
           (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
-        ) ?? s.active;
-      if (tab)
-        await sendPrompt(tab, lastUser.text, lastUser.images ?? [], {
-          computerUse: s.bySession[key]?.activeComputerUse === true,
-        });
+        ) ??
+        (s.active &&
+        sessionKey(s.active.engine, s.active.sessionId, s.active.workspacePath) === key
+          ? s.active
+          : null);
+      if (tab) {
+        const replaceTrailingUserSeq =
+          messages.at(-1)?.seq === lastUser.seq ? lastUser.seq : undefined;
+        const handoffHooks = tab.sessionId === null ? getHandoffResendHooks(tab, lastUser.text) : null;
+        try {
+          await sendPrompt(tab, lastUser.text, lastUser.images ?? [], {
+            computerUse: s.bySession[key]?.activeComputerUse === true,
+            replaceTrailingUserSeq,
+            ...(handoffHooks?.hostUserRow ? { hostUserRow: handoffHooks.hostUserRow } : {}),
+            ...(handoffHooks?.onRunStarted ? { onRunStarted: handoffHooks.onRunStarted } : {}),
+          });
+        } finally {
+          handoffHooks?.onFinally?.();
+        }
+      }
     },
 
     queueMessage: (text, images, options, target) => {
@@ -1937,9 +2165,14 @@ export function createMessagingActions(
       // leaves at the idle boundary that follows.
       if (running && releaseQueuedLive(targetKey, id)) return;
       // Launch settings, grants and noLive govern message delivery, not Esc.
-      if (running && await interruptReplyOnly(targetKey, false)) return;
-      if (running && usesNativeInterrupt(targetKey)) return;
-      if (running) await killByKey(targetKey);
+      if (running && usesNativeInterrupt(targetKey)) {
+        await interruptReplyOnly(targetKey, false);
+        return;
+      }
+      // Native cancellation releases through Done/Error or its confirmed-absent
+      // path. Do not drain again after a late IPC reply: a newer Stop may have
+      // intentionally kept the queue parked at that terminal boundary.
+      if (running && await killByKey(targetKey, false)) return;
       drainQueue(targetKey);
     },
 

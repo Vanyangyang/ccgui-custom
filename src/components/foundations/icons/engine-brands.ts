@@ -4,7 +4,7 @@ import type { EngineIconId } from "./engine-icon";
 export const CLI_DISPLAY_NAMES: Record<string, string> = {
   claude: "Claude Code",
   codex: "Codex CLI",
-  grok: "Grok CLI",
+  grok: "Grok Build",
   kimi: "Kimi CLI",
   pi: "PI CLI",
   omp: "OMP CLI",

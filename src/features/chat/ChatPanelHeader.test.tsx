@@ -82,14 +82,8 @@ describe("ChatPanelHeader plugin pills", () => {
   function header(panelTab = "files"): ReactNode {
     return (
       <ChatPanelHeader
-        workspacePath="/tmp/ws"
         panelTab={panelTab}
         onPanelTabChange={onPanelTabChange}
-        panelCollapsed={false}
-        onTogglePanelCollapsed={() => {}}
-        panelWidth={300}
-        panelHeaderRef={{ current: null }}
-        dragging={null}
       />
     );
   }

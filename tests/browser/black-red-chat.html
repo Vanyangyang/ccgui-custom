@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>黑红剪贴（原型）— chat shell + ⌘K fixture, mocked IPC</title>
+  <link rel="icon" type="image/png" href="/app-icon.png" />
+</head>
+<body style="margin:0">
+  <div id="fixture"></div>
+  <script>
+    // Document-local storage and IPC, installed BEFORE any production module
+    // runs. Nothing here reaches the native app, real settings, saved chats or
+    // a model: every invoke is answered by window.__BLACK_RED_INVOKE__.
+    const params = new URLSearchParams(location.search);
+    for (const name of ["localStorage", "sessionStorage"]) {
+      const values = new Map();
+      if (name === "localStorage") {
+        values.set("ccgui-next.language", params.get("lang") === "en" ? "en" : "zh");
+        values.set("boardui:theme", params.get("theme") === "light" ? "light" : "dark");
+        values.set("ccgui-next.theme-preset:v1", params.get("preset") || "black-red");
+        values.set("ccgui-next.accent-color:v1", params.get("accent") || "blue");
+        values.set("ccgui-next.sidebarChatListMode:v1", "workspace");
+      }
+      Object.defineProperty(window, name, { value: {
+        get length() { return values.size; },
+        key: (index) => [...values.keys()][index] ?? null,
+        getItem: (key) => values.get(String(key)) ?? null,
+        setItem: (key, value) => values.set(String(key), String(value)),
+        removeItem: (key) => values.delete(String(key)),
+        clear: () => values.clear(),
+      } });
+    }
+    const callbacks = new Map();
+    const resizeListeners = new Map();
+    let callbackId = 0;
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+    window.__TAURI_INTERNALS__ = {
+      transformCallback(callback) { const id = ++callbackId; callbacks.set(id, callback); return id; },
+      unregisterCallback(id) { callbacks.delete(id); },
+      convertFileSrc: (path) => path,
+      metadata: { currentWebview: { label: "main" }, currentWindow: { label: "main" } },
+      async invoke(command, args = {}) {
+        const result = await window.__BLACK_RED_INVOKE__?.(command, args);
+        if (command === "plugin:event|listen" && args.event === "tauri://resize") {
+          resizeListeners.set(result, args.handler);
+        }
+        if (command === "plugin:event|unlisten") resizeListeners.delete(args.eventId);
+        if (command === "plugin:window|toggle_maximize") {
+          for (const [id, handler] of resizeListeners) {
+            callbacks.get(handler)?.({ event: "tauri://resize", id, payload: { width: innerWidth, height: innerHeight } });
+          }
+        }
+        return result ?? null;
+      },
+    };
+  </script>
+  <script type="module" src="./black-red-chat.tsx"></script>
+</body>
+</html>

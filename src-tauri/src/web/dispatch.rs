@@ -202,6 +202,35 @@ struct LeaderSubtreeCleanupArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ChatGroupAddMemberArgs {
+    group_id: Option<String>,
+    anchor: Option<crate::chat_groups::ChatGroupIdentity>,
+    member: crate::chat_groups::ChatGroupIdentity,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ChatGroupRemoveMemberArgs {
+    group_id: String,
+    member: crate::chat_groups::ChatGroupIdentity,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ChatGroupSetAnchorArgs {
+    group_id: Option<String>,
+    current_anchor: Option<crate::chat_groups::ChatGroupIdentity>,
+    new_anchor: crate::chat_groups::ChatGroupIdentity,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ChatGroupIdArgs {
+    group_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RespondPlanReviewArgs {
     plan_id: String,
     expected_revision: i64,
@@ -231,6 +260,19 @@ fn ser_native_error<T: serde::Serialize, E: serde::Serialize>(r: Result<T, E>) -
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct McpInventoryArgs { workspace: Option<String> }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AgySwarmSnapshotArgs { session_id: String }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AgySwarmMemberTranscriptArgs {
+    session_id: String,
+    member_conversation_id: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -525,6 +567,8 @@ struct EngineSessionArgs {
 #[serde(rename_all = "camelCase")]
 struct PredictNextPromptArgs {
     turns: Vec<crate::composer_prediction::PredictionTurn>,
+    #[serde(default)]
+    workspace_path: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -575,10 +619,79 @@ struct RememberClaudeUltracodeArgs {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RememberCodexSessionServiceTierArgs {
+    session_id: String,
+    tier: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RememberProviderArgs {
     engine: String,
     session_id: String,
     provider_id: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SummarizeSessionHandoffArgs {
+    engine: String,
+    session_id: String,
+    #[serde(default)]
+    source_workspace_path: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    transcript_excerpt: Option<String>,
+    #[serde(default)]
+    child_context: Option<String>,
+    #[serde(default)]
+    child_branch_ids: Option<Vec<String>>,
+    #[serde(default)]
+    compression_model: Option<String>,
+    #[serde(default)]
+    compression_selection: Option<crate::app_cache::HandoffCompressionSelection>,
+    #[serde(default)]
+    history_scope: Option<String>,
+    #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    progress: Option<Value>,
+    #[serde(default)]
+    bypass_cache: Option<bool>,
+    #[serde(default)]
+    locale: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CancelSessionHandoffArgs {
+    request_id: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InspectSessionHandoffArgs {
+    engine: String,
+    session_id: String,
+    workspace_path: String,
+    #[serde(default)]
+    child_branch_ids: Option<Vec<String>>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RecordSessionHandoffLineageArgs {
+    source_session_id: String,
+    source_engine: String,
+    source_workspace_path: String,
+    source_title: String,
+    target_session_id: String,
+    target_engine: String,
+    target_workspace_path: String,
+    #[serde(default)]
+    target_title: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GetSessionHandoffLineageArgs {
+    session_id: String,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1029,6 +1142,35 @@ pub(super) async fn dispatch(
             ser(crate::leader::subtree_archive_checked(&app.state::<crate::AppState>().db,
                 a.parent_engine, a.parent_session_id, a.workspace_path, a.branch_id, a.expected).await)
         }
+        "chat_group_snapshot" => ser(crate::chat_groups::snapshot(&app.state::<crate::AppState>().db)),
+        "chat_group_add_member" => {
+            let _update_guard = crate::worker_host::task_action_guard().await?;
+            let a: ChatGroupAddMemberArgs = parse_args(&raw)?;
+            let state = app.state::<crate::AppState>();
+            ser(crate::chat_groups::add_member(&state.db, &state.sink, a.group_id, a.anchor, a.member))
+        }
+        "chat_group_remove_member" => {
+            let _update_guard = crate::worker_host::task_action_guard().await?;
+            let a: ChatGroupRemoveMemberArgs = parse_args(&raw)?;
+            let state = app.state::<crate::AppState>();
+            ser(crate::chat_groups::remove_member(&state.db, &state.sink, a.group_id, a.member))
+        }
+        "chat_group_set_anchor" => {
+            let _update_guard = crate::worker_host::task_action_guard().await?;
+            let a: ChatGroupSetAnchorArgs = parse_args(&raw)?;
+            let state = app.state::<crate::AppState>();
+            ser(crate::chat_groups::set_anchor(&state.db, &state.sink, a.group_id, a.current_anchor, a.new_anchor))
+        }
+        "chat_group_archive" => {
+            let _update_guard = crate::worker_host::task_action_guard().await?;
+            let a: ChatGroupIdArgs = parse_args(&raw)?;
+            ser(crate::chat_groups::archive_group(&app.state::<crate::AppState>(), a.group_id).await)
+        }
+        "chat_group_restore" => {
+            let _update_guard = crate::worker_host::task_action_guard().await?;
+            let a: ChatGroupIdArgs = parse_args(&raw)?;
+            ser(crate::chat_groups::restore_group(&app.state::<crate::AppState>(), a.group_id).await)
+        }
         "send_message" => {
             let a: SendMessageArgs = parse_args(&raw)?;
             ser(crate::engine::send_message(
@@ -1283,7 +1425,67 @@ pub(super) async fn dispatch(
         "auto_title_models" => ser(crate::auto_title::auto_title_models().await),
         "predict_next_prompt" => {
             let a: PredictNextPromptArgs = parse_args(&raw)?;
-            ser(crate::composer_prediction::predict_next_prompt(a.turns).await)
+            ser(crate::composer_prediction::predict_next_prompt(app.state(), a.turns, a.workspace_path).await)
+        }
+        "summarize_session_handoff" => {
+            let a: SummarizeSessionHandoffArgs = parse_args(&raw)?;
+            ser(crate::app_cache::summarize_session_handoff(
+                app.state(),
+                a.engine,
+                a.session_id,
+                a.source_workspace_path,
+                a.title,
+                a.transcript_excerpt,
+                a.child_context,
+                a.child_branch_ids,
+                a.compression_model,
+                a.compression_selection,
+                a.history_scope,
+                a.request_id,
+                crate::app_cache::OptionalHandoffProgress::none(),
+                a.bypass_cache,
+                a.locale,
+            )
+            .await)
+        }
+        "cancel_session_handoff" => {
+            let a: CancelSessionHandoffArgs = parse_args(&raw)?;
+            Ok(serde_json::json!(crate::app_cache::cancel_session_handoff(a.request_id)))
+        }
+        "handoff_full_history_supported" => {
+            Ok(serde_json::json!(crate::app_cache::handoff_full_history_supported()))
+        }
+        "handoff_progress_supported" => {
+            Ok(serde_json::json!(crate::handoff_progress::handoff_progress_supported()))
+        }
+        "inspect_session_handoff" => {
+            let a: InspectSessionHandoffArgs = parse_args(&raw)?;
+            ser(crate::app_cache::inspect_session_handoff(
+                app.state(),
+                a.engine,
+                a.session_id,
+                a.workspace_path,
+                a.child_branch_ids,
+            )
+            .await)
+        }
+        "record_session_handoff_lineage" => {
+            let a: RecordSessionHandoffLineageArgs = parse_args(&raw)?;
+            ser(crate::app_cache::record_session_handoff_lineage(
+                app.state(),
+                a.source_session_id,
+                a.source_engine,
+                a.source_workspace_path,
+                a.source_title,
+                a.target_session_id,
+                a.target_engine,
+                a.target_workspace_path,
+                a.target_title,
+            ))
+        }
+        "get_session_handoff_lineage" => {
+            let a: GetSessionHandoffLineageArgs = parse_args(&raw)?;
+            ser(crate::app_cache::get_session_handoff_lineage(app.state(), a.session_id))
         }
         "remember_session_model" => {
             let a: RememberModelArgs = parse_args(&raw)?;
@@ -1324,6 +1526,14 @@ pub(super) async fn dispatch(
             let a: RememberClaudeUltracodeArgs = parse_args(&raw)?;
             ser(crate::history::reader::remember_claude_ultracode(
                 app.state(), a.session_id, a.enabled,
+            ))
+        }
+        "remember_codex_session_service_tier" => {
+            let a: RememberCodexSessionServiceTierArgs = parse_args(&raw)?;
+            ser(crate::history::reader::remember_codex_session_service_tier(
+                app.state(),
+                a.session_id,
+                a.tier,
             ))
         }
         "remember_session_provider" => {
@@ -1443,6 +1653,14 @@ pub(super) async fn dispatch(
         "list_slash_commands" => {
             let a: PathArgs = parse_args(&raw)?;
             ser(crate::slash_commands::list_slash_commands(app.state(), a.path).await)
+        }
+        "agy_swarm_snapshot" => {
+            let a: AgySwarmSnapshotArgs = parse_args(&raw)?;
+            ser(crate::swarm::agy_swarm_snapshot(a.session_id).await)
+        }
+        "agy_swarm_member_transcript" => {
+            let a: AgySwarmMemberTranscriptArgs = parse_args(&raw)?;
+            ser(crate::swarm::agy_swarm_member_transcript(a.session_id, a.member_conversation_id, a.limit).await)
         }
 
         // Tool management runs on the paired desktop with its native validation.
@@ -1843,17 +2061,21 @@ pub(super) async fn dispatch(
 // browser writes. An authenticated LAN-token connection has no device row.
 fn collaboration_write_required(command: &str) -> Option<bool> {
     match command {
-        "active_run_ids" | "task_snapshot" | "list_plan_reviews" | "mcp_inventory" | "cli_plugins_inventory" | "cli_hooks_inventory" | "skills_hub_query"
+        "active_run_ids" | "task_snapshot" | "chat_group_snapshot" | "list_plan_reviews" | "mcp_inventory" | "cli_plugins_inventory" | "cli_hooks_inventory" | "skills_hub_query"
         | "list_workspace_projects" | "get_session_sidebar_workspaces" | "list_image_preview_grants" | "image_preview_scope" | "read_preview_image"
         | "grant_scope" | "list_granted_roots" | "plugin_list" | "plugin_read_artwork"
         | "plugin_read_file" | "plugin_storage_get"
         | "cli_version_status" | "cli_update_plan" | "cli_update_snapshot"
         | "dsh_host_status" | "pi_family_auth_list" | "pi_family_models_config_read"
-        | "claude_quota_read" | "codex_quota_read" | "codex_context_window_read" | "agy_quota_read" | "agy_vertex_credits_read" | "agy_vertex_config_read" | "throughput_stats_read" | "git_worktree_list" | "git_worktree_creation_snapshot"
-        | "git_branch_merged" | "git_resolve_pr" | "remote_control_active" => Some(false),
+        | "claude_quota_read" | "codex_quota_read" | "codex_context_window_read" | "agy_quota_read" | "agy_vertex_credits_read" | "agy_vertex_config_read" | "agy_swarm_snapshot" | "agy_swarm_member_transcript" | "throughput_stats_read" | "git_worktree_list" | "git_worktree_creation_snapshot"
+        | "git_branch_merged" | "git_resolve_pr" | "remote_control_active"
+        | "handoff_full_history_supported" | "handoff_progress_supported"
+        | "inspect_session_handoff" | "get_session_handoff_lineage" => Some(false),
         "runtime_worker_start" | "runtime_worker_control" | "runtime_worker_plan_review"
+        | "summarize_session_handoff" | "cancel_session_handoff" | "record_session_handoff_lineage"
         | "save_workspace_project" | "assign_session_sidebar_workspaces" | "remove_workspace_project" | "plugin_publish_workspace_project" | "revoke_image_preview_grant"
         | "task_branch_action" | "task_group_action" | "task_group_archive_checked" | "task_subtree_archive_checked"
+        | "chat_group_add_member" | "chat_group_remove_member" | "chat_group_set_anchor" | "chat_group_archive" | "chat_group_restore"
         | "respond_plan_review" | "add_workspace" | "plugin_add_workspace" | "mcp_set_enabled" | "cli_plugins_action" | "cli_hooks_set_enabled"
         | "mcp_probe" | "skills_hub_mutate" | "grant_root" | "revoke_granted_root"
         | "plugin_agent_start" | "plugin_agent_interrupt" | "plugin_http_request"
@@ -1975,6 +2197,8 @@ mod follow_up_args_tests {
             ("read_preview_image", false), ("revoke_image_preview_grant", true),
             ("task_snapshot", false), ("task_branch_action", true),
             ("task_group_action", true), ("task_group_archive_checked", true), ("task_subtree_archive_checked", true), ("list_plan_reviews", false),
+            ("chat_group_snapshot", false), ("chat_group_add_member", true), ("chat_group_remove_member", true),
+            ("chat_group_set_anchor", true), ("chat_group_archive", true), ("chat_group_restore", true),
             ("respond_plan_review", true), ("runtime_worker_plan_review", true), ("mcp_inventory", false), ("mcp_set_enabled", true),
             ("cli_plugins_inventory", false), ("cli_hooks_inventory", false), ("cli_plugins_action", true), ("cli_hooks_set_enabled", true),
             ("mcp_probe", true), ("skills_hub_query", false), ("skills_hub_mutate", true),
@@ -1988,7 +2212,7 @@ mod follow_up_args_tests {
             ("dsh_host_status", false), ("dsh_host_start", true), ("dsh_host_stop", true),
             ("pi_family_auth_list", false), ("pi_family_models_config_read", false),
             ("pi_family_auth_set_api_key", true), ("pi_family_auth_delete_credential", true), ("pi_family_models_config_write", true),
-            ("claude_quota_read", false), ("codex_quota_read", false), ("codex_context_window_read", false), ("codex_context_window_write", true), ("agy_quota_read", false), ("agy_vertex_credits_read", false), ("agy_vertex_config_read", false), ("throughput_stats_read", false), ("git_worktree_list", false), ("git_worktree_creation_snapshot", false),
+            ("claude_quota_read", false), ("codex_quota_read", false), ("codex_context_window_read", false), ("codex_context_window_write", true), ("agy_quota_read", false), ("agy_vertex_credits_read", false), ("agy_vertex_config_read", false), ("agy_swarm_snapshot", false), ("agy_swarm_member_transcript", false), ("throughput_stats_read", false), ("git_worktree_list", false), ("git_worktree_creation_snapshot", false),
             ("git_branch_merged", false), ("git_resolve_pr", false), ("git_worktree_create", true),
             ("git_worktree_create_cancel", true), ("git_worktree_remove", true),
             ("plugin_install_from_path", true), ("plugin_install_from_marketplace", true),
@@ -2236,6 +2460,14 @@ mod follow_up_args_tests {
             assert_eq!(remembered.enabled, enabled);
         }
         assert!(parse_args::<RememberClaudeUltracodeArgs>(&json!({"sessionId":"s"})).is_err());
+        for tier in [None, Some("default"), Some("priority"), Some("ultrafast")] {
+            let args: RememberCodexSessionServiceTierArgs = parse_args(
+                &json!({"sessionId":"codex-id", "tier":tier}),
+            ).unwrap();
+            assert_eq!(args.session_id, "codex-id");
+            assert_eq!(args.tier.as_deref(), tier);
+        }
+        assert!(parse_args::<RememberCodexSessionServiceTierArgs>(&json!({"tier":"priority"})).is_err());
     }
 
     #[test]
@@ -2299,5 +2531,58 @@ mod follow_up_args_tests {
             assert!(parse_args::<SendFollowUpArgs>(&body).unwrap().image_paths.is_none());
         }
         assert!(parse_args::<SendFollowUpArgs>(&json!({"sessionId":"s"})).is_err());
+    }
+
+    #[test]
+    fn handoff_web_args_match_desktop_wire_contracts_and_write_policy() {
+        let sum: SummarizeSessionHandoffArgs = parse_args(&json!({
+            "engine": "claude",
+            "sessionId": "s1",
+            "sourceWorkspacePath": "/ws",
+            "historyScope": "full",
+            "requestId": "req-1",
+            "bypassCache": true,
+            "locale": "en",
+            "childBranchIds": ["b1"],
+            "compressionSelection": {
+                "engine": "agy",
+                "model": "gemini-4-neon-medium",
+                "providerId": "__local_settings_json__"
+            }
+        }))
+        .unwrap();
+        assert_eq!((sum.engine.as_str(), sum.session_id.as_str()), ("claude", "s1"));
+        assert_eq!(sum.bypass_cache, Some(true));
+        assert_eq!(sum.locale.as_deref(), Some("en"));
+        assert_eq!(sum.child_branch_ids, Some(vec!["b1".to_string()]));
+        assert!(parse_args::<SummarizeSessionHandoffArgs>(&json!({"engine":"claude","sessionId":"s1","unknown":1})).is_err());
+
+        let cancel: CancelSessionHandoffArgs = parse_args(&json!({"requestId":"req-1"})).unwrap();
+        assert_eq!(cancel.request_id, "req-1");
+        assert!(parse_args::<CancelSessionHandoffArgs>(&json!({})).is_err());
+
+        let inspect: InspectSessionHandoffArgs = parse_args(&json!({
+            "engine": "claude", "sessionId": "s1", "workspacePath": "/ws", "childBranchIds": ["b1"]
+        }))
+        .unwrap();
+        assert_eq!((inspect.engine.as_str(), inspect.session_id.as_str(), inspect.workspace_path.as_str()), ("claude", "s1", "/ws"));
+
+        let record: RecordSessionHandoffLineageArgs = parse_args(&json!({
+            "sourceSessionId": "s1", "sourceEngine": "claude", "sourceWorkspacePath": "/ws", "sourceTitle": "Old",
+            "targetSessionId": "s2", "targetEngine": "codex", "targetWorkspacePath": "/ws2"
+        }))
+        .unwrap();
+        assert_eq!((record.source_session_id.as_str(), record.target_session_id.as_str()), ("s1", "s2"));
+        assert!(record.target_title.is_none());
+
+        let lineage: GetSessionHandoffLineageArgs = parse_args(&json!({"sessionId":"s2"})).unwrap();
+        assert_eq!(lineage.session_id, "s2");
+
+        for read_cmd in ["handoff_full_history_supported", "handoff_progress_supported", "inspect_session_handoff", "get_session_handoff_lineage"] {
+            assert_eq!(collaboration_write_required(read_cmd), Some(false));
+        }
+        for write_cmd in ["summarize_session_handoff", "cancel_session_handoff", "record_session_handoff_lineage"] {
+            assert_eq!(collaboration_write_required(write_cmd), Some(true));
+        }
     }
 }

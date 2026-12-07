@@ -200,7 +200,7 @@ describe.each([true, false])("request identity across runs (approval=%s)", (isAp
 
 describe("capability-driven labels", () => {
   it.each([true, false])("uses the advertised capability %s", async (supportsAutoReview) => {
-    await act(async () => root.render(<PermissionMenu supportsAutoReview={supportsAutoReview} />));
+    await act(async () => root.render(<PermissionMenu value="auto" supportsAutoReview={supportsAutoReview} />));
     expect(host.textContent).toContain(supportsAutoReview ? "Auto-review" : "Auto");
     if (!supportsAutoReview) expect(host.textContent).not.toContain("Auto-review");
   });

@@ -23,6 +23,7 @@ export type ShortcutSettingKey = keyof Pick<
   | "toggleTerminalShortcut"
   | "toggleSidebarShortcut"
   | "toggleSidePanelShortcut"
+  | "openSwarmBoardShortcut"
   | "saveFileShortcut"
   | "openSettingsShortcut"
   | "increaseUiScaleShortcut"
@@ -114,6 +115,14 @@ export const shortcutActions: ShortcutAction[] = [
     labelKey: "shortcuts.actions.toggleSidePanel",
     defaultMac: "cmd+shift+e",
     commandId: "builtin:toggleSidePanel",
+  },
+  {
+    id: "openSwarmBoard",
+    setting: "openSwarmBoardShortcut",
+    category: "panels",
+    labelKey: "shortcuts.actions.openSwarmBoard",
+    defaultMac: "alt+s",
+    commandId: "builtin:openSwarmBoard",
   },
   {
     id: "toggleTerminal",

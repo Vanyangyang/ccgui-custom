@@ -46,6 +46,55 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe("worker transport integration", () => {
+  it("shares the native engine subscription and releases it with the last subscriber", async () => {
+    const callbacks: Array<(event: { payload: unknown }) => void> = [];
+    const remove = vi.fn();
+    native.invoke.mockResolvedValue([]);
+    native.listen.mockImplementation(async (name, handler) => {
+      if (name !== "engine://event") return () => {};
+      callbacks.push(handler);
+      return remove;
+    });
+    const transport = await import("./transport");
+    const first = vi.fn(), second = vi.fn();
+    const [offFirst, offSecond] = await Promise.all([
+      transport.listen("engine://event", first),
+      transport.listen("engine://event", second),
+    ]);
+    expect(callbacks).toHaveLength(1);
+    const payload = [{ seq: 1 }];
+    callbacks[0]({ payload });
+    expect(first).toHaveBeenCalledExactlyOnceWith({ payload });
+    expect(second).toHaveBeenCalledExactlyOnceWith({ payload });
+    await offFirst();
+    expect(remove).not.toHaveBeenCalled();
+    callbacks[0]({ payload });
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledTimes(2);
+    await offSecond();
+    expect(remove).toHaveBeenCalledTimes(1);
+
+    const replacement = vi.fn();
+    const offReplacement = await transport.listen("engine://event", replacement);
+    callbacks[0]({ payload });
+    callbacks[1]({ payload });
+    expect(replacement).toHaveBeenCalledExactlyOnceWith({ payload });
+    await offReplacement();
+  });
+
+  it("allows a fresh engine subscription after a shared registration fails", async () => {
+    native.invoke.mockResolvedValue([]);
+    native.listen.mockRejectedValueOnce(new Error("registration failed"));
+    const transport = await import("./transport");
+    const first = transport.listen("engine://event", vi.fn());
+    const second = transport.listen("engine://event", vi.fn());
+    const failures = await Promise.allSettled([first, second]);
+    expect(failures.map(result => result.status)).toEqual(["rejected", "rejected"]);
+    const off = await transport.listen("engine://event", vi.fn());
+    expect(native.listen.mock.calls.filter(([name]) => name === "engine://event")).toHaveLength(2);
+    await off();
+  });
+
   it("resends an identical stable worker start only after the next hello", async () => {
     const transport = await web();
     const request = transport.invoke("send_message", { engine: "claude", prompt: "中文😀", sessionId: null });

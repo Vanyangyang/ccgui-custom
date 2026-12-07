@@ -1,5 +1,6 @@
 import type { HostLaunchChoices } from "./host-task-selection";
 import type { OmpServiceTier } from "@/lib/omp-service-tier";
+import type { CodexServiceTier } from "@/lib/codex-service-tier";
 import type {
   EngineInfo,
   PlanReview,
@@ -29,10 +30,17 @@ export interface SendOptions {
   hostUserRow?: (row: HostUserRowIdentity) => Promise<void>;
   /** Internal composer acceptance: user row is committed, before native launch. */
   onCommitted?: () => void;
+  /** Replace a trailing failed user row atomically on retry instead of stacking a duplicate bubble. */
+  replaceTrailingUserSeq?: number;
   /** 电脑操控: mount the app's computer-use driver (screenshot/input MCP
    *  server + virtual pointer overlay) for this turn. Engines that cannot
    *  mount it are refused before the send (see computer-use.ts). */
   computerUse?: boolean;
+  /** Enqueue-time slash activation snapshot forwarded when draining the queue. */
+  queuedSlash?: {
+    slashActivation?: import("@/components/application/ai-chat/slash-activation").SlashActivation | null;
+    queuedEngine?: string;
+  };
   /** Host correlation only: frozen before sending an existing timeline.
    * Such sends reject busy targets and propagate spawn errors to the host
    * bridge after preserving the normal timeline's error handling. */
@@ -83,7 +91,7 @@ export interface ChatStore {
   defaultClaudeUltracode: boolean;
   ompServiceTier: OmpServiceTier;
   /** Codex Fast override; null preserves ~/.codex. */
-  codexServiceTier: OmpServiceTier;
+  codexServiceTier: CodexServiceTier;
   /** Per-engine model override ("" = CLI/provider default), persisted in app settings. */
   models: Record<string, string>;
   /** Per-engine default channel (settings `current`). New chats and sessions
@@ -101,6 +109,8 @@ export interface ChatStore {
   /** Ids of workspaces hidden into the sidebar's collapsible 已归档 section,
    *  persisted in app settings; records and sessions stay intact. */
   archivedWorkspaces: string[];
+  /** Per-workspace denied engines (`workspaceId -> engineId[]`), persisted in app settings. */
+  workspaceDeniedEngines: Record<string, string[]>;
   /** Composer send gesture ("enter" | "cmdEnter"), persisted in app settings. */
   sendShortcut: string;
   /** Thinking-process row behavior once its thinking settles: true = auto-fold
@@ -173,12 +183,13 @@ export interface ChatStore {
   /** Move an unused draft tab and its composer state; refuses occupied targets. */
   moveDraftToWorkspace: (engine: string, workspacePath: string, targetWorkspacePath: string, draft: string) => boolean;
   setActiveEngine: (engine: string) => void;
-  setPermission: (permission: ComposerPermission) => void;
+  setPermission: (permission: ComposerPermission, sessionKey?: string) => void;
   setEffort: (engine: string, effort: EffortLevel) => Promise<void>;
   setClaudeUltracode: (enabled: boolean) => Promise<void>;
   setClaudeHaikuAssist: (enabled: boolean, target?: ActiveSession) => void;
   setOmpServiceTier: (tier: OmpServiceTier) => Promise<void>;
-  setCodexServiceTier: (tier: OmpServiceTier) => Promise<void>;
+  setCodexServiceTier: (tier: CodexServiceTier) => Promise<void>;
+  setSessionCodexServiceTier: (sessionId: string, workspacePath: string, tier: CodexServiceTier) => Promise<void>;
   setModel: (engine: string, model: string) => Promise<void>;
   /** Session-scoped channel. An existing conversation keeps the pick; only a
    *  pending new-chat tab also updates the engine default for the next chat. */
@@ -212,6 +223,11 @@ export interface ChatStore {
     workspaceId: string,
     archived: boolean,
   ) => Promise<void>;
+  /** Configure engines denied for a workspace (stealth isolation). */
+  setWorkspaceDeniedEngines: (
+    workspaceId: string,
+    deniedEngines: string[],
+  ) => Promise<void>;
   setSendShortcut: (shortcut: string) => void;
   setThinkingAutoCollapse: (autoCollapse: boolean) => void;
   setDraft: (key: string, text: string) => void;
@@ -221,6 +237,8 @@ export interface ChatStore {
   dismissActionError: () => void;
   /** Clear a session's turn/load error banner. */
   dismissSessionError: (key: string) => void;
+  /** Clear an inline failed-turn notice anchored under a user message. */
+  dismissTurnError: (key: string) => void;
   /** Surface a banner on a session without a send (e.g. a refused
    *  computer-use command); the composer keeps the user's draft. */
   setSessionError: (key: string, message: string) => void;
@@ -294,7 +312,7 @@ export interface ChatStore {
   interrupt: (target?: ActiveSession | null, hostPendingRunId?: string) => Promise<void>;
   archiveSession: (session: SessionMeta) => Promise<void>;
   restoreSession: (session: SessionMeta) => Promise<void>;
-  deleteSession: (engine: string, sessionId: string) => Promise<void>;
+  deleteSession: (engine: string, sessionId: string, options?: { throwOnError?: boolean }) => Promise<void>;
   pinSession: (
     engine: string,
     sessionId: string,

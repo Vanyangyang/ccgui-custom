@@ -6,6 +6,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
+mod recording;
+#[cfg(windows)]
+mod trace_profile;
+#[cfg(windows)]
+pub(crate) mod webview_profiler;
+use recording::{Recording, RendererSample};
+
 const SAMPLING_INTERVAL: Duration = Duration::from_secs(5);
 const RETENTION: Duration = Duration::from_secs(300);
 const SAMPLE_CAPACITY: usize = 60;
@@ -16,6 +23,7 @@ pub struct MetricsState {
     lifecycle: Mutex<Lifecycle>,
     transition: Mutex<()>,
     preference_path: Option<PathBuf>,
+    recording: Option<Arc<Recording>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -198,10 +206,19 @@ struct Lifecycle {
 
 impl MetricsState {
     pub fn load() -> Result<Self, String> {
-        Self::load_from(crate::paths::app_home().join("performance-diagnostics.json"))
+        let home = crate::paths::app_home();
+        Self::load_with_recording(
+            home.join("performance-diagnostics.json"),
+            Some(Arc::new(Recording::new(home.join("performance-logs")))),
+        )
     }
 
+    #[cfg(test)]
     fn load_from(path: PathBuf) -> Result<Self, String> {
+        Self::load_with_recording(path, None)
+    }
+
+    fn load_with_recording(path: PathBuf, recording: Option<Arc<Recording>>) -> Result<Self, String> {
         let preference = match std::fs::read_to_string(&path) {
             Ok(content) => serde_json::from_str::<DiagnosticsPreference>(&content)
                 .map(|preference| preference.enabled)
@@ -218,6 +235,7 @@ impl MetricsState {
         };
         let mut state = Self::empty();
         state.preference_path = Some(path);
+        state.recording = recording;
         {
             let mut cache = state
                 .cache
@@ -244,6 +262,7 @@ impl MetricsState {
             lifecycle: Mutex::new(Lifecycle::default()),
             transition: Mutex::new(()),
             preference_path: None,
+            recording: None,
         }
     }
 
@@ -296,6 +315,9 @@ impl MetricsState {
             {
                 let mut cache = self.cache.lock().map_err(|_| "metrics cache unavailable")?;
                 cache.samples.clear();
+                if let Some(recording) = &self.recording {
+                    recording.clear_checkpoints();
+                }
                 cache.enabled = enabled;
                 cache.status = if enabled { "starting" } else { "disabled" };
             }
@@ -322,6 +344,8 @@ impl MetricsState {
         }
         lifecycle.started = true;
         let cache = Arc::clone(&self.cache);
+        let recording = self.recording.clone();
+        let mut recording_failed = false;
         let (sender, receiver) = mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("performance-sampler".into())
@@ -336,6 +360,15 @@ impl MetricsState {
                 let mut measurement =
                     result.unwrap_or_else(|_| Sample::unavailable("samplerPanicked"));
                 measurement.sample_duration_ms = started.elapsed().as_millis() as u64;
+                if let Some(recording) = &recording {
+                    let result = recording.sample(&measurement);
+                    if let Err(error) = &result {
+                        if !recording_failed {
+                            eprintln!("[metrics] automatic performance recording failed: {error}");
+                        }
+                    }
+                    recording_failed = result.is_err();
+                }
                 match cache.lock() {
                     Ok(mut cache) => cache.push(Instant::now(), measurement),
                     Err(_) => break,
@@ -425,14 +458,14 @@ impl MetricsState {
             retention_ms: RETENTION.as_millis() as u64,
             sample_capacity: SAMPLE_CAPACITY,
             process_limit: PROCESS_LIMIT,
-            persistence: "currentSessionOnly",
+            persistence: if self.recording.is_some() { "rollingLocalFiles" } else { "currentSessionOnly" },
             status: cache.status(),
             limitations: vec![
                 "CPU percentages use accumulated CPU-millisecond deltas over monotonic elapsed time, per logical core, and may exceed 100; null is not zero.",
                 "systemCpuPercent is whole-machine utilization on a 0-100 scale, unlike per-process single-core percentages; its first sample is null.",
                 "System memory uses a fresh sysinfo snapshot each sample to avoid stale values. Unknown or inconsistent byte counts are null. Zero available RAM requires a nonzero used-memory reading from the same snapshot. Zero swap capacity is ambiguous without sysinfo error results and conservatively reported as null; zero usage with nonzero swap capacity is valid.",
                 "swapUsedBytes is occupancy, not paging activity or a page-in/page-out rate; it cannot alone establish paging as the cause of high CPU.",
-                "Only this run is retained in memory; no previous-session report is persisted.",
+                "The report covers the current run. The desktop recorder keeps recent samples in a separate bounded performance-logs directory.",
                 "The 32-process budget reserves main plus up to two unattributed GPU and two unattributed content candidates. Remaining slots prefer descendants, then extra candidates. Unused reservations are backfilled; selection and output use stable PID ordering within each priority.",
                 "WebKit name matches are discovery hints only; unattributed candidates may belong to other applications and are never app totals.",
                 "Ancestry is a snapshot: reparented, short-lived and inaccessible processes may be absent; engines are generic child roles.",
@@ -746,6 +779,23 @@ pub fn performance_diagnostics_enabled(
     state: tauri::State<'_, MetricsState>,
 ) -> Result<bool, String> {
     state.enabled()
+}
+
+#[tauri::command]
+pub fn performance_diagnostics_checkpoint(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, MetricsState>,
+    sample: RendererSample,
+) {
+    if window.label() != "main" {
+        return;
+    }
+    // This IPC carries only fixed-schema counters. The sampler owns disk I/O.
+    if let (Some(recording), Ok(cache)) = (&state.recording, state.cache.lock()) {
+        if cache.enabled && cache.status != "stopped" {
+            recording.checkpoint(sample);
+        }
+    }
 }
 
 #[tauri::command]

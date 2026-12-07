@@ -17,11 +17,14 @@ import { cx } from "@/utils/cx";
 export function ComposerResizeHandle({
   getHandleProps,
   nudge,
+  onResetHeight,
   isResizing = false,
   isCollapsed = false,
 }: {
   getHandleProps: () => ComponentPropsWithoutRef<"div">;
   nudge: (delta: { wrapperHeightPx?: number }) => void;
+  /** Double-clicking the grip restores auto-grow / auto-shrink height. */
+  onResetHeight?: () => void;
   isResizing?: boolean;
   isCollapsed?: boolean;
 }) {
@@ -52,6 +55,12 @@ export function ComposerResizeHandle({
             event.preventDefault();
             event.stopPropagation();
             nudge({ wrapperHeightPx: 24 });
+          }}
+          onDoubleClick={(event) => {
+            if (!onResetHeight) return;
+            event.preventDefault();
+            event.stopPropagation();
+            onResetHeight();
           }}
           role="separator"
           aria-orientation="horizontal"

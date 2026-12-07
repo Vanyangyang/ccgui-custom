@@ -1,13 +1,21 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useChatStore } from "./store";
 import { SessionTabStrip } from "./components/SessionTabStrip";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { AppStatusBar } from "@/components/application/app-status-bar/app-status-bar";
-import { isWeb } from "@/lib/platform";
-import { useTitlebarStyle } from "@/features/settings/titlebar";
+import { Collapsible } from "@/components/application/collapsible/collapsible";
+import { WindowTitlebar } from "@/components/application/window-controls";
+import { SearchPaletteButton } from "@/components/application/ai-chat/sidebar-chrome";
+import { useSearchPalette } from "@/components/application/ai-chat/use-sidebar-state";
+import { IS_MAC, IS_WINDOWS, isWeb } from "@/lib/platform";
+import { needsWindowControls, useTitlebarStyle } from "@/features/settings/titlebar";
 import { useBetaFeature } from "@/features/settings/beta-features";
+import PanelsTopLeft from "lucide-react/dist/esm/icons/panels-top-left";
+import PanelLeftClose from "lucide-react/dist/esm/icons/panel-left-close";
 import PanelLeftOpen from "lucide-react/dist/esm/icons/panel-left-open";
+import PanelRightClose from "lucide-react/dist/esm/icons/panel-right-close";
+import PanelRightOpen from "lucide-react/dist/esm/icons/panel-right-open";
 import { TerminalDock } from "@/features/terminal/TerminalDock";
 import { useTerminalStore } from "@/features/terminal/store";
 import { useGitStore } from "@/features/git/store";
@@ -22,7 +30,6 @@ import {
 import { useChatTabs } from "./use-chat-tabs";
 import { useChatSidebar } from "./use-chat-sidebar";
 import { ChatPageDialogs, type ChatPageDialog } from "./ChatPageDialogs";
-import { ChatPanelHeader } from "./ChatPanelHeader";
 import { PANEL_TOGGLE_CLASSES } from "./panel-toggle-classes";
 import { ChatSidebarFrame } from "./ChatSidebarFrame";
 import { ChatSidePanel } from "./ChatSidePanel";
@@ -39,19 +46,19 @@ import "./panel-tabs";
 // Windows keeps its native titlebar (titleBarStyle Overlay is macOS-only), so
 // the caption row sits directly on the app background with no visual break —
 // draw a hairline under it. Web mode has browser chrome; skip there.
-const NEEDS_TITLEBAR_HAIRLINE =
-  !isWeb &&
-  typeof navigator !== "undefined" &&
-  /windows/i.test(navigator.userAgent);
+const NEEDS_TITLEBAR_HAIRLINE = !isWeb && IS_WINDOWS;
 
 // Below Tailwind's xl breakpoint the side panel and the chat column cannot
 // both be comfortable, so the panel defaults to collapsed there. It stays
-// expandable: the titlebar toggle renders at every width.
+// expandable: the status bar toggle renders at every width.
 const PANEL_MEDIA = "(max-width: 1279px)";
+const OPEN_PAGES_ID = "chat-open-pages";
+const OPEN_PAGES_TRANSITION_SECONDS = 0.2;
 
 export default function ChatPage() {
   const { t } = useTranslation();
   const titlebarStyle = useTitlebarStyle();
+  const sidebarSearch = useSearchPalette();
   // Store actions/slices are stable or low-frequency references. The
   // high-frequency session/draft subscriptions live in ChatConversation
   // (components/ChatConversation.tsx).
@@ -63,6 +70,16 @@ export default function ChatPage() {
   // Terminal dock: toggled from the header open-actions cluster (and ⌘J).
   const toggleTerminal = useTerminalStore((s) => s.toggle);
   const [dialog, setDialog] = useState<ChatPageDialog | null>(null);
+  const [tabsExpanded, setTabsExpanded] = useState(false);
+  const openPagesRef = useRef<HTMLDivElement>(null);
+  const openPagesButtonRef = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!tabsExpanded) return;
+    const strip = openPagesRef.current;
+    const selectedTab = strip?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+    (selectedTab ?? strip?.querySelector<HTMLElement>('[role="tab"], button'))
+      ?.focus({ preventScroll: true });
+  }, [tabsExpanded]);
   // 全局 composer ref 是一层「读到当前聚焦栏」的桥：单栏就是原来那一个输入框，
   // 分屏后落到聚焦格（空格子没有输入框时为空，不抢焦点）。
   const composerInputRef = useComposerBridge();
@@ -79,10 +96,11 @@ export default function ChatPage() {
     dragging,
     handleResizeStart,
     panelRef,
-    panelHeaderRef,
     sidebarRef,
     sidebarResizerRef,
   } = useLayoutPanels();
+  const customTitlebar = needsWindowControls(titlebarStyle);
+  const reserveTrafficLights = sidebarCollapsed && IS_MAC && !isWeb;
 
   // Narrow windows default to a collapsed panel. The override is local and
   // deliberately NOT persisted: toggling while narrow must not clobber the
@@ -100,6 +118,7 @@ export default function ChatPage() {
     if (narrowPanel) setNarrowPanelExpanded((prev) => !prev);
     else togglePanelCollapsed();
   }, [narrowPanel, togglePanelCollapsed]);
+  const panelToggleLabel = t(panelCollapsedEffective ? "openApp.expandPanel" : "openApp.collapsePanel");
   // Panel width is clamped against the row actually available. Measured off
   // the center row rather than window.innerWidth because the sidebar overlays
   // the content below md instead of taking layout space.
@@ -165,9 +184,11 @@ export default function ChatPage() {
     handleAddWorkspace,
     handleThreadSelect,
     handleThreadAction,
+    handleDeleteThreads,
     handleCopyThreadId,
     handleRemoveWorkspace,
     handleWorkspaceAlias,
+    handleWorkspaceEngineAccess,
     handleSetWorkspaceArchived,
     handleNewSession,
     handleNewSessionInWorkspace,
@@ -199,155 +220,210 @@ export default function ChatPage() {
     handleNewSession,
   );
 
+  const SidebarToggleIcon = sidebarCollapsed ? PanelLeftOpen : PanelLeftClose;
+  const sidebarToggleLabel = t(sidebarCollapsed ? "chat.expandSidebar" : "chat.collapseSidebar");
+  const sidebarToggle = (
+    <button
+      type="button"
+      title={sidebarToggleLabel}
+      aria-label={sidebarToggleLabel}
+      aria-expanded={!sidebarCollapsed}
+      onClick={toggleSidebarCollapsed}
+      className={PANEL_TOGGLE_CLASSES}
+    >
+      <SidebarToggleIcon className="size-4" aria-hidden />
+    </button>
+  );
+
   return (
     <SplitDragProvider>
-    <div
-      className={cx(
-        "relative flex h-dvh w-full overflow-hidden bg-background-secondary-default",
-        // Phones with `viewport-fit=cover` (index.html) lay the app under the
-        // status bar/notch: without the inset the tab strip — and with it the
-        // only way to switch sessions — sits behind the iOS chrome, which is
-        // where it kept disappearing (Chrome for iOS especially). Zero on
-        // desktop, so this only moves pixels on a notched device.
-        "pt-[env(safe-area-inset-top)]",
-        // Same for the home indicator: it overlays AppStatusBar otherwise.
-        "pb-[env(safe-area-inset-bottom)]",
-        NEEDS_TITLEBAR_HAIRLINE && titlebarStyle === "native" && "border-t border-separator-border",
-        dragging && "cursor-col-resize select-none",
-      )}
-    >
-      <ChatSidebarFrame
-        active={active}
-        collapsed={sidebarCollapsed}
-        width={sidebarWidth}
-        dragging={dragging}
-        sidebarRef={sidebarRef}
-        resizerRef={sidebarResizerRef}
-        onResizeStart={handleResizeStart("sidebar")}
-        onClose={toggleSidebarCollapsed}
-        repos={repos}
-        sections={sections}
-        onThreadSelect={handleThreadSelect}
-        onThreadAction={handleThreadAction}
-        onCopyThreadId={handleCopyThreadId}
-        onAddWorkspace={handleAddWorkspace}
-        onRemoveWorkspace={handleRemoveWorkspace}
-        onWorkspaceAlias={handleWorkspaceAlias}
-        onSetWorkspaceArchived={handleSetWorkspaceArchived}
-        archivedRepos={archivedRepos}
-        onNewSessionInWorkspace={handleNewSessionInWorkspace}
-        onNewSession={handleNewSession}
-        onNewBrowser={!isWeb && betaNewBrowser ? handleNewBrowser : undefined}
-        onOpenPlugins={handleOpenPlugins}
-        onOpenMission={betaMissionWorkbench ? handleOpenMission : undefined}
-        onReorderWorkspaces={handleReorderWorkspaces}
-        onDropWorkspaceToSection={handleDropWorkspaceToSection}
-        onCreateGroup={handleCreateGroup}
-        onNewWorktree={handleNewWorktree}
-        onDeleteWorktree={handleDeleteWorktree}
-      />
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background-primary-default md:rounded-l-[14px] md:border-l md:border-separator-border">
-        <SessionTabStrip
-          tabs={tabItems}
-          activeKey={activeTabKey}
-          onSelect={handleTabSelect}
-          onClose={handleTabClose}
-          onCloseAll={handleTabCloseAll}
-          onCloseInactive={handleTabCloseInactive}
-          closeLabel={t("common.close")}
-          onReorder={handleTabReorder}
-          onNew={handleNewSession}
-          onNewBrowser={!isWeb && betaNewBrowser ? handleNewBrowser : undefined}
-          trafficLightInset={sidebarCollapsed && !isWeb}
-          leading={
-            sidebarCollapsed ? (
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  title={t("chat.expandSidebar")}
-                  aria-label={t("chat.expandSidebar")}
-                  onClick={toggleSidebarCollapsed}
-                  className={PANEL_TOGGLE_CLASSES}
-                >
-                  <PanelLeftOpen className="size-4" aria-hidden />
-                </button>
-                <OnboardingEntryButton />
-              </div>
-            ) : undefined
-          }
-          actions={
-            <>
-              <ReminderPopover />
-              {active && (
-              <ChatPanelHeader
-                workspacePath={active.workspacePath}
+      <div
+        // Scope for preset chrome that must stay inside the main chat window
+        // (black-red slants/plates in src/styles/black-red.css); detached
+        // plugin windows never render it, so they only inherit tokens.
+        data-chat-shell=""
+        className={cx(
+          "relative flex h-dvh w-full flex-col overflow-hidden bg-background-secondary-default",
+          // Phones with `viewport-fit=cover` (index.html) lay the app under the
+          // status bar/notch. Keep the app content below the device chrome.
+          "pt-[env(safe-area-inset-top)]",
+          // Same for the home indicator: it overlays AppStatusBar otherwise.
+          "pb-[env(safe-area-inset-bottom)]",
+          NEEDS_TITLEBAR_HAIRLINE && titlebarStyle === "native" && "border-t border-separator-border",
+          dragging && "cursor-col-resize select-none",
+        )}
+      >
+        {customTitlebar && (
+          <WindowTitlebar>
+            {sidebarToggle}
+            <SearchPaletteButton onOpen={sidebarSearch.openSearch} />
+            <OnboardingEntryButton />
+          </WindowTitlebar>
+        )}
+        <div className="relative flex min-h-0 flex-1">
+          <ChatSidebarFrame
+            active={active}
+            collapsed={sidebarCollapsed}
+            width={sidebarWidth}
+            dragging={dragging}
+            sidebarRef={sidebarRef}
+            resizerRef={sidebarResizerRef}
+            onResizeStart={handleResizeStart("sidebar")}
+            onClose={toggleSidebarCollapsed}
+            showDragStrip={!customTitlebar}
+            searchPalette={sidebarSearch}
+            repos={repos}
+            sections={sections}
+            onThreadSelect={handleThreadSelect}
+            onThreadAction={handleThreadAction}
+            onDeleteThreads={handleDeleteThreads}
+            onCopyThreadId={handleCopyThreadId}
+            onAddWorkspace={handleAddWorkspace}
+            onRemoveWorkspace={handleRemoveWorkspace}
+            onWorkspaceAlias={handleWorkspaceAlias}
+            onWorkspaceEngineAccess={handleWorkspaceEngineAccess}
+            onSetWorkspaceArchived={handleSetWorkspaceArchived}
+            archivedRepos={archivedRepos}
+            onNewSessionInWorkspace={handleNewSessionInWorkspace}
+            onNewSession={handleNewSession}
+            onNewBrowser={!isWeb && betaNewBrowser ? handleNewBrowser : undefined}
+            onOpenPlugins={handleOpenPlugins}
+            onOpenMission={betaMissionWorkbench ? handleOpenMission : undefined}
+            onReorderWorkspaces={handleReorderWorkspaces}
+            onDropWorkspaceToSection={handleDropWorkspaceToSection}
+            onCreateGroup={handleCreateGroup}
+            onNewWorktree={handleNewWorktree}
+            onDeleteWorktree={handleDeleteWorktree}
+          />
+          <div data-chat-main-panel="" className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background-primary-default bg-[image:var(--surface-main-backdrop)] md:rounded-l-[14px] md:border-l md:border-separator-border md:[box-shadow:var(--shadow-main-panel)]">
+            {reserveTrafficLights && <div data-tauri-drag-region="" className="h-8 shrink-0" />}
+
+            {actionError && (
+              <ErrorBanner
+                className="mx-4 mt-2"
+                message={`${t("common.error")}: ${actionError}`}
+                onDismiss={dismissActionError}
+              />
+            )}
+
+            <div
+              id="center-tabpanel"
+              data-onboarding-target="chat-center"
+              role={tabsExpanded ? "tabpanel" : undefined}
+              ref={centerRowRef}
+              className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden"
+            >
+              <ChatCenterPane
+                active={active}
+                engines={engines}
+                workspaces={workspaces}
+                startNewChat={startNewChat}
+                composerInputRef={composerInputRef}
+                openFiles={openFiles}
+                activeFilePath={activeFilePath}
+                browserTabs={browserTabs}
+                activeBrowserId={activeBrowserId}
+                pluginTabs={pluginTabs}
+                activePluginTabId={activePluginTabId}
+                pluginHubOpen={pluginHubOpen}
+                pluginHubActive={pluginHubActive}
+                missionOpen={missionOpen}
+                missionActive={missionActive}
+                notesOpen={notesOpen}
+                notesActive={notesActive}
+                diffView={diffView}
+                diffStatus={diffStatus}
+                closeDiff={closeDiff}
+              />
+              <ChatSidePanel
+                active={active}
+                panelRef={panelRef}
+                panelWidth={panelWidthEffective}
+                panelCollapsed={panelCollapsedEffective}
+                dragging={dragging}
                 panelTab={panelTab}
                 onPanelTabChange={setPanelTab}
-                panelCollapsed={panelCollapsedEffective}
-                onTogglePanelCollapsed={handleTogglePanel}
-                panelWidth={panelWidthEffective}
-                panelHeaderRef={panelHeaderRef}
-                dragging={dragging}
+                onResizeStart={handleResizeStart("panel")}
+                overlay={panelOverlay}
               />
-              )}
-            </>
-          }
-        />
-
-        {actionError && (
-          <ErrorBanner
-            className="mx-4 mt-2"
-            message={`${t("common.error")}: ${actionError}`}
-            onDismiss={dismissActionError}
-          />
-        )}
-
-        <div
-          id="center-tabpanel"
-          data-onboarding-target="chat-center"
-          role="tabpanel"
-          ref={centerRowRef}
-          className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden"
-        >
-          <ChatCenterPane
-            active={active}
-            engines={engines}
-            workspaces={workspaces}
-            startNewChat={startNewChat}
-            composerInputRef={composerInputRef}
-            openFiles={openFiles}
-            activeFilePath={activeFilePath}
-            browserTabs={browserTabs}
-            activeBrowserId={activeBrowserId}
-            pluginTabs={pluginTabs}
-            activePluginTabId={activePluginTabId}
-            pluginHubOpen={pluginHubOpen}
-            pluginHubActive={pluginHubActive}
-            missionOpen={missionOpen}
-            missionActive={missionActive}
-            notesOpen={notesOpen}
-            notesActive={notesActive}
-            diffView={diffView}
-            diffStatus={diffStatus}
-            closeDiff={closeDiff}
-          />
-          <ChatSidePanel
-            active={active}
-            panelRef={panelRef}
-            panelWidth={panelWidthEffective}
-            panelCollapsed={panelCollapsedEffective}
-            dragging={dragging}
-            panelTab={panelTab}
-            onResizeStart={handleResizeStart("panel")}
-            overlay={panelOverlay}
-          />
+            </div>
+            {active && <TerminalDock workspacePath={active.workspacePath} />}
+            <Collapsible
+              open={tabsExpanded}
+              seconds={OPEN_PAGES_TRANSITION_SECONDS}
+              className="shrink-0 motion-reduce:transition-none!"
+              innerClassName="overflow-clip"
+            >
+              <div
+                id={OPEN_PAGES_ID}
+                ref={openPagesRef}
+                aria-hidden={!tabsExpanded || undefined}
+                {...(!tabsExpanded ? { inert: "" } : {})}
+                onKeyDown={(event) => {
+                  if (event.key !== "Escape" || event.defaultPrevented) return;
+                  event.stopPropagation();
+                  setTabsExpanded(false);
+                  openPagesButtonRef.current?.focus();
+                }}
+              >
+                <SessionTabStrip
+                  tabs={tabItems}
+                  activeKey={activeTabKey}
+                  visible={tabsExpanded}
+                  onSelect={handleTabSelect}
+                  onClose={handleTabClose}
+                  onCloseAll={handleTabCloseAll}
+                  onCloseInactive={handleTabCloseInactive}
+                  closeLabel={t("common.close")}
+                  onReorder={handleTabReorder}
+                  onNew={handleNewSession}
+                  onNewBrowser={!isWeb && betaNewBrowser ? handleNewBrowser : undefined}
+                />
+              </div>
+            </Collapsible>
+            <AppStatusBar
+              navigation={
+                <>
+                  {sidebarCollapsed && !customTitlebar && sidebarToggle}
+                  <button
+                    type="button"
+                    ref={openPagesButtonRef}
+                    title={t("chat.openPages")}
+                    aria-expanded={tabsExpanded}
+                    aria-controls={OPEN_PAGES_ID}
+                    onClick={() => setTabsExpanded((expanded) => !expanded)}
+                    className={cx(PANEL_TOGGLE_CLASSES, "w-auto gap-1.5 px-2 whitespace-nowrap")}
+                  >
+                    <PanelsTopLeft className="size-4" aria-hidden />
+                    {t("chat.openPages")}
+                  </button>
+                  <ReminderPopover />
+                  {active && (
+                    <button
+                      type="button"
+                      title={panelToggleLabel}
+                      aria-label={panelToggleLabel}
+                      onClick={handleTogglePanel}
+                      className={PANEL_TOGGLE_CLASSES}
+                    >
+                      {panelCollapsedEffective ? (
+                        <PanelRightOpen className="size-4" aria-hidden />
+                      ) : (
+                        <PanelRightClose className="size-4" aria-hidden />
+                      )}
+                    </button>
+                  )}
+                  {sidebarCollapsed && !customTitlebar && <OnboardingEntryButton />}
+                </>
+              }
+            />
+          </div>
         </div>
-        {active && <TerminalDock workspacePath={active.workspacePath} />}
-        <AppStatusBar />
-      </div>
 
-      <ChatPageDialogs dialog={dialog} onClose={() => setDialog(null)} />
-    </div>
+        <ChatPageDialogs dialog={dialog} onClose={() => setDialog(null)}
+          newSessionRepos={sections ? sections.flatMap((section) => section.repos) : repos}
+          onNewSessionInWorkspace={handleNewSessionInWorkspace} />
+      </div>
     </SplitDragProvider>
   );
 }

@@ -36,14 +36,18 @@ import { SelectedAgentChip } from "@/components/application/ai-chat/composer-age
 import { useComposerPickers } from "@/components/application/ai-chat/use-composer-pickers";
 import { useComposerInputHandle } from "@/components/application/ai-chat/use-composer-input-handle";
 import { useResizableComposer } from "@/components/application/ai-chat/use-resizable-composer";
+import { computeComposerExpanded } from "@/components/application/ai-chat/composer-auto-width";
 import {
   FILE_TAG_CLASS,
+  SLASH_TAG_CLASS,
   extractText,
   htmlFromText,
   renderFileTags,
   sanitizeEditableHtml,
   setCaretOffset,
 } from "@/components/application/ai-chat/file-tags";
+import { resolveLeadingSlashActivation } from "@/components/application/ai-chat/slash-activation";
+import { useSlashCommandStore } from "@/components/application/ai-chat/slash-commands";
 import { ASSUMED_CONTEXT_WINDOW } from "@/features/chat/usage";
 import {
   usePromptCompletion,
@@ -110,6 +114,8 @@ export interface ComposerProps {
   onPasteImages?: (files: File[]) => void;
   /** Active workspace root: enables the `@` file-mention picker. */
   workspacePath?: string;
+  /** Active engine id: scopes engine-specific `/` commands and skills. */
+  engine?: string;
   /** Session identity key for post-turn composer prompt prediction. */
   sessionKey?: string;
 }
@@ -130,6 +136,7 @@ export function Composer({
   inputRef,
   onPasteImages,
   workspacePath,
+  engine,
   sessionKey,
 }: ComposerProps = {}) {
   const editableRef = useRef<HTMLDivElement>(null);
@@ -145,13 +152,33 @@ export function Composer({
   const [isComposing, setIsComposing] = useState(false);
 
   // Top-edge drag resize (desktop-cc-gui parity): the handle fixes the field
-  // at an explicit height; without a manual size the field keeps auto-growing.
-  const { isResizing, isCollapsed, manualHeightPx, getHandleProps, nudge } =
-    useResizableComposer({ editableRef });
+  // at an explicit height for the current draft; sending, queuing, or switching
+  // sessions returns to auto-grow/auto-shrink automatically.
+  const {
+    isResizing,
+    isCollapsed,
+    manualHeightPx,
+    getHandleProps,
+    nudge,
+    clearManualHeight,
+    resetHeight,
+  } = useResizableComposer({ editableRef });
 
   /** Last text we emitted upward; the value-sync effect skips our own echoes. */
   const lastEmittedRef = useRef("");
   const [submitTick, setSubmitTick] = useState(0);
+  // Fallback mirror only for uncontrolled `<Composer />` callers (value === undefined).
+  const [uncontrolledText, setUncontrolledText] = useState("");
+  const effectiveText = value !== undefined ? value : uncontrolledText;
+  const [autoExpanded, setAutoExpanded] = useState(() =>
+    computeComposerExpanded(effectiveText, false),
+  );
+  const nextAutoExpanded = isComposing
+    ? autoExpanded
+    : computeComposerExpanded(effectiveText, autoExpanded);
+  if (nextAutoExpanded !== autoExpanded) {
+    setAutoExpanded(nextAutoExpanded);
+  }
 
   const emitChange = useCallback(() => {
     const el = editableRef.current;
@@ -163,13 +190,37 @@ export function Composer({
     const text = extractText(el);
     if (!isComposingRef.current && text === "" && el.innerHTML !== "") el.innerHTML = "";
     lastEmittedRef.current = text;
+    if (value === undefined) setUncontrolledText(text);
     onValueChange?.(text);
-  }, [onValueChange]);
+  }, [onValueChange, value]);
+
+  const slashCatalogEntries = useSlashCommandStore((s) =>
+    workspacePath ? s.byRoot[workspacePath]?.entries : undefined,
+  );
+  const slashResolverRef = useRef<(text: string) => ReturnType<typeof resolveLeadingSlashActivation>>(() => null);
+  slashResolverRef.current = (text: string) =>
+    resolveLeadingSlashActivation(text, slashCatalogEntries, engine, {
+      requireTrailingWhitespace: true,
+    });
+
+  useEffect(() => {
+    if (workspacePath && effectiveText.startsWith("/")) {
+      useSlashCommandStore.getState().ensure(workspacePath);
+    }
+  }, [workspacePath, effectiveText]);
 
   const syncTags = useCallback(() => {
     const el = editableRef.current;
-    if (el && !isComposingRef.current) renderFileTags(el);
+    if (el && !isComposingRef.current) {
+      renderFileTags(el, (text) => slashResolverRef.current(text));
+    }
   }, []);
+
+  // Re-sync leading slash pill when the engine switches or the workspace's
+  // slash command catalog finishes loading.
+  useEffect(() => {
+    syncTags();
+  }, [slashCatalogEntries, engine, syncTags]);
 
   // `@` mention / `/` slash / `#` agent / `!` prompt pickers: trigger
   // tracking, priority arbitration, and select actions live in
@@ -214,7 +265,9 @@ export function Composer({
   const replaceEditableText = useCallback((text: string) => {
     const el = editableRef.current;
     if (!el) return;
-    el.innerHTML = sanitizeEditableHtml(htmlFromText(text));
+    el.innerHTML = sanitizeEditableHtml(
+      htmlFromText(text, slashResolverRef.current(text)),
+    );
     setCaretOffset(el, text.length);
   }, []);
 
@@ -249,23 +302,32 @@ export function Composer({
     replaceEditableText(v);
   }, [value, submitTick, replaceEditableText]);
 
+  // Manual drag height belongs to the current session/draft: auto-clear on
+  // session switch, submit, or queue (not on deleting text to empty so
+  // Ctrl+A/Backspace rewriting keeps the explicitly dragged workspace).
+  useEffect(() => {
+    clearManualHeight();
+  }, [sessionKey, clearManualHeight]);
+
   const handleSubmit = useCallback(
     (submitted: string) => {
+      clearManualHeight();
       if (value !== undefined) setSubmitTick((n) => n + 1);
       onSubmit?.(submitted);
     },
-    [onSubmit, value],
+    [clearManualHeight, onSubmit, value],
   );
 
   const handleQueue = useMemo(
     () =>
       onQueue
         ? (queued: string) => {
+            clearManualHeight();
             if (value !== undefined) setSubmitTick((n) => n + 1);
             onQueue(queued);
           }
         : undefined,
-    [onQueue, value],
+    [clearManualHeight, onQueue, value],
   );
 
   // Expose the field handle (focus + mention insertion from the file tree).
@@ -283,11 +345,34 @@ export function Composer({
     if (!el) return;
     const onClick = (event: MouseEvent) => {
       const close = (event.target as HTMLElement).closest?.(`.${FILE_TAG_CLASS}-close`);
-      if (!close) return;
-      event.preventDefault();
-      event.stopPropagation();
-      close.closest(`.${FILE_TAG_CLASS}`)?.remove();
-      emitChange();
+      if (close) {
+        event.preventDefault();
+        event.stopPropagation();
+        close.closest(`.${FILE_TAG_CLASS}`)?.remove();
+        emitChange();
+        return;
+      }
+      const slashClose = (event.target as HTMLElement).closest?.(`.${SLASH_TAG_CLASS}-close`);
+      if (slashClose) {
+        event.preventDefault();
+        event.stopPropagation();
+        const chip = slashClose.closest(`.${SLASH_TAG_CLASS}`);
+        if (chip) {
+          const next = chip.nextSibling;
+          if (
+            next &&
+            next.nodeType === Node.TEXT_NODE &&
+            (next.textContent ?? "").startsWith(" ")
+          ) {
+            const rest = (next.textContent ?? "").slice(1);
+            if (rest) next.textContent = rest;
+            else next.remove();
+          }
+          chip.remove();
+        }
+        el.focus();
+        emitChange();
+      }
     };
     el.addEventListener("click", onClick);
     return () => el.removeEventListener("click", onClick);
@@ -297,23 +382,26 @@ export function Composer({
     <div
       ref={wrapperRef}
       data-onboarding-target="composer"
+      data-composer-expanded={!isCollapsed && nextAutoExpanded ? "true" : undefined}
       className={cx(
-        "relative flex w-full flex-col gap-1 rounded-2xl border p-2 shadow-xs",
+        "relative flex w-full flex-col gap-1 rounded-2xl border p-2",
         isCollapsed
           ? "h-2 gap-0 border-transparent bg-transparent p-0 shadow-none"
-          : "border-separator-border bg-background-primary-default",
+          : "border-[color:var(--color-composer-border)] bg-[color:var(--color-composer-bg)] [box-shadow:var(--shadow-composer)] transition-[border-color,box-shadow] duration-200 focus-within:border-[color:var(--color-composer-focus-border)] focus-within:[box-shadow:var(--shadow-composer-focus)]",
         className,
       )}
     >
       <ComposerResizeHandle
         getHandleProps={getHandleProps}
         nudge={nudge}
+        onResetHeight={resetHeight}
         isResizing={isResizing}
         isCollapsed={isCollapsed}
       />
       <ComposerPickerMenus
         isCollapsed={isCollapsed}
         workspacePath={workspacePath}
+        engine={engine}
         pickers={pickers}
       />
 
@@ -556,6 +644,7 @@ export function StatusBar({
   return (
     <div
       data-onboarding-target="composer-status"
+      data-conversation-status=""
       className="flex min-h-[26px] w-full flex-wrap items-center justify-between gap-x-2 gap-y-1.5 select-none"
     >
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -576,7 +665,7 @@ export function StatusBar({
               onSelect={onBranchSelect}
             />
           ) : (
-            <span className="flex max-w-[260px] items-center gap-1.5 rounded-full border border-border-button-default bg-background-secondary-default px-2.5 py-1">
+            <span data-conversation-status-location="branch" className="flex max-w-[260px] items-center gap-1.5 rounded-full border border-border-button-default bg-background-secondary-default px-2.5 py-1">
               <GitBranch
                 className="size-3.5 shrink-0 text-foreground-icon-secondary"
                 aria-hidden
@@ -596,7 +685,7 @@ export function StatusBar({
           );
         })}
       </div>
-      <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
+      <div data-conversation-status-metrics="" className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
         {throughputStatus}
         {quotaStatus}
         {/* Keep capacity visible independently of measured occupancy. */}

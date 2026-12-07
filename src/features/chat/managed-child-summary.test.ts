@@ -119,4 +119,23 @@ describe("managed child full-history summary preparation", () => {
     await vi.waitFor(async () => expect((await f.service.inspect(running.handoffId))?.status).toBe("failed"));
     expect((await f.service.inspect(running.handoffId))?.summary).toBeUndefined();
   });
+
+  it("forwards requestId and onProgress and routes cancel() to native cancellation", async () => {
+    const cancel = vi.fn(async () => true);
+    const f = fixture();
+    const service = createManagedChildSummaryService({ ...f.options, cancel });
+    const events: string[] = [];
+    const unsub = service.onEvent((ev) => { events.push(ev.status); });
+    const running = await service.prepare(f.record, "目标子会话历史", "metadata-v1", () => true);
+    expect(f.native).toHaveBeenCalledWith(expect.objectContaining({
+      requestId: running.requestId,
+      onProgress: expect.any(Function),
+    }));
+    await service.cancel?.(running.handoffId, running.requestId);
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(running.requestId);
+    expect((await service.inspect(running.handoffId))?.status).toBe("discarded");
+    expect(events).toContain("discarded");
+    f.finish("late ignored summary");
+    unsub();
+  });
 });

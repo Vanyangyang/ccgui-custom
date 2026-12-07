@@ -5,7 +5,14 @@ import { SlashCommandMenu, type SlashCommandMenuHandle } from "./slash-command-m
 import { useSlashCommandStore } from "./slash-commands";
 import { engineSupportsCompact, parseAppCommand } from "./app-commands";
 import { type SlashCommandEntry } from "@/lib/ipc";
+import { sessionKey, useChatStore } from "@/features/chat/store";
+import { EMPTY_SESSION } from "@/features/chat/store/stream";
 
+vi.mock("@/lib/transport", () => ({
+  invoke: vi.fn(),
+  isWeb: false,
+  listen: vi.fn(async () => () => {}),
+}));
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (key: string) => key }),
   // lib/i18n (pulled in via app-commands) initializes i18next with this plugin.
@@ -37,6 +44,7 @@ describe("SlashCommandMenu", () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     node.remove();
+    useChatStore.setState({ active: null, bySession: {}, streamingByKey: {} });
   });
 
   it("groups commands and skills under kind headers with per-row badges", async () => {
@@ -144,5 +152,178 @@ describe("SlashCommandMenu", () => {
     expect(
       engineSupportsCompact([{ id: "codex", supportsCompact: false }], "codex"),
     ).toBe(false);
+  });
+
+  it("scopes engine-specific commands/skills to the active engine and avoids duplicating app /compact", async () => {
+    useSlashCommandStore.setState({
+      byRoot: {
+        "/ws": {
+          entries: [
+            ...ENTRIES,
+            { name: "teamwork", description: "Invoke a team of agents.", source: "engine", kind: "command", engine: "agy" },
+            { name: "compact", description: "Compact now.", source: "engine", kind: "command", engine: "agy" },
+            { name: "swarm", description: "Run a swarm.", source: "global", kind: "skill", engine: "agy" },
+          ],
+          status: "ready",
+          fetchedAt: Date.now(),
+        },
+      },
+    });
+
+    // Claude session does not show AGY-scoped commands or skills.
+    await act(async () =>
+      root.render(
+        <SlashCommandMenu root="/ws" engine="claude" query="teamwork" left={0} onSelect={vi.fn()} onClose={vi.fn()} />,
+      ),
+    );
+    expect(optionTexts(node)).toHaveLength(0);
+
+    await act(async () =>
+      root.render(
+        <SlashCommandMenu root="/ws" engine="claude" query="swarm" left={0} onSelect={vi.fn()} onClose={vi.fn()} />,
+      ),
+    );
+    expect(optionTexts(node)).toHaveLength(0);
+
+    // AGY session shows /teamwork and /swarm.
+    await act(async () =>
+      root.render(
+        <SlashCommandMenu root="/ws" engine="agy" query="teamwork" left={0} onSelect={vi.fn()} onClose={vi.fn()} />,
+      ),
+    );
+    expect(optionTexts(node)).toHaveLength(1);
+    expect(optionTexts(node)[0]).toContain("/teamwork");
+
+    await act(async () =>
+      root.render(
+        <SlashCommandMenu root="/ws" engine="agy" query="swarm" left={0} onSelect={vi.fn()} onClose={vi.fn()} />,
+      ),
+    );
+    const swarmRows = optionTexts(node);
+    expect(swarmRows).toHaveLength(2);
+    expect(swarmRows[0]).toContain("/swarm board");
+    expect(swarmRows[0]).toContain("chat.slashKindApp");
+    expect(swarmRows[1]).toContain("/swarm");
+    expect(swarmRows[1]).toContain("chat.slashKindSkill");
+
+    // AGY engine-advertised /compact does not shadow or duplicate the App /compact row.
+    await act(async () =>
+      root.render(
+        <SlashCommandMenu root="/ws" engine="agy" query="compact" left={0} onSelect={vi.fn()} onClose={vi.fn()} />,
+      ),
+    );
+    const compactRows = optionTexts(node);
+    expect(compactRows).toHaveLength(1);
+    expect(compactRows[0]).toContain("/compact");
+    expect(compactRows[0]).toContain("chat.slashKindApp");
+    expect(parseAppCommand("/compact", "/ws")).toEqual({ command: "compact", arg: "" });
+  });
+
+  it("renders argumentHint for /handoff and catalog entries that provide one", async () => {
+    useSlashCommandStore.setState({
+      byRoot: {
+        "/ws": {
+          entries: [
+            ...ENTRIES,
+            { name: "deploy", description: "部署环境", argumentHint: "[staging|prod]", source: "workspace", kind: "command" },
+          ],
+          status: "ready",
+          fetchedAt: Date.now(),
+        },
+      },
+    });
+    await act(async () =>
+      root.render(
+        <SlashCommandMenu root="/ws" query="" left={0} onSelect={vi.fn()} onClose={vi.fn()} />,
+      ),
+    );
+    const hints = [...node.querySelectorAll('[data-testid="slash-arg-hint"]')].map((el) => el.textContent);
+    expect(hints).toContain("[staging|prod]");
+    const handoffRow = [...node.querySelectorAll('[role="option"]')].find((el) => el.textContent?.includes("/handoff"));
+    expect(handoffRow?.querySelector('[data-testid="slash-arg-hint"]')).not.toBeNull();
+  });
+
+  it("disables /handoff and blocks selection when there is no active session, session is streaming, or session is empty", async () => {
+    const onSelect = vi.fn();
+    const clickHandoff = async () => {
+      const option = [...node.querySelectorAll<HTMLElement>('[role="option"]')].find((el) =>
+        el.textContent?.includes("/handoff"),
+      )!;
+      expect(option).toBeTruthy();
+      await act(async () => {
+        option.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+        option.click();
+      });
+      return option;
+    };
+
+    // 1. Blank new chat (sessionId === null)
+    await act(async () => {
+      useChatStore.setState({
+        active: { engine: "claude", sessionId: null, workspacePath: "/ws" },
+      });
+    });
+    await act(async () =>
+      root.render(
+        <SlashCommandMenu root="/ws" query="handoff" left={0} onSelect={onSelect} onClose={vi.fn()} />,
+      ),
+    );
+    let row = await clickHandoff();
+    expect(row.querySelector('[data-disabled="true"]')?.getAttribute("aria-disabled")).toBe("true");
+    expect(row.textContent).toContain("chat.slashHandoffNeedsSessionHint");
+    expect(onSelect).not.toHaveBeenCalled();
+
+    // 2. Active session currently streaming
+    const key = sessionKey("claude", "s1", "/ws");
+    await act(async () => {
+      useChatStore.setState({
+        active: { engine: "claude", sessionId: "s1", workspacePath: "/ws" },
+        bySession: { [key]: { ...EMPTY_SESSION, streaming: true, messages: [{ seq: 1, ts: "2026-01-01T00:00:00Z", role: "user", text: "hi" }] } },
+        streamingByKey: { [key]: true },
+      });
+    });
+    await act(async () =>
+      root.render(
+        <SlashCommandMenu root="/ws" query="handoff" left={0} onSelect={onSelect} onClose={vi.fn()} />,
+      ),
+    );
+    row = await clickHandoff();
+    expect(row.querySelector('[data-disabled="true"]')).not.toBeNull();
+    expect(row.textContent).toContain("chat.slashHandoffStreamingHint");
+    expect(onSelect).not.toHaveBeenCalled();
+
+    // 3. Loaded empty session (0 messages)
+    await act(async () => {
+      useChatStore.setState({
+        bySession: { [key]: { ...EMPTY_SESSION, loading: false, streaming: false, messages: [] } },
+        streamingByKey: {},
+      });
+    });
+    await act(async () =>
+      root.render(
+        <SlashCommandMenu root="/ws" query="handoff" left={0} onSelect={onSelect} onClose={vi.fn()} />,
+      ),
+    );
+    row = await clickHandoff();
+    expect(row.querySelector('[data-disabled="true"]')).not.toBeNull();
+    expect(row.textContent).toContain("chat.slashHandoffEmptySessionHint");
+    expect(onSelect).not.toHaveBeenCalled();
+
+    // 4. Idle non-empty session allows /handoff
+    await act(async () => {
+      useChatStore.setState({
+        bySession: { [key]: { ...EMPTY_SESSION, loading: false, streaming: false, messages: [{ seq: 1, ts: "2026-01-01T00:00:00Z", role: "user", text: "hello" }] } },
+        streamingByKey: {},
+      });
+    });
+    await act(async () =>
+      root.render(
+        <SlashCommandMenu root="/ws" query="handoff" left={0} onSelect={onSelect} onClose={vi.fn()} />,
+      ),
+    );
+    row = await clickHandoff();
+    expect(row.querySelector('[data-disabled="true"]')).toBeNull();
+    expect(onSelect).toHaveBeenCalledOnce();
+    expect(onSelect.mock.calls[0][0].name).toBe("handoff");
   });
 });

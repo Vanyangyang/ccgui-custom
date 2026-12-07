@@ -9,7 +9,8 @@ import {
 } from "@/features/chat/composer-prediction";
 import i18n from "@/lib/i18n";
 import { Composer, type ComposerProps } from "./ai-chat-composer";
-import { extractText, getCaretOffset } from "./file-tags";
+import { SLASH_TAG_CLASS, extractText, getCaretOffset } from "./file-tags";
+import { useSlashCommandStore } from "./slash-commands";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true;
@@ -37,6 +38,7 @@ describe("Composer 草稿恢复", () => {
     await act(async () => {
       root.unmount();
     });
+    useSlashCommandStore.setState({ byRoot: {} });
     container.remove();
   });
 
@@ -146,5 +148,56 @@ describe("Composer 草稿恢复", () => {
     expect(onValueChange).toHaveBeenCalledWith("运行测试并修复报错");
     expect(onSubmit).not.toHaveBeenCalled();
     expect(el.getAttribute("data-completion-suffix")).toBeNull();
+  });
+
+  it("命中当前引擎目录时把句首斜杠命令渲染为醒目胶囊，切换引擎退回纯文本，点击 × 移除", async () => {
+    const ws = "/repo";
+    useSlashCommandStore.setState({
+      byRoot: {
+        [ws]: {
+          entries: [
+            { name: "swarm", source: "global", kind: "skill", engine: "agy" },
+          ],
+          status: "ready",
+          fetchedAt: Date.now(),
+        },
+      },
+    });
+    const onValueChange = vi.fn();
+    const draft = "/swarm Audit repo";
+    const el = await render(draft, {
+      workspacePath: ws,
+      engine: "agy",
+      onValueChange,
+    });
+
+    const pill = el.querySelector(`.${SLASH_TAG_CLASS}`);
+    expect(pill).not.toBeNull();
+    expect(extractText(el)).toBe(draft);
+    expect(getCaretOffset(el)).toBe(draft.length);
+
+    // Switching to an engine that does not own `/swarm` unwraps the pill.
+    await render(draft, {
+      workspacePath: ws,
+      engine: "claude",
+      onValueChange,
+    });
+    expect(el.querySelector(`.${SLASH_TAG_CLASS}`)).toBeNull();
+    expect(extractText(el)).toBe(draft);
+
+    // Switch back to AGY and click the pill's × button to remove `/swarm `.
+    await render(draft, {
+      workspacePath: ws,
+      engine: "agy",
+      onValueChange,
+    });
+    const closeBtn = el.querySelector<HTMLElement>(`.${SLASH_TAG_CLASS}-close`);
+    expect(closeBtn).not.toBeNull();
+    await act(async () => {
+      closeBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(el.querySelector(`.${SLASH_TAG_CLASS}`)).toBeNull();
+    expect(extractText(el)).toBe("Audit repo");
+    expect(onValueChange).toHaveBeenLastCalledWith("Audit repo");
   });
 });

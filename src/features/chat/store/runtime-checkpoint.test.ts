@@ -1,7 +1,7 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import type { RuntimeCheckpoint } from "@/lib/runtime-checkpoint";
 import type { EngineEventPayload } from "@/lib/events";
-import type { SessionPage } from "@/lib/ipc";
+import type { SessionMeta, SessionPage } from "@/lib/ipc";
 
 const fake = vi.hoisted(() => ({
   deliver: undefined as ((events: EngineEventPayload[]) => void) | undefined,
@@ -10,6 +10,7 @@ const fake = vi.hoisted(() => ({
   answer: vi.fn(async () => {}),
   importImages: vi.fn(async (paths: string[]) => paths),
   loadPage: vi.fn(async (): Promise<SessionPage> => ({ messages: [], subagentHistory: [], nextBefore: null })),
+  predict: vi.fn(async () => "next prompt"),
 }));
 vi.mock("@/lib/transport", () => ({ isWeb: false, invoke: vi.fn(async () => false), listen: vi.fn(async () => () => {}) }));
 vi.mock("@/lib/events", () => ({
@@ -19,7 +20,7 @@ vi.mock("@/lib/events", () => ({
 vi.mock("@/lib/ipc", () => ({ ipc: {
   listWorkspaces: vi.fn(async () => []), listSessions: vi.fn(async () => []), listArchivedSessions: vi.fn(async () => []), listEngines: vi.fn(async () => []),
   sendMessage: fake.send, answerQuestion: fake.answer, getAppSettings: vi.fn(async () => ({})), getCliConfig: vi.fn(async () => ({})),
-  loadSessionPage: fake.loadPage, listPlanReviews: vi.fn(async () => []),
+  loadSessionPage: fake.loadPage, listPlanReviews: vi.fn(async () => []), predictNextPrompt: fake.predict,
   activeRunIds: vi.fn(async () => []), rememberSessionModel: vi.fn(async () => {}), rememberSessionEffort: vi.fn(async () => {}),
   rescanSessions: vi.fn(async () => {}),
   importAttachments: fake.importImages, readFile: vi.fn(async () => ({ kind: "other" })),
@@ -46,6 +47,163 @@ beforeEach(() => { vi.useFakeTimers(); localStorage.clear(); fake.listenerReady 
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
 
 describe("chat runtime checkpoint with the real store", () => {
+  describe("AGY proto field checkpoint migration", () => {
+    const agyTab = { ...tab, engine: "agy", sessionId: "proto-history" };
+    const agyKey = "agy/proto-history";
+    const cachedMessages = [{ seq: 1, role: "user", text: "What happened?", ts: null }];
+    const repairedPage: SessionPage = {
+      messages: [...cachedMessages, { seq: 2, role: "assistant", text: "Recovered reply", ts: null }],
+      subagentHistory: [], nextBefore: null,
+    };
+    const readableUsage = { input_tokens: 100, output_tokens: 20 };
+
+    function protoVersion(checkpoint: RuntimeCheckpoint) {
+      return checkpoint.participants.chat as { agyProtoFieldVersion?: unknown };
+    }
+
+    it("repairs an open user-only history on resume and preserves the active tab and draft", async () => {
+      const first = await boot(); await first.store.getState().init();
+      first.store.setState({
+        active: tab, openTabs: [tab, agyTab], drafts: { [agyKey]: "unsent draft" },
+        bySession: { [agyKey]: { ...first.stream.EMPTY_SESSION, messages: cachedMessages } },
+      });
+      const checkpoint = await first.coordinator.prepareRuntimeCheckpoint();
+      delete protoVersion(checkpoint).agyProtoFieldVersion;
+      const next = await boot(checkpoint);
+      expect(next.store.getState().bySession[agyKey]).toMatchObject({ messages: cachedMessages, historyReloadRequired: true });
+      expect(fake.loadPage).not.toHaveBeenCalled();
+
+      fake.loadPage.mockResolvedValueOnce(repairedPage);
+      await next.coordinator.resumeRuntimeCheckpoint();
+      await vi.waitFor(() => expect(next.store.getState().bySession[agyKey].messages).toEqual(repairedPage.messages));
+      expect(fake.loadPage.mock.calls).toEqual([["agy", agyTab.sessionId, 100]]);
+      expect(next.store.getState().bySession[agyKey].historyReloadRequired).toBeUndefined();
+      expect(next.store.getState().active).toEqual(tab);
+      expect(next.store.getState().openTabs).toEqual([tab, agyTab]);
+      expect(next.store.getState().drafts[agyKey]).toBe("unsent draft");
+    });
+
+    it("keeps current AGY history without repeating the native read", async () => {
+      const first = await boot(); await first.store.getState().init();
+      first.store.setState({
+        active: agyTab, openTabs: [agyTab],
+        bySession: { [agyKey]: { ...first.stream.EMPTY_SESSION, messages: repairedPage.messages, usage: readableUsage } },
+      });
+      const checkpoint = await first.coordinator.prepareRuntimeCheckpoint();
+      expect(protoVersion(checkpoint).agyProtoFieldVersion).toBe(1);
+
+      const next = await boot(checkpoint);
+      await next.coordinator.resumeRuntimeCheckpoint();
+      expect(fake.loadPage).not.toHaveBeenCalled();
+      expect(next.store.getState().bySession[agyKey].messages).toEqual(repairedPage.messages);
+      expect(next.store.getState().bySession[agyKey].historyReloadRequired).toBeUndefined();
+    });
+
+    it("keeps a closed stale history out of cache proof until it is reopened", async () => {
+      const first = await boot(); await first.store.getState().init();
+      const { markReloadableHistory } = await import("./session-memory-cache");
+      const cached = { ...first.stream.EMPTY_SESSION, messages: cachedMessages };
+      markReloadableHistory(cached.messages, cached.subagentHistory);
+      const warm = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [
+        `codex/warm-${i}`, { ...cached, messages: [...cachedMessages], usage: readableUsage },
+      ]));
+      first.store.setState({
+        sessions: [{ ...agyTab, filePath: "G:/fixture/proto-history.db" } as SessionMeta],
+        bySession: { ...warm, [agyKey]: cached },
+      });
+      const checkpoint = await first.coordinator.prepareRuntimeCheckpoint();
+      expect(checkpoint.participants.chat).toMatchObject({ reloadableSessionKeys: expect.arrayContaining([agyKey]) });
+      delete protoVersion(checkpoint).agyProtoFieldVersion;
+      const next = await boot(checkpoint);
+      const { hasReloadableHistory } = await import("./session-memory-cache");
+      expect(next.store.getState().bySession[agyKey].historyReloadRequired).toBe(true);
+      expect(hasReloadableHistory(next.store.getState().bySession[agyKey])).toBe(false);
+
+      fake.loadPage.mockResolvedValue(repairedPage);
+      await next.coordinator.resumeRuntimeCheckpoint();
+      expect(next.store.getState().openTabs).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(fake.loadPage).not.toHaveBeenCalled();
+      expect(next.store.getState().bySession[agyKey].messages).toEqual(cachedMessages);
+      expect(hasReloadableHistory(next.store.getState().bySession[agyKey])).toBe(false);
+
+      await next.store.getState().selectSession("agy", agyTab.sessionId, agyTab.workspacePath);
+      expect(fake.loadPage.mock.calls).toEqual([["agy", agyTab.sessionId, 100]]);
+      const reopened = next.store.getState().bySession[agyKey];
+      expect(reopened.messages).toEqual(repairedPage.messages);
+      expect(reopened.historyReloadRequired).toBeUndefined();
+      expect(hasReloadableHistory(reopened)).toBe(true);
+    });
+
+    it("waits for a streaming AGY turn to settle without predicting from stale history", async () => {
+      const first = await boot(); await first.store.getState().init();
+      first.store.setState({
+        active: agyTab, openTabs: [agyTab], streamingByKey: { [agyKey]: true },
+        bySession: { [agyKey]: { ...first.stream.EMPTY_SESSION, messages: cachedMessages, streaming: true } },
+      });
+      first.stream.routeRun(runId, agyKey);
+      const checkpoint = await first.coordinator.prepareRuntimeCheckpoint();
+      delete protoVersion(checkpoint).agyProtoFieldVersion;
+      const next = await boot(checkpoint);
+      fake.predict.mockClear();
+      fake.loadPage.mockResolvedValueOnce(repairedPage);
+      await next.coordinator.resumeRuntimeCheckpoint();
+      expect(next.store.getState().bySession[agyKey]).toMatchObject({ streaming: true, historyReloadRequired: true });
+      expect(fake.loadPage).not.toHaveBeenCalled();
+
+      fake.deliver?.([
+        { ...event("delta", "Live reply", 2), ...agyTab },
+        { ...event("done", { usage: null }, 3), ...agyTab },
+      ]);
+      expect(next.store.getState().bySession[agyKey].messages.at(-1)?.text).toBe("Live reply");
+      expect(fake.predict).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(next.store.getState().bySession[agyKey].messages).toEqual(repairedPage.messages));
+      expect(fake.loadPage.mock.calls).toEqual([["agy", agyTab.sessionId, 100]]);
+    });
+
+    it("leaves other engines, empty native AGY sessions, drafts and host placeholders untouched", async () => {
+      const first = await boot(); await first.store.getState().init();
+      const { hostPendingKey } = await import("./host-pending-chat");
+      const pendingKey = hostPendingKey("agy", runId);
+      const cached = { ...first.stream.EMPTY_SESSION, messages: cachedMessages, usage: readableUsage };
+      const bySession = {
+        [key]: cached, "codex/session-1": cached, "claude/session-1": cached,
+        "agy/empty": first.stream.EMPTY_SESSION,
+        [`new:agy:${agyTab.workspacePath}`]: cached,
+        [pendingKey]: { ...cached, hostTaskOrigin: { engine: "agy", runId, workspacePath: agyTab.workspacePath } },
+      };
+      first.store.setState({ bySession });
+      const checkpoint = await first.coordinator.prepareRuntimeCheckpoint();
+      delete protoVersion(checkpoint).agyProtoFieldVersion;
+      const next = await boot(checkpoint);
+      await next.coordinator.resumeRuntimeCheckpoint();
+      for (const [key, session] of Object.entries(bySession)) {
+        expect(next.store.getState().bySession[key].historyReloadRequired).toBeUndefined();
+        expect(next.store.getState().bySession[key].messages).toEqual(session.messages);
+      }
+      expect(fake.loadPage).not.toHaveBeenCalled();
+    });
+
+    it.each([2, "1"])("rejects an invalid AGY proto field checkpoint version (%j)", async version => {
+      const first = await boot(); await first.store.getState().init();
+      const checkpoint = await first.coordinator.prepareRuntimeCheckpoint();
+      protoVersion(checkpoint).agyProtoFieldVersion = version;
+      await expect(boot(checkpoint)).rejects.toThrow("Invalid AGY proto field checkpoint version");
+    });
+  });
+
+  it("settles old pathless grant cards and applies the new default on restore", async () => {
+    const first = await boot(); await first.store.getState().init();
+    first.store.setState({ permission: "auto", bySession: { [key]: { ...first.stream.EMPTY_SESSION, messages: [
+      { seq: 1, role: "grant", text: "Bash call was denied", ts: null, grant: { status: "pending" } },
+      { seq: 2, role: "grant", text: "Read needs access", ts: null, path: "G:/data", grant: { status: "pending" } },
+    ] } } });
+    const checkpoint = await first.coordinator.prepareRuntimeCheckpoint();
+    const next = await boot(checkpoint);
+    expect(next.store.getState().permission).toBe("bypass");
+    expect(next.store.getState().bySession[key].messages.map((m) => m.grant?.status)).toEqual(["blocked", "pending"]);
+  });
+
   it.each([false, true])("restores an acknowledged private start without replay and binds late identity (done=%s)", async done => {
     const first = await boot(); await first.store.getState().init();
     const { hostPendingKey } = await import("./host-pending-chat");
@@ -105,6 +263,44 @@ describe("chat runtime checkpoint with the real store", () => {
       expect(next.store.getState().bySession[agyKey].messages).toEqual(messages);
     }
     expect(next.store.getState().active).toEqual(tab);
+    expect(next.store.getState().drafts[agyKey]).toBe("unsent draft");
+    expect(fake.send).not.toHaveBeenCalled();
+  });
+
+  it.each(["legacy", "current"])("repairs pre-drain AGY replay-polluted timelines across self-update even without legacy tool rows (%s)", async (format) => {
+    const agyTab = { ...tab, engine: "agy", sessionId: "3a0c1174" };
+    const agyKey = "agy/3a0c1174";
+    const first = await boot(); await first.store.getState().init();
+    const messages = [
+      { seq: 1, role: "assistant", text: "prior turn final", ts: "2026-11-15T20:18:34Z" },
+      { seq: 2, role: "user", text: "new prompt", ts: "2026-11-15T20:36:57Z" },
+      { seq: 3, role: "thinking", text: "leaked older thinking", ts: "2026-11-15T20:36:58Z" },
+      { seq: 4, role: "assistant", text: "leaked older reply", ts: "2026-11-15T20:36:58Z" },
+    ];
+    first.store.setState({
+      active: tab,
+      openTabs: [tab, agyTab],
+      drafts: { [agyKey]: "unsent draft" },
+      bySession: { [agyKey]: { ...first.stream.EMPTY_SESSION, messages, usage: { input_tokens: 100, output_tokens: 20 } } },
+    });
+    const checkpoint = await first.coordinator.prepareRuntimeCheckpoint();
+    if (format === "legacy") {
+      delete (checkpoint.participants.chat as { agyLoadDrainVersion?: number }).agyLoadDrainVersion;
+    }
+    const next = await boot(checkpoint);
+    expect(next.store.getState().bySession[agyKey].messages).toEqual(messages);
+    expect(fake.loadPage).not.toHaveBeenCalled();
+    const repaired = [messages[0], messages[1]];
+    fake.loadPage.mockResolvedValueOnce({ messages: repaired, subagentHistory: [], nextBefore: null });
+    await next.coordinator.resumeRuntimeCheckpoint();
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    if (format === "legacy") {
+      expect(fake.loadPage).toHaveBeenCalledTimes(1);
+      expect(next.store.getState().bySession[agyKey].messages).toEqual(repaired);
+    } else {
+      expect(fake.loadPage).not.toHaveBeenCalled();
+      expect(next.store.getState().bySession[agyKey].messages).toEqual(messages);
+    }
     expect(next.store.getState().drafts[agyKey]).toBe("unsent draft");
     expect(fake.send).not.toHaveBeenCalled();
   });

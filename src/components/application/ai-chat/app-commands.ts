@@ -12,7 +12,7 @@ import { useSlashCommandStore } from "./slash-commands";
  * defined that command for the CLI, and the CLI expands it — the app
  * shortcut is only the fallback when no such command exists.
  */
-export type AppCommand = "new" | "compact" | "handoff" | "mcp" | "cua" | "btw" | "sidechat";
+export type AppCommand = "new" | "compact" | "handoff" | "mcp" | "cua" | "btw" | "sidechat" | "swarm-board";
 
 /** Bare input → catalog key. `/clear` is an alias of `/new`: in-place
  *  clearing is a TUI feature no headless/protocol launch honors, and a new
@@ -62,6 +62,79 @@ export interface AppCommandInput {
   arg: string;
 }
 
+export interface ParsedHandoffArgs {
+  mode?: "grok" | "local" | "detailed";
+  targetEngine?: string;
+  archiveSourceOnSend?: boolean;
+  nextTask: string;
+}
+
+const KNOWN_HANDOFF_TARGET_ENGINES: ReadonlySet<string> = new Set([
+  "claude",
+  "codex",
+  "agy",
+  "cursor",
+  "pi",
+  "omp",
+  "grok",
+  "kimi",
+  "opencode",
+  "qoder",
+  "qoder-cn",
+  "dsh",
+]);
+
+/**
+ * Parse optional leading flags for `/handoff`, preserving all remaining free
+ * text verbatim as `nextTask`:
+ *   `/handoff [--mode local|detailed|compress] [--to <engine>] [--archive|--no-archive] [--] [nextTask]`
+ */
+export function parseHandoffCommandArgs(rawArg: string): ParsedHandoffArgs {
+  let rest = rawArg.trim();
+  const parsed: ParsedHandoffArgs = { nextTask: "" };
+  while (rest.length > 0) {
+    if (rest === "--") {
+      rest = "";
+      break;
+    }
+    if (/^--\s/.test(rest)) {
+      rest = rest.slice(2).trimStart();
+      break;
+    }
+    const modeMatch = /^(?:--mode|-m)(?:=|\s+)(local|detailed|compress|grok)(?=\s|$)/i.exec(rest);
+    if (modeMatch) {
+      const value = modeMatch[1].toLowerCase();
+      parsed.mode = value === "compress" ? "grok" : (value as "grok" | "local" | "detailed");
+      rest = rest.slice(modeMatch[0].length).trimStart();
+      continue;
+    }
+    const targetMatch = /^--to(?:=|\s+)([a-z0-9-]+)(?=\s|$)/i.exec(rest);
+    if (targetMatch) {
+      const engine = targetMatch[1].toLowerCase();
+      if (KNOWN_HANDOFF_TARGET_ENGINES.has(engine)) {
+        parsed.targetEngine = engine;
+        rest = rest.slice(targetMatch[0].length).trimStart();
+        continue;
+      }
+    }
+    const archiveMatch = /^(?:--archive|-a)(?=\s|$)/i.exec(rest);
+    if (archiveMatch) {
+      parsed.archiveSourceOnSend = true;
+      rest = rest.slice(archiveMatch[0].length).trimStart();
+      continue;
+    }
+    const noArchiveMatch = /^--no-archive(?=\s|$)/i.exec(rest);
+    if (noArchiveMatch) {
+      parsed.archiveSourceOnSend = false;
+      rest = rest.slice(noArchiveMatch[0].length).trimStart();
+      continue;
+    }
+    break;
+  }
+  parsed.nextTask = rest.trim();
+  return parsed;
+}
+
 /** Whether a user-defined catalog command of this name shadows the app
  *  command: the user defined it for the CLI, and the CLI expands it. Shared
  *  by whole-input matching and the argument form so both honor the same
@@ -76,19 +149,27 @@ function shadowedByCatalog(
     entries?.some(
       (entry) =>
         entry.kind === "command" &&
+        entry.source !== "engine" &&
         entry.name.toLowerCase() === name.toLowerCase(),
     ),
   );
 }
+
+const SWARM_BOARD_COMMAND_RE = /^\/swarm\s+board$/i;
 
 export function matchAppCommand(
   value: string,
   workspacePath: string | null,
 ): AppCommand | null {
   const name = value.trim();
-  const command = APP_COMMAND_NAMES[name];
+  if (SWARM_BOARD_COMMAND_RE.test(name)) {
+    if (shadowedByCatalog("swarm board", workspacePath)) return null;
+    return "swarm-board";
+  }
+  const lower = name.toLowerCase();
+  const command = APP_COMMAND_NAMES[lower];
   if (!command) return null;
-  if (shadowedByCatalog(name.slice(1), workspacePath)) return null;
+  if (shadowedByCatalog(lower.slice(1), workspacePath)) return null;
   return command;
 }
 
@@ -106,7 +187,7 @@ export function parseAppCommand(
   const trimmed = value.trim();
   const space = trimmed.search(/\s/);
   if (space < 0) return null;
-  const head = trimmed.slice(0, space);
+  const head = trimmed.slice(0, space).toLowerCase();
   const command = APP_COMMAND_NAMES[head];
   if (!command || !ARG_COMMANDS.has(command)) return null;
   if (shadowedByCatalog(head.slice(1), workspacePath)) return null;
@@ -117,8 +198,8 @@ export function parseAppCommand(
 
 /** The `/` picker's built-in group: one row per app-level command. Rows are
  *  frontend-injected (the backend catalog never emits kind "app"). */
-export function appCommandEntries(): SlashCommandEntry[] {
-  return [
+export function appCommandEntries(engine?: string): SlashCommandEntry[] {
+  const entries: SlashCommandEntry[] = [
     {
       name: "btw",
       description: i18n.t("sidechat.slashBtw"),
@@ -172,6 +253,16 @@ export function appCommandEntries(): SlashCommandEntry[] {
     //   kind: "app",
     // },
   ];
+  if (engine === "agy") {
+    entries.push({
+      name: "swarm board",
+      description: i18n.t("chat.slashAppSwarmBoard"),
+      source: "app",
+      kind: "app",
+      engine: "agy",
+    });
+  }
+  return entries;
 }
 
 /** App rows for a picker query: same contains-filter as the catalog, minus
@@ -180,9 +271,10 @@ export function appCommandEntries(): SlashCommandEntry[] {
 export function matchAppCommands(
   entries: SlashCommandEntry[] | undefined,
   query: string,
+  engine?: string,
 ): SlashCommandEntry[] {
   const q = query.trim().toLowerCase();
-  return appCommandEntries().filter((entry) => {
+  return appCommandEntries(engine).filter((entry) => {
     if (
       q &&
       !entry.name.toLowerCase().includes(q) &&
@@ -192,7 +284,9 @@ export function matchAppCommands(
     }
     return !entries?.some(
       (catalog) =>
-        catalog.kind === "command" && catalog.name.toLowerCase() === entry.name,
+        catalog.kind === "command" &&
+        catalog.source !== "engine" &&
+        catalog.name.toLowerCase() === entry.name,
     );
   });
 }

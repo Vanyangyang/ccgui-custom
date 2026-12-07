@@ -57,4 +57,26 @@ describe("engine diagnostic boundary", () => {
     expect(duration).toHaveBeenCalledWith("engineBatch", expect.any(Number));
     expect(JSON.stringify(performanceRecorder.snapshot())).not.toContain("handler failure");
   });
+
+  it("counts an incoming batch once and only forwards subscribed event kinds", async () => {
+    const deliveries: Array<(event: { payload: EngineEventPayload[] }) => void> = [];
+    vi.mocked(listen).mockImplementation(async (_name, callback) => {
+      deliveries.push(callback as (typeof deliveries)[number]);
+      return () => {};
+    });
+    const count = vi.spyOn(performanceRecorder, "count");
+    const all = vi.fn(), usageOnly = vi.fn();
+    await listenEngineEvents(all);
+    await listenEngineEvents(usageOnly, ["usage"]);
+    const delta: EngineEventPayload = { runId: "run", sessionId: "session", engine: "claude", seq: 1, kind: "delta", data: "输出" };
+    const usage: EngineEventPayload = { ...delta, seq: 2, kind: "usage", data: { input_tokens: 1 } };
+    const batch = [delta, usage];
+    for (const deliver of deliveries) deliver({ payload: batch });
+    expect(count.mock.calls).toEqual([["engineEvents", 2], ["textEvents", 1]]);
+    expect(all).toHaveBeenCalledExactlyOnceWith(batch);
+    expect(usageOnly).toHaveBeenCalledExactlyOnceWith([usage]);
+
+    for (const deliver of deliveries) deliver({ payload: [delta] });
+    expect(usageOnly).toHaveBeenCalledTimes(1);
+  });
 });

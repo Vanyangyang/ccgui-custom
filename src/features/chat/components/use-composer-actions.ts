@@ -13,19 +13,35 @@ import {
   resolveSessionProvider,
 } from "../store/stream";
 import { cursorLaunchModel } from "@/components/application/ai-chat/cursor-models";
-import { effectivePermission } from "../store/permissions";
+import { resolveSessionPermission } from "../store/permissions";
 import { isSidechatSupportedEngine, useSidechatStore } from "@/features/sidechat/store";
-import { engineSupportsCompact, parseAppCommand } from "@/components/application/ai-chat/app-commands";
+import { engineSupportsCompact, parseAppCommand, parseHandoffCommandArgs } from "@/components/application/ai-chat/app-commands";
 import {
   COMPUTER_USE_SETTINGS_HASH,
   engineSupportsComputerUse,
 } from "../computer-use";
 import { useMcpPanel } from "@/features/mcp/panel";
+import { useSwarmBoardStore } from "@/features/swarm/store";
 import { recordPrompt } from "../prompt-history";
 import { clearComposerPrediction } from "../composer-prediction";
 import { IMAGE_EXTENSIONS } from "./use-composer-images";
-import { isHandoffDraft, useHandoffStore } from "../session-cleanup";
+import {
+  admitGeneratedHandoffReturn,
+  forgetGeneratedHandoffReturn,
+  hasGeneratedHandoffReturn,
+  isHandoffDraft,
+  recordPendingHandoffLineage,
+  useHandoffStore,
+} from "../session-cleanup";
 import { crossSessionCostReview, requiresSessionSendCostApproval, sameSessionCostWorkspace, useSessionSendCostGuardStore } from "../cross-session-cost";
+import { promoteHumanSession } from "../session-origin";
+import {
+  abandonSuspendedTaskAnchor,
+  formatAttachedPeerRepliesPrefix,
+  peerReplyParticipantKey,
+  takeAttachedPeerRepliesForSession,
+  usePeerReplyOutboxStore,
+} from "../peer-reply-wakeup";
 
 /** Composer submit/draft/attach/stop handlers plus the pending-@mention
  * bridge, so ChatConversation stays a composition layer. */
@@ -98,6 +114,31 @@ export function useComposerActions({
           current.bySession[liveKey]?.draftLaunching,
       );
       const dispatch = (prompt: string, computerUse = false) => {
+        if (liveActive.sessionId !== null) {
+          const participant = {
+            engine: liveActive.engine,
+            sessionId: liveActive.sessionId,
+            workspacePath: liveActive.workspacePath,
+          };
+          const pKey = peerReplyParticipantKey(participant);
+          const hasAttached = usePeerReplyOutboxStore
+            .getState()
+            .notices.some(
+              (n) => (n.state === "pending" || n.state === "attached") && peerReplyParticipantKey(n.sender) === pKey,
+            );
+          if (hasAttached) {
+            void takeAttachedPeerRepliesForSession(participant).then((attached) => {
+              const combined = attached.length ? `${formatAttachedPeerRepliesPrefix(attached)}${prompt}` : prompt;
+              dispatchResolved(combined, computerUse);
+            });
+            return;
+          }
+        }
+        dispatchResolved(prompt, computerUse);
+      };
+      const dispatchResolved = (prompt: string, computerUse = false) => {
+        abandonSuspendedTaskAnchor(liveKey);
+        if (sessionKey && sessionKey !== liveKey) abandonSuspendedTaskAnchor(sessionKey);
         clearComposerPrediction(liveKey);
         if (sessionKey && sessionKey !== liveKey) clearComposerPrediction(sessionKey);
         if (liveActive.sessionId === null && !isStreaming) {
@@ -117,6 +158,8 @@ export function useComposerActions({
                 ),
             );
           const handoff = pending && !ownedByOtherPendingTab ? pending : undefined;
+          const generatedReturn = !!handoff || hasGeneratedHandoffReturn(liveActive.workspacePath);
+          let admittedOriginId: string | undefined;
           if (handoff) useHandoffStore.getState().setSending(liveActive.workspacePath, handoff.id, true);
           let adoptedKey = liveKey;
           const unsubscribeAdoption = useChatStore.subscribe((s) => {
@@ -128,10 +171,26 @@ export function useComposerActions({
             draftText !== undefined &&
             (draftText === value || normalizeLf(draftText) === normalizeLf(value));
           const finishSubmission = (result?: { runId: string; sessionId: string | null }) => {
+            if (admittedOriginId) {
+              try { forgetGeneratedHandoffReturn(admittedOriginId); } catch { /* Retaining provenance is safe after an acknowledged send. */ }
+            }
             if (handoff) {
               // A dismissed or replaced handoff no longer owns this draft,
               // even if a newer draft happens to contain identical text.
               if (useHandoffStore.getState().byWorkspace[liveActive.workspacePath]?.id !== handoff.id) return;
+              recordPendingHandoffLineage(
+                {
+                  sourceSessionId: handoff.sourceSessionId,
+                  sourceEngine: handoff.sourceEngine,
+                  sourceWorkspacePath: handoff.sourceMeta?.workspacePath || handoff.workspacePath,
+                  sourceTitle: handoff.sourceTitle,
+                  targetEngine: liveActive.engine,
+                  targetWorkspacePath: liveActive.workspacePath,
+                  pendingKey: liveKey,
+                  runId: result?.runId,
+                },
+                result?.sessionId,
+              );
               useHandoffStore.getState().completeHandoffOnSend(liveActive.workspacePath, handoff.id);
             }
             const nextHandoff = useHandoffStore.getState().byWorkspace[liveActive.workspacePath];
@@ -162,8 +221,11 @@ export function useComposerActions({
           };
           void send(prompt, images, {
             computerUse,
-            onCommitted: handoff ? undefined : finishSubmission,
-            onRunStarted: handoff ? finishSubmission : undefined,
+            hostUserRow: generatedReturn ? async (row) => {
+              admittedOriginId = await admitGeneratedHandoffReturn(handoff, row.text, row.runId, liveActive.workspacePath);
+            } : undefined,
+            onCommitted: generatedReturn ? undefined : finishSubmission,
+            onRunStarted: generatedReturn ? finishSubmission : undefined,
           }, liveActive).finally(() => {
             unsubscribeAdoption();
             if (handoff) useHandoffStore.getState().setSending(liveActive.workspacePath, handoff.id, false);
@@ -198,6 +260,7 @@ export function useComposerActions({
                   const finalPrompt = latestDraft !== undefined && latestDraft.trim() ? latestDraft : prompt;
                   setDraft(liveKey, "");
                   clearImages();
+                  promoteHumanSession(liveActive.engine, liveActive.sessionId);
                   void send(finalPrompt, heldImages, computerUse ? { computerUse: true } : undefined, liveActive);
                 },
               });
@@ -207,6 +270,8 @@ export function useComposerActions({
         }
         useSessionSendCostGuardStore.getState().dismiss(liveKey);
         setDraft(liveKey, ""); clearImages();
+        // A human-typed message takes over a chat created by session_create.
+        promoteHumanSession(liveActive.engine, liveActive.sessionId);
         if (isStreaming && mode === "queue") queueMessage(prompt, images, computerUse ? { computerUse: true } : undefined, liveActive);
         else if (isStreaming) void sendWhileBusy(prompt, images, computerUse ? { computerUse: true } : undefined, liveActive);
         else void send(prompt, images, computerUse ? { computerUse: true } : undefined, liveActive);
@@ -215,7 +280,7 @@ export function useComposerActions({
       // send this session cannot honor leaves the user's text and
       // attachments in place to fix.
       const parsedCommand = parseAppCommand(value, liveActive.workspacePath);
-      const appCommand = images.length === 0 || ["btw", "sidechat"].includes(parsedCommand?.command ?? "") ? parsedCommand : null;
+      const appCommand = images.length === 0 || ["btw", "sidechat", "handoff"].includes(parsedCommand?.command ?? "") ? parsedCommand : null;
       if (appCommand?.command === "btw" || appCommand?.command === "sidechat") {
         if (!isSidechatSupportedEngine(liveActive.engine)) {
           setSessionError(liveKey, t("sidechat.unsupportedEngine"));
@@ -287,7 +352,7 @@ export function useComposerActions({
           workspacePath: liveActive.workspacePath,
           parentSessionId: liveActive.sessionId,
           initialQuestion: appCommand.arg || undefined,
-          parentPermission: effectivePermission(current.engines, liveActive.engine, current.permission),
+          parentPermission: resolveSessionPermission(current.engines, liveActive, current.permission),
           images,
           onAccepted,
           parentMessages,
@@ -352,12 +417,44 @@ export function useComposerActions({
           setSessionError(liveKey, t("chat.handoffWhileStreaming"));
           return;
         }
-        useSessionSendCostGuardStore.getState().dismiss(liveKey);
-        setDraft(liveKey, ""); clearImages();
         const stateNow = useChatStore.getState();
+        const sourceState = stateNow.bySession[liveKey];
+        const hasPendingCard = Boolean(
+          sourceState?.messages.some(
+            (m) =>
+              m.question?.status === "pending" ||
+              m.grant?.status === "pending" ||
+              ["awaiting_review", "deferred", "submitting"].includes(m.planReview?.status ?? ""),
+          ),
+        );
+        if ((sourceState?.queue.length ?? 0) > 0 || hasPendingCard) {
+          setSessionError(liveKey, t("chat.handoffHasPendingAction"));
+          return;
+        }
         const activeMeta = stateNow.sessions.find(
           (item) => item.engine === liveActive.engine && item.sessionId === liveActive.sessionId,
         );
+        const isLoadedEmpty = Boolean(
+          sourceState &&
+            !sourceState.loading &&
+            !sourceState.historyReloadRequired &&
+            sourceState.messages.length === 0 &&
+            (activeMeta?.messageCount ?? 0) === 0,
+        );
+        if (isLoadedEmpty) {
+          setSessionError(liveKey, t("chat.handoffEmptySession"));
+          return;
+        }
+        const parsedArgs = parseHandoffCommandArgs(appCommand.arg);
+        const activeWorkflowWarning = Boolean(
+          sourceState?.nativeTasks?.some(
+            (task) => task.kind === "local_workflow" && (task.status === "running" || task.status === "paused"),
+          ),
+        );
+        useSessionSendCostGuardStore.getState().dismiss(liveKey);
+        // Clear only the `/handoff` command text; keep any attached images so
+        // they carry straight into the destination handoff draft.
+        setDraft(liveKey, "");
         const title = activeMeta?.customTitle || activeMeta?.title || liveActive.sessionId.slice(0, 8);
         useHandoffStore.getState().startHandoff({
           workspacePath: liveActive.workspacePath,
@@ -365,15 +462,27 @@ export function useComposerActions({
           sourceSessionId: liveActive.sessionId,
           sourceTitle: title,
           sourceMeta: activeMeta,
-          sourceState: stateNow.bySession[liveKey],
-          nextTask: appCommand.arg || undefined,
-          archiveSourceOnSend: false,
+          sourceState,
+          targetEngine: parsedArgs.targetEngine,
+          nextTask: parsedArgs.nextTask || undefined,
+          archiveSourceOnSend: parsedArgs.archiveSourceOnSend ?? false,
+          initialMode: parsedArgs.mode,
+          activeWorkflowWarning,
         });
         return;
       }
       if (appCommand?.command === "mcp") {
         setDraft(liveKey, ""); clearImages();
         useMcpPanel.getState().openPanel();
+        return;
+      }
+      if (appCommand?.command === "swarm-board") {
+        setDraft(liveKey, ""); clearImages();
+        useSwarmBoardStore.getState().openBoard({
+          sessionId: liveActive.sessionId,
+          workspacePath: liveActive.workspacePath,
+          engine: liveActive.engine,
+        });
         return;
       }
       // The store chooses the live path for normal submit. Explicit queueing

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc } from "@/lib/ipc";
-import { parseAppCommand, matchAppCommand } from "./app-commands";
+import { parseAppCommand, matchAppCommand, parseHandoffCommandArgs } from "./app-commands";
 import { useChatStore } from "@/features/chat/store";
 import { handleEngineEvents, type EngineEventDeps } from "@/features/chat/store/engine-events";
 import { sessionKey } from "@/features/chat/store/persistence";
@@ -122,7 +122,34 @@ describe("parseAppCommand", () => {
       command: "handoff",
       arg: "切换到 Codex 继续",
     });
+    expect(parseAppCommand("/Handoff --to claude 继续收尾", WS)).toEqual({
+      command: "handoff",
+      arg: "--to claude 继续收尾",
+    });
+    expect(matchAppCommand("/NEW", WS)).toBe("new");
+    expect(matchAppCommand("/Compact", WS)).toBe("compact");
     expect(parseAppCommand("/mcp 参数", WS)).toBeNull();
+  });
+
+  it("parses leading /handoff flags and preserves free-text nextTask", () => {
+    expect(parseHandoffCommandArgs("")).toEqual({ nextTask: "" });
+    expect(parseHandoffCommandArgs("继续修复权限 bug")).toEqual({
+      nextTask: "继续修复权限 bug",
+    });
+    expect(parseHandoffCommandArgs("--mode detailed --to claude --archive 检查 PR")).toEqual({
+      mode: "detailed",
+      targetEngine: "claude",
+      archiveSourceOnSend: true,
+      nextTask: "检查 PR",
+    });
+    expect(parseHandoffCommandArgs("-m compress --no-archive -- --to kept verbatim")).toEqual({
+      mode: "grok",
+      archiveSourceOnSend: false,
+      nextTask: "--to kept verbatim",
+    });
+    expect(parseHandoffCommandArgs("--to unknown-engine 保留原文")).toEqual({
+      nextTask: "--to unknown-engine 保留原文",
+    });
   });
 
   it("ignores lookalikes and mid-text slashes", () => {
@@ -146,6 +173,36 @@ describe("parseAppCommand", () => {
     });
     expect(parseAppCommand("/ccgui-cua 任务", WS)).toBeNull();
     expect(parseAppCommand("/ccgui-cua", WS)).toBeNull();
+  });
+
+  it("does not let engine-advertised commands shadow app /compact interception", () => {
+    useSlashCommandStore.setState({
+      byRoot: {
+        [WS]: {
+          entries: [
+            { name: "compact", description: "AGY compact", source: "engine", kind: "command", engine: "agy" },
+          ],
+          status: "ready",
+          fetchedAt: Date.now(),
+        },
+      },
+    });
+    expect(matchAppCommand("/compact", WS)).toBe("compact");
+    expect(parseAppCommand("/compact 聚焦改动", WS)).toEqual({
+      command: "compact",
+      arg: "聚焦改动",
+    });
+  });
+
+  it("matches /swarm board while leaving /swarm <task> for the engine", () => {
+    expect(matchAppCommand("/swarm board", WS)).toBe("swarm-board");
+    expect(matchAppCommand("  /swarm   board  ", WS)).toBe("swarm-board");
+    expect(matchAppCommand("/SWARM BOARD", WS)).toBe("swarm-board");
+    expect(parseAppCommand("/swarm board", WS)).toEqual({ command: "swarm-board", arg: "" });
+    expect(matchAppCommand("/swarm", WS)).toBeNull();
+    expect(parseAppCommand("/swarm", WS)).toBeNull();
+    expect(parseAppCommand("/swarm 分析项目记忆系统", WS)).toBeNull();
+    expect(parseAppCommand("/swarm board extra", WS)).toBeNull();
   });
 });
 

@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import { MessageQueue } from "./message-queue";
+import { useSlashCommandStore } from "./slash-commands";
 
 // React's act() environment flag — a well-known global the runtime can't
 // validate, so a named cast with no narrowing is the right boundary.
@@ -26,6 +27,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await act(async () => root.unmount());
+  useSlashCommandStore.setState({ byRoot: {} });
   container.remove();
 });
 
@@ -101,5 +103,36 @@ describe("MessageQueue", () => {
 
     expect(container.querySelectorAll("button[aria-label='发送']")).toHaveLength(0);
     expect(container.querySelectorAll("button[aria-label='移出队列']")).toHaveLength(2);
+  });
+
+  it("renders an active leading slash pill in queued rows and re-checks on engine switch", async () => {
+    const ws = "/repo";
+    useSlashCommandStore.setState({
+      byRoot: {
+        [ws]: {
+          entries: [{ name: "swarm", source: "global", kind: "skill", engine: "agy" }],
+          status: "ready",
+          fetchedAt: Date.now(),
+        },
+      },
+    });
+    const queued = [
+      {
+        id: "q-slash",
+        text: "/swarm Audit all unstructured docs",
+        images: [],
+        queuedAt: 1,
+        slashActivation: { name: "swarm", kind: "skill" as const, rawToken: "/swarm" },
+        queuedEngine: "agy",
+      },
+    ];
+    await render({ queue: queued, workspacePath: ws, engine: "agy" });
+    const pill = container.querySelector("[data-slash-pill]");
+    expect(pill).not.toBeNull();
+    expect(pill?.textContent).toBe("/swarm");
+
+    // Switching engine to claude before delivery drops the AGY-only pill.
+    await render({ queue: queued, workspacePath: ws, engine: "claude" });
+    expect(container.querySelector("[data-slash-pill]")).toBeNull();
   });
 });

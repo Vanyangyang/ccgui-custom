@@ -1,10 +1,15 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { LazyMotion, domAnimation } from "motion/react";
-import { HashRouter, Route, Routes } from "react-router-dom";
+import { HashRouter, Route, Routes, useLocation } from "react-router-dom";
 import ChatPage from "@/features/chat/ChatPage";
 import { CommandPalette } from "@/features/commands/CommandPalette";
 import PluginPageHost from "@/features/plugins/manager/PluginPageHost";
-import { bindSystemThemeSync, bindThemeChangePersistence } from "@/features/settings/theme";
+import { notifyBackdropRouteChanged } from "@/features/settings/backdrop";
+import {
+  bindSettingsAppearanceSync,
+  bindSystemThemeSync,
+  bindThemeChangePersistence,
+} from "@/features/settings/theme";
 import { UpdateToast } from "@/features/update/UpdateToast";
 import { useUpdateStore } from "@/features/update/store";
 import { announceReleaseAfterUpgrade } from "@/features/update/upgrade-announcement";
@@ -18,16 +23,28 @@ import PetOverlayApp from "@/features/pet/PetOverlayApp";
 import { PetRuntime } from "@/features/pet/PetRuntime";
 import { startCrossSessionRuntime } from "@/features/chat/cross-session";
 import { startLeaderRuntime } from "@/features/leader/runtime";
+import { startChatGroupRuntime } from "@/features/leader/chat-groups";
 import { startCollaborationRuntime } from "@/features/chat/collaboration-runtime";
 import { startWorktreeRuntime } from "@/features/worktree/store";
 import { LeaderManagementHost } from "@/features/leader/LeaderManagementHost";
 import { OnboardingTourHost } from "@/features/onboarding/OnboardingTour";
 import { WorkerRecoveryNotice } from "@/features/chat/components/WorkerRecoveryNotice";
+import { startTaskShutdownRuntime } from "@/features/task-shutdown/runtime";
 
 // Settings is a rare route; load it on demand so startup ships less JS.
 // Warm the chunk shortly after startup so the first click has no fetch gap.
 const loadSettingsPage = () => import("@/features/settings/SettingsPage");
 const SettingsPage = lazy(loadSettingsPage);
+
+/** Bridges React Router's pushState hash transitions to mounted backdrops so
+ *  the main chat canvas resumes immediately when closing /settings or /p/*. */
+function BackdropRouteSync() {
+  const location = useLocation();
+  useEffect(() => {
+    notifyBackdropRouteChanged();
+  }, [location.pathname, location.search, location.hash]);
+  return null;
+}
 
 export default function App() {
   const [overlay, setOverlay] = useState(() => window.location.hash === "#/pet-overlay");
@@ -48,6 +65,7 @@ function MainApp() {
   // flips app-wide — this used to live in the settings page, where it only
   // worked while Settings was open.
   useEffect(() => bindSystemThemeSync(), []);
+  useEffect(() => bindSettingsAppearanceSync(), []);
   // Prefetch the settings chunk once startup work has settled.
   useEffect(() => {
     const id = setTimeout(() => void loadSettingsPage(), 2000);
@@ -58,8 +76,10 @@ function MainApp() {
   useEffect(() => startPluginSystem(), []);
   useEffect(() => startCrossSessionRuntime(), []);
   useEffect(() => startLeaderRuntime(), []);
+  useEffect(() => startChatGroupRuntime(), []);
   useEffect(() => startCollaborationRuntime(), []);
   useEffect(() => startWorktreeRuntime(), []);
+  useEffect(() => startTaskShutdownRuntime(), []);
   // Intercept the window close button so quitting needs a confirmation.
   useEffect(() => installCloseConfirm(), []);
   // Global keyboard-shortcut runtime: one dispatcher handler binding the
@@ -81,6 +101,7 @@ function MainApp() {
   return (
     <LazyMotion features={domAnimation}>
       <HashRouter>
+        <BackdropRouteSync />
         {/* ChatPage stays mounted on every route; /settings only adds the
             modal overlay on top, so opening/closing settings never rebuilds
             the chat tree. */}

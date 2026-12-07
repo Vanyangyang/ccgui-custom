@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { useReducedMotion } from "motion/react";
@@ -23,7 +23,21 @@ function toolTypeKey(text: string): string {
   if (has("read", "cat", "view", "read_file", "open_file")) return "toolTypeRead";
   if (has("write", "edit", "write_file", "edit_file", "apply_patch", "patch", "sed")) return "toolTypeEdit";
   if (has("grep", "glob", "rg", "find", "ls", "search", "search_files")) return "toolTypeSearch";
-  if (has("task", "agent", "spawn")) return "toolTypeTask";
+  if (
+    has(
+      "task",
+      "agent",
+      "spawn",
+      "subagent",
+      "invoke_subagent",
+      "define_subagent",
+      "manage_subagents",
+      "run_workflow",
+      "swarm",
+    )
+  ) {
+    return "toolTypeTask";
+  }
   // Multi-word labels are shell commands surfaced by engines like codex.
   if (tokens.length > 1 || text.includes(" ")) return "toolTypeShell";
   return "toolTypeTool";
@@ -205,6 +219,7 @@ export function ThinkingSurface({
         </div>
       )}
       <div
+        data-timeline-search-text=""
         className="ml-2 whitespace-pre-wrap break-words border-l border-foreground-icon-quaternary pl-4 text-[12px] leading-[1.65] text-text-tertiary"
       >
         {body}
@@ -346,7 +361,6 @@ function ProcessDisclosureBody({
   searchTarget?: ProcessSearchTarget;
 }) {
   const { t } = useTranslation();
-  const bodyRef = useRef<HTMLDivElement>(null);
   const [selectedPage, setSelectedPage] = useState<number | null>(() => searchTarget ? Math.floor(searchTarget.itemIndex / PROCESS_PAGE_SIZE) : null);
   const [handledSearch, setHandledSearch] = useState(searchTarget?.requestKey);
   if (handledSearch !== searchTarget?.requestKey) {
@@ -361,20 +375,9 @@ function ProcessDisclosureBody({
     () => groupProcessSections(items.slice(start, end), start),
     [items, start, end],
   );
-  const searchItemIndex = searchTarget?.itemIndex ?? null;
-  const searchRequestKey = searchTarget?.requestKey;
-  useEffect(() => {
-    if (!expanded || searchItemIndex === null || Math.floor(searchItemIndex / PROCESS_PAGE_SIZE) !== page) return;
-    const frame = requestAnimationFrame(() => {
-      const marker = bodyRef.current?.querySelector<HTMLElement>(`[data-process-item-index="${searchItemIndex}"]`);
-      const target = marker?.closest("li") ?? marker;
-      target?.scrollIntoView?.({ block: "nearest" });
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [expanded, searchItemIndex, searchRequestKey, page]);
   const pageButtonClass = "cursor-pointer rounded px-2 py-1 text-caption-1-regular text-text-secondary hover:bg-background-secondary-default disabled:cursor-default disabled:opacity-40";
   return (
-    <div ref={bodyRef} className="mt-2 flex flex-col gap-3">
+    <div className="mt-2 flex flex-col gap-3">
       {lastPage > 0 && (
         <nav aria-label={t("chat.processHistoryPages")} className="flex flex-wrap items-center gap-1">
           <button type="button" className={pageButtonClass} disabled={page === 0} onClick={() => setSelectedPage(page - 1)}>
@@ -468,7 +471,7 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
   const unseenToolCount = largeProcess
     ? 0
     : countUnseenTools(items, processId, seenTools);
-  const skipProcessAnimation = reduceMotion || largeProcess || unseenToolCount > 1;
+  const skipProcessAnimation = reduceMotion || searchTarget !== undefined || largeProcess || unseenToolCount > 1;
   // Mark after paint, not at animation complete: a virtualizer remount
   // mid-entrance must skip the replay. New keys still play on this first
   // paint because the set is read before this effect runs.
@@ -496,14 +499,14 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
     return () => window.clearTimeout(timeout);
   }, [showBody, skipProcessAnimation]);
   return (
-    <div className="mb-1.5 flex flex-col">
+    <div data-timeline-search-process="" className="mb-1.5 flex flex-col">
       <button
         type="button"
         aria-expanded={expanded}
         onClick={toggleExpanded}
         className="flex w-full cursor-pointer flex-col text-left"
       >
-        <span className="flex items-center gap-1 py-0.5 text-body-regular text-text-secondary transition-colors hover:text-text-primary">
+        <span className="-mx-1.5 flex w-fit max-w-full items-center gap-1 rounded-md px-1.5 py-0.5 text-body-regular text-text-secondary transition-colors hover:bg-background-secondary-default/80 hover:text-text-primary">
           {singleThinking && <Brain className="size-3.5" aria-hidden />}
           {label}
           <ChevronRight

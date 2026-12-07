@@ -1,6 +1,7 @@
 import type { EngineInfo } from "@/lib/ipc";
 import type { ComposerPermission } from "@/components/application/ai-chat/permission-menu";
-import { PERMISSION_PREF_KEY } from "./persistence";
+import { PERMISSION_PREF_KEY, type ActiveSession } from "./persistence";
+import { getRegisteredBranchPermission } from "../components/child-service-tier";
 
 const PERMISSION_MODES: readonly ComposerPermission[] = [
   "auto",
@@ -14,7 +15,7 @@ export function readPermissionPref(): ComposerPermission {
   const raw = localStorage.getItem(PERMISSION_PREF_KEY);
   return PERMISSION_MODES.includes(raw as ComposerPermission)
     ? (raw as ComposerPermission)
-    : "auto";
+    : "bypass";
 }
 
 /** The mode actually sent for an engine: the user's pick when the engine
@@ -30,4 +31,13 @@ export function effectivePermission(
   return supported.includes(selected)
     ? selected
     : (supported[0] as ComposerPermission);
+}
+
+export function resolveSessionPermission(
+  engines: EngineInfo[],
+  tab: ActiveSession,
+  selected: ComposerPermission,
+  override?: ComposerPermission,
+): ComposerPermission {
+  return effectivePermission(engines, tab.engine, override ?? getRegisteredBranchPermission(tab) ?? selected);
 }

@@ -72,7 +72,7 @@ export function StepRow({
   return (
     <LogRow first={first} last={last} reduce={reduce}>
       <span className="block py-1 break-words text-body-regular text-text-secondary">
-        {active ? <ShimmerText>{step.label}</ShimmerText> : step.label}
+        <span data-timeline-search-text="">{active ? <ShimmerText>{step.label}</ShimmerText> : step.label}</span>
         {step.chips?.map((chip) => (
           <Chip key={chip.label} chip={chip} />
         ))}

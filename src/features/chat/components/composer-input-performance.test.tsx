@@ -9,6 +9,8 @@ import { EMPTY_SESSION } from "../store/stream";
 import type { Message, Workspace } from "@/lib/ipc";
 import { COMPOSER_DRAFT_TOPIC, pluginBus } from "@/features/plugins/runtime/events";
 import { composerSlotRegistry } from "@ccgui/plugin-sdk";
+import { useLeaderStore } from "@/features/leader/store";
+import type { LeaderBranch } from "@/features/leader/types";
 
 const probe = vi.hoisted(() => ({ container: 0, composer: 0, status: 0, timeline: 0, questionReads: 0, planReads: 0 }));
 vi.mock("@/lib/transport", () => ({ isWeb: false, invoke: vi.fn(async () => undefined), listen: vi.fn(async () => () => {}), webToken: null }));
@@ -16,7 +18,9 @@ vi.mock("@tauri-apps/api/webview", () => ({ getCurrentWebview: () => ({ onDragDr
 vi.mock("react-router-dom", () => ({ useNavigate: () => () => {} }));
 vi.mock("@/components/application/ai-chat/cli-menu", () => ({ CliMenu: () => null }));
 vi.mock("@/components/application/ai-chat/add-menu", () => ({ AddMenu: () => null }));
-vi.mock("@/components/application/ai-chat/permission-menu", () => ({ PermissionMenu: () => null }));
+vi.mock("@/components/application/ai-chat/permission-menu", () => ({
+  PermissionMenu: ({ value, locked }: { value: string; locked: boolean }) => <span data-permission={value} data-locked={locked} />,
+}));
 vi.mock("./use-branch-switcher", () => ({ useBranchSwitcher: () => ({}) }));
 vi.mock("./use-engine-models", () => ({ useEngineModels: () => { probe.container++; return { catalogs: {}, modelsByEngine: {}, channelsByEngine: {}, pendingEngines: {}, refresh: () => {} }; } }));
 vi.mock("./MessageTimeline", () => ({ MessageTimeline: () => { probe.timeline++; return null; } }));
@@ -34,7 +38,6 @@ vi.mock("./use-agy-quota", () => ({ useAgyQuota: () => ({ enabled: false }) }));
 vi.mock("./use-cursor-quota", () => ({ useCursorQuota: () => ({ enabled: false }) }));
 vi.mock("./use-claude-context-window", () => ({ useClaudeContextWindow: () => ({ window: null, refresh: () => {}, save: () => {} }) }));
 vi.mock("./use-codex-context-window", () => ({ useCodexContextWindow: () => ({ window: null, refresh: () => {}, save: () => {} }) }));
-vi.mock("./use-agy-context-window", () => ({ useAgyContextWindow: () => ({ window: null, refresh: () => {}, save: () => {} }) }));
 vi.mock("@/components/application/ai-chat/ai-chat-composer", async original => {
   const actual = await original<typeof import("@/components/application/ai-chat/ai-chat-composer")>();
   return { ...actual, Composer: (props: ComposerProps) => { probe.composer++; return <actual.Composer {...props} />; }, StatusBar: () => { probe.status++; return null; } };
@@ -70,6 +73,24 @@ beforeEach(async () => {
   await act(async () => root.render(render())); resetProbe();
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); useChatStore.setState(original, true); vi.restoreAllMocks(); });
+
+it("shows the running collaboration's mode instead of the global preference", async () => {
+  const oldSnapshot = useLeaderStore.getState().snapshot;
+  const branch = { id: "managed", ...tab, state: "running" } as LeaderBranch;
+  try {
+    await act(async () => {
+      useChatStore.setState({ permission: "bypass", engines: [
+        { id: "codex", enabled: true, available: true, supportsImages: true, permissions: ["auto", "bypass"] },
+      ] });
+      useLeaderStore.setState({ snapshot: { leaders: [], branches: [branch], branchPermissions: { managed: "auto" } } });
+      root.render(render());
+    });
+    expect(host.querySelector('[data-permission]')?.getAttribute("data-permission")).toBe("auto");
+    expect(host.querySelector('[data-permission]')?.getAttribute("data-locked")).toBe("true");
+  } finally {
+    await act(async () => useLeaderStore.setState({ snapshot: oldSnapshot }));
+  }
+});
 
 describe("composer input work stays local with 20,000 history rows", () => {
   it("keeps per-key draft updates synchronous without container/status rerenders or repeated pending-row scans", async () => {

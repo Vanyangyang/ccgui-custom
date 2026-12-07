@@ -1,4 +1,5 @@
 import { normalizeOmpServiceTier } from "@/lib/omp-service-tier";
+import { normalizeCodexServiceTier } from "@/lib/codex-service-tier";
 import {
   ipc,
   type EngineInfo,
@@ -6,9 +7,10 @@ import {
   type Workspace,
 } from "@/lib/ipc";
 import type { EffortLevel } from "@/components/application/ai-chat/cli-menu";
-import { encodedModelEffort } from "@/components/application/ai-chat/model-effort";
+import { supportsIndependentModelEffort } from "@/components/application/ai-chat/model-effort";
 import { listenEngineEvents, listenSessionsChanged, listenComputerUseEscape } from "@/lib/events";
 import { errorText } from "@/lib/errors";
+import { reconcileComposerPrediction } from "../composer-prediction";
 import { writeStored } from "@/lib/storage";
 import { hasRestoredChatCheckpoint } from "./runtime-checkpoint";
 import {
@@ -26,6 +28,7 @@ import {
 } from "./persistence";
 import { isUnloadedHistory, patchSession } from "./stream";
 import { claudeUltracodeWriteVersion, pendingClaudeUltracode, snapshotPendingClaudeUltracode } from "./claude-ultracode";
+import { codexSessionTierWriteVersion, pendingCodexSessionTier, snapshotPendingCodexSessionTiers } from "./codex-service-tier";
 import { handleEngineEvents, upsertSessionMetaInto } from "./engine-events";
 import { needsLeaderHistory, leaderHistoryLoaded, isReclaimedLeaderSession } from "@/features/leader/event-state";
 import { mergePlanReviewHistory } from "./plan-review";
@@ -42,7 +45,7 @@ import {
 } from "./session-utils";
 import type { ChatStore } from "./types";
 import type { LoadHistoryPage, StoreGet, StoreSet, StoreSubscribe } from "./context";
-import { hasReadableUsage, latestMessageUsage, mergeUsage } from "../usage";
+import { hasAcpContextUsage, hasReadableUsage, latestMessageUsage, mergeUsage } from "../usage";
 import { hasReloadableHistory, markReloadableHistory } from "./session-memory-cache";
 
 function omitKey(rec: Record<string, boolean>, key: string) {
@@ -167,6 +170,7 @@ export function createSessionActions(
     // Failed optimistic prompts may never have reached the native file.
     // Keep them available to resend; only our own history-read error is retryable here.
     return session && (!session.loading || refresh?.loadingShell) && !session.streaming && !session.queue.length &&
+      !session.failedTurn &&
       (!session.error || session.error === historyError) && !session.messages.some((m) =>
       m.question?.status === "pending" || m.grant?.status === "pending" ||
       ["awaiting_review", "deferred", "submitting"].includes(m.planReview?.status ?? ""));
@@ -288,7 +292,7 @@ export function createSessionActions(
         const interactive = current.messages.some((m) => m.question?.status === "pending" || m.grant?.status === "pending" ||
           ["awaiting_review", "deferred", "submitting"].includes(m.planReview?.status ?? ""));
         const historyError = current.historyReloadRequired ? current.historyReloadError : refresh?.error;
-        const failedPrompt = !!current.error && current.error !== historyError;
+        const failedPrompt = (!!current.error && current.error !== historyError) || !!current.failedTurn;
         if (!sawActivity && (!refresh || isOpen(refresh)) && current.messages === originalMessages && !current.streaming && !current.queue.length && !interactive && !failedPrompt) {
           const messages = plans?.length ? mergePlanReviewHistory(page.messages, plans) ?? page.messages : page.messages;
           markReloadableHistory(messages, page.subagentHistory);
@@ -302,9 +306,13 @@ export function createSessionActions(
             historyReloadRequired: undefined,
             historyReloadError: undefined,
             nextBefore: page.nextBefore, loading: false,
-            usage: preserveUsage && current.usage != null ? mergeUsage(current.usage, pageUsage) : pageUsage,
+            usage: current.usage === originalUsage && (current.usage as Record<string, unknown> | null)?.context_usage_stale === true
+              ? mergeUsage(pageUsage, current.usage)
+              : preserveUsage && current.usage != null ? mergeUsage(current.usage, pageUsage)
+              : hasAcpContextUsage(current.usage) ? mergeUsage(pageUsage, current.usage) : pageUsage,
             error: refresh?.error === current.error ? null : current.error,
           });
+          reconcileComposerPrediction(key, messages);
         } else {
           // Never infer overlap from seq values. Keep live row/approval
           // identities and re-read the latest authoritative native page later.
@@ -460,7 +468,7 @@ export function createSessionActions(
             ompServiceTier: normalizeOmpServiceTier(
               settings.ompOpenaiServiceTier,
             ),
-            codexServiceTier: normalizeOmpServiceTier(
+            codexServiceTier: normalizeCodexServiceTier(
               settings.codexServiceTier,
             ),
             models: settings.defaultModels ?? {},
@@ -468,6 +476,7 @@ export function createSessionActions(
             workspaceGroups: settings.workspaceGroups ?? [],
             workspaceAliases: settings.workspaceAliases ?? {},
             archivedWorkspaces: settings.archivedWorkspaces ?? [],
+            workspaceDeniedEngines: settings.workspaceDeniedEngines ?? {},
             sendShortcut: settings.composerSendShortcut ?? "enter",
             thinkingAutoCollapse: settings.thinkingAutoCollapse ?? true,
           }),
@@ -486,6 +495,8 @@ export function createSessionActions(
     refreshSessions: async () => {
       const ultracodeVersion = claudeUltracodeWriteVersion();
       const pendingUltracode = snapshotPendingClaudeUltracode();
+      const codexTierVersion = codexSessionTierWriteVersion();
+      const pendingCodexTiers = snapshotPendingCodexSessionTiers();
       const [sessions, external, archivedSessions] = await Promise.all([
         ipc.listSessions().catch(() => null),
         listExternalSessionMetas(),
@@ -501,16 +512,31 @@ export function createSessionActions(
         // Reconcile the metadata cache too: after a closed tab is evicted,
         // selectSession restores its choice from this list, not bySession.
         const ultracodeChanged = claudeUltracodeWriteVersion() !== ultracodeVersion;
+        const codexTierChanged = codexSessionTierWriteVersion() !== codexTierVersion;
         const refreshed = merged.map((meta) => {
-          if (meta.engine !== "claude") return meta;
           const current = s.bySession[sessionKey(meta.engine, meta.sessionId, meta.workspacePath)];
-          const claudeUltracode = pendingClaudeUltracode(meta.sessionId) ??
-            (ultracodeChanged
-              ? current?.claudeUltracode ?? pendingUltracode.get(meta.sessionId) ?? meta.claudeUltracode
-              : pendingUltracode.get(meta.sessionId) ?? meta.claudeUltracode ?? current?.claudeUltracode);
-          return claudeUltracode == null || claudeUltracode === meta.claudeUltracode
-            ? meta
-            : { ...meta, claudeUltracode };
+          if (meta.engine === "claude") {
+            const claudeUltracode = pendingClaudeUltracode(meta.sessionId) ??
+              (ultracodeChanged
+                ? current?.claudeUltracode ?? pendingUltracode.get(meta.sessionId) ?? meta.claudeUltracode
+                : pendingUltracode.get(meta.sessionId) ?? meta.claudeUltracode ?? current?.claudeUltracode);
+            return claudeUltracode == null || claudeUltracode === meta.claudeUltracode
+              ? meta
+              : { ...meta, claudeUltracode };
+          }
+          if (meta.engine === "codex") {
+            const pendingTier = pendingCodexSessionTier(meta.sessionId);
+            const authoritativeTier = meta.codexServiceTier ?? undefined;
+            const codexServiceTier = pendingTier !== undefined
+              ? pendingTier
+              : codexTierChanged
+                ? current?.codexServiceTier ?? pendingCodexTiers.get(meta.sessionId) ?? authoritativeTier
+                : pendingCodexTiers.get(meta.sessionId) ?? authoritativeTier;
+            return codexServiceTier === meta.codexServiceTier
+              ? meta
+              : { ...meta, codexServiceTier: codexServiceTier ?? null };
+          }
+          return meta;
         });
         const visible = visibleSessions(
           withoutArchived(
@@ -537,7 +563,7 @@ export function createSessionActions(
           if (!current) continue;
           const activeModel = meta.model ?? current.activeModel;
           const activeEffort =
-            activeModel && encodedModelEffort(meta.engine, activeModel)
+            activeModel && !supportsIndependentModelEffort(meta.engine, activeModel)
               ? null
               : (meta.effort ?? current.activeEffort);
           bySession[key] = {
@@ -546,6 +572,9 @@ export function createSessionActions(
             activeEffort,
             ...(meta.engine === "claude" ? {
               claudeUltracode: meta.claudeUltracode ?? current.claudeUltracode,
+            } : {}),
+            ...(meta.engine === "codex" ? {
+              codexServiceTier: meta.codexServiceTier ?? null,
             } : {}),
             activeProvider: meta.provider ?? current.activeProvider,
           };
@@ -645,9 +674,9 @@ export function createSessionActions(
       // Same for the reasoning level: the picker and the next send follow the
       // session, so an unset level adopts the one this session last ran.
       const effectiveModel = get().bySession[key]?.activeModel ?? remembered;
-      const modelEncodesEffort = Boolean(effectiveModel && encodedModelEffort(engine, effectiveModel));
-      const rememberedEffort = modelEncodesEffort ? undefined : meta?.effort;
-      if (modelEncodesEffort && get().bySession[key]?.activeEffort) {
+      const hideIndependentEffort = Boolean(effectiveModel && !supportsIndependentModelEffort(engine, effectiveModel));
+      const rememberedEffort = hideIndependentEffort ? undefined : meta?.effort;
+      if (hideIndependentEffort && get().bySession[key]?.activeEffort) {
         patchSession(set, key, { activeEffort: null });
       } else if (rememberedEffort && !get().bySession[key]?.activeEffort) {
         patchSession(set, key, { activeEffort: rememberedEffort });
@@ -656,6 +685,10 @@ export function createSessionActions(
       const rememberedUltracode = pendingClaudeUltracode(sessionId) ?? meta?.claudeUltracode;
       if (engine === "claude" && rememberedUltracode != null && get().bySession[key]?.claudeUltracode === undefined) {
         patchSession(set, key, { claudeUltracode: rememberedUltracode });
+      }
+      const rememberedCodexTier = pendingCodexSessionTier(sessionId) ?? meta?.codexServiceTier;
+      if (engine === "codex" && rememberedCodexTier != null && get().bySession[key]?.codexServiceTier === undefined) {
+        patchSession(set, key, { codexServiceTier: normalizeCodexServiceTier(rememberedCodexTier) });
       }
       if (rememberedProvider && !get().bySession[key]?.activeProvider) {
         patchSession(set, key, { activeProvider: rememberedProvider });
@@ -790,7 +823,7 @@ export function createSessionActions(
       });
     },
 
-    deleteSession: async (engine, sessionId) => {
+    deleteSession: async (engine, sessionId, options) => {
       // 远程(插件会话源,如 WSL 发行版内 CLI)会话没有本地 db 行,本地
       // delete_session 只会 "session not found";走远程通道删 remotePath。
       const meta = get().sessions.find(
@@ -803,10 +836,11 @@ export function createSessionActions(
           await ipc.deleteSession(engine, sessionId);
         }
       } catch (error) {
+        if (options?.throwOnError) throw error;
         set({ actionError: errorText(error) });
         return;
       }
-      set({ actionError: null });
+      if (!options?.throwOnError) set({ actionError: null });
       const key = sessionKey(engine, sessionId, "");
       const tab = get().openTabs.find(
         (t) => t.engine === engine && t.sessionId === sessionId,

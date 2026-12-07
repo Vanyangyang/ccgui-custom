@@ -51,10 +51,10 @@ export function ComposerToolbar({
 
       {streaming && onQueue && (
         <div className="ml-auto flex shrink-0 items-center gap-2">
-          <Button size="small" variant="secondary" disabled={disabled} title={t("chat.queueTooltip")} onClick={onQueue}>
+          <Button size="small" variant="secondary" disabled={disabled} title={t("chat.queueTooltip")} onClick={onQueue} data-composer-followup="queue">
             {t("chat.queue")}
           </Button>
-          <Button size="small" disabled={disabled} title={t("chat.steerTooltip")} onClick={onSend}>
+          <Button size="small" disabled={disabled} title={t("chat.steerTooltip")} onClick={onSend} data-composer-followup="steer">
             {t("chat.steer")}
           </Button>
         </div>
@@ -64,6 +64,7 @@ export function ComposerToolbar({
           type="button"
           aria-label={t("chat.stop")}
           title={t("chat.stop")}
+          data-composer-action="stop"
           onClick={() => onStop?.()}
           className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-button-primary p-2 transition-opacity duration-200 ease"
         >
@@ -74,6 +75,7 @@ export function ComposerToolbar({
           type="button"
           aria-label={t("chat.send")}
           title={t("chat.send")}
+          data-composer-action="send"
           disabled={disabled}
           onClick={onSend}
           className={cx(

@@ -16,8 +16,9 @@ const toggleBtn =
 
 /** Long user messages collapse behind a bottom fade with a centered
  *  chevron — a pasted document no longer floods the timeline. The fade
- *  dissolves into the bubble fill and the toggle rides as translucent
- *  white, matching the bubble surface.
+ *  dissolves into the bubble fill and the toggle rides as a translucent
+ *  tint of the bubble foreground (white on the default accent bubble),
+ *  matching the bubble surface.
  *
  *  Measurement rides on `scrollHeight` of the clamped box, so it reports
  *  the full content height in both states and a late-loading image
@@ -28,16 +29,23 @@ const toggleBtn =
 export const CollapsibleMessage = memo(function CollapsibleMessage({
   children,
   tone = "user",
+  searchRequest,
 }: {
   children: ReactNode;
   tone?: "user" | "neutral";
+  searchRequest?: string;
 }) {
   const { t } = useTranslation();
   const reduceMotion = useReducedMotion();
   const contentRef = useRef<HTMLDivElement | null>(null);
   const [collapsible, setCollapsible] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(searchRequest !== undefined);
+  const [lastSearchRequest, setLastSearchRequest] = useState(searchRequest);
   const [contentHeight, setContentHeight] = useState(0);
+  if (lastSearchRequest !== searchRequest) {
+    setLastSearchRequest(searchRequest);
+    if (searchRequest !== undefined) setExpanded(true);
+  }
 
   useLayoutEffect(() => {
     const el = contentRef.current;
@@ -56,18 +64,21 @@ export const CollapsibleMessage = memo(function CollapsibleMessage({
   const collapsed = collapsible && !expanded;
   const toggleClass = cx(toggleBtn, tone === "neutral"
     ? "bg-background-tertiary-default text-text-secondary hover:bg-background-tertiary-hover"
-    : "bg-white/25 text-text-white hover:bg-white/40");
+    // Bubble foreground (white on the accent fill; ink/paper on presets whose
+    // bubble is a paper or charcoal surface) keeps the toggle legible.
+    : "bg-bubble-user-foreground/25 text-bubble-user-foreground hover:bg-bubble-user-foreground/40");
   return (
     <div className="relative min-w-0 max-w-full">
       <div
         ref={contentRef}
+        data-timeline-search-text=""
         className="min-w-0 max-w-full [overflow-wrap:anywhere]"
         style={
           collapsible
             ? {
                 maxHeight: collapsed ? COLLAPSED_HEIGHT_PX : contentHeight,
                 overflow: "hidden",
-                transition: reduceMotion
+                transition: reduceMotion || searchRequest !== undefined
                   ? undefined
                   : "max-height 240ms ease-out",
               }

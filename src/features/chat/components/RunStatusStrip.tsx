@@ -1,20 +1,25 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
+import Network from "lucide-react/dist/esm/icons/network";
 import { cx } from "@/utils/cx";
 import { Button } from "@/components/base/buttons/button";
 import { useGitStore } from "@/features/git/store";
-import { ipc, type GitStatus, type Message, type TodoItem } from "@/lib/ipc";
+import { ipc, type GitStatus, type Message, type SwarmSnapshot, type TodoItem } from "@/lib/ipc";
+import { useSwarmBoardStore, useSwarmSnapshotCache } from "@/features/swarm/store";
+import { shouldShowSwarmStatusPill } from "@/features/swarm/presentation";
 import { useChatStore } from "../store";
-import { applyConfirmedNativeTaskStop, readNativeTaskStopResult } from "../store/native-tasks";
+import { applyConfirmedNativeTaskStop, readNativeTaskStopResult, supportsNativeTasks } from "../store/native-tasks";
 import {
   deriveAgentTaskSteps,
   deriveNativeTaskSteps,
   deriveEditedFiles,
   deriveTodoList,
+  getNativeStepSilence,
   type AgentTaskStep,
 } from "./agent-task-steps";
 import { createEditLineStatsBuilder, type EditLineStat } from "./edit-line-stats";
+import { formatNativeTaskDisplayLabel } from "./native-command-label";
 import { RollingStat } from "./RollingStat";
 
 const EMPTY_MESSAGES: Message[] = [];
@@ -185,6 +190,38 @@ function PanelTopCloseIcon() {
   );
 }
 
+export function StalledTaskDot({
+  testId,
+  className,
+}: {
+  testId?: string;
+  className?: string;
+}) {
+  return (
+    <span
+      aria-hidden="true"
+      data-testid={testId}
+      className={cx("inline-flex size-2.5 shrink-0 items-center justify-center", className)}
+    >
+      <span className="size-1.5 rounded-full bg-amber-500" />
+    </span>
+  );
+}
+
+function formatTaskDuration(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m${String(seconds % 60).padStart(2, "0")}s`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h${String(minutes % 60).padStart(2, "0")}m`;
+}
+
+function formatWallClockTime(epochMs: number): string {
+  const d = new Date(epochMs);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+}
+
 export function BreathingDot({
   active = true,
   className,
@@ -217,6 +254,8 @@ export function BreathingDot({
 function Pill({
   selected,
   running,
+  stalled,
+  warning,
   label,
   count,
   stats,
@@ -226,6 +265,8 @@ function Pill({
 }: {
   selected: boolean;
   running?: boolean;
+  stalled?: boolean;
+  warning?: string;
   label: string;
   count?: string;
   stats?: React.ReactNode;
@@ -244,13 +285,24 @@ function Pill({
         "flex h-[26px] cursor-pointer items-center gap-1.5 rounded-[5px] border border-dashed px-2 text-caption-1-medium transition-colors duration-150",
         selected
           ? "border-foreground-icon-secondary bg-background-tertiary-default/60 text-text-primary"
-          : "border-border-button-default text-text-secondary hover:bg-background-tertiary-default/60",
+          : stalled && !running
+            ? "border-amber-500/50 text-text-secondary hover:bg-background-tertiary-default/60"
+            : "border-border-button-default text-text-secondary hover:bg-background-tertiary-default/60",
       )}
     >
-      {running && <BreathingDot active={true} className="mr-0.5" />}
+      {running ? (
+        <BreathingDot active={true} className="mr-0.5" />
+      ) : stalled ? (
+        <StalledTaskDot testId="pill-glyph-stalled" className="mr-0.5" />
+      ) : null}
       {icon}
       <span>{label}</span>
       {count ? <span className="tabular-nums text-text-tertiary">{count}</span> : null}
+      {warning ? (
+        <span data-testid="run-status-stalled-badge" className="text-text-warning-primary">
+          {warning}
+        </span>
+      ) : null}
       {stats}
     </button>
   );
@@ -523,20 +575,84 @@ const NATIVE_TASK_KIND_KEYS = new Map<string, string>([
   ...["agent", "subagent", "local_agent", "background_agent"].map((k) => [k, "chat.nativeTaskAgent"] as const),
   ...["workflow", "local_workflow"].map((k) => [k, "chat.nativeTaskWorkflow"] as const),
   ...["monitor", "monitor_mcp", "monitor_ws", "local_monitor"].map((k) => [k, "chat.nativeTaskMonitor"] as const),
+  ["swarm", "chat.nativeTaskSwarm"],
   ["in_process_teammate", "chat.nativeTaskTeammate"],
   ["remote_agent", "chat.nativeTaskCloudSession"],
   ["mcp_task", "chat.nativeTaskMcp"],
 ]);
 
-function taskTypeLabel(t: TFunction, step: AgentTaskStep): string | undefined {
-  if (step.nativeKind === undefined) return step.subagentType;
-  const kind = step.nativeKind.trim().toLowerCase().replace(/[\s-]+/g, "_");
-  // Default ("task") and not-yet-mapped kinds share one label: a raw protocol
-  // identifier is never shown, and no kind needs a code change to render.
-  return t(NATIVE_TASK_KIND_KEYS.get(kind) ?? "chat.nativeTaskUnknownKind");
+function nativeTaskKindKey(kind: string): string | undefined {
+  return NATIVE_TASK_KIND_KEYS.get(kind.trim().toLowerCase().replace(/[\s-]+/g, "_"));
 }
 
-function TaskStatusGlyph({ step }: { step: AgentTaskStep }) {
+interface WorkflowStatsLike {
+  totalPhases?: number;
+  currentPhase?: number;
+  totalAgents: number;
+  completedAgents: number;
+  failedAgents: number;
+  runningAgents: number;
+  rateLimited?: boolean;
+  workflowName?: string;
+}
+
+function readWorkflowStats(task: unknown): WorkflowStatsLike | undefined {
+  if (!task || typeof task !== "object") return undefined;
+  const stats = (task as { workflowStats?: unknown }).workflowStats;
+  if (!stats || typeof stats !== "object") return undefined;
+  const candidate = stats as Partial<WorkflowStatsLike>;
+  if (
+    typeof candidate.totalAgents !== "number" ||
+    typeof candidate.completedAgents !== "number" ||
+    typeof candidate.failedAgents !== "number" ||
+    typeof candidate.runningAgents !== "number"
+  ) {
+    return undefined;
+  }
+  return candidate as WorkflowStatsLike;
+}
+
+function formatWorkflowStatsInline(t: TFunction, stats: WorkflowStatsLike): string {
+  const parts: string[] = [];
+  if (stats.currentPhase !== undefined && stats.totalPhases !== undefined && stats.totalPhases > 0) {
+    parts.push(
+      t("chat.nativeWorkflowPhase", {
+        current: stats.currentPhase,
+        total: stats.totalPhases,
+      }),
+    );
+  }
+  if (stats.totalAgents > 0) {
+    parts.push(
+      t("chat.nativeWorkflowAgents", {
+        completed: stats.completedAgents,
+        total: stats.totalAgents,
+      }),
+    );
+  } else if (stats.runningAgents > 0) {
+    parts.push(t("chat.nativeWorkflowRunningAgents", { count: stats.runningAgents }));
+  }
+  if (stats.failedAgents > 0) {
+    parts.push(t("chat.nativeWorkflowFailedAgents", { count: stats.failedAgents }));
+  }
+  if (stats.rateLimited) {
+    parts.push(t("chat.nativeWorkflowRateLimited"));
+  }
+  return parts.join(" · ");
+}
+
+function isWorkflowStep(step: AgentTaskStep): boolean {
+  return step.nativeKind !== undefined && nativeTaskKindKey(step.nativeKind) === "chat.nativeTaskWorkflow";
+}
+
+function taskTypeLabel(t: TFunction, step: AgentTaskStep): string | undefined {
+  if (step.nativeKind === undefined) return step.subagentType;
+  // Default ("task") and not-yet-mapped kinds share one label: a raw protocol
+  // identifier is never shown, and no kind needs a code change to render.
+  return t(nativeTaskKindKey(step.nativeKind) ?? "chat.nativeTaskUnknownKind");
+}
+
+function TaskStatusGlyph({ step, stalled }: { step: AgentTaskStep; stalled?: boolean }) {
   if (step.nativeStatus === "paused") return <span aria-hidden className="text-caption-1-medium text-text-secondary">Ⅱ</span>;
   if (step.nativeStatus === "failed" || step.nativeStatus === "stopped" || step.nativeStatus === "unknown") {
     return <span aria-hidden className={cx("text-caption-1-medium", taskStatusTone(step))}>
@@ -551,6 +667,9 @@ function TaskStatusGlyph({ step }: { step: AgentTaskStep }) {
         <span className="size-1.5 rounded-full border border-text-secondary" />
       </span>
     );
+  }
+  if (step.state === "active" && stalled) {
+    return <StalledTaskDot testId="task-glyph-stalled" />;
   }
   return <BreathingDot active={step.state === "active"} />;
 }
@@ -650,22 +769,35 @@ function useNativeTaskStop(
   };
 }
 
-function SubagentDetail({ step, native, taskStop, onBack }: {
+function SubagentDetail({ step, native, now, taskStop, workflowStats, onOpenSwarmBoard, onBack }: {
   step: AgentTaskStep;
   native: boolean;
+  now: number;
   taskStop: NativeTaskStopActions;
+  workflowStats?: WorkflowStatsLike;
+  onOpenSwarmBoard?: () => void;
   onBack: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const displayLabel = native ? formatNativeTaskDisplayLabel(step, i18n.language) : step.label;
+  const detailSummary =
+    displayLabel !== step.label
+      ? step.nativeSummary && step.nativeSummary !== step.label
+        ? `${step.label}\n${step.nativeSummary}`
+        : step.label
+      : step.nativeSummary;
   const backLabel = t(native ? "chat.nativeTaskDetailBack" : "chat.agentDetailBack");
   const typeLabel = taskTypeLabel(t, step);
   const stopState = taskStop.stateFor(step);
+  const silence = native ? getNativeStepSilence(step, now) : { stalled: false, quietMs: 0, quietMinutes: 0 };
+  const hasTiming = native && (step.nativeStartedAt !== undefined || step.nativeLastProgressAt !== undefined);
+  const elapsedEnd = step.nativeStatus === "running" ? now : (step.nativeLastProgressAt ?? now);
   // The row that opened this overlay unmounted with the list; move focus
   // into the overlay instead of dropping it on document.body.
   const backRef = useRef<HTMLButtonElement>(null);
   useEffect(() => backRef.current?.focus(), []);
   return (
-    <div data-testid="subagent-detail-overlay" className="flex flex-col gap-1 p-1">
+    <div data-testid="subagent-detail-overlay" className="flex flex-col gap-1.5 p-1">
       <div className="flex items-center gap-1.5 px-1">
         <button
           ref={backRef}
@@ -683,20 +815,151 @@ function SubagentDetail({ step, native, taskStop, onBack }: {
               {typeLabel}
             </span>
           )}
-          <span className="truncate text-caption-1-medium text-text-primary">{step.label}</span>
+          <span className="truncate text-caption-1-medium text-text-primary">{displayLabel}</span>
         </div>
-        <span
-          className={cx(
-            "ml-auto shrink-0 text-caption-2-medium",
-            taskStatusTone(step),
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          {silence.stalled && (
+            <span data-testid="detail-stalled-badge" className="text-caption-2-medium text-text-warning-primary">
+              {t("chat.nativeTaskStalledPill")}
+            </span>
           )}
-        >
-          {taskStatusLabel(t, step)}
-        </span>
+          <span
+            className={cx(
+              "text-caption-2-medium",
+              taskStatusTone(step),
+            )}
+          >
+            {taskStatusLabel(t, step)}
+          </span>
+        </div>
       </div>
-      <pre className="max-h-52 overflow-y-auto rounded bg-background-secondary-default px-2 py-1.5 text-caption-1-medium break-words whitespace-pre-wrap text-text-secondary">
-        {step.detail ?? step.label}
-      </pre>
+      {hasTiming && (
+        <div
+          data-testid="native-task-timing"
+          className="flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-caption-1-regular text-text-tertiary tabular-nums"
+        >
+          {step.nativeStartedAt !== undefined && (
+            <span>
+              {t("chat.nativeTaskElapsed", {
+                duration: formatTaskDuration(Math.max(0, elapsedEnd - step.nativeStartedAt)),
+              })}
+            </span>
+          )}
+          {step.nativeLastProgressAt !== undefined && (
+            <span>
+              {step.nativeStatus === "running"
+                ? t("chat.nativeTaskLastOutput", {
+                    time: formatWallClockTime(step.nativeLastProgressAt),
+                    ago: formatTaskDuration(Math.max(0, now - step.nativeLastProgressAt)),
+                  })
+                : t("chat.nativeTaskLastOutputAt", {
+                    time: formatWallClockTime(step.nativeLastProgressAt),
+                  })}
+            </span>
+          )}
+          {silence.stalled && (
+            <span className="text-text-warning-primary">
+              {t("chat.nativeTaskSilentFor", { minutes: silence.quietMinutes })}
+            </span>
+          )}
+        </div>
+      )}
+      {workflowStats && (
+        <div
+          data-testid="workflow-stats-detail"
+          className="flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded bg-background-secondary-default px-2 py-1.5 text-caption-1-medium text-text-secondary tabular-nums"
+        >
+          {workflowStats.workflowName && (
+            <span className="font-mono text-text-primary">{workflowStats.workflowName}</span>
+          )}
+          {workflowStats.currentPhase !== undefined &&
+            workflowStats.totalPhases !== undefined &&
+            workflowStats.totalPhases > 0 && (
+              <span>
+                {t("chat.nativeWorkflowPhase", {
+                  current: workflowStats.currentPhase,
+                  total: workflowStats.totalPhases,
+                })}
+              </span>
+            )}
+          {workflowStats.totalAgents > 0 && (
+            <span>
+              {t("chat.nativeWorkflowAgents", {
+                completed: workflowStats.completedAgents,
+                total: workflowStats.totalAgents,
+              })}
+            </span>
+          )}
+          {workflowStats.runningAgents > 0 && (
+            <span className="text-blue-500">
+              {t("chat.nativeWorkflowRunningAgents", { count: workflowStats.runningAgents })}
+            </span>
+          )}
+          {workflowStats.failedAgents > 0 && (
+            <span className="text-text-error-primary">
+              {t("chat.nativeWorkflowFailedAgents", { count: workflowStats.failedAgents })}
+            </span>
+          )}
+          {workflowStats.rateLimited && (
+            <span
+              data-testid="workflow-rate-limit-notice"
+              className="rounded bg-background-tertiary-warning px-1.5 py-0.5 text-caption-2-medium text-text-warning-primary"
+            >
+              {t("chat.nativeWorkflowRateLimited")}
+            </span>
+          )}
+        </div>
+      )}
+      {native && (detailSummary || step.nativeProgress || silence.stalled) ? (
+        <div className="flex flex-col gap-1.5">
+          <pre className="max-h-32 overflow-y-auto rounded bg-background-secondary-default px-2 py-1.5 text-caption-1-medium break-words whitespace-pre-wrap text-text-secondary">
+            {detailSummary ?? step.label}
+          </pre>
+          {step.nativeProgress ? (
+            <div className="flex flex-col gap-1">
+              <span className="px-1 text-[11px] font-medium text-text-tertiary">
+                {t("chat.nativeTaskLogTail")}
+              </span>
+              <pre
+                data-testid="native-task-log-tail"
+                className="max-h-40 overflow-y-auto rounded bg-background-secondary-default px-2 py-1.5 text-caption-1-medium break-words whitespace-pre-wrap text-text-secondary"
+              >
+                {step.nativeProgress}
+              </pre>
+            </div>
+          ) : silence.stalled ? (
+            <p className="rounded bg-background-secondary-default px-2 py-1.5 text-caption-1-regular text-text-tertiary">
+              {t("chat.nativeTaskNoOutputYet")}
+            </p>
+          ) : null}
+        </div>
+      ) : (
+        <pre className="max-h-52 overflow-y-auto rounded bg-background-secondary-default px-2 py-1.5 text-caption-1-medium break-words whitespace-pre-wrap text-text-secondary">
+          {step.detail ?? step.label}
+        </pre>
+      )}
+      {silence.stalled && (
+        <p
+          data-testid="native-task-stalled-hint"
+          className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-caption-1-regular text-text-warning-primary"
+        >
+          {t(stopState ? "chat.nativeTaskStalledHintStopTask" : "chat.nativeTaskStalledHintStopRun", {
+            minutes: silence.quietMinutes,
+          })}
+        </p>
+      )}
+      {step.nativeKind === "swarm" && onOpenSwarmBoard && (
+        <div className="flex items-center px-1 pt-0.5">
+          <Button
+            size="xs"
+            variant="secondary"
+            leadingIcon={Network}
+            onClick={onOpenSwarmBoard}
+          >
+            {t("swarm.openFullBoard")}
+          </Button>
+        </div>
+      )}
       {stopState && (
         <div className="flex flex-col items-start gap-1.5 px-1 py-1">
           <Button
@@ -720,8 +983,15 @@ function SubagentDetail({ step, native, taskStop, onBack }: {
   );
 }
 
-function SubagentRows({ steps, native, taskStop }: { steps: AgentTaskStep[]; native: boolean; taskStop: NativeTaskStopActions }) {
-  const { t } = useTranslation();
+function SubagentRows({ steps, native, now, taskStop, workflowStatsByTaskId, onOpenSwarmBoard }: {
+  steps: AgentTaskStep[];
+  native: boolean;
+  now: number;
+  taskStop: NativeTaskStopActions;
+  workflowStatsByTaskId: Map<string, WorkflowStatsLike>;
+  onOpenSwarmBoard?: () => void;
+}) {
+  const { t, i18n } = useTranslation();
   // Open detail lives here, not in the strip: closing the panel unmounts this
   // component, so reopening always starts on the list.
   const [openKey, setOpenKey] = useState<string | null>(null);
@@ -746,7 +1016,15 @@ function SubagentRows({ steps, native, taskStop }: { steps: AgentTaskStep[]; nat
   const open = openKey ? steps.find((step) => step.key === openKey) : undefined;
   if (open) return (
     <div data-testid="run-status-subagents">
-      <SubagentDetail step={open} native={native} taskStop={taskStop} onBack={() => setOpenKey(null)} />
+      <SubagentDetail
+        step={open}
+        native={native}
+        now={now}
+        taskStop={taskStop}
+        workflowStats={open.nativeTaskId ? workflowStatsByTaskId.get(open.nativeTaskId) : undefined}
+        onOpenSwarmBoard={onOpenSwarmBoard}
+        onBack={() => setOpenKey(null)}
+      />
     </div>
   );
   return (
@@ -754,18 +1032,27 @@ function SubagentRows({ steps, native, taskStop }: { steps: AgentTaskStep[]; nat
       <ul className="flex flex-col gap-0.5 p-1">
         {steps.map((step) => {
           const complete = step.state === "complete";
+          const displayLabel = native ? formatNativeTaskDisplayLabel(step, i18n.language) : step.label;
           const typeLabel = taskTypeLabel(t, step);
+          const silence = native ? getNativeStepSilence(step, now) : { stalled: false, quietMs: 0, quietMinutes: 0 };
+          const workflow = isWorkflowStep(step);
+          const wfStats = workflow && step.nativeTaskId ? workflowStatsByTaskId.get(step.nativeTaskId) : undefined;
+          const wfInline = wfStats ? formatWorkflowStatsInline(t, wfStats) : "";
+          const progress = native && (step.nativeKind === "subagent" || workflow)
+            ? step.nativeProgress ?? (workflow ? step.nativeSummary : undefined)
+            : undefined;
+          const subagentPreview = wfInline || progress?.split(/\r?\n/).map((line) => line.trim()).find(Boolean);
           return (
             <li key={step.key}>
               <button
                 type="button"
                 data-agent-step-key={step.key}
                 onClick={() => setOpenKey(step.key)}
-                title={step.label}
+                title={displayLabel === step.label ? step.label : `${displayLabel} (${step.label})`}
                 className="grid w-full cursor-pointer grid-cols-[14px_minmax(0,1fr)_auto] items-center gap-2 rounded px-2 py-1.5 text-left transition-colors hover:bg-background-tertiary-default/50"
               >
                 <div className="flex items-center justify-center">
-                  <TaskStatusGlyph step={step} />
+                  <TaskStatusGlyph step={step} stalled={silence.stalled} />
                 </div>
                 <div className="flex min-w-0 items-center gap-1.5">
                   {typeLabel && (
@@ -779,17 +1066,40 @@ function SubagentRows({ steps, native, taskStop }: { steps: AgentTaskStep[]; nat
                       complete ? "text-text-secondary" : "text-text-primary",
                     )}
                   >
-                    {step.label}
+                    {wfStats?.workflowName ? `${wfStats.workflowName} · ${displayLabel}` : displayLabel}
                   </span>
                 </div>
                 <span
                   className={cx(
-                    "text-caption-2-medium flex shrink-0 items-center gap-1",
-                    taskStatusTone(step),
+                    "text-caption-2-medium flex shrink-0 items-center gap-1.5",
+                    silence.stalled ? "text-text-warning-primary" : taskStatusTone(step),
                   )}
                 >
-                  {taskStatusLabel(t, step)}
+                  {wfStats?.rateLimited && (
+                    <span data-testid="workflow-rate-limit-badge" className="text-text-warning-primary">
+                      {t("chat.nativeWorkflowRateLimited")} ·
+                    </span>
+                  )}
+                  {silence.stalled && (
+                    <span data-testid="task-row-silent">
+                      {t("chat.nativeTaskSilentFor", { minutes: silence.quietMinutes })} ·
+                    </span>
+                  )}
+                  <span className={silence.stalled ? taskStatusTone(step) : undefined}>
+                    {taskStatusLabel(t, step)}
+                  </span>
                 </span>
+                {subagentPreview && (
+                  <span
+                    data-testid={wfInline ? "workflow-stats-preview" : "task-row-progress-preview"}
+                    className={cx(
+                      "col-span-2 col-start-2 truncate text-caption-2-regular",
+                      wfStats && wfStats.failedAgents > 0 ? "text-text-warning-primary" : "text-text-tertiary",
+                    )}
+                  >
+                    {subagentPreview}
+                  </span>
+                )}
               </button>
             </li>
           );
@@ -851,7 +1161,10 @@ function RunStatusPanel({
   total,
   live,
   native,
+  now,
   taskStop,
+  workflowStatsByTaskId,
+  onOpenSwarmBoard,
 }: {
   section: SectionId | null;
   steps: AgentTaskStep[];
@@ -861,7 +1174,10 @@ function RunStatusPanel({
   total: FileStat | null;
   live: boolean;
   native: boolean;
+  now: number;
   taskStop: NativeTaskStopActions;
+  workflowStatsByTaskId: Map<string, WorkflowStatsLike>;
+  onOpenSwarmBoard?: () => void;
 }) {
   return (
     <div
@@ -875,7 +1191,7 @@ function RunStatusPanel({
           role="tabpanel"
           className="mb-1.5 max-h-[min(40vh,280px)] overflow-y-auto rounded-md border border-dashed border-border-button-default bg-background-primary-default shadow-[0_8px_24px_rgba(0,0,0,0.08)]"
         >
-          {section === "subagent" && <SubagentRows steps={steps} native={native} taskStop={taskStop} />}
+          {section === "subagent" && <SubagentRows steps={steps} native={native} now={now} taskStop={taskStop} workflowStatsByTaskId={workflowStatsByTaskId} onOpenSwarmBoard={onOpenSwarmBoard} />}
           {section === "todo" && <TodoRows items={todos} live={live} native={native} />}
           {section === "files" && (
             <FileRows files={files} perFile={perFile} total={total} live={live} />
@@ -896,6 +1212,11 @@ function RunStatusPills({
   stats,
   streaming,
   native,
+  now,
+  workflowStatsByTaskId,
+  swarmSnapshot,
+  swarmTaskRunning,
+  onOpenSwarmBoard,
   onToggle,
 }: {
   section: SectionId | null;
@@ -905,20 +1226,77 @@ function RunStatusPills({
   stats: FileStat | null;
   streaming: boolean;
   native: boolean;
+  now: number;
+  workflowStatsByTaskId: Map<string, WorkflowStatsLike>;
+  swarmSnapshot: SwarmSnapshot | null;
+  swarmTaskRunning: boolean;
+  onOpenSwarmBoard?: () => void;
   onToggle: (id: SectionId) => void;
 }) {
   const { t } = useTranslation();
   const completedCount = steps.filter((step) => step.nativeStatus ? step.nativeStatus === "completed" : step.state === "complete").length;
   const nativeRunningCount = native ? steps.filter((step) => step.nativeStatus === "running" && !step.nativeAmbient).length : 0;
+  const stalledCount = native ? steps.filter((step) => getNativeStepSilence(step, now).stalled).length : 0;
+  const allRunningStalled = nativeRunningCount > 0 && stalledCount === nativeRunningCount;
+  const workflows = native ? steps.filter(isWorkflowStep) : [];
+  const latestWorkflow = workflows.at(-1);
+  const activeWorkflow = workflows.find((step) => step.nativeStatus === "running" && !step.nativeAmbient) ?? latestWorkflow;
+  const activeWorkflowStats = activeWorkflow?.nativeTaskId ? workflowStatsByTaskId.get(activeWorkflow.nativeTaskId) : undefined;
+  const activeWorkflowInline = activeWorkflowStats ? formatWorkflowStatsInline(t, activeWorkflowStats) : "";
+  const workflowRunningCount = workflows.filter((step) => step.nativeStatus === "running" && !step.nativeAmbient).length;
+  const workflowPausedCount = workflows.filter((step) => step.nativeStatus === "paused").length;
+  let workflowStatus: string | undefined;
+  if (workflowRunningCount > 0) {
+    const base = t("chat.nativeWorkflowRunningCount", { count: workflowRunningCount });
+    workflowStatus = activeWorkflowInline ? `${base} · ${activeWorkflowInline}` : base;
+  } else if (workflowPausedCount > 0) {
+    workflowStatus = workflowPausedCount === 1
+      ? t("chat.nativeTaskStatus.paused")
+      : t("chat.nativeWorkflowPausedCount", { count: workflowPausedCount });
+  } else if (latestWorkflow) {
+    const status = taskStatusLabel(t, latestWorkflow);
+    const base = workflows.length === 1 ? status : t("chat.nativeWorkflowLatestStatus", { status });
+    workflowStatus = activeWorkflowInline ? `${base} · ${activeWorkflowInline}` : base;
+  }
+  const workflowOnly = workflows.length > 0 && workflows.length === steps.length;
+  const taskCount = nativeRunningCount > 0
+    ? `${t("chat.nativeTaskRunningCount", { count: nativeRunningCount })} · ${completedCount}/${steps.length}`
+    : `${completedCount}/${steps.length}`;
   // Legacy mode keys off step.state, not completedCount: a historical async
   // launch of unknown status is state "complete" but never counts as completed,
   // so completedCount < steps.length would pulse the pill all turn for a step
   // that is settled history.
-  const anyRunning = native ? nativeRunningCount > 0 : streaming && steps.some((step) => step.state === "active");
+  const anyRunning = native
+    ? nativeRunningCount > 0 && !allRunningStalled
+    : streaming && steps.some((step) => step.state === "active");
   const todosDone = todos.filter((item) => item.status === "complete").length;
   const todosRunning = streaming && todos.some((item) => item.status === "active");
+  const swarmActive = Boolean(swarmSnapshot?.summary.isActive || swarmTaskRunning);
+  const swarmCount = swarmSnapshot
+    ? swarmSnapshot.summary.isActive
+      ? t("swarm.pillActive", {
+          active: swarmSnapshot.summary.activeWorkers,
+          posts: swarmSnapshot.summary.postCount,
+        })
+      : swarmSnapshot.summary.isDone
+        ? t("swarm.pillDone", { posts: swarmSnapshot.summary.postCount })
+        : t("swarm.pillPosts", { posts: swarmSnapshot.summary.postCount })
+    : undefined;
   return (
     <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5" role="tablist">
+      {swarmSnapshot && onOpenSwarmBoard && (
+        <Pill
+          selected={false}
+          running={swarmActive}
+          stalled={Boolean(swarmSnapshot.summary.stalled && !swarmActive)}
+          warning={swarmSnapshot.summary.stalled ? t("swarm.statusStalled") : undefined}
+          label={t("chat.nativeTaskSwarm")}
+          count={swarmCount}
+          title={`${swarmSnapshot.title} · ${t("swarm.openBoard")}`}
+          icon={<Network aria-hidden className="size-3.5 shrink-0" />}
+          onClick={onOpenSwarmBoard}
+        />
+      )}
       {todos.length > 0 && (
         <Pill
           selected={section === "todo"}
@@ -933,8 +1311,12 @@ function RunStatusPills({
         <Pill
           selected={section === "subagent"}
           running={anyRunning}
-          label={t(native ? "chat.nativeTasksPill" : "chat.subagentPill")}
-          count={nativeRunningCount > 0 ? `${t("chat.nativeTaskRunningCount", { count: nativeRunningCount })} · ${completedCount}/${steps.length}` : `${completedCount}/${steps.length}`}
+          stalled={allRunningStalled}
+          warning={stalledCount > 0 ? t("chat.nativeTaskStalledPill") : undefined}
+          label={t(workflowOnly ? "chat.nativeTaskWorkflow" : native ? "chat.nativeTasksPill" : "chat.subagentPill")}
+          count={workflowOnly
+            ? workflowStatus
+            : workflowStatus ? `${taskCount} · ${t("chat.nativeTaskWorkflow")} · ${workflowStatus}` : taskCount}
           icon={<BotIcon />}
           onClick={() => onToggle("subagent")}
         />
@@ -974,11 +1356,16 @@ export const RunStatusStrip = memo(function RunStatusStrip({
   sessionKey,
   engine,
   workspacePath,
+  sessionId,
 }: {
   sessionKey: string;
   engine: string;
   workspacePath: string;
+  sessionId?: string | null;
 }) {
+  const resolvedSessionId =
+    sessionId ??
+    (engine === "agy" && sessionKey.startsWith("agy/") ? sessionKey.slice(4) : null);
   const messages = useChatStore((s) =>
     sessionKey ? (s.bySession[sessionKey]?.messages ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
   );
@@ -990,15 +1377,62 @@ export const RunStatusStrip = memo(function RunStatusStrip({
   );
   const nativeTasks = useChatStore((s) => sessionKey ? s.bySession[sessionKey]?.nativeTasks : undefined);
   const nativeRunId = useChatStore((s) => sessionKey ? s.bySession[sessionKey]?.nativeTaskRunId : undefined);
-  const native = engine === "claude" && nativeTasks !== undefined;
+  const native = supportsNativeTasks(engine) && (nativeTasks !== undefined || Boolean(nativeRunId));
+  const swarmCached = useSwarmSnapshotCache((s) =>
+    engine === "agy" && resolvedSessionId ? s.bySessionId[resolvedSessionId] : undefined,
+  );
+  const refreshSwarm = useSwarmSnapshotCache((s) => s.refresh);
+  const swarmSnapshot = engine === "agy" ? (swarmCached?.snapshot ?? null) : null;
+  const swarmTask = useMemo(
+    () => nativeTasks?.find((t) => t.kind === "swarm") ?? null,
+    [nativeTasks],
+  );
+  const swarmTaskProgress = swarmTask?.progress ?? null;
+  const swarmTaskStatus = swarmTask?.status ?? null;
+  useEffect(() => {
+    if (engine !== "agy" || !resolvedSessionId) return;
+    void refreshSwarm(resolvedSessionId).catch(() => undefined);
+  }, [engine, resolvedSessionId, refreshSwarm, swarmTaskStatus, swarmTaskProgress, streaming]);
+  const openSwarmBoard = useMemo(
+    () =>
+      engine === "agy" && resolvedSessionId
+        ? () =>
+            useSwarmBoardStore.getState().openBoard({
+              sessionId: resolvedSessionId,
+              workspacePath,
+              engine,
+            })
+        : undefined,
+    [engine, resolvedSessionId, workspacePath],
+  );
   const allHistory = useMemo(
     () => (subagentHistory.length ? [...subagentHistory, ...messages] : messages),
     [subagentHistory, messages],
   );
   const steps = useMemo(
-    () => native ? deriveNativeTaskSteps(nativeTasks!, nativeRunId ?? "") : deriveAgentTaskSteps(allHistory, streaming, engine),
+    () => native ? deriveNativeTaskSteps(nativeTasks ?? [], nativeRunId ?? "") : deriveAgentTaskSteps(allHistory, streaming, engine),
     [allHistory, streaming, engine, native, nativeTasks, nativeRunId],
   );
+  const workflowStatsByTaskId = useMemo(() => {
+    const map = new Map<string, WorkflowStatsLike>();
+    for (const task of nativeTasks ?? []) {
+      const stats = readWorkflowStats(task);
+      if (stats) map.set(task.id, stats);
+    }
+    return map;
+  }, [nativeTasks]);
+  const hasRunningNativeTask = useMemo(
+    () => native && steps.some((step) => step.nativeStatus === "running" && !step.nativeAmbient),
+    [native, steps],
+  );
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!hasRunningNativeTask) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasRunningNativeTask]);
+
   const taskStop = useNativeTaskStop(sessionKey, engine, nativeRunId, steps);
   const files = useMemo(() => deriveEditedFiles(messages), [messages]);
   const todos = useMemo(() => deriveTodoList(allHistory), [allHistory]);
@@ -1043,7 +1477,14 @@ export const RunStatusStrip = memo(function RunStatusStrip({
     return () => window.removeEventListener("keydown", onKey);
   }, [section]);
 
-  if (steps.length === 0 && files.length === 0 && todos.length === 0) return null;
+  const hasOtherStripItems = steps.length > 0 || files.length > 0 || todos.length > 0;
+  const showSwarmPill = shouldShowSwarmStatusPill({
+    swarmSnapshot,
+    hasCurrentTurnSwarmTask: swarmTask !== null,
+    hasOtherStripItems,
+  });
+
+  if (!hasOtherStripItems && !showSwarmPill) return null;
 
   const toggleSection = (id: SectionId) =>
     setSection((current) => (current === id ? null : id));
@@ -1065,7 +1506,10 @@ export const RunStatusStrip = memo(function RunStatusStrip({
         total={total}
         live={streaming}
         native={native}
+        now={now}
         taskStop={taskStop}
+        workflowStatsByTaskId={workflowStatsByTaskId}
+        onOpenSwarmBoard={openSwarmBoard}
       />
       <div className="flex min-h-7 items-center gap-1.5">
         {chromeOpen ? (
@@ -1077,6 +1521,11 @@ export const RunStatusStrip = memo(function RunStatusStrip({
             stats={total}
             streaming={streaming}
             native={native}
+            now={now}
+            workflowStatsByTaskId={workflowStatsByTaskId}
+            swarmSnapshot={showSwarmPill ? swarmSnapshot : null}
+            swarmTaskRunning={swarmTaskStatus === "running"}
+            onOpenSwarmBoard={openSwarmBoard}
             onToggle={toggleSection}
           />
         ) : (

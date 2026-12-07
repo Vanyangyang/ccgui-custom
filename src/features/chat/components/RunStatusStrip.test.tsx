@@ -117,7 +117,10 @@ async function openTask(index = 0) {
 
 function stopButton() {
   return [...container.querySelectorAll<HTMLButtonElement>("button")].find((button) =>
-    button.textContent === "停止此任务" || button.textContent === "正在停止…");
+    button.textContent === "停止此任务"
+    || button.textContent === "正在停止…"
+    || button.textContent === "Stop this task"
+    || button.textContent === "Stopping…");
 }
 
 describe("native task stop", () => {
@@ -456,6 +459,7 @@ describe("RunStatusStrip", () => {
     expect(container.querySelector(".animate-ping")).not.toBeNull();
     expect(container.textContent).not.toContain("子代理");
     expect(pill("任务").textContent).toContain("1 运行中 · 0/4");
+    expect(pill("任务").textContent).toContain("工作流 · 已停止");
     await click(pill("任务"));
     const rows = () => [...container.querySelectorAll<HTMLButtonElement>("[data-agent-step-key]")];
     expect(rows()).toHaveLength(4);
@@ -477,6 +481,39 @@ describe("RunStatusStrip", () => {
     expect(pill("任务").textContent).not.toContain("运行中");
     expect(container.querySelector(".animate-ping")).toBeNull();
   });
+
+  it.each([["completed", "已完成"], ["failed", "失败"], ["stopped", "已停止"]] as const)(
+    "shows workflow progress, pause and %s in the existing task strip independently of the mode",
+    async (terminal, label) => {
+      const workflow: NativeTask = {
+        id: "workflow", kind: "local_workflow", description: "检查改动", status: "running",
+        summary: "正在核对测试", progress: "读取测试结果",
+      };
+      const setTasks = (tasks: NativeTask[], requested: boolean) => useChatStore.setState({ bySession: {
+        [KEY]: { ...EMPTY_SESSION, nativeTasks: tasks, nativeTaskRunId: "native", streaming: false, claudeUltracode: requested },
+      } });
+      setTasks([], true);
+      await act(async () => root.render(<RunStatusStrip sessionKey={KEY} engine="claude" workspacePath={WS} />));
+      expect(container.textContent).not.toContain("工作流");
+      await act(async () => setTasks([workflow], false));
+      expect(pill("工作流").textContent).toContain("1 个运行中");
+      await click(pill("工作流"));
+      const row = container.querySelector<HTMLButtonElement>("[data-agent-step-key]")!;
+      expect(row.textContent).toContain("检查改动");
+      expect(row.textContent).toContain("读取测试结果");
+      await click(row);
+      expect(container.textContent).toContain("正在核对测试");
+      await act(async () => setTasks([{ ...workflow, status: "paused" }], false));
+      expect(pill("工作流").textContent).toContain("暂停");
+      expect(container.querySelector(".animate-ping")).toBeNull();
+      await act(async () => setTasks([workflow], true));
+      expect(pill("工作流").textContent).toContain("1 个运行中");
+      await act(async () => setTasks([{ ...workflow, status: terminal }], true));
+      expect(pill("工作流").textContent).toContain(label);
+      expect(pill("工作流").textContent).not.toContain("运行中");
+      expect(container.querySelector(".animate-ping")).toBeNull();
+    },
+  );
 
   it("keeps native catalogs scoped to their session when switching the strip", async () => {
     useChatStore.setState({ bySession: {
@@ -1221,5 +1258,408 @@ describe("RunStatusStrip", () => {
     expect(container.querySelector("[data-testid='todo-detail-overlay']")).toBeNull();
     expect(container.querySelectorAll("[data-todo-item-key]")).toHaveLength(1);
     expect(document.activeElement?.getAttribute("data-todo-item-key")).toBe("定位页面查询零条数原因");
+  });
+
+  it("renders AGY ACP native background tasks and live log progress without exposing Claude-only single-task stop", async () => {
+    seedStopTasks([
+      {
+        id: "task-206",
+        kind: "command",
+        description: "Production build",
+        status: "running",
+        summary: "pnpm build",
+        progress: "vite v6.4.3 building for production...",
+        background: true,
+      },
+      {
+        id: "task-daemon",
+        kind: "command",
+        description: "Dev server",
+        status: "running",
+        ambient: true,
+        background: true,
+      },
+    ], "agy-run-1");
+
+    await renderNativeStrip(KEY, "agy");
+    const taskPill = pill("任务");
+    // Only non-ambient running tasks count toward the active running badge (1 running, 0/2 completed).
+    expect(taskPill.textContent).toContain("1");
+    expect(taskPill.textContent).toContain("0/2");
+
+    await click(taskPill);
+    await openTask(0);
+    const detail = container.querySelector("[data-testid='subagent-detail-overlay']");
+    expect(detail?.textContent).toContain("Production build");
+    expect(detail?.textContent).toContain("后台命令");
+    expect(detail?.textContent).toContain("vite v6.4.3 building for production...");
+    expect(stopButton()).toBeUndefined();
+  });
+});
+
+describe("native task stall detection", () => {
+  const spySetInterval = () => vi.spyOn(window, "setInterval");
+  const spyClearInterval = () => vi.spyOn(window, "clearInterval");
+  let setIntervalSpy: ReturnType<typeof spySetInterval>;
+  let clearIntervalSpy: ReturnType<typeof spyClearInterval>;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(1_700_000_000_000));
+    setIntervalSpy = spySetInterval();
+    clearIntervalSpy = spyClearInterval();
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  it("stops breathing, warns after 5m/18m silence on AGY background tasks, recovers on new output, and cleans timers", async () => {
+    const t0 = Date.now();
+    seedStopTasks([
+      {
+        id: "task-453",
+        kind: "command",
+        description: "Node integration tests",
+        status: "running",
+        summary: "node --test --test-timeout=0",
+        progress: "ok 42 - shutdownCli waiting...",
+        background: true,
+        startedAt: t0,
+        lastProgressAt: t0,
+      },
+      {
+        id: "task-daemon",
+        kind: "command",
+        description: "Background daemon",
+        status: "running",
+        ambient: true,
+        background: true,
+        startedAt: t0,
+        lastProgressAt: t0,
+      },
+    ], "agy-run-stall");
+
+    await renderNativeStrip(KEY, "agy");
+    expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+    expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 1000);
+    const activeTimerId = setIntervalSpy.mock.results[0]?.value;
+    expect(pill("任务").querySelector(".animate-ping")).not.toBeNull();
+    expect(container.querySelector("[data-testid='run-status-stalled-badge']")).toBeNull();
+
+    // Advance 4m59s -> still below 5 minute threshold.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5 * 60_000 - 1000);
+    });
+    expect(container.querySelector("[data-testid='run-status-stalled-badge']")).toBeNull();
+    expect(pill("任务").querySelector(".animate-ping")).not.toBeNull();
+
+    // Cross 5 minutes, then advance to 18 minutes -> stalled warning appears, status remains running.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(13 * 60_000 + 1000);
+    });
+    expect(container.querySelector("[data-testid='run-status-stalled-badge']")?.textContent).toBe("疑似停滞");
+    expect(pill("任务").querySelector(".animate-ping")).toBeNull();
+    expect(container.querySelector("[data-testid='pill-glyph-stalled']")).not.toBeNull();
+    expect(useChatStore.getState().bySession[KEY].nativeTasks?.[0].status).toBe("running");
+
+    // Open task list -> non-ambient row shows stalled dot & 18m silence; ambient row does not.
+    await click(pill("任务"));
+    const rows = container.querySelectorAll("[data-agent-step-key]");
+    expect(rows).toHaveLength(2);
+    expect(rows[0].querySelector("[data-testid='task-glyph-stalled']")).not.toBeNull();
+    expect(rows[0].querySelector(".animate-ping")).toBeNull();
+    expect(rows[0].textContent).toContain("已 18 分钟无输出");
+    expect(rows[0].textContent).toContain("运行中");
+    expect(rows[1].querySelector("[data-testid='task-glyph-ambient']")).not.toBeNull();
+    expect(rows[1].textContent).not.toContain("无输出");
+
+    // Open AGY task detail -> elapsed duration, last output time, log tail, and Stop hint shown.
+    await openTask(0);
+    const detail = container.querySelector("[data-testid='subagent-detail-overlay']");
+    expect(detail?.querySelector("[data-testid='detail-stalled-badge']")?.textContent).toBe("疑似停滞");
+    expect(detail?.querySelector("[data-testid='native-task-timing']")?.textContent).toContain("已运行 18m00s");
+    expect(detail?.querySelector("[data-testid='native-task-timing']")?.textContent).toContain("最近输出");
+    expect(detail?.querySelector("[data-testid='native-task-log-tail']")?.textContent).toContain("shutdownCli waiting...");
+    expect(detail?.querySelector("[data-testid='native-task-stalled-hint']")?.textContent).toContain("输入框「停止」按钮");
+    expect(stopButton()).toBeUndefined();
+
+    // New output updates lastProgressAt -> stalled warning clears immediately and breathing resumes.
+    const tNew = Date.now();
+    await act(async () => {
+      seedStopTasks([
+        {
+          id: "task-453",
+          kind: "command",
+          description: "Node integration tests",
+          status: "running",
+          summary: "node --test --test-timeout=0",
+          progress: "ok 43 - test suite finished",
+          background: true,
+          startedAt: t0,
+          lastProgressAt: tNew,
+        },
+        {
+          id: "task-daemon",
+          kind: "command",
+          description: "Background daemon",
+          status: "running",
+          ambient: true,
+          background: true,
+          startedAt: t0,
+          lastProgressAt: t0,
+        },
+      ], "agy-run-stall");
+    });
+    expect(container.querySelector("[data-testid='run-status-stalled-badge']")).toBeNull();
+    expect(detail?.querySelector("[data-testid='detail-stalled-badge']")).toBeNull();
+    expect(pill("任务").querySelector(".animate-ping")).not.toBeNull();
+    expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+
+    // Completing foreground task clears interval timer cleanly even with ambient still running.
+    await act(async () => {
+      seedStopTasks([
+        {
+          id: "task-453",
+          kind: "command",
+          description: "Node integration tests",
+          status: "completed",
+          background: true,
+          startedAt: t0,
+          lastProgressAt: tNew,
+        },
+        {
+          id: "task-daemon",
+          kind: "command",
+          description: "Background daemon",
+          status: "running",
+          ambient: true,
+          background: true,
+          startedAt: t0,
+          lastProgressAt: t0,
+        },
+      ], "agy-run-stall");
+    });
+    expect(clearIntervalSpy).toHaveBeenCalledWith(activeTimerId);
+  });
+
+  it("shows Claude single-task stop hint in stalled detail, supports English i18n, and unmounts timer cleanly", async () => {
+    await i18n.changeLanguage("en");
+    const t0 = Date.now();
+    seedStopTasks([
+      {
+        id: "bash-claude",
+        kind: "local_bash",
+        description: "Long build",
+        status: "running",
+        summary: "cargo test",
+        startedAt: t0 - 6 * 60_000,
+        lastProgressAt: t0 - 6 * 60_000,
+      },
+    ], "claude-run-stall");
+
+    await renderNativeStrip(KEY, "claude");
+    expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+    const activeTimerId = setIntervalSpy.mock.results[0]?.value;
+    expect(container.querySelector("[data-testid='run-status-stalled-badge']")?.textContent).toBe("Possibly stalled");
+
+    await click(pill("Tasks"));
+    expect(container.textContent).toContain("No output for 6m");
+    await openTask(0);
+    expect(container.querySelector("[data-testid='native-task-stalled-hint']")?.textContent).toContain("Stop this task");
+    expect(stopButton()?.textContent).toBe("Stop this task");
+
+    await act(async () => root.unmount());
+    expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
+    expect(clearIntervalSpy).toHaveBeenCalledWith(activeTimerId);
+  });
+
+  it("does not mount interval timers when no running non-ambient native task exists", async () => {
+    seedStopTasks([
+      { id: "done-1", kind: "command", description: "Done", status: "completed", startedAt: Date.now() - 600_000 },
+      { id: "amb-1", kind: "command", description: "Watcher", status: "running", ambient: true, startedAt: Date.now() - 600_000 },
+    ], "agy-run-idle");
+
+    await renderNativeStrip(KEY, "agy");
+    expect(setIntervalSpy).not.toHaveBeenCalled();
+    expect(container.querySelector("[data-testid='run-status-stalled-badge']")).toBeNull();
+  });
+
+  it("keeps native mode across new turns without falling back to subagent heuristics on pwsh tool rows", async () => {
+    const { beginNativeRun } = await import("../store/native-tasks");
+    const pwshTool = msg(
+      2,
+      "tool",
+      "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command \"python 'C:\\Projects\\sample-app\\subagent_check.py'\"",
+    );
+    const completedTask: NativeTask = {
+      id: "task-1",
+      kind: "command",
+      description: "Build",
+      status: "completed",
+    };
+    const prevSession = {
+      ...EMPTY_SESSION,
+      messages: [msg(1, "user", "hi"), pwshTool],
+      nativeTaskRunId: "run-1",
+      nativeTasks: [completedTask],
+    };
+    useChatStore.setState({
+      bySession: {
+        [KEY]: {
+          ...prevSession,
+          ...beginNativeRun(prevSession, "run-2"),
+        },
+      },
+    });
+
+    await renderNativeStrip(KEY, "agy");
+    expect(container.querySelector("[data-testid='run-status-tasks-pill']")).toBeNull();
+    expect(container.textContent).not.toContain("子代理");
+
+    // Cold disk-loaded history (nativeTasks undefined, nativeTaskRunId undefined) also ignores pwsh subagent tool rows.
+    useChatStore.setState({
+      bySession: {
+        [KEY]: {
+          ...EMPTY_SESSION,
+          messages: [msg(1, "user", "hi"), pwshTool, msg(3, "tool", "manage_subagents")],
+          nativeTaskRunId: undefined,
+          nativeTasks: undefined,
+        },
+      },
+    });
+    await renderNativeStrip(KEY, "agy");
+    expect(container.textContent).not.toContain("子代理");
+  });
+
+  it("prioritizes Chinese display summaries for native background commands in zh UI while keeping originals in detail and en UI", async () => {
+    seedStopTasks([
+      {
+        id: "cmd-fail",
+        kind: "command",
+        description: "Run isolated test suite and MCP smoke check",
+        status: "failed",
+        summary: "node scripts/test.mjs",
+      },
+      {
+        id: "cmd-run",
+        kind: "command",
+        description: "Dual-env test suite and MCP smoke",
+        status: "running",
+      },
+      {
+        id: "cmd-zh",
+        kind: "local_bash",
+        description: "运行全量回归测试",
+        status: "completed",
+      },
+    ], "agy-zh-summary");
+
+    await renderNativeStrip(KEY, "agy");
+    await click(pill("任务"));
+
+    const rows = [...container.querySelectorAll<HTMLButtonElement>("[data-agent-step-key]")];
+    expect(rows).toHaveLength(3);
+    expect(rows[0].textContent).toContain("运行隔离测试套件与 MCP 冒烟检查");
+    expect(rows[0].textContent).not.toContain("Run isolated test suite and MCP smoke check");
+    expect(rows[1].textContent).toContain("双环境测试套件与 MCP 冒烟");
+    expect(rows[2].textContent).toContain("运行全量回归测试");
+
+    // Detail keeps Chinese title and retains original English description + command in <pre>.
+    await click(rows[0]);
+    const detail = container.querySelector("[data-testid='subagent-detail-overlay']");
+    expect(detail?.textContent).toContain("运行隔离测试套件与 MCP 冒烟检查");
+    expect(detail?.querySelector("pre")?.textContent).toBe(
+      "Run isolated test suite and MCP smoke check\nnode scripts/test.mjs",
+    );
+
+    // Switching UI to English restores original English labels verbatim.
+    await act(async () => {
+      await i18n.changeLanguage("en");
+    });
+    expect(detail?.textContent).toContain("Run isolated test suite and MCP smoke check");
+    await click(container.querySelector("[aria-label='Back to tasks']")!);
+    const enRows = [...container.querySelectorAll<HTMLButtonElement>("[data-agent-step-key]")];
+    expect(enRows[0].textContent).toContain("Run isolated test suite and MCP smoke check");
+    expect(enRows[1].textContent).toContain("Dual-env test suite and MCP smoke");
+  });
+
+  it("surfaces live single-line progress preview on native subagent rows and full teamwork tree in detail", async () => {
+    seedStopTasks(
+      [
+        {
+          id: "50c3a3ef-f350-4f05-aee7-6ad05cc4a4dc",
+          kind: "subagent",
+          description: "Teamwork · 继续验证改造",
+          status: "running",
+          summary: "继续验证 Rust 契约测试",
+          progress:
+            "团队成员: 2 运行中 / 1 已完成 · Coder: 运行 chat_groups 单测\n● Teamwork · 继续验证改造 (6 步)\n└ ● Coder — 运行 chat_groups 单测 (3 步)",
+          startedAt: Date.now() - 10_000,
+          lastProgressAt: Date.now() - 1_000,
+        },
+      ],
+      "agy-teamwork-run",
+    );
+
+    await renderNativeStrip(KEY, "agy");
+    await click(pill("任务"));
+
+    const preview = container.querySelector("[data-testid='task-row-progress-preview']");
+    expect(preview?.textContent).toBe("团队成员: 2 运行中 / 1 已完成 · Coder: 运行 chat_groups 单测");
+
+    await openTask(0);
+    const tail = container.querySelector("[data-testid='native-task-log-tail']");
+    expect(tail?.textContent).toContain("● Teamwork · 继续验证改造 (6 步)");
+    expect(tail?.textContent).toContain("└ ● Coder — 运行 chat_groups 单测 (3 步)");
+  });
+
+  it("renders fine-grained Ultracode local_workflow progress, failures, and rate-limit state in pill, row, and detail", async () => {
+    seedStopTasks(
+      [
+        {
+          id: "wf-ultracode-1",
+          kind: "local_workflow",
+          description: "Ultracode multi-agent audit",
+          status: "running",
+          summary: "Running phase 2 checks",
+          startedAt: Date.now() - 25_000,
+          lastProgressAt: Date.now() - 2_000,
+          workflowStats: {
+            workflowName: "audit-pipeline",
+            currentPhase: 2,
+            totalPhases: 4,
+            totalAgents: 6,
+            completedAgents: 3,
+            runningAgents: 2,
+            failedAgents: 1,
+            rateLimited: true,
+          },
+        },
+      ],
+      "claude-ultracode-run",
+    );
+
+    await renderNativeStrip(KEY, "claude");
+    const tasksPill = pill("工作流");
+    expect(tasksPill.textContent).toContain("阶段 2/4");
+    expect(tasksPill.textContent).toContain("3/6 子代理");
+    expect(tasksPill.textContent).toContain("失败 1");
+    expect(tasksPill.textContent).toContain("限流等待中");
+
+    await click(tasksPill);
+    const wfPreview = container.querySelector("[data-testid='workflow-stats-preview']");
+    expect(wfPreview?.textContent).toContain("阶段 2/4");
+    expect(wfPreview?.textContent).toContain("3/6 子代理");
+    expect(wfPreview?.textContent).toContain("失败 1");
+    expect(container.querySelector("[data-testid='workflow-rate-limit-badge']")?.textContent).toContain("限流等待");
+
+    await openTask(0);
+    const wfDetail = container.querySelector("[data-testid='workflow-stats-detail']");
+    expect(wfDetail?.textContent).toContain("audit-pipeline");
+    expect(wfDetail?.textContent).toContain("阶段 2/4");
+    expect(wfDetail?.textContent).toContain("失败 1");
+    expect(container.querySelector("[data-testid='workflow-rate-limit-notice']")?.textContent).toContain("限流");
   });
 });

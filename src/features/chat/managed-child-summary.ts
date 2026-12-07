@@ -24,11 +24,12 @@ interface Options {
   storage?: Pick<Storage, "getItem" | "setItem">;
   currentRecord?(id: string): CrossSessionCommunicationRecord | undefined;
   summarize?: typeof ipc.summarizeSessionHandoff;
+  cancel?: typeof ipc.cancelSessionHandoff;
   fullHistorySupported?: typeof ipc.handoffFullHistorySupported;
   preferences?: typeof readHandoffCompressionPreferences;
   checkpoint?: Pick<typeof runtimeCheckpoint, "assertAllowed" | "registerBlocker">;
 }
-export interface ManagedChildSummaryService extends Pick<HostHandoffApi, "inspect" | "discard" | "onEvent" | "preferences"> {
+export interface ManagedChildSummaryService extends Pick<HostHandoffApi, "inspect" | "discard" | "cancel" | "onEvent" | "preferences"> {
   prepare(record: CrossSessionCommunicationRecord, text: string, historyVersion: string, isCurrent: () => boolean, retry?: boolean, selection?: HostHandoffSelection): Promise<HostHandoffSnapshot>;
 }
 
@@ -60,12 +61,19 @@ export function createManagedChildSummaryService(options: Options = {}): Managed
       if (Object.keys(records).length > LIMIT) throw new Error("Too many unresolved managed child summaries; inspect or discard an existing one");
       storage.setItem(STORAGE_KEY, JSON.stringify(records));
     },
-    submit: async (input, selection) => {
+    submit: async (input, selection, onProgress) => {
       const binding = bindings.get(input.handoffId);
       try {
         if (!binding || !binding.isCurrent() || !sameRecord(current(binding.record.scopedId), binding.record)) throw new Error("Managed child source changed before compression");
-        const summary = await (options.summarize ?? ipc.summarizeSessionHandoff)({ engine: binding.record.target.engine, sessionId: binding.record.target.sessionId,
-          title: input.title, historyScope: "full", compressionSelection: selection });
+        const summary = await (options.summarize ?? ipc.summarizeSessionHandoff)({
+          requestId: input.requestId,
+          engine: binding.record.target.engine,
+          sessionId: binding.record.target.sessionId,
+          title: input.title,
+          historyScope: "full",
+          compressionSelection: selection,
+          ...(onProgress ? { onProgress } : {}),
+        });
         if (!binding.isCurrent() || !sameRecord(current(binding.record.scopedId), binding.record)) throw new Error("Managed child source changed during compression");
         return summary;
       } finally {
@@ -73,9 +81,15 @@ export function createManagedChildSummaryService(options: Options = {}): Managed
         if (bindings.get(input.handoffId) === binding) bindings.delete(input.handoffId);
       }
     },
+    cancel: async (_handoffId, requestId) => {
+      const cancelFn = options.cancel ?? ipc.cancelSessionHandoff;
+      if (typeof cancelFn === "function") {
+        await Promise.resolve(cancelFn(requestId)).catch(() => false);
+      }
+    },
   });
   return {
-    inspect: runtime.inspect, discard: runtime.discard, onEvent: runtime.onEvent, preferences: runtime.preferences,
+    inspect: runtime.inspect, discard: runtime.discard, cancel: runtime.cancel, onEvent: runtime.onEvent, preferences: runtime.preferences,
     async prepare(record, text, historyVersion, isCurrent, retry = false, selection) {
       if (!record.leaderCostApproval || !record.target.sessionId || !text.trim() || !isCurrent() || !sameRecord(current(record.scopedId), record)) throw new Error("Managed child source changed or history unavailable before compression");
       const chosen = structuredClone(selection ?? (await runtime.preferences()).selection);

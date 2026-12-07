@@ -116,10 +116,11 @@ describe("ComputerUseSection", () => {
     expect(count(i18n.t("settings.computerUseEngineUnsupported"))).toBe(1);
   });
 
-  it("states how a run starts and that the pointer cannot be switched off", async () => {
+  it("describes how to start a run and identifies the Cua Driver pointer", async () => {
     await render(MAC_GRANTED);
     const text = container.textContent ?? "";
     expect(text).toContain("/ccgui-cua");
     expect(text).toContain(i18n.t("settings.computerUseCursor"));
+    expect(text).toContain("Cua Driver");
   });
 });

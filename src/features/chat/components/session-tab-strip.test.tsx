@@ -9,10 +9,9 @@ vi.mock("react-i18next", async (importOriginal) => {
   // 它需要真实的 initReactI18next 才能初始化。
   return { ...actual, useTranslation: () => ({ t: (key: string) => key }) };
 });
-// jsdom gaps exercised by use-tab-strip-chrome's scroll-into-view effect.
+// jsdom lacks CSS.escape used by the active-tab lookup.
 globalThis.CSS ??= {} as typeof CSS;
 CSS.escape ??= (value: string) => value;
-Element.prototype.scrollIntoView ??= () => {};
 
 const TABS: SessionTabItem[] = [
   { key: "a", label: "Alpha", streaming: false },

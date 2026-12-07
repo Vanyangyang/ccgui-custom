@@ -1,13 +1,27 @@
 import type { CSSProperties } from "react";
 import { create } from "zustand";
 import i18n from "@/lib/i18n";
-import { ipc, type SessionMeta, type HandoffCompressionSelection } from "@/lib/ipc";
-import { runtimeCheckpoint } from "@/lib/runtime-checkpoint";
-import { EMPTY_SESSION, type SessionState } from "./store/stream";
+import { ipc, type SessionMeta, type HandoffCompressionSelection, type HandoffPreflightInfo } from "@/lib/ipc";
+import { invoke } from "@/lib/transport";
+import {
+  nativeHandoffProgressAdvances,
+  type HandoffProgressCallback,
+  type NativeHandoffProgress,
+} from "@/lib/handoff-progress";
+import { registerRuntimeCheckpointParticipant, runtimeCheckpoint } from "@/lib/runtime-checkpoint";
+import {
+  EMPTY_SESSION,
+  resolveLiveSessionKey,
+  resolveSessionEffort,
+  resolveSessionModel,
+  resolveSessionProvider,
+  type SessionState,
+} from "./store/stream";
 import type { GroupCleanupExpectation, LeaderIdentity, LeaderSnapshot } from "@/features/leader/types";
 import { isLeaderGroupMember, parentWorkspacePath, sameIdentity } from "@/features/leader/types";
-import { parseDraftSessionKey, sessionKey } from "./store/persistence";
+import { parseDraftSessionKey, persistTabs, sessionKey, type ActiveSession } from "./store/persistence";
 import { useChatStore } from "./store";
+import type { EffortLevel } from "@/components/application/ai-chat/cli-menu";
 import {
   buildHandoffChildrenForSelection,
   discoverHandoffChildren,
@@ -16,10 +30,14 @@ import {
 } from "./handoff-children";
 import { formatHandoffError } from "./handoff-error";
 import {
+  hasExplicitHandoffPreferences,
   isHandoffCompressionModel,
   isHandoffCompressionSelection,
   legacyHandoffSelection,
   readHandoffCompressionPreferences,
+  recommendHandoffCompressionSelection,
+  registerHandoffResendInterceptor,
+  registerPendingHandoffTabGuard,
   saveHandoffCompressionPreferences,
 } from "./handoff-preferences";
 import { getSessionCacheHeat, getPromptCacheHeatRatio, promptCacheForEngine, type CacheHeat } from "./prompt-cache";
@@ -367,11 +385,79 @@ export const HANDOFF_SECTION_HEADINGS: Record<HandoffCompressionMode, string> = 
   detailed: "上一会话多轮对话摘录：",
 };
 
+export const HANDOFF_SECTION_HEADINGS_EN: Record<HandoffCompressionMode, string> = {
+  grok: "Previous session handoff summary (model-distilled):",
+  local: "Previous session latest conclusion:",
+  detailed: "Previous session multi-turn excerpt:",
+};
+
+function isEnglishLocale(): boolean {
+  return (i18n.language || "").toLowerCase().startsWith("en");
+}
+
+function handoffLocale(): "zh" | "en" {
+  return isEnglishLocale() ? "en" : "zh";
+}
+
+function isEnglishDraftText(draft: string): boolean {
+  return /(?:^|\n)Continuing from previous session "/.test(draft);
+}
+
+function sectionHeadingFor(mode: HandoffCompressionMode, english = isEnglishLocale()): string {
+  return english ? HANDOFF_SECTION_HEADINGS_EN[mode] : HANDOFF_SECTION_HEADINGS[mode];
+}
+
+const ALL_HANDOFF_SECTION_HEADINGS: readonly string[] = [
+  ...Object.values(HANDOFF_SECTION_HEADINGS),
+  ...Object.values(HANDOFF_SECTION_HEADINGS_EN),
+  "上一会话交接摘要（Grok 4.7 提炼）：",
+];
+
+const WORKFLOW_RECOVERY_RE = /<recovery>[\s\S]*?<\/recovery>/gi;
+const TASK_NOTIFICATION_RE = /<task-notification>([\s\S]*?)<\/task-notification>/i;
+
+/**
+ * Strip same-session-only Claude workflow `<recovery>` instructions and unwrap
+ * `<task-notification>` frames so workflow results are labelled distinctly
+ * instead of being misattributed as human user turns.
+ */
+function sanitizeHandoffMessage(
+  role: "user" | "assistant",
+  rawText: string,
+): { kind: "user" | "assistant" | "workflow"; text: string } {
+  const withoutRecovery = rawText.replace(WORKFLOW_RECOVERY_RE, "").trim();
+  if (role === "user" && TASK_NOTIFICATION_RE.test(withoutRecovery)) {
+    const body = TASK_NOTIFICATION_RE.exec(withoutRecovery)?.[1] ?? withoutRecovery;
+    const tagValue = (tag: string) =>
+      new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, "i").exec(body)?.[1]?.trim() ?? "";
+    const status = tagValue("status");
+    const summary = tagValue("summary");
+    const result = tagValue("result");
+    const parts = [status ? `[status=${status}]` : "", summary, result].filter(Boolean);
+    const cleaned = parts.length > 0
+      ? parts.join("\n")
+      : body.replace(/<\/?[a-z0-9_-]+>/gi, " ").replace(/\s+/g, " ").trim();
+    return { kind: "workflow", text: cleaned };
+  }
+  return { kind: role, text: withoutRecovery };
+}
+
+const TRANSIENT_CLI_LIMIT_BANNER_RE =
+  /^(?:>\s*)?(?:you['’]ve hit your (?:\d+-hour|weekly|daily|usage|rate) limit\b|claude ai usage limit reached\b|hit your (?:\d+-hour|usage) limit\b|rate limit reached\b)/i;
+
+function isTransientCliLimitBanner(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 280) return false;
+  return TRANSIENT_CLI_LIMIT_BANNER_RE.test(trimmed);
+}
+
 function extractLastAssistantConclusion(state?: SessionState, maxChars = 600): string {
-  const lastAssistant = [...(state?.messages ?? [])]
+  const assistantMessages = [...(state?.messages ?? [])]
     .reverse()
-    .find((m) => m.role === "assistant" && m.text.trim().length > 0);
-  return lastAssistant ? extractMarkdownConclusion(lastAssistant.text, maxChars) : "";
+    .filter((m) => m.role === "assistant" && m.text.trim().length > 0);
+  const lastAssistant =
+    assistantMessages.find((m) => !isTransientCliLimitBanner(m.text)) ?? assistantMessages[0];
+  return lastAssistant ? extractMarkdownConclusion(lastAssistant.text.replace(WORKFLOW_RECOVERY_RE, ""), maxChars) : "";
 }
 
 /**
@@ -379,28 +465,42 @@ function extractLastAssistantConclusion(state?: SessionState, maxChars = 600): s
  */
 export function buildDetailedHandoffSummary(state?: SessionState, maxTurns = 6): string {
   const messages = state?.messages ?? [];
-  const turns: { role: "user" | "assistant"; text: string }[] = [];
+  const hasRealAssistantReply = messages.some(
+    (msg) => msg.role === "assistant" && msg.text.trim().length > 0 && !isTransientCliLimitBanner(msg.text),
+  );
+  const turns: { kind: "user" | "assistant" | "workflow"; text: string }[] = [];
 
   for (const msg of messages) {
     if (msg.role !== "user" && msg.role !== "assistant") continue;
-    const text = (msg.text || "").trim();
-    if (!text) continue;
-    const maxLen = msg.role === "user" ? 320 : 520;
-    const compact = extractMarkdownConclusion(text, maxLen);
+    const raw = (msg.text || "").trim();
+    if (!raw) continue;
+    if (msg.role === "assistant" && hasRealAssistantReply && isTransientCliLimitBanner(raw)) {
+      continue;
+    }
+    const sanitized = sanitizeHandoffMessage(msg.role, raw);
+    if (!sanitized.text) continue;
+    const maxLen = sanitized.kind === "user" ? 320 : 520;
+    const compact = extractMarkdownConclusion(sanitized.text, maxLen);
     if (!compact) continue;
-    if (turns.length > 0 && turns[turns.length - 1].role === msg.role && msg.role === "assistant") {
+    if (turns.length > 0 && turns[turns.length - 1].kind === sanitized.kind && sanitized.kind === "assistant") {
       turns[turns.length - 1].text = compact;
     } else {
-      turns.push({ role: msg.role, text: compact });
+      turns.push({ kind: sanitized.kind, text: compact });
     }
   }
 
   const recent = turns.slice(-maxTurns);
   if (recent.length === 0) return "";
+  const english = isEnglishLocale();
   return recent
     .map((turn) => {
-      const label = turn.role === "user" ? "用户" : "AI";
-      return `**[${label}]**：${turn.text}`;
+      const label =
+        turn.kind === "workflow"
+          ? english ? "Workflow Result" : "工作流结果"
+          : turn.kind === "user"
+            ? english ? "User" : "用户"
+            : "AI";
+      return english ? `**[${label}]**: ${turn.text}` : `**[${label}]**：${turn.text}`;
     })
     .join("\n\n")
     .slice(0, 2400);
@@ -430,24 +530,31 @@ export function buildSessionHandoffDraft({
   mode?: HandoffCompressionMode;
   grokSummary?: string | null;
 }): string {
+  const english = isEnglishLocale();
   const localExcerpt = extractLastAssistantConclusion(state, 600);
   const detailedExcerpt = mode === "detailed" ? buildDetailedHandoffSummary(state, 6) : "";
   const touchedFiles = extractTouchedFiles(state);
 
   const lines = [
-    `承接上一会话「${title}」（${engine}/${sessionId.slice(0, 8)}）：`,
+    english
+      ? `Continuing from previous session "${title}" (${engine}/${sessionId.slice(0, 8)}):`
+      : `承接上一会话「${title}」（${engine}/${sessionId.slice(0, 8)}）：`,
   ];
   if (touchedFiles.length > 0) {
-    lines.push(`涉及文件：${touchedFiles.map((f) => `\`${f}\``).join("、")}`);
+    lines.push(
+      english
+        ? `Touched files: ${touchedFiles.map((f) => `\`${f}\``).join(", ")}`
+        : `涉及文件：${touchedFiles.map((f) => `\`${f}\``).join("、")}`,
+    );
   }
 
-  let heading = HANDOFF_SECTION_HEADINGS.local;
+  let heading = sectionHeadingFor("local", english);
   let body = localExcerpt;
   if (mode === "grok" && grokSummary && grokSummary.trim()) {
-    heading = HANDOFF_SECTION_HEADINGS.grok;
+    heading = sectionHeadingFor("grok", english);
     body = grokSummary.trim();
   } else if (mode === "detailed" && (detailedExcerpt || localExcerpt)) {
-    heading = HANDOFF_SECTION_HEADINGS.detailed;
+    heading = sectionHeadingFor("detailed", english);
     body = detailedExcerpt || localExcerpt;
   }
 
@@ -455,7 +562,11 @@ export function buildSessionHandoffDraft({
     lines.push("", heading, `> ${body.replace(/\r?\n/g, "\n> ")}`);
   }
   const trailing = nextTask?.trim();
-  lines.push("", trailing ? `接下来请继续：${trailing}` : "接下来请继续：");
+  if (english) {
+    lines.push("", trailing ? `Next task: ${trailing}` : "Next task: ");
+  } else {
+    lines.push("", trailing ? `接下来请继续：${trailing}` : "接下来请继续：");
+  }
   return lines.join("\n");
 }
 
@@ -466,28 +577,36 @@ export function buildSessionHandoffDraft({
 export function buildSessionHandoffExcerpt(state?: SessionState, maxTurns = 8): string {
   const messages = state?.messages ?? [];
   const touched = extractTouchedFiles(state, 8);
-  const turns: { role: "user" | "assistant"; text: string }[] = [];
+  const turns: { kind: "user" | "assistant" | "workflow"; text: string }[] = [];
 
   for (const msg of messages) {
     if (msg.role !== "user" && msg.role !== "assistant") continue;
-    const text = (msg.text || "").trim();
-    if (!text) continue;
-    const compact = extractMarkdownConclusion(text, 650);
+    const raw = (msg.text || "").trim();
+    if (!raw) continue;
+    const sanitized = sanitizeHandoffMessage(msg.role, raw);
+    if (!sanitized.text) continue;
+    const compact = extractMarkdownConclusion(sanitized.text, 650);
     if (!compact) continue;
-    if (turns.length > 0 && turns[turns.length - 1].role === msg.role && msg.role === "assistant") {
+    if (turns.length > 0 && turns[turns.length - 1].kind === sanitized.kind && sanitized.kind === "assistant") {
       turns[turns.length - 1].text = compact;
     } else {
-      turns.push({ role: msg.role, text: compact });
+      turns.push({ kind: sanitized.kind, text: compact });
     }
   }
 
   const recent = turns.slice(-maxTurns);
+  const english = isEnglishLocale();
   const parts: string[] = [];
   if (touched.length > 0) {
-    parts.push(`涉及文件：${touched.join(", ")}`);
+    parts.push(english ? `Touched files: ${touched.join(", ")}` : `涉及文件：${touched.join(", ")}`);
   }
   for (const turn of recent) {
-    const label = turn.role === "user" ? "用户" : "AI";
+    const label =
+      turn.kind === "workflow"
+        ? english ? "Workflow Result" : "工作流结果"
+        : turn.kind === "user"
+          ? english ? "User" : "用户"
+          : "AI";
     parts.push(`[${label}]: ${turn.text}`);
   }
   return parts.join("\n\n").slice(0, 5500);
@@ -495,18 +614,18 @@ export function buildSessionHandoffExcerpt(state?: SessionState, maxTurns = 8): 
 
 /**
  * Seamlessly splice a distilled or mode-switched summary into an existing handoff draft
- * while preserving the header, touched files list, and any user-typed text after `接下来请继续：`.
+ * while preserving the header, touched files list, and any user-typed text after `接下来请继续：` / `Next task:`.
  * Returns `null` if the user already sent or replaced the handoff draft structure.
  */
 function findHandoffHeaderIndex(currentDraft: string): number {
-  const headerRe = /(?:^|\n)(承接上一会话「[^\r\n]*」（[^/\r\n]+\/[^\r\n）]+）：)(?=\r?\n|$)/g;
+  const headerRe = /(?:^|\n)(?:承接上一会话「[^\r\n]*」（[^/\r\n]+\/[^\r\n）]+）：|Continuing from previous session "[^\r\n]*" \([^/\r\n]+\/[^\r\n)]+\):)(?=\r?\n|$)/g;
   let lastIdx = -1;
   let match: RegExpExecArray | null;
   while ((match = headerRe.exec(currentDraft)) !== null) {
     lastIdx = match.index + (match[0].startsWith("\n") ? 1 : 0);
   }
   if (lastIdx !== -1) return lastIdx;
-  const fallbackRe = /(?:^|\n)承接上一会话「/g;
+  const fallbackRe = /(?:^|\n)(?:承接上一会话「|Continuing from previous session ")/g;
   while ((match = fallbackRe.exec(currentDraft)) !== null) {
     lastIdx = match.index + (match[0].startsWith("\n") ? 1 : 0);
   }
@@ -517,14 +636,15 @@ function handoffSummarySection(currentDraft: string) {
   const headerIdx = findHandoffHeaderIndex(currentDraft);
   if (headerIdx === -1) return null;
   const afterHeader = currentDraft.slice(headerIdx);
-  const footerMatch = /\r?\n\r?\n接下来请继续(?:[：:]|(?=\r?\n|$))|\r?\n接下来请继续(?:[：:]|(?=\r?\n|$))/.exec(afterHeader);
+  // The next-task line is editable: deleting its colon must not disconnect the
+  // draft from retry, summary replacement, child selection or send cleanup.
+  const footerMatch = /(?:\r?\n){1,2}(?:接下来请继续|Next task\b)/.exec(afterHeader);
   if (!footerMatch || footerMatch.index <= 0) return null;
   const footerIdx = headerIdx + footerMatch.index;
 
   const section = currentDraft.slice(headerIdx, footerIdx);
-  const headings = [...Object.values(HANDOFF_SECTION_HEADINGS), "上一会话交接摘要（Grok 4.7 提炼）："];
   const lines = section.split("\n");
-  const start = lines.findIndex((line) => headings.includes(line.replace(/\r$/, "")));
+  const start = lines.findIndex((line) => ALL_HANDOFF_SECTION_HEADINGS.includes(line.replace(/\r$/, "")));
   let end = start + 1;
   if (start >= 0) {
     while (end < lines.length && /^>($| )/.test(lines[end].replace(/\r$/, ""))) end++;
@@ -541,6 +661,74 @@ function handoffSummarySection(currentDraft: string) {
 
 const sameIdList = (a: readonly string[] = [], b: readonly string[] = []) =>
   a.length === b.length && a.every((id, index) => id === b[index]);
+
+export const HANDOFF_GENERATED_RETURN_KEY = "ccgui.handoff.generated-returns.v1";
+const GENERATED_RETURN_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+interface GeneratedReturnOrigin { id: string; workspacePath: string; branchIds: string[]; fingerprint: string; createdAt: number }
+function generatedReturnOrigins(): GeneratedReturnOrigin[] {
+  const raw = localStorage.getItem(HANDOFF_GENERATED_RETURN_KEY);
+  if (!raw) return [];
+  const values: unknown = JSON.parse(raw);
+  if (!Array.isArray(values) || values.length > 128 || values.some((v) => !v || typeof v.id !== "string"
+    || typeof v.workspacePath !== "string" || !Array.isArray(v.branchIds) || !v.branchIds.length || v.branchIds.length > 64
+    || v.branchIds.some((id: unknown) => typeof id !== "string") || !/^[a-f0-9]{64}$/.test(v.fingerprint)
+    || !Number.isFinite(v.createdAt))) throw new Error(i18n.t("chat.handoffReturnProvenanceUnavailable"));
+  return values;
+}
+function saveGeneratedReturnOrigins(origins: GeneratedReturnOrigin[]) {
+  if (origins.length) localStorage.setItem(HANDOFF_GENERATED_RETURN_KEY, JSON.stringify(origins));
+  else localStorage.removeItem(HANDOFF_GENERATED_RETURN_KEY);
+}
+async function summaryFingerprint(summary: string): Promise<string> {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(summary.trim().replace(/\r\n/g, "\n")));
+  return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+export function hasGeneratedHandoffReturn(workspacePath: string): boolean {
+  try { return generatedReturnOrigins().some(origin => origin.workspacePath === workspacePath); }
+  catch { return true; } // Invoke the admission path so corrupt provenance fails visibly.
+}
+export function forgetGeneratedHandoffReturn(id: string) {
+  saveGeneratedReturnOrigins(generatedReturnOrigins().filter(origin => origin.id !== id));
+}
+function workspaceHasDraft(drafts: Record<string, string>, workspacePath: string) {
+  return Object.entries(drafts).some(([key, text]) => parseDraftSessionKey(key)?.workspacePath === workspacePath && !!text.trim());
+}
+function rememberGeneratedReturn(origin: GeneratedReturnOrigin) {
+  const drafts = useChatStore.getState().drafts;
+  const origins = generatedReturnOrigins().filter(old => old.id !== origin.id
+    && (Date.now() - old.createdAt <= GENERATED_RETURN_MAX_AGE_MS || workspaceHasDraft(drafts, old.workspacePath)));
+  if (origins.length >= 128) throw new Error(i18n.t("chat.handoffReturnTooManyDrafts"));
+  saveGeneratedReturnOrigins([...origins, origin]);
+}
+
+/** The native ledger binds this generated-source delivery to the actual run.
+ * Edited summary blocks are explicitly human-owned; unrelated manual text is
+ * never classified by its wording. */
+export async function admitGeneratedHandoffReturn(entry: PendingHandoffSession | undefined, prompt: string, runId: string,
+  workspacePath = entry?.workspacePath): Promise<string | undefined> {
+  const origins = generatedReturnOrigins().filter(origin => origin.workspacePath === workspacePath);
+  if (!entry && !origins.length) return;
+  const section = handoffSummarySection(prompt);
+  if (!section || section.start < 0) return;
+  if (entry && (entry.mode !== "grok" || !entry.grokSummary || !entry.grokChildIds?.length || section.snapshot !== entry.managedSummary)) return;
+  const summary = (entry?.grokSummary ?? section.lines.slice(section.start + 1, section.end)
+    .map(line => line.replace(/^> ?/, "")).join("\n").trim()).replace(/\r\n/g, "\n");
+  const fingerprint = await summaryFingerprint(summary);
+  if (!entry && origins.filter(origin => origin.fingerprint === fingerprint).length > 1) {
+    throw new Error(i18n.t("chat.handoffReturnAmbiguous"));
+  }
+  const origin = entry ? origins.find(origin => origin.id === entry.id && origin.fingerprint === fingerprint)
+    : origins.find(origin => origin.fingerprint === fingerprint);
+  if (!entry && !origin) return; // An explicitly edited/replaced draft no longer has this generated source.
+  if (origin && Date.now() - origin.createdAt > GENERATED_RETURN_MAX_AGE_MS) throw new Error(i18n.t("chat.handoffReturnExpired"));
+  const id = entry?.id ?? origin!.id;
+  const payload = section.lines.slice(section.start, section.end).join("\n");
+  await invoke("task_admit_handoff_return", {
+    runId, requestId: id, branchIds: entry?.grokChildIds ?? origin!.branchIds,
+    summary, payload,
+  });
+  return id;
+}
 
 export function spliceHandoffChildrenBlock(currentDraft: string, heading: string, nextBlock: string): string | null {
   const section = handoffSummarySection(currentDraft);
@@ -618,9 +806,12 @@ export async function upgradeHandoffDraftWithGrok({
   sourceWorkspacePath,
   childContext,
   childBranchIds,
+  bypassCache,
+  locale,
   getCurrentDraft,
   getExpectedSummary,
   applyDraft,
+  onProgress,
   onSuccess,
   onError,
 }: {
@@ -634,10 +825,13 @@ export async function upgradeHandoffDraftWithGrok({
   sourceWorkspacePath?: string;
   childContext?: string;
   childBranchIds?: string[];
+  bypassCache?: boolean;
+  locale?: "zh" | "en";
   getCurrentDraft: () => string;
   getExpectedSummary?: () => string | undefined;
   applyDraft: (nextDraft: string) => void;
-  onSuccess?: (distilled: string) => void;
+  onProgress?: HandoffProgressCallback;
+  onSuccess?: (distilled: string) => void | Promise<void>;
   onError?: (reason: string) => void;
 }): Promise<boolean> {
   try {
@@ -660,19 +854,24 @@ export async function upgradeHandoffDraftWithGrok({
       ...(frozenChildBranchIds ? { childBranchIds: frozenChildBranchIds } : {}),
       ...(compressionModel ? { compressionModel } : {}),
       ...(frozenSelection ? { compressionSelection: frozenSelection } : {}),
+      ...(bypassCache ? { bypassCache: true } : {}),
+      ...(locale ? { locale } : {}),
+      ...(onProgress ? { onProgress } : {}),
     });
     if (!distilled || !distilled.trim()) {
       onError?.("Empty summary");
       return false;
     }
     const trimmed = distilled.trim();
-    onSuccess?.(trimmed);
+    const afterSuccess = onSuccess?.(trimmed);
+    if (afterSuccess) await afterSuccess;
     const current = getCurrentDraft();
     // A late model result must not replace a summary the user has edited.
     // Text outside the summary may change freely and is preserved by the splice.
     const expectedSummary = getExpectedSummary ? getExpectedSummary() : originalSummary;
     if (expectedSummary === undefined || handoffSummarySection(current)?.snapshot !== expectedSummary) return true;
-    const nextDraft = replaceHandoffDraftSummary(current, trimmed, HANDOFF_SECTION_HEADINGS.grok);
+    const heading = sectionHeadingFor("grok", isEnglishDraftText(current));
+    const nextDraft = replaceHandoffDraftSummary(current, trimmed, heading);
     if (!nextDraft || nextDraft === current) return true;
     applyDraft(nextDraft);
     return true;
@@ -693,15 +892,30 @@ export interface PendingHandoffSession {
   sourceTitle: string;
   sourceMeta?: SessionMeta;
   sourceState?: SessionState;
+  /** Engine of the pending destination chat tab that owns this handoff draft. */
+  targetEngine: string;
   nextTask?: string;
   mode: HandoffCompressionMode;
   compressionModel: string;
   compressionSelection?: HandoffCompressionSelection;
   compressionPreferenceError?: boolean;
+  /** True after compression route changes until the user re-distills. */
+  compressionSelectionDirty?: boolean;
   /** Native remains active even when the user abandons its result. */
   compressionRunning?: boolean;
   /** Set when the user explicitly stops an in-flight compression without closing handoff. */
   compressionStopped?: boolean;
+  /** True while waiting for a cancelling native flight to settle before launching a queued rerun. */
+  queuedRerunPending: boolean;
+  /** True when user edits removed the handoff header/footer structure from the draft. */
+  draftStructureDetached: boolean;
+  /** Read-only source preflight estimate (messages, visible bytes, segments, workflows). */
+  preflight: HandoffPreflightInfo | null;
+  preflightStatus: "idle" | "loading" | "ready" | "error";
+  /** True when source session had a running/paused Claude `local_workflow` task. */
+  activeWorkflowWarning: boolean;
+  /** Per-handoff Claude Ultracode choice when targetEngine is `"claude"`; null otherwise. */
+  targetClaudeUltracode: boolean | null;
   grokStatus: HandoffGrokStatus;
   grokSummary: string | null;
   /** Child block used by the cached summary, to prevent restoring removed content. */
@@ -710,6 +924,7 @@ export interface PendingHandoffSession {
   grokError: string | null;
   grokStartedAt: number | null;
   grokDurationMs: number | null;
+  grokProgress?: NativeHandoffProgress | null;
   archiveSourceOnSend: boolean;
   sourceArchived: boolean;
   createdAt: number;
@@ -770,8 +985,11 @@ export function resolveHandoffTargetDraftKey(
 }
 
 export function isHandoffDraft(currentDraft: string, entry: PendingHandoffSession): boolean {
-  return currentDraft.includes(`承接上一会话「${entry.sourceTitle}」（${entry.sourceEngine}/${entry.sourceSessionId.slice(0, 8)}）：`)
-    && /(?:^|\r?\n)接下来请继续(?:[：:]|(?=\r?\n|$))/.test(currentDraft);
+  const shortId = entry.sourceSessionId.slice(0, 8);
+  const zhHeader = `承接上一会话「${entry.sourceTitle}」（${entry.sourceEngine}/${shortId}）：`;
+  const enHeader = `Continuing from previous session "${entry.sourceTitle}" (${entry.sourceEngine}/${shortId}):`;
+  return (currentDraft.includes(zhHeader) || currentDraft.includes(enHeader))
+    && handoffSummarySection(currentDraft) !== null;
 }
 
 function applyHandoffModeDraft(
@@ -780,24 +998,25 @@ function applyHandoffModeDraft(
   mode: HandoffCompressionMode,
 ): string {
   if (entry.sending || !isHandoffDraft(currentDraft, entry)) return currentDraft;
+  const english = isEnglishDraftText(currentDraft);
   const localBody = extractLastAssistantConclusion(entry.sourceState, 600);
   const detailedBody = buildDetailedHandoffSummary(entry.sourceState, 6);
   const grokBody = (entry.grokChildrenBlock ?? "") === handoffChildrenBlock(currentDraft, entry.children?.heading)
     && sameIdList(entry.grokChildIds ?? entry.selectedChildIds ?? [], entry.selectedChildIds ?? [])
     ? entry.grokSummary?.trim() || "" : "";
 
-  let heading = HANDOFF_SECTION_HEADINGS.local;
+  let heading = sectionHeadingFor("local", english);
   let body = localBody;
   if (mode === "grok") {
     if (grokBody) {
-      heading = HANDOFF_SECTION_HEADINGS.grok;
+      heading = sectionHeadingFor("grok", english);
       body = grokBody;
     } else {
-      heading = HANDOFF_SECTION_HEADINGS.local;
+      heading = sectionHeadingFor("local", english);
       body = localBody;
     }
   } else if (mode === "detailed") {
-    heading = HANDOFF_SECTION_HEADINGS.detailed;
+    heading = sectionHeadingFor("detailed", english);
     body = detailedBody || localBody;
   }
 
@@ -817,17 +1036,24 @@ export interface HandoffStoreState {
     sourceTitle: string;
     sourceMeta?: SessionMeta;
     sourceState?: SessionState;
+    targetEngine?: string;
     nextTask?: string;
     archiveSourceOnSend?: boolean;
     initialMode?: HandoffCompressionMode;
+    activeWorkflowWarning?: boolean;
   }) => void;
   setCompressionMode: (workspacePath: string, mode: HandoffCompressionMode) => void;
   setCompressionModel: (workspacePath: string, model: string) => void;
   setCompressionSelection: (workspacePath: string, selection: HandoffCompressionSelection) => void;
+  lowerCompressionEffort: (workspacePath: string, effort?: "low" | "medium") => void;
   setSelectedChildIds: (workspacePath: string, branchIds: string[]) => void;
   stopCompression: (workspacePath: string) => void;
   recompressSelectedChildren: (workspacePath: string) => void;
-  retryGrok: (workspacePath: string) => void;
+  retryGrok: (workspacePath: string, options?: { bypassCache?: boolean }) => void;
+  reinsertSummary: (workspacePath: string) => void;
+  fallbackToDetailed: (workspacePath: string) => void;
+  setTargetClaudeUltracode: (workspacePath: string, enabled: boolean) => void;
+  refreshPreflight: (workspacePath: string) => Promise<void>;
   setArchiveSourceOnSend: (workspacePath: string, enabled: boolean) => void;
   archiveSourceNow: (workspacePath: string) => Promise<void>;
   restoreSourceNow: (workspacePath: string) => Promise<void>;
@@ -836,15 +1062,197 @@ export interface HandoffStoreState {
   completeHandoffOnSend: (workspacePath: string, id: string) => void;
 }
 
+export const HANDOFF_PENDING_STORAGE_KEY = "ccgui.handoff.pending:v1";
+export const HANDOFF_LINEAGE_RECORDED_EVENT = "ccgui:handoff-lineage-recorded";
+
+export interface PendingHandoffLineageRecord {
+  sourceSessionId: string;
+  sourceEngine: string;
+  sourceWorkspacePath: string;
+  sourceTitle: string;
+  targetEngine: string;
+  targetWorkspacePath: string;
+  pendingKey: string;
+  runId?: string;
+}
+
+const pendingLineageByKey = new Map<string, PendingHandoffLineageRecord>();
+
+function persistHandoffLineageAndNotify(
+  record: PendingHandoffLineageRecord,
+  targetSessionId: string,
+): void {
+  if (typeof ipc.recordSessionHandoffLineage !== "function") return;
+  void Promise.resolve(
+    ipc.recordSessionHandoffLineage({
+      sourceSessionId: record.sourceSessionId,
+      sourceEngine: record.sourceEngine,
+      sourceWorkspacePath: record.sourceWorkspacePath,
+      sourceTitle: record.sourceTitle,
+      targetSessionId,
+      targetEngine: record.targetEngine,
+      targetWorkspacePath: record.targetWorkspacePath,
+    }),
+  )
+    .then(() => {
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent(HANDOFF_LINEAGE_RECORDED_EVENT, {
+            detail: {
+              sourceSessionId: record.sourceSessionId,
+              targetSessionId,
+            },
+          }),
+        );
+      }
+    })
+    .catch(() => {});
+}
+
+/**
+ * Record bidirectional session lineage (`source -> target`). When the backend
+ * has not assigned `targetSessionId` yet (Claude/Codex async session events),
+ * keep a lightweight watcher until the pending tab adopts its real session ID.
+ */
+export function recordPendingHandoffLineage(
+  record: PendingHandoffLineageRecord,
+  immediateTargetSessionId?: string | null,
+): void {
+  if (typeof ipc.recordSessionHandoffLineage !== "function") return;
+  if (immediateTargetSessionId) {
+    pendingLineageByKey.delete(record.pendingKey);
+    persistHandoffLineageAndNotify(record, immediateTargetSessionId);
+    return;
+  }
+  pendingLineageByKey.set(record.pendingKey, record);
+}
+
+function serializePendingHandoffEntry(entry: PendingHandoffSession): Omit<PendingHandoffSession, "sourceState"> {
+  const { sourceState: _omitState, ...rest } = entry;
+  return {
+    ...rest,
+    sending: false,
+    compressionRunning: false,
+    queuedRerunPending: false,
+    grokStatus: rest.grokStatus === "running" ? "idle" : rest.grokStatus,
+    grokStartedAt: rest.grokStatus === "running" ? null : rest.grokStartedAt,
+    grokProgress: null,
+    preflightStatus: rest.preflightStatus === "loading" ? "idle" : rest.preflightStatus,
+    childrenStatus: rest.childrenStatus === "loading" ? "ready" : rest.childrenStatus,
+  };
+}
+
+function deserializePendingHandoffs(raw: unknown): Record<string, PendingHandoffSession> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const result: Record<string, PendingHandoffSession> = {};
+  for (const [workspacePath, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!workspacePath || !value || typeof value !== "object" || Array.isArray(value)) continue;
+    const item = value as Partial<PendingHandoffSession>;
+    if (
+      typeof item.id !== "string" ||
+      typeof item.workspacePath !== "string" ||
+      typeof item.sourceEngine !== "string" ||
+      typeof item.sourceSessionId !== "string" ||
+      typeof item.sourceTitle !== "string" ||
+      typeof item.compressionModel !== "string" ||
+      !["grok", "local", "detailed"].includes(String(item.mode))
+    ) {
+      continue;
+    }
+    const targetEngine = typeof item.targetEngine === "string" && item.targetEngine
+      ? item.targetEngine
+      : item.sourceEngine;
+    result[workspacePath] = {
+      ...(item as PendingHandoffSession),
+      sourceState: undefined,
+      targetEngine,
+      sending: false,
+      compressionRunning: false,
+      queuedRerunPending: false,
+      draftStructureDetached: Boolean(item.draftStructureDetached),
+      preflight: item.preflight ?? null,
+      preflightStatus: item.preflight ? "ready" : "idle",
+      activeWorkflowWarning: Boolean(item.activeWorkflowWarning),
+      targetClaudeUltracode:
+        targetEngine === "claude"
+          ? typeof item.targetClaudeUltracode === "boolean"
+            ? item.targetClaudeUltracode
+            : false
+          : null,
+      grokStatus: item.grokStatus === "running" ? "idle" : (item.grokStatus ?? "idle"),
+      grokStartedAt: null,
+      grokProgress: null,
+    };
+  }
+  return result;
+}
+
+function persistPendingHandoffsToSessionStorage(byWorkspace: Record<string, PendingHandoffSession>): void {
+  if (typeof sessionStorage === "undefined") return;
+  try {
+    const entries = Object.entries(byWorkspace);
+    if (entries.length === 0) {
+      sessionStorage.removeItem(HANDOFF_PENDING_STORAGE_KEY);
+      return;
+    }
+    const serialized = Object.fromEntries(
+      entries.map(([workspacePath, entry]) => [workspacePath, serializePendingHandoffEntry(entry)]),
+    );
+    sessionStorage.setItem(HANDOFF_PENDING_STORAGE_KEY, JSON.stringify(serialized));
+  } catch {
+    // Restricted WebView or quota limits are non-fatal.
+  }
+}
+
+function readPendingHandoffsFromSessionStorage(): Record<string, PendingHandoffSession> {
+  if (typeof sessionStorage === "undefined") return {};
+  try {
+    const raw = sessionStorage.getItem(HANDOFF_PENDING_STORAGE_KEY);
+    if (!raw) return {};
+    return deserializePendingHandoffs(JSON.parse(raw));
+  } catch {
+    return {};
+  }
+}
+
 let handoffSeq = 0;
 let handoffRequestSeq = 0;
 const movingHandoffs = new Set<string>();
+const ultracodeUserToggled = new Set<string>();
+
+function applyPendingTabUltracode(workspacePath: string, enabled: boolean): void {
+  const key = sessionKey("claude", null, workspacePath);
+  useChatStore.setState((s) => {
+    const hasTab = s.openTabs.some(
+      (t) => t.engine === "claude" && t.sessionId === null && t.workspacePath === workspacePath,
+    );
+    if (!hasTab) return {};
+    const openTabs = s.openTabs.map((t) =>
+      t.engine === "claude" && t.sessionId === null && t.workspacePath === workspacePath
+        ? { ...t, claudeUltracode: enabled }
+        : t,
+    );
+    const active =
+      s.active && s.active.engine === "claude" && s.active.sessionId === null && s.active.workspacePath === workspacePath
+        ? { ...s.active, claudeUltracode: enabled }
+        : s.active;
+    persistTabs(openTabs, active);
+    const existingSession = s.bySession[key];
+    return {
+      openTabs,
+      active,
+      ...(existingSession
+        ? { bySession: { ...s.bySession, [key]: { ...existingSession, claudeUltracode: enabled } } }
+        : {}),
+    };
+  });
+}
 
 export const useHandoffStore = create<HandoffStoreState>((set, get) => {
   const requests = new Map<string, number>();
   const nativeFlights = new Set<string>();
   const activeFlightRequests = new Map<string, string>();
-  const queuedReruns = new Map<string, string>();
+  const queuedReruns = new Map<string, { handoffId: string; bypassCache?: boolean }>();
   runtimeCheckpoint.registerBlocker("session-handoff-compression", () => nativeFlights.size ? ["handoff-native-submission"] : []);
   const sourceIdentity = (entry: Pick<PendingHandoffSession, "workspacePath" | "sourceEngine" | "sourceSessionId">) =>
     JSON.stringify([entry.workspacePath, entry.sourceEngine, entry.sourceSessionId]);
@@ -857,7 +1265,7 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
   const insertCapturedChildren = (workspacePath: string, handoffId: string) => {
     const entry = get().byWorkspace[workspacePath];
     if (!entry || entry.id !== handoffId || entry.sending || entry.childrenApplied || !entry.children?.block) return;
-    const key = resolveHandoffTargetDraftKey(workspacePath, entry.sourceEngine);
+    const key = resolveHandoffTargetDraftKey(workspacePath, entry.targetEngine || entry.sourceEngine);
     const draft = useChatStore.getState().drafts[key] ?? "";
     const section = handoffSummarySection(draft);
     if (!isHandoffDraft(draft, entry) || !section
@@ -871,12 +1279,64 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
         : s;
     });
   };
-  const runGrokDistillation = (workspacePath: string, handoffId: string) => {
+  const runGrokDistillation = (
+    workspacePath: string,
+    handoffId: string,
+    options?: { bypassCache?: boolean; queueIfBusy?: boolean },
+  ) => {
     const entry = get().byWorkspace[workspacePath];
-    if (!entry || entry.id !== handoffId || entry.mode !== "grok" || entry.sending || entry.childrenStatus === "loading" || nativeFlights.has(sourceIdentity(entry))) return;
-    const draftKey = resolveHandoffTargetDraftKey(workspacePath, entry.sourceEngine);
+    if (!entry || entry.id !== handoffId || entry.mode !== "grok" || entry.sending || entry.childrenStatus === "loading") return;
+    const source = sourceIdentity(entry);
+    const draftKey = resolveHandoffTargetDraftKey(workspacePath, entry.targetEngine || entry.sourceEngine);
     const initialDraft = useChatStore.getState().drafts[draftKey] ?? "";
-    if (!isHandoffDraft(initialDraft, entry)) return;
+    if (!isHandoffDraft(initialDraft, entry)) {
+      set((s) => ({
+        byWorkspace: {
+          ...s.byWorkspace,
+          [workspacePath]: {
+            ...entry,
+            compressionRunning: nativeFlights.has(source),
+            queuedRerunPending: false,
+            draftStructureDetached: true,
+            grokStatus: "error",
+            grokError: i18n.t("chat.handoffDraftStructureChanged"),
+            grokStartedAt: null,
+            grokProgress: null,
+          },
+        },
+      }));
+      return;
+    }
+    if (nativeFlights.has(source)) {
+      if (!options?.queueIfBusy) return;
+      cancelSourceFlight(source);
+      queuedReruns.set(source, { handoffId, bypassCache: options.bypassCache });
+      const managedSummary = handoffSummarySection(initialDraft)?.snapshot;
+      set((s) => {
+        const cur = s.byWorkspace[workspacePath];
+        if (!cur || cur.id !== handoffId) return s;
+        return {
+          byWorkspace: {
+            ...s.byWorkspace,
+            [workspacePath]: {
+              ...cur,
+              compressionRunning: true,
+              compressionStopped: false,
+              compressionSelectionDirty: false,
+              queuedRerunPending: true,
+              draftStructureDetached: false,
+              grokStatus: "running",
+              grokStartedAt: cur.grokStartedAt ?? Date.now(),
+              grokDurationMs: null,
+              grokProgress: null,
+              grokError: null,
+              managedSummary,
+            },
+          },
+        };
+      });
+      return;
+    }
     const expectedChildren = handoffChildrenBlock(initialDraft, entry.children?.heading);
     // Only the untouched generated block can use the longer source excerpt.
     // Explicit re-distillation after an edit uses exactly the visible child text.
@@ -886,7 +1346,6 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
     const childContext = expectedChildren && expectedChildren === entry.children?.block.trim()
       ? entry.children.context : expectedChildren;
     const startedAt = Date.now();
-    const source = sourceIdentity(entry);
     const requestId = `handoff-req-${startedAt}-${++handoffRequestSeq}`;
     nativeFlights.add(source);
     activeFlightRequests.set(source, requestId);
@@ -896,7 +1355,19 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
     set((s) => ({
       byWorkspace: {
         ...s.byWorkspace,
-        [workspacePath]: { ...entry, compressionRunning: true, compressionStopped: false, grokStatus: "running", grokStartedAt: startedAt, grokDurationMs: null, grokError: null },
+        [workspacePath]: {
+          ...entry,
+          compressionRunning: true,
+          compressionStopped: false,
+          compressionSelectionDirty: false,
+          queuedRerunPending: false,
+          draftStructureDetached: false,
+          grokStatus: "running",
+          grokStartedAt: startedAt,
+          grokDurationMs: null,
+          grokProgress: null,
+          grokError: null,
+        },
       },
     }));
     const isCurrent = () => {
@@ -906,7 +1377,8 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
       return true;
     };
     const childrenUnchanged = () => {
-      const key = resolveHandoffTargetDraftKey(workspacePath, entry.sourceEngine);
+      const curTargetEngine = get().byWorkspace[workspacePath]?.targetEngine || entry.targetEngine || entry.sourceEngine;
+      const key = resolveHandoffTargetDraftKey(workspacePath, curTargetEngine);
       return handoffChildrenBlock(useChatStore.getState().drafts[key] ?? "", entry.children?.heading) === expectedChildren
         && sameIdList(get().byWorkspace[workspacePath]?.selectedChildIds ?? [], entry.selectedChildIds ?? []);
     };
@@ -921,9 +1393,12 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
       childBranchIds: selectedChildIds,
       compressionModel: entry.compressionModel,
       compressionSelection: entry.compressionSelection ?? legacyHandoffSelection(entry.compressionModel),
+      bypassCache: options?.bypassCache,
+      locale: handoffLocale(),
       getCurrentDraft: () => {
         if (!isCurrent() || get().byWorkspace[workspacePath]?.sending || !childrenUnchanged()) return "";
-        const key = resolveHandoffTargetDraftKey(workspacePath, entry.sourceEngine);
+        const curTargetEngine = get().byWorkspace[workspacePath]?.targetEngine || entry.targetEngine || entry.sourceEngine;
+        const key = resolveHandoffTargetDraftKey(workspacePath, curTargetEngine);
         const draft = useChatStore.getState().drafts[key] ?? "";
         return isHandoffDraft(draft, entry) ? draft : "";
       },
@@ -932,7 +1407,7 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
         if (!isCurrent()) return;
         const latest = get().byWorkspace[workspacePath];
         if (!latest || latest.sending || latest.mode !== "grok") return;
-        const key = resolveHandoffTargetDraftKey(workspacePath, entry.sourceEngine);
+        const key = resolveHandoffTargetDraftKey(workspacePath, latest.targetEngine || entry.sourceEngine);
         useChatStore.getState().setDraft(key, nextDraft);
         set((s) => {
           const cur = s.byWorkspace[workspacePath];
@@ -940,29 +1415,52 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
           return { byWorkspace: { ...s.byWorkspace, [workspacePath]: { ...cur, managedSummary: handoffSummarySection(nextDraft)?.snapshot } } };
         });
       },
-      onSuccess: (distilled) => {
+      onProgress: (progress) => {
         if (!isCurrent()) return;
-        const unchanged = childrenUnchanged();
-        const durationMs = Math.max(100, Date.now() - startedAt);
         set((s) => {
           const cur = s.byWorkspace[workspacePath];
-          if (!cur || cur.id !== handoffId) return s;
+          if (!cur || cur.id !== handoffId || cur.grokStatus !== "running") return s;
+          if (!nativeHandoffProgressAdvances(cur.grokProgress ?? undefined, progress)) return s;
           return {
             byWorkspace: {
               ...s.byWorkspace,
-              [workspacePath]: {
-                ...cur,
-                grokStatus: unchanged ? "done" : "stale",
-                grokSummary: unchanged ? distilled : null,
-                grokChildrenBlock: unchanged ? expectedChildren : undefined,
-                grokChildIds: unchanged ? [...(entry.selectedChildIds ?? [])] : undefined,
-                childrenSelectionModified: unchanged ? false : cur.childrenSelectionModified,
-                grokError: null,
-                grokDurationMs: durationMs,
-              },
+              [workspacePath]: { ...cur, grokProgress: progress },
             },
           };
         });
+      },
+      onSuccess: (distilled) => {
+        if (!isCurrent()) return;
+        const publish = (fingerprint?: string) => {
+          if (!isCurrent()) return;
+          const unchanged = childrenUnchanged();
+          if (unchanged && fingerprint && selectedChildIds) {
+            rememberGeneratedReturn({ id: handoffId, workspacePath, branchIds: selectedChildIds, fingerprint, createdAt: Date.now() });
+          }
+          const durationMs = Math.max(100, Date.now() - startedAt);
+          set((s) => {
+            const cur = s.byWorkspace[workspacePath];
+            if (!cur || cur.id !== handoffId) return s;
+            return {
+              byWorkspace: {
+                ...s.byWorkspace,
+                [workspacePath]: {
+                  ...cur,
+                  grokStatus: unchanged ? "done" : "stale",
+                  grokSummary: unchanged ? distilled : null,
+                  grokChildrenBlock: unchanged ? expectedChildren : undefined,
+                  grokChildIds: unchanged ? [...(selectedChildIds ?? [])] : undefined,
+                  childrenSelectionModified: unchanged ? false : cur.childrenSelectionModified,
+                  compressionSelectionDirty: false,
+                  grokError: null,
+                  grokDurationMs: durationMs,
+                },
+              },
+            };
+          });
+        };
+        if (selectedChildIds?.length && childrenUnchanged()) return summaryFingerprint(distilled).then(publish);
+        publish();
       },
       onError: (reason) => {
         if (!isCurrent()) return;
@@ -984,24 +1482,28 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
     }).finally(() => {
       nativeFlights.delete(source);
       if (activeFlightRequests.get(source) === requestId) activeFlightRequests.delete(source);
-      const queuedHandoffId = queuedReruns.get(source);
+      const queued = queuedReruns.get(source);
       queuedReruns.delete(source);
       set(s => {
         const byWorkspace = { ...s.byWorkspace };
         for (const [path, candidate] of Object.entries(byWorkspace)) {
-          if (sourceIdentity(candidate) === source && candidate.compressionRunning) byWorkspace[path] = { ...candidate, compressionRunning: false };
+          if (sourceIdentity(candidate) === source && (candidate.compressionRunning || candidate.queuedRerunPending)) {
+            byWorkspace[path] = { ...candidate, compressionRunning: false, queuedRerunPending: false };
+          }
         }
         return { byWorkspace };
       });
-      if (queuedHandoffId) {
-        const nextPath = Object.keys(get().byWorkspace).find((path) => get().byWorkspace[path]?.id === queuedHandoffId);
-        if (nextPath !== undefined) runGrokDistillation(nextPath, queuedHandoffId);
+      if (queued) {
+        const nextPath = Object.keys(get().byWorkspace).find((path) => get().byWorkspace[path]?.id === queued.handoffId);
+        if (nextPath !== undefined) {
+          runGrokDistillation(nextPath, queued.handoffId, { bypassCache: queued.bypassCache });
+        }
       }
     });
   };
 
   return {
-    byWorkspace: {},
+    byWorkspace: readPendingHandoffsFromSessionStorage(),
 
     moveHandoffToWorkspace: (workspacePath, targetWorkspacePath) => {
       const entry = get().byWorkspace[workspacePath];
@@ -1011,7 +1513,7 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
       if (workspacePath !== targetWorkspacePath && get().byWorkspace[targetWorkspacePath]) return false;
       if (workspacePath !== targetWorkspacePath && Object.entries(chat.drafts).some(([key, text]) =>
         parseDraftSessionKey(key)?.workspacePath === targetWorkspacePath && text.trim())) return false;
-      const key = resolveHandoffTargetDraftKey(workspacePath, entry.sourceEngine);
+      const key = resolveHandoffTargetDraftKey(workspacePath, entry.targetEngine || entry.sourceEngine);
       const parsed = parseDraftSessionKey(key);
       const draft = chat.drafts[key] ?? "";
       if (!parsed || !isHandoffDraft(draft, entry)) return false;
@@ -1024,12 +1526,17 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
       if (workspaceNotice) nextDraft = workspaceNotice + nextDraft;
       movingHandoffs.add(entry.id);
       try {
-        if (!chat.moveDraftToWorkspace(parsed.engine, workspacePath, targetWorkspacePath, nextDraft)) return false;
+        const origins = generatedReturnOrigins();
+        saveGeneratedReturnOrigins(origins.map(origin => origin.id === entry.id ? { ...origin, workspacePath: targetWorkspacePath } : origin));
+        if (!chat.moveDraftToWorkspace(parsed.engine, workspacePath, targetWorkspacePath, nextDraft)) {
+          saveGeneratedReturnOrigins(origins);
+          return false;
+        }
         if (workspacePath === targetWorkspacePath) return true;
         set((s) => {
           const byWorkspace = { ...s.byWorkspace };
           delete byWorkspace[workspacePath];
-          byWorkspace[targetWorkspacePath] = { ...entry, workspaceNotice };
+          byWorkspace[targetWorkspacePath] = { ...entry, targetEngine: parsed.engine, workspaceNotice };
           return { byWorkspace };
         });
         return true;
@@ -1045,13 +1552,21 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
       sourceTitle,
       sourceMeta,
       sourceState,
+      targetEngine: requestedTargetEngine,
       nextTask,
       archiveSourceOnSend = false,
       initialMode: requestedMode,
+      activeWorkflowWarning: requestedActiveWorkflowWarning,
     }) => {
       const preferences = readHandoffCompressionPreferences();
-      const previousId = get().byWorkspace[workspacePath]?.id;
-      if (previousId) requests.delete(previousId);
+      const previous = get().byWorkspace[workspacePath];
+      if (previous) {
+        requests.delete(previous.id);
+        ultracodeUserToggled.delete(previous.id);
+        const prevSource = sourceIdentity(previous);
+        queuedReruns.delete(prevSource);
+        cancelSourceFlight(prevSource);
+      }
       const initialMode = requestedMode ?? (preferences.enabled ? "grok" : "local");
       const id = `handoff-${++handoffSeq}-${Date.now()}`;
       const now = Date.now();
@@ -1064,10 +1579,106 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
         mode: initialMode,
       });
 
-      const chatState = useChatStore.getState();
-      const targetEngine = chatState.activeEngine || sourceEngine;
-      const preKey = sessionKey(targetEngine, null, workspacePath);
-      const existingDraft = chatState.drafts[preKey]?.trim() ?? "";
+      const chatBefore = useChatStore.getState();
+      const sourceTab =
+        chatBefore.openTabs.find(
+          (t) =>
+            t.engine === sourceEngine &&
+            t.sessionId === sourceSessionId &&
+            t.workspacePath === workspacePath,
+        ) ??
+        (chatBefore.active &&
+        chatBefore.active.engine === sourceEngine &&
+        chatBefore.active.sessionId === sourceSessionId &&
+        chatBefore.active.workspacePath === workspacePath
+          ? chatBefore.active
+          : undefined);
+
+      // Open the destination pending tab FIRST so workspace engine restrictions
+      // resolve before reading/merging any existing draft on that exact key.
+      chatBefore.startNewChat(workspacePath, requestedTargetEngine);
+      const chatAfter = useChatStore.getState();
+      const activeAfterStart = chatAfter.active;
+      const resolvedTargetEngine =
+        activeAfterStart &&
+        activeAfterStart.sessionId === null &&
+        activeAfterStart.workspacePath === workspacePath
+          ? activeAfterStart.engine
+          : requestedTargetEngine || chatBefore.activeEngine || sourceEngine;
+      const targetDraftKey = sessionKey(resolvedTargetEngine, null, workspacePath);
+
+      // Inherit source session configuration onto the pending tab when matching
+      // engine; for Claude destinations, explicitly set `claudeUltracode`
+      // (inheriting `true` only when source enabled it, otherwise `false` so
+      // quoted history containing "ultracode" cannot accidentally trigger workflows).
+      const sourceUltracode =
+        sourceEngine === "claude"
+          ? Boolean(sourceState?.claudeUltracode ?? sourceMeta?.claudeUltracode ?? sourceTab?.claudeUltracode)
+          : false;
+      const targetClaudeUltracode = resolvedTargetEngine === "claude" ? sourceUltracode : null;
+      const inheritedPatch: Partial<ActiveSession> = {};
+      if (resolvedTargetEngine === sourceEngine) {
+        const inheritedModel =
+          sourceTab?.model ||
+          resolveSessionModel(sourceTab ?? null, sourceState, undefined) ||
+          sourceMeta?.model ||
+          undefined;
+        if (inheritedModel) inheritedPatch.model = inheritedModel;
+        const inheritedEffort =
+          sourceTab?.effort ||
+          resolveSessionEffort(sourceTab ?? null, sourceState, undefined) ||
+          (sourceMeta?.effort as EffortLevel | undefined) ||
+          undefined;
+        if (inheritedEffort) inheritedPatch.effort = inheritedEffort as EffortLevel;
+        const inheritedProvider =
+          sourceTab?.provider ||
+          resolveSessionProvider(sourceTab ?? null, sourceState, undefined) ||
+          sourceMeta?.provider ||
+          undefined;
+        if (inheritedProvider) inheritedPatch.provider = inheritedProvider;
+        if (sourceTab?.claudeHaikuAssist !== undefined) {
+          inheritedPatch.claudeHaikuAssist = sourceTab.claudeHaikuAssist;
+        }
+      }
+      if (resolvedTargetEngine === "claude") {
+        inheritedPatch.claudeUltracode = targetClaudeUltracode === true;
+      }
+      const inheritedPermission = sourceState?.permissionOverride;
+      if (Object.keys(inheritedPatch).length > 0 || inheritedPermission) {
+        useChatStore.setState((s) => {
+          const matchesTarget = (t: ActiveSession) =>
+            t.engine === resolvedTargetEngine &&
+            t.sessionId === null &&
+            t.workspacePath === workspacePath;
+          const openTabs = Object.keys(inheritedPatch).length > 0
+            ? s.openTabs.map((t) => (matchesTarget(t) ? { ...t, ...inheritedPatch } : t))
+            : s.openTabs;
+          const active =
+            Object.keys(inheritedPatch).length > 0 && s.active && matchesTarget(s.active)
+              ? { ...s.active, ...inheritedPatch }
+              : s.active;
+          if (Object.keys(inheritedPatch).length > 0) persistTabs(openTabs, active);
+          const sessionPatch: Partial<SessionState> = {
+            ...(resolvedTargetEngine === "claude" ? { claudeUltracode: targetClaudeUltracode === true } : {}),
+            ...(inheritedPermission ? { permissionOverride: inheritedPermission } : {}),
+          };
+          const existingSession = s.bySession[targetDraftKey];
+          return {
+            openTabs,
+            active,
+            ...(Object.keys(sessionPatch).length > 0
+              ? {
+                  bySession: {
+                    ...s.bySession,
+                    [targetDraftKey]: { ...(existingSession ?? EMPTY_SESSION), ...sessionPatch },
+                  },
+                }
+              : {}),
+          };
+        });
+      }
+
+      const existingDraft = useChatStore.getState().drafts[targetDraftKey]?.trim() ?? "";
       const existingHeaderIdx = findHandoffHeaderIndex(existingDraft);
       const prefixDraft =
         existingHeaderIdx > 0
@@ -1076,17 +1687,35 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
             ? existingDraft
             : "";
       const mergedDraft = prefixDraft ? `${prefixDraft}\n\n${handoffText}` : handoffText;
-
-      chatState.startNewChat(workspacePath);
-      const activeAfterStart = useChatStore.getState().active;
-      const targetDraftKey = sessionKey(
-        activeAfterStart && activeAfterStart.sessionId === null && activeAfterStart.workspacePath === workspacePath
-          ? activeAfterStart.engine
-          : targetEngine,
-        null,
-        workspacePath,
-      );
       useChatStore.getState().setDraft(targetDraftKey, mergedDraft);
+
+      // When the user has never explicitly chosen a compression engine and
+      // Cursor is not installed, recommend an available installed engine without
+      // mutating global preferences or auto-enabling compression.
+      let compressionSelection = preferences.selection;
+      let compressionModel = preferences.model;
+      if (!hasExplicitHandoffPreferences() && compressionSelection.engine === "cursor") {
+        const installed = chatBefore.engines ?? [];
+        const cursorReady = installed.some((e) => e.id === "cursor" && e.enabled && e.available);
+        if (installed.length > 0 && !cursorReady) {
+          const recommended = recommendHandoffCompressionSelection(installed);
+          if (recommended) {
+            compressionSelection = recommended;
+            compressionModel = recommended.model;
+          }
+        }
+      }
+
+      const source = sourceIdentity({ workspacePath, sourceEngine, sourceSessionId });
+      const existingFlight = nativeFlights.has(source);
+      const willQueue = existingFlight && initialMode === "grok";
+      const activeWorkflowWarning =
+        requestedActiveWorkflowWarning ??
+        Boolean(
+          sourceState?.nativeTasks?.some(
+            (task) => task.kind === "local_workflow" && (task.status === "running" || task.status === "paused"),
+          ),
+        );
 
       const entry: PendingHandoffSession = {
         id,
@@ -1096,16 +1725,25 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
         sourceTitle,
         sourceMeta,
         sourceState,
+        targetEngine: resolvedTargetEngine,
         nextTask,
         mode: initialMode,
-        compressionModel: preferences.model,
-        compressionSelection: preferences.selection,
-        compressionRunning: nativeFlights.has(sourceIdentity({ workspacePath, sourceEngine, sourceSessionId })),
-        grokStatus: "idle",
+        compressionModel,
+        compressionSelection,
+        compressionSelectionDirty: false,
+        compressionRunning: existingFlight,
+        queuedRerunPending: willQueue,
+        draftStructureDetached: false,
+        preflight: null,
+        preflightStatus: "idle",
+        activeWorkflowWarning,
+        targetClaudeUltracode,
+        grokStatus: willQueue ? "running" : "idle",
         grokSummary: null,
         grokError: null,
-        grokStartedAt: null,
+        grokStartedAt: willQueue ? now : null,
         grokDurationMs: null,
+        grokProgress: null,
         archiveSourceOnSend,
         sourceArchived: false,
         createdAt: now,
@@ -1120,6 +1758,9 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
         },
       }));
 
+      // Kick off lightweight read-only preflight estimate in parallel.
+      void get().refreshPreflight(workspacePath);
+
       // If in-memory messages were empty, hydrate from SQLite so local/detailed modes also have rich content
       if ((!sourceState || sourceState.messages.length === 0) && typeof ipc.loadSessionPage === "function") {
         void ipc
@@ -1131,12 +1772,12 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
               messages: page.messages,
             };
             set((s) => {
-              const workspacePath = Object.keys(s.byWorkspace).find((path) => s.byWorkspace[path]?.id === id);
-              if (workspacePath === undefined) return s;
-              const cur = s.byWorkspace[workspacePath];
+              const curWorkspacePath = Object.keys(s.byWorkspace).find((path) => s.byWorkspace[path]?.id === id);
+              if (curWorkspacePath === undefined) return s;
+              const cur = s.byWorkspace[curWorkspacePath];
               if (!cur || cur.id !== id) return s;
               const updated: PendingHandoffSession = { ...cur, sourceState: hydratedState };
-              const key = resolveHandoffTargetDraftKey(workspacePath, sourceEngine);
+              const key = resolveHandoffTargetDraftKey(curWorkspacePath, cur.targetEngine || sourceEngine);
               const currentDraft = useChatStore.getState().drafts[key] ?? "";
               if (!cur.sending && (updated.mode !== "grok" || !updated.grokSummary)
                 && cur.managedSummary !== undefined
@@ -1150,7 +1791,7 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
               return {
                 byWorkspace: {
                   ...s.byWorkspace,
-                  [workspacePath]: updated,
+                  [curWorkspacePath]: updated,
                 },
               };
             });
@@ -1188,7 +1829,7 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
           } } };
         });
         insertCapturedChildren(targetPath, id);
-        runGrokDistillation(targetPath, id);
+        runGrokDistillation(targetPath, id, { queueIfBusy: true });
       })();
     },
 
@@ -1208,7 +1849,7 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
 
       const heading = entry.children?.heading ?? i18n.t("chat.handoffChildrenHeading");
       const nextChildren = buildHandoffChildrenForSelection(entry.childCandidates, nextSelectedIds, Date.now());
-      const key = resolveHandoffTargetDraftKey(workspacePath, entry.sourceEngine);
+      const key = resolveHandoffTargetDraftKey(workspacePath, entry.targetEngine || entry.sourceEngine);
       const currentDraft = useChatStore.getState().drafts[key] ?? "";
       let nextDraft = currentDraft;
       let childrenApplied = !nextChildren.block;
@@ -1231,6 +1872,7 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
         selectedChildIds: nextSelectedIds,
         childrenSelectionModified: true,
         compressionStopped: false,
+        queuedRerunPending: false,
         children: nextChildren,
         childrenApplied,
         grokSummary: null,
@@ -1239,6 +1881,7 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
         grokError: null,
         grokStatus: entry.mode === "grok" ? "idle" : entry.grokStatus,
         grokStartedAt: null,
+        grokProgress: null,
       };
 
       if (nextDraft !== currentDraft) {
@@ -1252,13 +1895,19 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
           [workspacePath]: updated,
         },
       }));
+      void get().refreshPreflight(workspacePath);
     },
 
     setCompressionMode: (workspacePath, mode) => {
       const entry = get().byWorkspace[workspacePath];
-      if (!entry || entry.sending || (mode === "grok" && nativeFlights.has(sourceIdentity(entry)))) return;
+      if (!entry || entry.sending || (mode === "grok" && nativeFlights.has(sourceIdentity(entry)) && !entry.compressionStopped)) return;
       const source = sourceIdentity(entry);
-      const updated: PendingHandoffSession = { ...entry, mode, compressionStopped: false };
+      const updated: PendingHandoffSession = {
+        ...entry,
+        mode,
+        compressionStopped: false,
+        compressionSelectionDirty: false,
+      };
       updated.compressionPreferenceError = !saveHandoffCompressionPreferences({
         enabled: mode === "grok", model: entry.compressionModel,
         selection: entry.compressionSelection ?? legacyHandoffSelection(entry.compressionModel),
@@ -1267,13 +1916,15 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
         queuedReruns.delete(source);
         requests.set(entry.id, (requests.get(entry.id) ?? 0) + 1);
         cancelSourceFlight(source);
+        updated.queuedRerunPending = false;
         updated.grokStatus = "idle";
         if (!nativeFlights.has(source)) updated.grokStartedAt = null;
+        updated.grokProgress = null;
         updated.grokError = null;
       } else if (entry.grokSummary) {
         updated.grokStatus = "done";
       }
-      const key = resolveHandoffTargetDraftKey(workspacePath, entry.sourceEngine);
+      const key = resolveHandoffTargetDraftKey(workspacePath, entry.targetEngine || entry.sourceEngine);
       const currentDraft = useChatStore.getState().drafts[key] ?? "";
       if (entry.grokSummary && ((entry.grokChildrenBlock ?? "") !== handoffChildrenBlock(currentDraft, entry.children?.heading)
         || !sameIdList(entry.grokChildIds ?? entry.selectedChildIds ?? [], entry.selectedChildIds ?? []))) {
@@ -1296,7 +1947,7 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
         useChatStore.getState().setDraft(key, nextDraft);
       }
 
-      if (shouldRun) runGrokDistillation(workspacePath, entry.id);
+      if (shouldRun) runGrokDistillation(workspacePath, entry.id, { queueIfBusy: entry.compressionStopped === true });
     },
 
     setCompressionModel: (workspacePath, rawModel) => {
@@ -1308,7 +1959,11 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
 
     setCompressionSelection: (workspacePath, selection) => {
       const entry = get().byWorkspace[workspacePath];
-      if (!entry || entry.sending || nativeFlights.has(sourceIdentity(entry)) || !isHandoffCompressionSelection(selection)) return;
+      if (!entry || entry.sending || !isHandoffCompressionSelection(selection)) return;
+      const source = sourceIdentity(entry);
+      // Lock model changes during an active running flight, but allow picking a
+      // new model immediately after the user explicitly stopped compression.
+      if (nativeFlights.has(source) && !entry.compressionStopped) return;
       const current = entry.compressionSelection ?? legacyHandoffSelection(entry.compressionModel);
       if (current.engine === selection.engine && current.model === selection.model
         && current.providerId === selection.providerId && current.effort === selection.effort) return;
@@ -1322,17 +1977,93 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
             compressionModel: selection.model,
             compressionSelection: { ...selection },
             compressionPreferenceError,
+            compressionSelectionDirty: entry.mode === "grok",
             grokStatus: "idle",
             grokSummary: null,
             grokError: null,
             grokStartedAt: null,
             grokDurationMs: null,
+            grokProgress: null,
           },
         },
       }));
       // Selecting a model does not authorize overwriting a hand-edited summary.
       // Keep managedSummary, unlike the explicit "refine again" action.
       // A changed route takes effect only on explicit generation/retry.
+    },
+
+    lowerCompressionEffort: (workspacePath, effort = "medium") => {
+      const entry = get().byWorkspace[workspacePath];
+      if (!entry || entry.sending || entry.mode !== "grok") return;
+      const current = entry.compressionSelection ?? legacyHandoffSelection(entry.compressionModel);
+      if (current.engine === "cursor" || current.effort === effort) return;
+      const nextSelection: HandoffCompressionSelection = { ...current, effort };
+      if (!isHandoffCompressionSelection(nextSelection)) return;
+      const compressionPreferenceError = !saveHandoffCompressionPreferences({
+        selection: nextSelection,
+        enabled: true,
+      });
+      const source = sourceIdentity(entry);
+      const key = resolveHandoffTargetDraftKey(workspacePath, entry.targetEngine || entry.sourceEngine);
+      const managedSummary = handoffSummarySection(useChatStore.getState().drafts[key] ?? "")?.snapshot;
+      requests.set(entry.id, (requests.get(entry.id) ?? 0) + 1);
+      if (nativeFlights.has(source)) {
+        cancelSourceFlight(source);
+        queuedReruns.set(source, { handoffId: entry.id, bypassCache: false });
+        set((s) => {
+          const cur = s.byWorkspace[workspacePath];
+          if (!cur || cur.id !== entry.id) return s;
+          return {
+            byWorkspace: {
+              ...s.byWorkspace,
+              [workspacePath]: {
+                ...cur,
+                compressionModel: nextSelection.model,
+                compressionSelection: { ...nextSelection },
+                compressionPreferenceError,
+                compressionSelectionDirty: false,
+                compressionStopped: false,
+                queuedRerunPending: true,
+                grokStatus: "running",
+                grokSummary: null,
+                grokError: null,
+                grokStartedAt: Date.now(),
+                grokDurationMs: null,
+                grokProgress: null,
+                managedSummary,
+              },
+            },
+          };
+        });
+        return;
+      }
+      queuedReruns.delete(source);
+      set((s) => {
+        const cur = s.byWorkspace[workspacePath];
+        if (!cur || cur.id !== entry.id) return s;
+        return {
+          byWorkspace: {
+            ...s.byWorkspace,
+            [workspacePath]: {
+              ...cur,
+              compressionModel: nextSelection.model,
+              compressionSelection: { ...nextSelection },
+              compressionPreferenceError,
+              compressionSelectionDirty: false,
+              compressionStopped: false,
+              queuedRerunPending: false,
+              grokStatus: "idle",
+              grokSummary: null,
+              grokError: null,
+              grokStartedAt: null,
+              grokDurationMs: null,
+              grokProgress: null,
+              managedSummary,
+            },
+          },
+        };
+      });
+      runGrokDistillation(workspacePath, entry.id);
     },
 
     stopCompression: (workspacePath) => {
@@ -1351,9 +2082,11 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
             [workspacePath]: {
               ...cur,
               compressionStopped: true,
+              queuedRerunPending: false,
               grokStatus: "idle",
               grokError: null,
               grokStartedAt: null,
+              grokProgress: null,
             },
           },
         };
@@ -1364,12 +2097,12 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
       const entry = get().byWorkspace[workspacePath];
       if (!entry || entry.sending || entry.mode !== "grok") return;
       const source = sourceIdentity(entry);
-      const key = resolveHandoffTargetDraftKey(workspacePath, entry.sourceEngine);
+      const key = resolveHandoffTargetDraftKey(workspacePath, entry.targetEngine || entry.sourceEngine);
       const managedSummary = handoffSummarySection(useChatStore.getState().drafts[key] ?? "")?.snapshot;
       if (nativeFlights.has(source)) {
         requests.set(entry.id, (requests.get(entry.id) ?? 0) + 1);
         cancelSourceFlight(source);
-        queuedReruns.set(source, entry.id);
+        queuedReruns.set(source, { handoffId: entry.id, bypassCache: false });
         set((s) => {
           const cur = s.byWorkspace[workspacePath];
           if (!cur || cur.id !== entry.id) return s;
@@ -1379,9 +2112,12 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
               [workspacePath]: {
                 ...cur,
                 compressionStopped: false,
+                compressionSelectionDirty: false,
+                queuedRerunPending: true,
                 grokStatus: "running",
                 grokError: null,
                 grokStartedAt: Date.now(),
+                grokProgress: null,
                 managedSummary,
               },
             },
@@ -1398,9 +2134,12 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
             [workspacePath]: {
               ...cur,
               compressionStopped: false,
+              compressionSelectionDirty: false,
+              queuedRerunPending: false,
               grokStatus: "idle",
               grokError: null,
               grokStartedAt: null,
+              grokProgress: null,
               managedSummary,
             },
           },
@@ -1409,10 +2148,18 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
       runGrokDistillation(workspacePath, entry.id);
     },
 
-    retryGrok: (workspacePath) => {
+    retryGrok: (workspacePath, options) => {
       const entry = get().byWorkspace[workspacePath];
-      if (!entry || entry.sending || entry.mode !== "grok" || nativeFlights.has(sourceIdentity(entry))) return;
-      const key = resolveHandoffTargetDraftKey(workspacePath, entry.sourceEngine);
+      if (!entry || entry.sending || entry.mode !== "grok") return;
+      const source = sourceIdentity(entry);
+      const bypassCache = options?.bypassCache ?? true;
+      // Preserve single-flight guard while the active generation is running normally.
+      if (nativeFlights.has(source)) {
+        if (entry.grokStatus === "running" && !entry.compressionStopped && !entry.queuedRerunPending) return;
+        runGrokDistillation(workspacePath, entry.id, { bypassCache, queueIfBusy: true });
+        return;
+      }
+      const key = resolveHandoffTargetDraftKey(workspacePath, entry.targetEngine || entry.sourceEngine);
       const managedSummary = handoffSummarySection(useChatStore.getState().drafts[key] ?? "")?.snapshot;
       set((s) => {
         const cur = s.byWorkspace[workspacePath];
@@ -1424,15 +2171,166 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
               ...cur,
               mode: "grok",
               compressionStopped: false,
+              compressionSelectionDirty: false,
+              queuedRerunPending: false,
               grokStatus: "idle",
               grokError: null,
               grokStartedAt: null,
+              grokProgress: null,
               managedSummary,
             },
           },
         };
       });
-      runGrokDistillation(workspacePath, entry.id);
+      runGrokDistillation(workspacePath, entry.id, { bypassCache });
+    },
+
+    reinsertSummary: (workspacePath) => {
+      const entry = get().byWorkspace[workspacePath];
+      if (!entry || entry.sending) return;
+      const key = resolveHandoffTargetDraftKey(workspacePath, entry.targetEngine || entry.sourceEngine);
+      const currentDraft = useChatStore.getState().drafts[key] ?? "";
+      let nextDraft: string;
+      if (isHandoffDraft(currentDraft, entry)) {
+        nextDraft = applyHandoffModeDraft(currentDraft, entry, entry.mode);
+      } else {
+        let rebuilt = buildSessionHandoffDraft({
+          title: entry.sourceTitle,
+          engine: entry.sourceEngine,
+          sessionId: entry.sourceSessionId,
+          state: entry.sourceState,
+          nextTask: currentDraft.trim() || entry.nextTask,
+          mode: entry.mode,
+          grokSummary: entry.grokSummary,
+        });
+        if (entry.children?.block) {
+          const spliced = spliceHandoffChildrenBlock(rebuilt, entry.children.heading, entry.children.block);
+          if (spliced) rebuilt = spliced;
+        }
+        nextDraft = entry.workspaceNotice ? `${entry.workspaceNotice}${rebuilt}` : rebuilt;
+      }
+      useChatStore.getState().setDraft(key, nextDraft);
+      const managedSummary = handoffSummarySection(nextDraft)?.snapshot;
+      set((s) => {
+        const cur = s.byWorkspace[workspacePath];
+        if (!cur || cur.id !== entry.id) return s;
+        const clearStructureErr = cur.grokError === i18n.t("chat.handoffDraftStructureChanged");
+        return {
+          byWorkspace: {
+            ...s.byWorkspace,
+            [workspacePath]: {
+              ...cur,
+              draftStructureDetached: false,
+              managedSummary,
+              ...(clearStructureErr ? { grokStatus: cur.grokSummary ? "done" : "idle", grokError: null } : {}),
+            },
+          },
+        };
+      });
+    },
+
+    fallbackToDetailed: (workspacePath) => {
+      const entry = get().byWorkspace[workspacePath];
+      if (!entry || entry.sending) return;
+      if (entry.draftStructureDetached) {
+        get().reinsertSummary(workspacePath);
+      }
+      get().setCompressionMode(workspacePath, "detailed");
+    },
+
+    setTargetClaudeUltracode: (workspacePath, enabled) => {
+      const entry = get().byWorkspace[workspacePath];
+      if (!entry || entry.sending || entry.targetEngine !== "claude") return;
+      ultracodeUserToggled.add(entry.id);
+      applyPendingTabUltracode(workspacePath, enabled);
+      set((s) => {
+        const cur = s.byWorkspace[workspacePath];
+        if (!cur || cur.id !== entry.id) return s;
+        return {
+          byWorkspace: {
+            ...s.byWorkspace,
+            [workspacePath]: {
+              ...cur,
+              targetClaudeUltracode: enabled,
+            },
+          },
+        };
+      });
+    },
+
+    refreshPreflight: async (workspacePath) => {
+      const entry = get().byWorkspace[workspacePath];
+      if (!entry || typeof ipc.inspectSessionHandoff !== "function") return;
+      const handoffId = entry.id;
+      set((s) => {
+        const cur = s.byWorkspace[workspacePath];
+        if (!cur || cur.id !== handoffId) return s;
+        return {
+          byWorkspace: {
+            ...s.byWorkspace,
+            [workspacePath]: { ...cur, preflightStatus: "loading" },
+          },
+        };
+      });
+      try {
+        const preflight = await ipc.inspectSessionHandoff({
+          engine: entry.sourceEngine,
+          sessionId: entry.sourceSessionId,
+          workspacePath: entry.sourceMeta?.workspacePath || entry.workspacePath,
+          ...(entry.selectedChildIds?.length ? { childBranchIds: entry.selectedChildIds } : {}),
+        });
+        if (!preflight || typeof preflight !== "object") {
+          const currentPath = Object.keys(get().byWorkspace).find((path) => get().byWorkspace[path]?.id === handoffId);
+          if (currentPath !== undefined) {
+            set((s) => {
+              const latest = s.byWorkspace[currentPath];
+              if (!latest || latest.id !== handoffId) return s;
+              return { byWorkspace: { ...s.byWorkspace, [currentPath]: { ...latest, preflightStatus: "idle" } } };
+            });
+          }
+          return;
+        }
+        const currentPath = Object.keys(get().byWorkspace).find((path) => get().byWorkspace[path]?.id === handoffId);
+        if (currentPath === undefined) return;
+        const cur = get().byWorkspace[currentPath];
+        if (!cur || cur.id !== handoffId) return;
+        const shouldInheritUltracode =
+          preflight.sourceClaudeUltracode === true &&
+          cur.targetEngine === "claude" &&
+          cur.targetClaudeUltracode === false &&
+          !ultracodeUserToggled.has(handoffId);
+        if (shouldInheritUltracode) {
+          applyPendingTabUltracode(currentPath, true);
+        }
+        set((s) => {
+          const latest = s.byWorkspace[currentPath];
+          if (!latest || latest.id !== handoffId) return s;
+          return {
+            byWorkspace: {
+              ...s.byWorkspace,
+              [currentPath]: {
+                ...latest,
+                preflight,
+                preflightStatus: "ready",
+                ...(shouldInheritUltracode ? { targetClaudeUltracode: true } : {}),
+              },
+            },
+          };
+        });
+      } catch {
+        const currentPath = Object.keys(get().byWorkspace).find((path) => get().byWorkspace[path]?.id === handoffId);
+        if (currentPath === undefined) return;
+        set((s) => {
+          const latest = s.byWorkspace[currentPath];
+          if (!latest || latest.id !== handoffId) return s;
+          return {
+            byWorkspace: {
+              ...s.byWorkspace,
+              [currentPath]: { ...latest, preflightStatus: "error" },
+            },
+          };
+        });
+      }
     },
 
     setArchiveSourceOnSend: (workspacePath, enabled) => {
@@ -1464,14 +2362,14 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
       await chatStore.archiveSession(meta);
       if (!useChatStore.getState().archivedSessionKeys[sessionKey(meta.engine, meta.sessionId, meta.workspacePath)]) return;
       set((s) => {
-        const workspacePath = Object.keys(s.byWorkspace).find((path) => s.byWorkspace[path]?.id === entry.id);
-        if (workspacePath === undefined) return s;
-        const cur = s.byWorkspace[workspacePath];
+        const curPath = Object.keys(s.byWorkspace).find((path) => s.byWorkspace[path]?.id === entry.id);
+        if (curPath === undefined) return s;
+        const cur = s.byWorkspace[curPath];
         if (!cur || cur.id !== entry.id) return s;
         return {
           byWorkspace: {
             ...s.byWorkspace,
-            [workspacePath]: {
+            [curPath]: {
               ...cur,
               sourceArchived: true,
               sourceMeta: meta,
@@ -1487,14 +2385,14 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
       await useChatStore.getState().restoreSession(entry.sourceMeta);
       if (useChatStore.getState().archivedSessionKeys[sessionKey(entry.sourceEngine, entry.sourceSessionId, entry.workspacePath)]) return;
       set((s) => {
-        const workspacePath = Object.keys(s.byWorkspace).find((path) => s.byWorkspace[path]?.id === entry.id);
-        if (workspacePath === undefined) return s;
-        const cur = s.byWorkspace[workspacePath];
+        const curPath = Object.keys(s.byWorkspace).find((path) => s.byWorkspace[path]?.id === entry.id);
+        if (curPath === undefined) return s;
+        const cur = s.byWorkspace[curPath];
         if (!cur || cur.id !== entry.id) return s;
         return {
           byWorkspace: {
             ...s.byWorkspace,
-            [workspacePath]: {
+            [curPath]: {
               ...cur,
               sourceArchived: false,
             },
@@ -1507,6 +2405,7 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
       const entry = get().byWorkspace[workspacePath];
       if (entry) {
         requests.delete(entry.id);
+        ultracodeUserToggled.delete(entry.id);
         const source = sourceIdentity(entry);
         queuedReruns.delete(source);
         cancelSourceFlight(source);
@@ -1539,6 +2438,7 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
       const entry = get().byWorkspace[workspacePath];
       if (!entry || entry.id !== id) return;
       requests.delete(entry.id);
+      ultracodeUserToggled.delete(entry.id);
       set((s) => {
         const next = { ...s.byWorkspace };
         delete next[workspacePath];
@@ -1559,8 +2459,150 @@ export const useHandoffStore = create<HandoffStoreState>((set, get) => {
   };
 });
 
+/** Convenience entry point for sidebar/header buttons to hand off any settled session. */
+export function startHandoffFromSession(
+  meta: SessionMeta,
+  options?: {
+    nextTask?: string;
+    archiveSourceOnSend?: boolean;
+    initialMode?: HandoffCompressionMode;
+    targetEngine?: string;
+  },
+): void {
+  const stateNow = useChatStore.getState();
+  const key = sessionKey(meta.engine, meta.sessionId, meta.workspacePath);
+  const sourceState = stateNow.bySession[key];
+  const activeWorkflowWarning = Boolean(
+    sourceState?.nativeTasks?.some(
+      (task) => task.kind === "local_workflow" && (task.status === "running" || task.status === "paused"),
+    ),
+  );
+  const title = meta.customTitle || meta.title || meta.sessionId.slice(0, 8);
+  useHandoffStore.getState().startHandoff({
+    workspacePath: meta.workspacePath,
+    sourceEngine: meta.engine,
+    sourceSessionId: meta.sessionId,
+    sourceTitle: title,
+    sourceMeta: meta,
+    sourceState,
+    targetEngine: options?.targetEngine,
+    nextTask: options?.nextTask,
+    archiveSourceOnSend: options?.archiveSourceOnSend ?? false,
+    initialMode: options?.initialMode,
+    activeWorkflowWarning,
+  });
+}
+
+// Keep sessionStorage synced so reloads restore the overlay card metadata.
+useHandoffStore.subscribe((state) => {
+  persistPendingHandoffsToSessionStorage(state.byWorkspace);
+});
+
+// Participate in live-update runtime checkpoints so pending handoffs survive renderer swaps.
+const unregisterHandoffCheckpoint = registerRuntimeCheckpointParticipant({
+  id: "session-handoff",
+  readiness: () => [],
+  capture: () => ({
+    version: 1,
+    byWorkspace: Object.fromEntries(
+      Object.entries(useHandoffStore.getState().byWorkspace).map(([path, entry]) => [
+        path,
+        serializePendingHandoffEntry(entry),
+      ]),
+    ),
+  }),
+  restore(value) {
+    const snapshot = value as { version?: unknown; byWorkspace?: unknown } | null;
+    if (snapshot?.version !== 1) return;
+    useHandoffStore.setState({ byWorkspace: deserializePendingHandoffs(snapshot.byWorkspace) });
+  },
+});
+if (import.meta.hot) import.meta.hot.dispose(unregisterHandoffCheckpoint);
+
+registerPendingHandoffTabGuard((workspacePath, engine) => {
+  const entry = useHandoffStore.getState().byWorkspace[workspacePath];
+  if (!entry) return false;
+  return engine === undefined || entry.targetEngine === engine;
+});
+
+registerHandoffResendInterceptor((tab, text) => {
+  if (tab.sessionId !== null) return null;
+  const entry = useHandoffStore.getState().byWorkspace[tab.workspacePath];
+  if (!entry || (entry.targetEngine !== tab.engine && !isHandoffDraft(text, entry))) return null;
+  const pendingKey = sessionKey(tab.engine, null, tab.workspacePath);
+  let admittedOriginId: string | undefined;
+  useHandoffStore.getState().setSending(tab.workspacePath, entry.id, true);
+  return {
+    hostUserRow: async (row) => {
+      admittedOriginId = await admitGeneratedHandoffReturn(entry, row.text, row.runId, tab.workspacePath);
+    },
+    onRunStarted: (result) => {
+      if (admittedOriginId) {
+        try { forgetGeneratedHandoffReturn(admittedOriginId); } catch { /* Best-effort cleanup. */ }
+      }
+      if (useHandoffStore.getState().byWorkspace[tab.workspacePath]?.id !== entry.id) return;
+      recordPendingHandoffLineage(
+        {
+          sourceSessionId: entry.sourceSessionId,
+          sourceEngine: entry.sourceEngine,
+          sourceWorkspacePath: entry.sourceMeta?.workspacePath || entry.workspacePath,
+          sourceTitle: entry.sourceTitle,
+          targetEngine: tab.engine,
+          targetWorkspacePath: tab.workspacePath,
+          pendingKey,
+          runId: result.runId,
+        },
+        result.sessionId,
+      );
+      useHandoffStore.getState().completeHandoffOnSend(tab.workspacePath, entry.id);
+      useChatStore.getState().setDraft(pendingKey, "");
+    },
+    onFinally: () => {
+      useHandoffStore.getState().setSending(tab.workspacePath, entry.id, false);
+    },
+  };
+});
+
 useChatStore.subscribe?.((state, prevState) => {
-  if (state.openTabs === prevState.openTabs) return;
+  // Flush deferred handoff lineage records once a pending tab adopts its native sessionId.
+  if (pendingLineageByKey.size > 0 && state.openTabs !== prevState.openTabs) {
+    for (const [pendingKey, rec] of [...pendingLineageByKey.entries()]) {
+      const resolved = resolveLiveSessionKey(pendingKey, state.openTabs);
+      if (resolved !== pendingKey && !resolved.startsWith("new:")) {
+        const slash = resolved.indexOf("/");
+        if (slash > 0) {
+          const targetSessionId = resolved.slice(slash + 1);
+          pendingLineageByKey.delete(pendingKey);
+          persistHandoffLineageAndNotify(rec, targetSessionId);
+        }
+      }
+    }
+  }
+
+  if (state.drafts !== prevState.drafts) {
+    try {
+      const origins = generatedReturnOrigins();
+      const retained = origins.filter(origin => movingHandoffs.has(origin.id) || !workspaceHasDraft(prevState.drafts, origin.workspacePath)
+        || workspaceHasDraft(state.drafts, origin.workspacePath));
+      if (retained.length !== origins.length) saveGeneratedReturnOrigins(retained);
+    } catch { /* Keep corrupt provenance so send admission reports the failure. */ }
+
+    const byWorkspace = useHandoffStore.getState().byWorkspace;
+    let patches: Record<string, PendingHandoffSession> | null = null;
+    for (const [workspacePath, entry] of Object.entries(byWorkspace)) {
+      if (!entry || entry.sending || movingHandoffs.has(entry.id)) continue;
+      const key = sessionKey(entry.targetEngine || entry.sourceEngine, null, workspacePath);
+      const draft = state.drafts[key] ?? "";
+      const detached = draft.length > 0 && !isHandoffDraft(draft, entry);
+      if (detached !== entry.draftStructureDetached) {
+        patches ??= { ...byWorkspace };
+        patches[workspacePath] = { ...entry, draftStructureDetached: detached };
+      }
+    }
+    if (patches) useHandoffStore.setState({ byWorkspace: patches });
+  }
+
+  if (state.openTabs === prevState.openTabs && state.active === prevState.active) return;
   const byWorkspace = useHandoffStore.getState().byWorkspace;
   for (const [workspacePath, entry] of Object.entries(byWorkspace)) {
     if (!entry || entry.sending || movingHandoffs.has(entry.id)) continue;
@@ -1584,8 +2626,45 @@ useChatStore.subscribe?.((state, prevState) => {
           }
         }
       }
+      continue;
     } else if (prevPendingTabs.length === 0 && nextPendingTabs.length > 0) {
       useHandoffStore.getState().dismissHandoff(workspacePath);
+      continue;
+    }
+
+    // Sync targetEngine & targetClaudeUltracode when the pending handoff tab is
+    // retargeted via CliMenu (`setActiveEngine`) or its Ultracode flag changes.
+    const ownerTab =
+      nextPendingTabs.find((t) => isHandoffDraft(state.drafts[sessionKey(t.engine, null, workspacePath)] ?? "", entry)) ??
+      nextPendingTabs.find((t) => t.engine === entry.targetEngine) ??
+      (nextPendingTabs.length === 1 ? nextPendingTabs[0] : undefined);
+    if (ownerTab) {
+      const nextEngine = ownerTab.engine;
+      const nextUltracode =
+        nextEngine === "claude"
+          ? typeof ownerTab.claudeUltracode === "boolean"
+            ? ownerTab.claudeUltracode
+            : entry.targetClaudeUltracode ?? false
+          : null;
+      if (nextEngine !== entry.targetEngine || nextUltracode !== entry.targetClaudeUltracode) {
+        if (nextEngine === "claude" && ownerTab.claudeUltracode === undefined) {
+          applyPendingTabUltracode(workspacePath, nextUltracode === true);
+        }
+        useHandoffStore.setState((s) => {
+          const cur = s.byWorkspace[workspacePath];
+          if (!cur || cur.id !== entry.id) return s;
+          return {
+            byWorkspace: {
+              ...s.byWorkspace,
+              [workspacePath]: {
+                ...cur,
+                targetEngine: nextEngine,
+                targetClaudeUltracode: nextUltracode,
+              },
+            },
+          };
+        });
+      }
     }
   }
 });

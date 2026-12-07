@@ -1,4 +1,5 @@
 import { cloneCheckpointValue, registerRuntimeCheckpointParticipant, type RuntimeCheckpointParticipant } from "@/lib/runtime-checkpoint";
+import { clearComposerPrediction, reconcileComposerPrediction } from "../composer-prediction";
 import type { ChatStore } from "./types";
 import { askLoops, type AskLoop } from "./ask-loop";
 import { captureEngineEventRuntime, restoreEngineEventRuntime, engineEventCheckpointBlockers } from "./engine-events";
@@ -7,11 +8,12 @@ import { sessionKey } from "./persistence";
 import { hostPendingKey } from "./host-pending-chat";
 import { hasReadableUsage } from "../usage";
 import { hasReloadableHistory, markReloadableHistory } from "./session-memory-cache";
+import { readPermissionPref } from "./permissions";
 
 const STATE_KEYS = [
   "workspaces", "sessions", "archivedSessionKeys", "engines", "active", "openTabs", "activeEngine", "permission",
   "efforts", "defaultClaudeUltracode", "ompServiceTier", "codexServiceTier", "models", "providers", "threadLimit",
-  "workspaceGroups", "workspaceAliases", "archivedWorkspaces", "sendShortcut", "thinkingAutoCollapse",
+  "workspaceGroups", "workspaceAliases", "archivedWorkspaces", "workspaceDeniedEngines", "sendShortcut", "thinkingAutoCollapse",
   "bySession", "streamingByKey", "retryingByKey", "unseen", "drafts", "pendingMention", "actionError",
 ] as const satisfies readonly (keyof ChatStore)[];
 type ChatData = Pick<ChatStore, (typeof STATE_KEYS)[number]>;
@@ -19,6 +21,10 @@ interface ChatCheckpoint {
   version: 1;
   /** Distinguishes caches captured after historical-source discovery was fixed. */
   archiveSourcesVersion?: 1;
+  /** Distinguishes caches captured after AGY session/load post-response replay drain was fixed. */
+  agyLoadDrainVersion?: 1;
+  /** Distinguishes caches captured after AGY history could decode protobuf fields numbered above 100. */
+  agyProtoFieldVersion?: 1;
   state: ChatData;
   stream: StreamRuntimeCheckpoint;
   events: ReturnType<typeof captureEngineEventRuntime>;
@@ -43,7 +49,8 @@ export function unreadableUsageKeys(state: Pick<ChatStore, "bySession" | "openTa
     if (!key || key.startsWith("new:") || seen.has(key)) return;
     seen.add(key);
     const session = state.bySession[key];
-    if (!session || session.streaming || session.messages.length === 0) return;
+    // The pending history reload also refreshes usage when the tab is read.
+    if (!session || session.streaming || session.historyReloadRequired || session.messages.length === 0) return;
     if (hasReadableUsage(session.usage)) return;
     keys.push(key);
   };
@@ -61,13 +68,33 @@ function parseCheckpoint(value: unknown): ChatCheckpoint {
     throw new Error("Invalid chat runtime checkpoint");
   }
   const state = candidate.state;
+  if (candidate.agyLoadDrainVersion !== undefined && candidate.agyLoadDrainVersion !== 1) {
+    throw new Error("Invalid AGY load drain checkpoint version");
+  }
+  if (candidate.agyProtoFieldVersion !== undefined && candidate.agyProtoFieldVersion !== 1) {
+    throw new Error("Invalid AGY proto field checkpoint version");
+  }
   if (candidate.reloadableSessionKeys !== undefined && (!Array.isArray(candidate.reloadableSessionKeys) ||
     candidate.reloadableSessionKeys.some(key => typeof key !== "string"))) throw new Error("Invalid reloadable session evidence");
+  if (!("workspaceDeniedEngines" in state)) {
+    state.workspaceDeniedEngines = {};
+  } else if (!object(state.workspaceDeniedEngines)) {
+    throw new Error("Invalid workspaceDeniedEngines in chat runtime checkpoint");
+  }
   if (!STATE_KEYS.every((key) => key in state) || !object(state.bySession) || !object(state.drafts) || !Array.isArray(state.openTabs) || !Array.isArray(state.sessions) || !Array.isArray(state.workspaces)) {
     throw new Error("Incomplete chat runtime checkpoint");
   }
   for (const [key, session] of Object.entries(state.bySession)) {
     if (!object(session) || !Array.isArray(session.messages) || !Array.isArray(session.queue) || typeof session.streaming !== "boolean" || typeof session.loading !== "boolean") {
+      throw new Error("Invalid checkpoint session");
+    }
+    if (
+      session.failedTurn !== undefined &&
+      session.failedTurn !== null &&
+      (!object(session.failedTurn) ||
+        typeof session.failedTurn.userSeq !== "number" ||
+        typeof session.failedTurn.error !== "string")
+    ) {
       throw new Error("Invalid checkpoint session");
     }
     if (session.hostTaskOrigin !== undefined) {
@@ -113,18 +140,38 @@ export function createChatCheckpointParticipant(store: ChatCheckpointStore, get:
       flushPendingStreams(store.setState);
       const state = Object.fromEntries(STATE_KEYS.map((key) => [key, store.getState()[key]])) as ChatData;
       const reloadableSessionKeys = Object.keys(state.bySession).filter(key => hasReloadableHistory(state.bySession[key]));
-      return cloneCheckpointValue({ version: 1, archiveSourcesVersion: 1, state, stream: captureStreamRuntime(), events: captureEngineEventRuntime(), asks: [...askLoops], reloadableSessionKeys });
+      return cloneCheckpointValue({
+        version: 1, archiveSourcesVersion: 1, agyLoadDrainVersion: 1, agyProtoFieldVersion: 1,
+        state, stream: captureStreamRuntime(), events: captureEngineEventRuntime(), asks: [...askLoops], reloadableSessionKeys,
+      });
     },
     restore(value) {
       const snapshot = parseCheckpoint(value);
       // Select only data keys. A malformed checkpoint cannot replace actions.
       const data = Object.fromEntries(STATE_KEYS.map((key) => [key, snapshot.state[key]])) as ChatData;
+      data.permission = readPermissionPref();
       for (const [key, session] of Object.entries(data.bySession)) {
         const sourceMessages = session.messages;
+        if (session.messages.some((m) => m.role === "grant" && !m.path && m.grant?.status === "pending")) {
+          session.messages = session.messages.map((m) =>
+            m.role === "grant" && !m.path && m.grant?.status === "pending"
+              ? { ...m, grant: { status: "blocked" } }
+              : m,
+          );
+        }
         // Legacy tool rows have neither their original event identity nor time.
         // Never guess where they belong; AGY's native history owns the saved
         // text. Keep the cache intact until the normal guarded read succeeds.
         if (snapshot.archiveSourcesVersion !== 1 && key.startsWith("agy/") && session.messages.some((m) => m.role === "tool")) {
+          session.historyReloadRequired = true;
+        }
+        // Pre-drain AGY sessions resumed across a compaction checkpoint could append
+        // prior turns' thoughts/text under a newly sent prompt while SQLite stayed clean.
+        if (snapshot.agyLoadDrainVersion !== 1 && key.startsWith("agy/") && session.messages.some((m) => m.role !== "user")) {
+          session.historyReloadRequired = true;
+        }
+        // Truncated replies can leave a cache containing only user rows.
+        if (snapshot.agyProtoFieldVersion !== 1 && key.startsWith("agy/") && session.messages.length > 0) {
           session.historyReloadRequired = true;
         }
         if (session.messages.some((m) => m.model === "<synthetic>")) {
@@ -167,6 +214,13 @@ export function createChatCheckpointParticipant(store: ChatCheckpointStore, get:
       restored.add(get);
       store.setState({ ...data, initialized: false });
       flushPendingStreams(store.setState);
+      for (const [key, session] of Object.entries(store.getState().bySession)) {
+        if (session.streaming || session.draftLaunching || session.interrupted || session.error || session.queue.length) {
+          clearComposerPrediction(key, { resetTurn: true });
+        } else if (!session.loading && !session.historyReloadRequired) {
+          reconcileComposerPrediction(key, session.messages);
+        }
+      }
     },
     resumed,
   };

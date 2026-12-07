@@ -73,11 +73,29 @@ export function matchSlashCommands(
   entries: SlashCommandEntry[],
   query: string,
   limit = SLASH_MENU_LIMIT,
+  engine?: string,
 ): SlashCommandEntry[] {
   const q = query.trim().toLowerCase();
-  if (!q) return entries.slice(0, limit);
+  const scoped = entries.filter(
+    (entry) => !entry.engine || (Boolean(engine) && entry.engine === engine),
+  );
+  // Deduplicate same-kind same-name entries across scoped vs shared sources,
+  // keeping user/disk commands ahead of engine-advertised defaults.
+  const deduped: SlashCommandEntry[] = [];
+  const indexByKey = new Map<string, number>();
+  for (const entry of scoped) {
+    const key = `${entry.kind}:${entry.name.toLowerCase()}`;
+    const existing = indexByKey.get(key);
+    if (existing === undefined) {
+      indexByKey.set(key, deduped.length);
+      deduped.push(entry);
+    } else if (deduped[existing].source === "engine" && entry.source !== "engine") {
+      deduped[existing] = entry;
+    }
+  }
+  if (!q) return deduped.slice(0, limit);
   const out: SlashCommandEntry[] = [];
-  for (const entry of entries) {
+  for (const entry of deduped) {
     if (
       entry.name.toLowerCase().includes(q) ||
       (entry.description ?? "").toLowerCase().includes(q)

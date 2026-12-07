@@ -10,6 +10,7 @@ pub mod cli_lifecycle;
 mod cli_plugins;
 mod cli_hooks;
 pub mod claude_quota;
+mod claude_profiles;
 pub mod codex_quota;
 pub mod codex_context_window;
 pub mod agy_quota;
@@ -17,10 +18,8 @@ pub mod agy_vertex_credits;
 pub mod cursor_quota;
 pub mod throughput_stats;
 pub mod computer_use;
-pub mod computer_use_ax;
 pub mod config;
 pub mod creator_skill;
-pub mod cu_overlay;
 pub mod db;
 mod development_profile;
 pub mod dsh_host;
@@ -29,6 +28,7 @@ pub mod event_sink;
 pub mod files;
 pub mod image_preview;
 pub mod workspace_projects;
+pub mod backdrop;
 pub mod fonts;
 pub mod git;
 pub mod git_worktree;
@@ -39,7 +39,10 @@ mod assistant_notices;
 #[cfg(feature = "test-harness")]
 pub use assistant_notices::native_fixture::run as run_assistant_notices_fixture;
 pub mod host_chat;
+pub mod peer_reply_outbox;
+pub mod chat_groups;
 pub mod leader;
+mod main_window_state;
 pub mod mcp;
 pub mod metrics;
 pub mod mission;
@@ -55,10 +58,12 @@ mod plugin_memory;
 mod plugin_conversations;
 mod session_sidebar;
 mod session_sidebar_host;
+mod session_spawn;
 mod plugin_images;
 mod plugin_windows;
 mod host_confirmation;
 mod task_workspace_access;
+pub mod workspace_engine_access;
 pub mod plugins;
 pub mod prompts;
 pub mod provider_files;
@@ -67,17 +72,21 @@ pub mod proxy;
 pub mod quit_guard;
 pub mod relay;
 mod runtime_events;
+pub(crate) mod collaboration_policy;
 mod task_worker;
 mod worker_host;
 mod worker_archive;
 mod handoff;
 mod live_update;
+mod task_shutdown;
+mod task_shutdown_activity;
 mod frontend_assets;
 pub mod settings;
 pub mod skills_hub;
 #[cfg(windows)]
 mod process_liveness;
 pub mod slash_commands;
+pub mod swarm;
 mod launch_protection;
 mod startup;
 #[cfg(windows)]
@@ -134,6 +143,13 @@ pub fn run() {
     // Protect both the installed launcher and retained self-update releases.
     // Service modes inherit the strict environment without opening a dialog.
     launch_protection::arm(&mode);
+    if mode == startup::Mode::AgyAcpService {
+        if let Err(error) = engine::agy_acp::service::run_stdio() {
+            eprintln!("[agy-acp] {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if mode == startup::Mode::WorkerRecovery {
         if let Err(error) = worker_host::run_recovery_stdio() {
             eprintln!("[worker-recovery] {error}");
@@ -160,17 +176,6 @@ pub fn run() {
     if mode == startup::Mode::HostChatMcp {
         if let Err(error) = host_chat::serve_stdio() {
             eprintln!("[host-chat] MCP server exited: {error}");
-            std::process::exit(1);
-        }
-        return;
-    }
-    // MCP server mode: engine CLIs spawn this binary as a computer-use MCP
-    // child process (`--mcp-config`). stdout is the protocol channel, so no
-    // Tauri runtime — and nothing that prints to stdout — may start here.
-    if mode == startup::Mode::ComputerUseMcp {
-        paths::ensure_dirs().expect("failed to create app home");
-        if let Err(error) = computer_use::mcp::serve_stdio() {
-            eprintln!("[computer-use] MCP server exited: {error}");
             std::process::exit(1);
         }
         return;
@@ -281,6 +286,9 @@ pub fn run() {
         )
         .setup(move |app| {
             let db = Arc::new(db::Db::open().expect("failed to open app db"));
+            if let Err(error) = peer_reply_outbox::recover(&db) {
+                eprintln!("[peer-reply-outbox] startup recovery failed: {error}");
+            }
             // Sweep per-send credential staging left behind by a crash.
             if !has_running_workers { engine::sweep_staging_dirs(); }
             // Explicit development profiles start empty; never import user data.
@@ -354,13 +362,12 @@ pub fn run() {
             codex_quota::install_events(app.handle());
             app.manage(Arc::clone(&agy_quota::STATE));
             agy_quota::install_events(app.handle());
-            // Virtual cursor overlay + its loopback control channel: the
-            // --computer-use-mcp child posts action targets here so the
-            // blue pointer can follow the agent.
-            development_profile::run_automatic(|| {
-            if let Err(error) = cu_overlay::init(app.handle()) {
-                eprintln!("[cu-overlay] init failed (overlay disabled): {error}");
+            // session_create provenance is enforced by the relay; its schema
+            // must exist before any chat run can adopt a session id.
+            if let Err(error) = session_spawn::init(Arc::clone(&app.state::<AppState>().db)) {
+                eprintln!("[session-spawn] init failed (session_create unavailable): {error}");
             }
+            development_profile::run_automatic(|| {
             if let Err(error) = leader::init(app.handle()) {
                 eprintln!("[leader] init failed (task tools unavailable): {error}");
             }
@@ -379,12 +386,13 @@ pub fn run() {
             tauri::async_runtime::block_on(worker_host::initialize(app.handle(), running_workers))
                 .map_err(std::io::Error::other)?;
             if let Err(error) = tauri::async_runtime::block_on(
-                app.state::<AppState>().agy_acp.start_desktop_broker(),
+                app.state::<AppState>().agy_acp.ensure_broker_service(),
             ) {
-                eprintln!("[agy-acp] broker listener init failed (falling back to local pool): {error}");
+                eprintln!("[agy-acp] independent broker unavailable (falling back to task-local pool): {error}");
             }
             if restored { worker_host::set_paused(true); }
             tauri::async_runtime::block_on(handoff::restore_sources()).map_err(std::io::Error::other)?;
+            development_profile::run_automatic(worker_host::spawn_archive_cleanup);
             app.manage(metrics::MetricsState::load().map_err(std::io::Error::other)?);
             // Keep the pairing key from lingering: while the switch is on, a
             // fresh code is minted every ten minutes and broadcast.
@@ -449,22 +457,35 @@ pub fn run() {
                 });
             }
             // 窗口在 setup 末尾创建（tauri.conf.json 不再声明 windows），这样能按持久化
-            // 设置决定装饰：Windows 可选仿 mac 自绘标题栏（decorations=false + shadow，
+            // 设置决定装饰：Windows 可选隐藏系统标题栏（decorations=false + shadow，
             // 保留 DWM 阴影与四边缩放），macOS 保持 Overlay + 系统原生红绿灯（与原配置
             // 一致）。放在 manage(state) 之后：窗口一开始加载前端就会 invoke 命令，
             // 状态必须已经就位。设置改动需重启应用。
             #[cfg(target_os = "windows")]
             let settings = settings::read_settings().unwrap_or_default();
+            let saved_window_state = main_window_state::peek_saved_state();
+            #[cfg(feature = "test-harness")]
+            let fixture_mode = test_harness::runtime_fixture_enabled();
+            #[cfg(not(feature = "test-harness"))]
+            let fixture_mode = false;
+            let hide_for_restore = !fixture_mode && saved_window_state.is_some();
             let mut window_builder = tauri::WebviewWindowBuilder::new(
                 app,
                 "main",
                 tauri::WebviewUrl::App("index.html".into()),
             )
             .title("CC GUI")
-            .inner_size(1400.0, 900.0)
-            .min_inner_size(900.0, 600.0);
-            #[cfg(feature = "test-harness")]
-            if test_harness::runtime_fixture_enabled() { window_builder = window_builder.visible(false); }
+            .inner_size(
+                main_window_state::DEFAULT_INNER_WIDTH,
+                main_window_state::DEFAULT_INNER_HEIGHT,
+            )
+            .min_inner_size(
+                main_window_state::MIN_INNER_WIDTH,
+                main_window_state::MIN_INNER_HEIGHT,
+            );
+            if fixture_mode || hide_for_restore {
+                window_builder = window_builder.visible(false);
+            }
             if let Some(directory) = development_profile::webview_dir() {
                 #[cfg(not(target_os = "macos"))]
                 {
@@ -496,6 +517,12 @@ pub fn run() {
             let _main_window = window_builder
                 .build()
                 .expect("failed to create main window");
+            main_window_state::restore_and_enable(&_main_window, saved_window_state);
+            #[cfg(windows)]
+            metrics::webview_profiler::install(&_main_window);
+            if hide_for_restore {
+                let _ = _main_window.show();
+            }
             #[cfg(feature = "test-harness")]
             test_harness::install_runtime_fixture_bridge(app.handle(), &_main_window)
                 .map_err(std::io::Error::other)?;
@@ -525,7 +552,9 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            main_window_state::handle_window_event(window, event);
             if matches!(event, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {
+                task_shutdown::cancel_on_window_close(window.label());
                 // CloseRequested is important: detached close waits for the
                 // action queue, whose current Handoff may await this dialog.
                 host_confirmation::cancel_parent(window.app_handle(), window.label());
@@ -562,7 +591,6 @@ pub fn run() {
                     plugin_caps::kill_all_tracked_children();
                     tauri::async_runtime::block_on(terminal::kill_all(&state.terminals));
                     computer_use::disarm_esc(&window.app_handle());
-                    cu_overlay::shutdown();
                 }
             }
         })
@@ -597,6 +625,11 @@ pub fn run() {
             assistant_notices::assistant_notices_attach,
             assistant_notices::assistant_notices_sync,
             assistant_notices::assistant_notices_list,
+            assistant_notices::debate_window::assistant_notices_open_debate,
+            assistant_notices::debate_window::assistant_notices_debate_current,
+            assistant_notices::debate_window::assistant_notices_debate_close,
+            assistant_notices::debate_window::assistant_notices_debate_size,
+            assistant_notices::assistant_notices_debate_presented,
             assistant_notices::assistant_notices_history,
             assistant_notices::assistant_notices_read,
             assistant_notices::assistant_notices_pin,
@@ -618,13 +651,30 @@ pub fn run() {
             host_chat::host_chat_ledger_get,
             host_chat::host_chat_ledger_set,
             host_chat::host_chat_ledger_delete,
+            peer_reply_outbox::peer_reply_register,
+            peer_reply_outbox::peer_reply_commit,
+            peer_reply_outbox::peer_reply_list,
+            peer_reply_outbox::peer_reply_consume_sync,
+            peer_reply_outbox::peer_reply_claim,
+            peer_reply_outbox::peer_reply_resolve,
+            peer_reply_outbox::peer_reply_user_action,
+            peer_reply_outbox::peer_thread_admit,
+            peer_reply_outbox::peer_thread_list,
+            peer_reply_outbox::peer_thread_adjust_budget,
+            peer_reply_outbox::peer_mute_list,
+            peer_reply_outbox::peer_mute_set,
+            session_spawn::session_spawn_report,
+            session_spawn::session_origin_promote,
             leader::task_snapshot,
-            task_workspace_access::list_task_workspace_access,
-            task_workspace_access::grant_task_workspace_access,
-            task_workspace_access::revoke_task_workspace_access,
+            collaboration_policy::cards::collaboration_dispatch_cards,
+            collaboration_policy::cards::collaboration_resolve_dispatch,
             leader::parent_wakeup::task_parent_wakeups,
             leader::parent_wakeup::task_claim_parent_wakeup,
+            leader::parent_wakeup::task_claim_parent_wakeups_batch,
+            leader::return_budget::task_admit_handoff_return,
             leader::parent_wakeup::task_resolve_parent_wakeup,
+            leader::parent_wakeup::task_resolve_parent_wakeups_batch,
+            leader::parent_wakeup::task_deliver_managed_parent_wakeup,
             leader::task_branch_action,
             leader::task_delete_branch,
             leader::task_resolve_cost_approval,
@@ -635,8 +685,24 @@ pub fn run() {
             leader::task_group_action,
             leader::task_group_archive_checked,
             leader::task_subtree_archive_checked,
+            chat_groups::chat_group_snapshot,
+            chat_groups::chat_group_add_member,
+            chat_groups::chat_group_remove_member,
+            chat_groups::chat_group_set_anchor,
+            chat_groups::chat_group_archive,
+            chat_groups::chat_group_restore,
             // config
             config::get_cli_config,
+            claude_profiles::onboarding::claude_profile_create,
+            claude_profiles::onboarding::claude_profile_discover,
+            claude_profiles::onboarding::claude_profile_scan,
+            claude_profiles::onboarding::claude_profile_register,
+            claude_profiles::onboarding::claude_profile_login_command,
+            claude_profiles::onboarding::claude_profile_open_powershell,
+            claude_profiles::onboarding::claude_profile_check_login,
+            claude_profiles::claude_profile_discard_draft,
+            claude_profiles::claude_profile_rename,
+            claude_profiles::claude_profile_forget,
             claude_quota::claude_quota_read,
             codex_quota::codex_quota_read,
             codex_context_window::codex_context_window_read,
@@ -675,8 +741,9 @@ pub fn run() {
             settings::update_app_settings,
             settings::update_cursor_model_selection,
             settings::set_window_theme,
-            // uploaded font files (设置 → 外观 字体行)
+            // uploaded font files (设置 → 外观 字体行) & custom chat backdrop image
             fonts::read_font_file,
+            backdrop::read_backdrop_image,
             // desktop pet
             pets::pet_list,
             pets::pet_import,
@@ -794,12 +861,16 @@ pub fn run() {
             app_cache::summarize_session_handoff,
             app_cache::cancel_session_handoff,
             app_cache::handoff_full_history_supported,
+            app_cache::inspect_session_handoff,
+            app_cache::record_session_handoff_lineage,
+            app_cache::get_session_handoff_lineage,
             handoff_progress::handoff_progress_supported,
             app_cache::inspect_app_cache,
             app_cache::prune_app_cache,
             history::reader::remember_session_model,
             history::reader::remember_session_effort,
             history::reader::remember_claude_ultracode,
+            history::reader::remember_codex_session_service_tier,
             history::reader::remember_session_provider,
             history::reader::rescan_sessions,
             history::reader::list_workspaces,
@@ -838,6 +909,9 @@ pub fn run() {
             files::list_file_index,
             // composer `/` slash-command picker
             slash_commands::list_slash_commands,
+            // Antigravity CLI native `/swarm` live board reader
+            swarm::agy_swarm_snapshot,
+            swarm::agy_swarm_member_transcript,
             // bundled plugin-development skill (created via the plugin hub's
             // 创建插件 entry; idempotent per-engine install)
             creator_skill::creator_skill_install,
@@ -890,6 +964,7 @@ pub fn run() {
             open_app::open_custom_program,
             open_app::get_program_icon,
             open_app::reveal_in_file_manager,
+            open_app::open_local_video,
             // terminal
             terminal::terminal_open,
             terminal::terminal_write,
@@ -897,7 +972,11 @@ pub fn run() {
             terminal::terminal_close,
             // metrics
             metrics::app_metrics,
+            task_shutdown::task_shutdown_status,
+            task_shutdown::task_shutdown_set,
+            task_shutdown::task_shutdown_poll,
             metrics::performance_diagnostics,
+            metrics::performance_diagnostics_checkpoint,
             metrics::performance_diagnostics_enabled,
             metrics::performance_diagnostics_set_enabled,
             // plugin capability egress (network:/exec: manifest grants)

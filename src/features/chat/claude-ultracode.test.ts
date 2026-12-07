@@ -119,14 +119,17 @@ describe("Claude Ultracode session state", () => {
     await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
     const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
     expect(useChatStore.getState().bySession[DRAFT].liveLaunch?.claudeUltracode).toBe(true);
+    const applied = { enabled: true, requested: true, available: true };
+    handleEngineEvents([{ runId, sessionId: null, engine: "claude", seq: 1, kind: "claude_ultracode", data: applied }], deps());
     await useChatStore.getState().setClaudeUltracode(false);
-    if (route === "event") handleEngineEvents([{ runId, sessionId: null, engine: "claude", seq: 1, kind: "session", data: native.sessionId }], deps());
+    if (route === "event") handleEngineEvents([{ runId, sessionId: null, engine: "claude", seq: 2, kind: "session", data: native.sessionId }], deps());
     finish({ runId, sessionId: native.sessionId });
     await sending;
     await flush();
     expect(ipc.rememberClaudeUltracode).toHaveBeenLastCalledWith(native.sessionId, false);
     expect(useChatStore.getState().bySession[KEY].claudeUltracode).toBe(false);
     expect(useChatStore.getState().bySession[KEY].liveLaunch?.claudeUltracode).toBe(true);
+    expect(useChatStore.getState().bySession[KEY].claudeUltracodeApplied).toMatchObject({ runId, ...applied });
     expect(useChatStore.getState().active?.claudeUltracode).toBeUndefined();
   });
 

@@ -14,6 +14,7 @@ import { useChatStore } from "../store";
 import { sessionKey, type ActiveSession } from "../store/persistence";
 import { PANEL_TOGGLE_CLASSES } from "../panel-toggle-classes";
 import { McpCommandPanel } from "@/features/mcp/McpCommandPanel";
+import { SwarmBoardModal } from "@/features/swarm/SwarmBoardModal";
 import { composerBridgeRef, registerPaneComposerRef } from "./composer-bridge";
 import { useDragSource, useOptionalSplitDrag } from "./drag";
 import { installSplitSync, useSplitStore } from "./store";
@@ -122,9 +123,10 @@ export function SplitLayout({
   return (
     <>
       {body}
-      {/* `/mcp` 面板是全局单例（读全局 active 的引擎）：放在分屏层渲染一次，
+      {/* `/mcp` 与 `/swarm board` 面板均为全局单例：放在分屏层渲染一次，
           否则每个格子的对话都会挂一份，打开时叠成多层。 */}
       <McpCommandPanel />
+      <SwarmBoardModal />
     </>
   );
 }

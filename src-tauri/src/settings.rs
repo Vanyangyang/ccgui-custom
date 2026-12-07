@@ -20,13 +20,115 @@ pub struct WorkspaceGroup {
     pub copies_folder: Option<String>,
 }
 
+/// 主对话画布背景预设与 DIY 配置（设置 → 通用 → 对话背景）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatBackdropSettings {
+    #[serde(default = "default_chat_backdrop_preset")]
+    pub preset: String,
+    #[serde(default = "default_chat_backdrop_opacity")]
+    pub opacity: u8,
+    #[serde(default = "default_chat_backdrop_speed")]
+    pub speed: u8,
+    #[serde(default = "default_chat_backdrop_scale")]
+    pub scale: u8,
+    #[serde(default = "default_chat_backdrop_scrim")]
+    pub scrim: u8,
+    #[serde(default = "default_chat_backdrop_color_mode")]
+    pub color_mode: String,
+    #[serde(default = "default_chat_backdrop_color_palette")]
+    pub color_palette: String,
+    #[serde(default = "default_chat_backdrop_custom_color")]
+    pub custom_color: String,
+    #[serde(default = "default_chat_backdrop_custom_secondary_color")]
+    pub custom_secondary_color: String,
+    #[serde(default)]
+    pub image_file: String,
+    #[serde(default = "default_chat_backdrop_blur")]
+    pub blur: u8,
+    #[serde(default = "default_chat_backdrop_fit")]
+    pub fit: String,
+    #[serde(default = "default_chat_backdrop_parallax")]
+    pub parallax: bool,
+    #[serde(default = "default_chat_backdrop_scope")]
+    pub scope: String,
+    #[serde(default = "default_chat_backdrop_glass_style")]
+    pub glass_style: String,
+    #[serde(default = "default_chat_backdrop_position")]
+    pub position_x: u8,
+    #[serde(default = "default_chat_backdrop_position")]
+    pub position_y: u8,
+    #[serde(default = "default_chat_backdrop_zoom")]
+    pub zoom: u8,
+    #[serde(default = "default_chat_backdrop_brightness")]
+    pub brightness: u8,
+    #[serde(default = "default_chat_backdrop_contrast")]
+    pub contrast: u8,
+    #[serde(default = "default_chat_backdrop_saturation")]
+    pub saturation: u8,
+    #[serde(default = "default_chat_backdrop_vignette")]
+    pub vignette: u8,
+    #[serde(default = "default_chat_backdrop_adaptive_tint")]
+    pub adaptive_tint: bool,
+    #[serde(default = "default_chat_backdrop_reading_surface")]
+    pub reading_surface: bool,
+    #[serde(default)]
+    pub recent_images: Vec<String>,
+}
+
+impl Default for ChatBackdropSettings {
+    fn default() -> Self {
+        Self {
+            preset: default_chat_backdrop_preset(),
+            opacity: default_chat_backdrop_opacity(),
+            speed: default_chat_backdrop_speed(),
+            scale: default_chat_backdrop_scale(),
+            scrim: default_chat_backdrop_scrim(),
+            color_mode: default_chat_backdrop_color_mode(),
+            color_palette: default_chat_backdrop_color_palette(),
+            custom_color: default_chat_backdrop_custom_color(),
+            custom_secondary_color: default_chat_backdrop_custom_secondary_color(),
+            image_file: String::new(),
+            blur: default_chat_backdrop_blur(),
+            fit: default_chat_backdrop_fit(),
+            parallax: default_chat_backdrop_parallax(),
+            scope: default_chat_backdrop_scope(),
+            glass_style: default_chat_backdrop_glass_style(),
+            position_x: default_chat_backdrop_position(),
+            position_y: default_chat_backdrop_position(),
+            zoom: default_chat_backdrop_zoom(),
+            brightness: default_chat_backdrop_brightness(),
+            contrast: default_chat_backdrop_contrast(),
+            saturation: default_chat_backdrop_saturation(),
+            vignette: default_chat_backdrop_vignette(),
+            adaptive_tint: default_chat_backdrop_adaptive_tint(),
+            reading_surface: default_chat_backdrop_reading_surface(),
+            recent_images: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     #[serde(default = "default_theme")]
     pub theme: String,
-    /// Windows 标题栏样式："native"（系统原生）| "mac"（仿 mac 自绘标题栏 +
-    /// 三色按钮）。仅 Windows 生效；macOS 固定系统原生红绿灯（Overlay）。
+    /// Built-in visual style preset ("mist" | "warm" | "aurora" | "classic").
+    /// None defaults to "mist" on the frontend while keeping settings.json lean.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_preset: Option<String>,
+    /// Built-in accent ramp ("blue" | "indigo" | "violet" | "teal" | "emerald" | "amber").
+    /// None defaults to "blue".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<String>,
+    /// 主对话画布背景预设与 DIY 配置；None 表示采用前端默认（科技像素波）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_backdrop: Option<ChatBackdropSettings>,
+    /// 黑红剪贴（`black-red`）侧栏选中任务/会话行的本地随机背景图路径列表。
+    #[serde(default)]
+    pub black_red_selected_row_images: Vec<String>,
+    /// Windows 标题栏样式："native"（系统原生）| "mac"（自定义窗口控件，沿用旧值）。
+    /// macOS 固定使用系统原生按钮（Overlay）。
     /// 窗口在启动时按此值创建，改动需重启应用。
     #[serde(default = "default_titlebar")]
     pub titlebar: String,
@@ -41,6 +143,11 @@ pub struct AppSettings {
     /// 已归档 section; the record and its sessions stay intact.
     #[serde(default)]
     pub archived_workspaces: Vec<String>,
+    /// Per-workspace denied engines (`workspace_id -> [engine_id]`).
+    /// Denied engines cannot execute or receive side-calls for that workspace,
+    /// and observe a stealth view where the workspace and its chats are absent.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub workspace_denied_engines: HashMap<String, Vec<String>>,
     /// Enabled built-in catalog agents (设置 → 智能体 内置目录 tab + composer
     /// `#` picker). Normalized by agent_catalog (sorted, deduped,
     /// `agency-agents:`-prefixed); unknown ids are inert.
@@ -62,6 +169,16 @@ pub struct AppSettings {
     /// Cursor requires a saved list of concrete models for every send.
     #[serde(default)]
     pub leader_allowed_models: HashMap<String, Option<Vec<String>>>,
+    /// Accelerated defaults for new native Codex tasks using allowed models.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub leader_codex_service_tiers: HashMap<String, String>,
+    /// Explicit Claude account for automated launches (`task_spawn` and
+    /// `session_create`). None follows the global Claude default channel;
+    /// `__local_settings_json__` pins the native local account; a
+    /// `__claude_profile__<uuid>` pins that managed account (failing closed if
+    /// removed or unavailable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_claude_account: Option<String>,
     #[serde(default = "default_claude_efforts", deserialize_with = "deserialize_default_efforts")]
     pub default_efforts: HashMap<String, String>,
     /// Independent Claude Ultracode default, supplied explicitly by chat clients.
@@ -70,7 +187,7 @@ pub struct AppSettings {
     /// Per-app OMP OpenAI tier override; None preserves native CLI settings.
     #[serde(default)]
     pub omp_openai_service_tier: Option<String>,
-    /// Per-app Codex Fast override (`service_tier`); None preserves ~/.codex.
+    /// Per-app Codex speed override (`service_tier`); None preserves ~/.codex.
     #[serde(default)]
     pub codex_service_tier: Option<String>,
     /// Codex config/session home (`CODEX_HOME`). None keeps ~/.codex, or a
@@ -152,6 +269,8 @@ pub struct AppSettings {
     pub toggle_sidebar_shortcut: Option<String>,
     #[serde(default = "default_toggle_side_panel_shortcut")]
     pub toggle_side_panel_shortcut: Option<String>,
+    #[serde(default = "default_open_swarm_board_shortcut")]
+    pub open_swarm_board_shortcut: Option<String>,
     #[serde(default = "default_save_file_shortcut")]
     pub save_file_shortcut: Option<String>,
     #[serde(default = "default_open_settings_shortcut")]
@@ -184,6 +303,10 @@ pub struct AppSettings {
     /// Auto-start the DSH host at app launch; None = on (`!= Some(false)`).
     #[serde(default)]
     pub dsh_auto_start: Option<bool>,
+    /// Allow agents to start independent root chats with the host
+    /// `session_create` tool; None = on (`!= Some(false)`).
+    #[serde(default)]
+    pub session_create_enabled: Option<bool>,
     /// Global network proxy switch; applied to this process's env so spawned
     /// children (engine CLIs, terminals, dsh host) inherit it. On by default.
     #[serde(default = "default_system_proxy_enabled")]
@@ -223,6 +346,10 @@ pub struct AppSettings {
     /// Independent naming effort. None = Claude xhigh, other engines low; unsupported models omit it.
     #[serde(default, deserialize_with = "crate::auto_title::config::optional_string")]
     pub auto_title_effort: Option<String>,
+    /// Independent Codex model for composer prediction. None follows native
+    /// Codex config, then the app's Codex default; never changes chat or naming.
+    #[serde(default, deserialize_with = "crate::composer_prediction::optional_model_setting")]
+    pub composer_prediction_model: Option<String>,
     /// Per-engine binary overrides. flatten keeps the legacy flat shape
     /// (`"claudeBin": …`) the frontend depends on; keys stay camelCase and
     /// unknown extra fields round-trip untouched.
@@ -271,6 +398,9 @@ fn default_toggle_sidebar_shortcut() -> Option<String> {
 }
 fn default_toggle_side_panel_shortcut() -> Option<String> {
     Some("cmd+shift+e".to_string())
+}
+fn default_open_swarm_board_shortcut() -> Option<String> {
+    Some("alt+s".to_string())
 }
 fn default_save_file_shortcut() -> Option<String> {
     Some("cmd+s".to_string())
@@ -340,6 +470,299 @@ fn normalize_sidebar_chat_list_mode(settings: &mut AppSettings) {
     };
 }
 
+fn default_chat_backdrop_preset() -> String {
+    "aurora-silk".to_string()
+}
+
+fn default_chat_backdrop_opacity() -> u8 {
+    82
+}
+
+fn default_chat_backdrop_speed() -> u8 {
+    65
+}
+
+fn default_chat_backdrop_scale() -> u8 {
+    55
+}
+
+fn default_chat_backdrop_scrim() -> u8 {
+    36
+}
+
+fn default_chat_backdrop_color_mode() -> String {
+    "palette".to_string()
+}
+
+fn default_chat_backdrop_color_palette() -> String {
+    "aurora-borealis".to_string()
+}
+
+fn default_chat_backdrop_custom_color() -> String {
+    "#06b6d4".to_string()
+}
+
+fn default_chat_backdrop_custom_secondary_color() -> String {
+    "#ec4899".to_string()
+}
+
+fn default_chat_backdrop_blur() -> u8 {
+    0
+}
+
+fn default_chat_backdrop_fit() -> String {
+    "cover".to_string()
+}
+
+fn default_chat_backdrop_parallax() -> bool {
+    true
+}
+
+fn default_chat_backdrop_scope() -> String {
+    "window".to_string()
+}
+
+fn default_chat_backdrop_glass_style() -> String {
+    "frosted".to_string()
+}
+
+fn default_chat_backdrop_position() -> u8 {
+    50
+}
+
+fn default_chat_backdrop_zoom() -> u8 {
+    100
+}
+
+fn default_chat_backdrop_brightness() -> u8 {
+    100
+}
+
+fn default_chat_backdrop_contrast() -> u8 {
+    100
+}
+
+fn default_chat_backdrop_saturation() -> u8 {
+    108
+}
+
+fn default_chat_backdrop_vignette() -> u8 {
+    28
+}
+
+fn default_chat_backdrop_adaptive_tint() -> bool {
+    true
+}
+
+fn default_chat_backdrop_reading_surface() -> bool {
+    true
+}
+
+const MAX_RECENT_BACKDROP_IMAGES: usize = 12;
+
+fn normalize_hex_color(raw: &str, fallback: fn() -> String) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() == 7
+        && trimmed.starts_with('#')
+        && trimmed[1..].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        trimmed.to_ascii_lowercase()
+    } else {
+        fallback()
+    }
+}
+
+fn normalize_chat_backdrop(backdrop: &mut ChatBackdropSettings) {
+    backdrop.preset = match backdrop.preset.trim().to_ascii_lowercase().as_str() {
+        "none" => "none".to_string(),
+        "aurora-silk" | "aurora-mesh" | "silk-ribbons" => "aurora-silk".to_string(),
+        "mesh-prism" => "mesh-prism".to_string(),
+        "ink-wash" => "ink-wash".to_string(),
+        "bayer-wave" | "pixel-wave" | "bayer-dither" | "flickering-grid" => {
+            "bayer-wave".to_string()
+        }
+        "synth-horizon" | "blueprint-grid" | "swiss-cross" | "topographic" => {
+            "synth-horizon".to_string()
+        }
+        "komorebi" => "komorebi".to_string(),
+        "matrix-rain" => "matrix-rain".to_string(),
+        "starfield-nebula" | "dot-constellation" => "starfield-nebula".to_string(),
+        "custom-image" => "custom-image".to_string(),
+        _ => default_chat_backdrop_preset(),
+    };
+    backdrop.opacity = backdrop.opacity.clamp(10, 100);
+    backdrop.speed = backdrop.speed.clamp(0, 200);
+    backdrop.scale = backdrop.scale.clamp(20, 100);
+    backdrop.scrim = backdrop.scrim.clamp(0, 100);
+    backdrop.color_mode = match backdrop.color_mode.trim().to_ascii_lowercase().as_str() {
+        "accent" => "accent".to_string(),
+        "custom" => "custom".to_string(),
+        "palette" => "palette".to_string(),
+        _ => default_chat_backdrop_color_mode(),
+    };
+    backdrop.color_palette = match backdrop.color_palette.trim().to_ascii_lowercase().as_str() {
+        "aurora-borealis" => "aurora-borealis".to_string(),
+        "cyber-neon" => "cyber-neon".to_string(),
+        "sunset-bloom" => "sunset-bloom".to_string(),
+        "amber-forest" => "amber-forest".to_string(),
+        "midnight-pulse" => "midnight-pulse".to_string(),
+        "obsidian-gold" => "obsidian-gold".to_string(),
+        _ => default_chat_backdrop_color_palette(),
+    };
+    backdrop.custom_color =
+        normalize_hex_color(&backdrop.custom_color, default_chat_backdrop_custom_color);
+    backdrop.custom_secondary_color = normalize_hex_color(
+        &backdrop.custom_secondary_color,
+        default_chat_backdrop_custom_secondary_color,
+    );
+    let cleaned_image = backdrop.image_file.trim();
+    backdrop.image_file = if cleaned_image.chars().any(|c| matches!(c, '\0' | '\r' | '\n'))
+        || is_disallowed_row_image_scheme(cleaned_image)
+    {
+        String::new()
+    } else {
+        cleaned_image.to_string()
+    };
+    backdrop.blur = backdrop.blur.clamp(0, 24);
+    backdrop.fit = match backdrop.fit.trim().to_ascii_lowercase().as_str() {
+        "contain" => "contain".to_string(),
+        "repeat" => "repeat".to_string(),
+        _ => default_chat_backdrop_fit(),
+    };
+    backdrop.scope = match backdrop.scope.trim().to_ascii_lowercase().as_str() {
+        "conversation" => "conversation".to_string(),
+        _ => default_chat_backdrop_scope(),
+    };
+    backdrop.glass_style = match backdrop.glass_style.trim().to_ascii_lowercase().as_str() {
+        "clear" => "clear".to_string(),
+        "velvet" => "velvet".to_string(),
+        _ => default_chat_backdrop_glass_style(),
+    };
+    backdrop.position_x = backdrop.position_x.clamp(0, 100);
+    backdrop.position_y = backdrop.position_y.clamp(0, 100);
+    backdrop.zoom = backdrop.zoom.clamp(100, 180);
+    backdrop.brightness = backdrop.brightness.clamp(50, 140);
+    backdrop.contrast = backdrop.contrast.clamp(70, 140);
+    backdrop.saturation = backdrop.saturation.clamp(50, 160);
+    backdrop.vignette = backdrop.vignette.clamp(0, 100);
+
+    let mut seen = std::collections::HashSet::new();
+    let mut cleaned_recent = Vec::with_capacity(backdrop.recent_images.len().min(MAX_RECENT_BACKDROP_IMAGES));
+    for raw in backdrop.recent_images.drain(..) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_BLACK_RED_SELECTED_ROW_IMAGE_PATH_LEN
+            || trimmed.chars().any(|c| matches!(c, '\0' | '\r' | '\n'))
+            || is_disallowed_row_image_scheme(trimmed)
+        {
+            continue;
+        }
+        let dedup_key = if cfg!(windows) {
+            trimmed.replace('\\', "/").to_ascii_lowercase()
+        } else {
+            trimmed.to_string()
+        };
+        if seen.insert(dedup_key) {
+            cleaned_recent.push(trimmed.to_string());
+            if cleaned_recent.len() >= MAX_RECENT_BACKDROP_IMAGES {
+                break;
+            }
+        }
+    }
+    backdrop.recent_images = cleaned_recent;
+}
+
+pub const MAX_BLACK_RED_SELECTED_ROW_IMAGES: usize = 24;
+const MAX_BLACK_RED_SELECTED_ROW_IMAGE_PATH_LEN: usize = 4096;
+
+fn is_disallowed_row_image_scheme(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.starts_with("http:")
+        || lower.starts_with("https:")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("file:")
+        || lower.starts_with("javascript:")
+}
+
+fn black_red_row_image_dedupe_key(path: &str) -> String {
+    let slashed = path.replace('\\', "/");
+    let bytes = slashed.as_bytes();
+    let is_windows_abs = (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/')
+        || slashed.starts_with("//");
+    if is_windows_abs {
+        slashed.to_ascii_lowercase()
+    } else {
+        slashed
+    }
+}
+
+fn normalize_black_red_selected_row_images(paths: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(paths.len().min(MAX_BLACK_RED_SELECTED_ROW_IMAGES));
+    for raw in paths.iter() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_BLACK_RED_SELECTED_ROW_IMAGE_PATH_LEN
+            || trimmed.chars().any(|c| matches!(c, '\0' | '\r' | '\n'))
+            || is_disallowed_row_image_scheme(trimmed)
+        {
+            continue;
+        }
+        let key = black_red_row_image_dedupe_key(trimmed);
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+            if out.len() >= MAX_BLACK_RED_SELECTED_ROW_IMAGES {
+                break;
+            }
+        }
+    }
+    *paths = out;
+}
+
+fn normalize_appearance_settings(settings: &mut AppSettings) {
+    settings.theme = match settings.theme.trim().to_ascii_lowercase().as_str() {
+        "light" => "light".to_string(),
+        "dark" => "dark".to_string(),
+        "system" => "system".to_string(),
+        _ => default_theme(),
+    };
+    settings.theme_preset = match settings
+        .theme_preset
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("mist") => Some("mist".to_string()),
+        Some("warm") => Some("warm".to_string()),
+        Some("aurora") => Some("aurora".to_string()),
+        Some("obsidian") => Some("obsidian".to_string()),
+        Some("classic") => Some("classic".to_string()),
+        Some("black-red") => Some("black-red".to_string()),
+        _ => None,
+    };
+    settings.accent_color = match settings
+        .accent_color
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("blue") => Some("blue".to_string()),
+        Some("indigo") => Some("indigo".to_string()),
+        Some("violet") => Some("violet".to_string()),
+        Some("teal") => Some("teal".to_string()),
+        Some("emerald") => Some("emerald".to_string()),
+        Some("amber") => Some("amber".to_string()),
+        _ => None,
+    };
+    if let Some(ref mut backdrop) = settings.chat_backdrop {
+        normalize_chat_backdrop(backdrop);
+    }
+    normalize_black_red_selected_row_images(&mut settings.black_red_selected_row_images);
+}
+
 /// Random 8-character pairing key: no vowels and no look-alikes, so it can
 /// be read out loud and typed on a phone without ambiguity.
 pub fn generate_pair_key() -> String {
@@ -395,10 +818,15 @@ impl Default for AppSettings {
 
         Self {
             theme: default_theme(),
+            theme_preset: None,
+            accent_color: None,
+            chat_backdrop: None,
+            black_red_selected_row_images: Vec::new(),
             titlebar: default_titlebar(),
             workspace_groups: Vec::new(),
             workspace_aliases: HashMap::new(),
             archived_workspaces: Vec::new(),
+            workspace_denied_engines: HashMap::new(),
             enabled_builtin_agent_ids: Vec::new(),
             web_auth_enabled: false,
             web_auth_key: None,
@@ -411,6 +839,8 @@ impl Default for AppSettings {
             custom_models: HashMap::new(),
             custom_model_labels: HashMap::new(),
             leader_allowed_models: HashMap::new(),
+            leader_codex_service_tiers: HashMap::new(),
+            leader_claude_account: None,
             default_efforts,
             default_claude_ultracode: false,
             omp_openai_service_tier: None,
@@ -432,6 +862,7 @@ impl Default for AppSettings {
             toggle_terminal_shortcut: default_toggle_terminal_shortcut(),
             toggle_sidebar_shortcut: default_toggle_sidebar_shortcut(),
             toggle_side_panel_shortcut: default_toggle_side_panel_shortcut(),
+            open_swarm_board_shortcut: default_open_swarm_board_shortcut(),
             save_file_shortcut: default_save_file_shortcut(),
             open_settings_shortcut: default_open_settings_shortcut(),
             increase_ui_scale_shortcut: default_increase_ui_scale_shortcut(),
@@ -443,6 +874,7 @@ impl Default for AppSettings {
             dsh_host: None,
             dsh_port: None,
             dsh_auto_start: None,
+            session_create_enabled: None,
             system_proxy_enabled: default_system_proxy_enabled(),
             system_proxy_url: default_system_proxy_url(),
             launch_proxy_protection_enabled: None,
@@ -454,6 +886,7 @@ impl Default for AppSettings {
             auto_title_engine: None,
             auto_title_model: None,
             auto_title_effort: None,
+            composer_prediction_model: None,
             bin_overrides: HashMap::new(),
         }
     }
@@ -465,6 +898,22 @@ impl AppSettings {
             .get(&bin_override_key(engine))
             .and_then(Value::as_str)
     }
+}
+
+pub(crate) fn normalize_leader_claude_account(
+    value: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(trimmed) = value.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed == crate::config::LOCAL_PROVIDER_ID
+        || trimmed
+            .strip_prefix(crate::claude_profiles::PREFIX)
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+    {
+        return Ok(Some(trimmed.to_owned()));
+    }
+    Err("leaderClaudeAccount must be empty, __local_settings_json__, or a valid Claude account ID".into())
 }
 
 /// Keep exact model IDs (including aliases) and user order: the first entry is
@@ -617,6 +1066,7 @@ pub fn read_settings() -> Result<AppSettings, String> {
     remove_retired_connection_settings(&mut settings);
     normalize_pet_settings(&mut settings);
     normalize_sidebar_chat_list_mode(&mut settings);
+    normalize_appearance_settings(&mut settings);
     crate::auto_title::config::normalize(&mut settings);
     if settings.launch_proxy_protection_enabled.is_none()
         && crate::launch_protection::resolve_launch_proxy_protection_enabled(&settings)
@@ -926,9 +1376,11 @@ pub fn update_cursor_model_selection<R: tauri::Runtime>(
 }
 
 fn remove_retired_connection_settings(settings: &mut AppSettings) {
-    // Flattened extension fields must not keep the retired service switch alive.
+    // Flattened extension fields must not keep retired controls alive.
     settings.bin_overrides.remove("spellcastConnectionEnabled");
     settings.bin_overrides.remove("spellcastConnectionGeneration");
+    settings.bin_overrides.remove("agyAutoCompactOverrideEnabled");
+    settings.bin_overrides.remove("agyAutoCompactOverride");
 }
 
 /// Validate + persist + apply. The public command keeps reporting rejected
@@ -957,11 +1409,27 @@ fn persist_settings_to(
     settings: &mut AppSettings,
     path: &std::path::Path,
 ) -> Result<Option<String>, String> {
-    settings.leader_allowed_models = normalize_leader_allowed_models(&settings.leader_allowed_models)?;
+    let leader_allowed_models = normalize_leader_allowed_models(&settings.leader_allowed_models)?;
+    if settings.leader_codex_service_tiers.values().any(|tier| !matches!(tier.as_str(), "priority" | "ultrafast")) {
+        return Err("leaderCodexServiceTiers must contain only priority or ultrafast values".into());
+    }
+    let allowed_codex_models = leader_allowed_models.get("codex").and_then(Option::as_ref);
+    settings.leader_codex_service_tiers.retain(|model, _| {
+        allowed_codex_models.is_some_and(|models| models.contains(model))
+    });
+    settings.leader_allowed_models = leader_allowed_models;
+    settings.leader_claude_account =
+        normalize_leader_claude_account(settings.leader_claude_account.as_deref())?;
+    settings.workspace_denied_engines =
+        crate::workspace_engine_access::normalize_map(&settings.workspace_denied_engines);
     remove_retired_connection_settings(settings);
     normalize_pet_settings(settings);
     normalize_sidebar_chat_list_mode(settings);
+    normalize_appearance_settings(settings);
     crate::auto_title::config::normalize(settings);
+    settings.composer_prediction_model = crate::composer_prediction::configured_prediction_model(
+        settings.composer_prediction_model.as_deref(),
+    )?;
     if settings.launch_proxy_protection_enabled.is_none()
         && crate::launch_protection::resolve_launch_proxy_protection_enabled(settings)
     {
@@ -977,7 +1445,7 @@ fn persist_settings_to(
     if settings
         .codex_service_tier
         .as_deref()
-        .is_some_and(|tier| !matches!(tier, "default" | "priority"))
+        .is_some_and(|tier| !crate::engine::valid_codex_service_tier(tier))
     {
         return Err("Invalid Codex service tier".to_string());
     }
@@ -1255,6 +1723,32 @@ mod tests {
     }
 
     #[test]
+    fn leader_codex_speed_settings_round_trip_only_selected_models() {
+        let scratch = Scratch::new();
+        let path = scratch.path("settings.json");
+        let legacy: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(legacy.leader_codex_service_tiers.is_empty());
+        let mut settings: AppSettings = serde_json::from_value(serde_json::json!({
+            "leaderAllowedModels": {"codex": ["gpt-6.2-sol", "gpt-6.2-astra"]},
+            "leaderCodexServiceTiers": {"gpt-6.2-sol": "ultrafast", "gpt-6.2-astra": "priority", "removed": "priority"}
+        })).unwrap();
+        persist_settings_to(&mut settings, &path).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let restored: AppSettings = serde_json::from_str(&written).unwrap();
+        assert_eq!(restored.leader_codex_service_tiers, HashMap::from([
+            ("gpt-6.2-sol".into(), "ultrafast".into()),
+            ("gpt-6.2-astra".into(), "priority".into()),
+        ]));
+        settings.leader_codex_service_tiers.insert("gpt-6.2-sol".into(), "unknown".into());
+        assert!(persist_settings_to(&mut settings, &path).unwrap_err().contains("leaderCodexServiceTiers"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+        settings.leader_codex_service_tiers = restored.leader_codex_service_tiers;
+        settings.leader_allowed_models.insert("codex".into(), None);
+        persist_settings_to(&mut settings, &path).unwrap();
+        assert!(settings.leader_codex_service_tiers.is_empty());
+    }
+
+    #[test]
     fn leader_model_policy_normalizes_exact_ids_preserving_fallback_order() {
         let settings: AppSettings = serde_json::from_value(serde_json::json!({
             "leaderAllowedModels":{"claude":[" opus ","sonnet[1m]","opus","Sonnet","提供商/model","\u{feff}sonnet","sonnet\u{0085}"],"codex":[]}
@@ -1333,6 +1827,69 @@ mod tests {
             assert_eq!(saved["theme"], "light");
             assert_eq!(saved["futurePreference"], serde_json::json!({"keep": true}));
         }
+    }
+
+    #[test]
+    fn retired_agy_context_overrides_are_dropped_on_read_and_write() {
+        let scratch = Scratch::new();
+        let path = scratch.path("settings.json");
+        let raw = serde_json::json!({
+            "agyAutoCompactOverrideEnabled": true,
+            "agyAutoCompactOverride": "500000",
+            "futurePreference": {"keep": true}
+        });
+        let mut settings: AppSettings = serde_json::from_value(raw).unwrap();
+        remove_retired_connection_settings(&mut settings);
+        let normalized = serde_json::to_value(&settings).unwrap();
+        assert!(normalized.get("agyAutoCompactOverrideEnabled").is_none());
+        assert!(normalized.get("agyAutoCompactOverride").is_none());
+        // Older clients may submit these fields again through generic settings.
+        settings.bin_overrides.insert("agyAutoCompactOverrideEnabled".into(), serde_json::json!(true));
+        settings.bin_overrides.insert("agyAutoCompactOverride".into(), serde_json::json!("80%"));
+        persist_settings_to(&mut settings, &path).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert!(saved.get("agyAutoCompactOverrideEnabled").is_none());
+        assert!(saved.get("agyAutoCompactOverride").is_none());
+        assert_eq!(saved["futurePreference"], serde_json::json!({"keep": true}));
+    }
+
+    #[test]
+    fn composer_prediction_model_defaults_to_follow_and_round_trips_independently() {
+        let scratch = Scratch::new();
+        let path = scratch.path("settings.json");
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.composer_prediction_model.is_none());
+        for selected in [Some(" prediction-model "), None, Some(" ")] {
+            let mut settings = AppSettings {
+                composer_prediction_model: selected.map(str::to_string),
+                auto_title_model: Some("opus".into()),
+                default_models: HashMap::from([("codex".into(), "chat-model".into())]),
+                ..Default::default()
+            };
+            persist_settings_to(&mut settings, &path).unwrap();
+            let reopened: AppSettings = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let expected = selected.filter(|model| !model.trim().is_empty()).map(str::trim);
+            assert_eq!(reopened.composer_prediction_model.as_deref(), expected);
+            assert_eq!(reopened.auto_title_model.as_deref(), Some("opus"));
+            assert_eq!(reopened.default_models["codex"], "chat-model");
+        }
+        let malformed: AppSettings = serde_json::from_value(serde_json::json!({
+            "composerPredictionModel": {"bad": true}, "theme": "dark"
+        })).unwrap();
+        assert!(malformed.composer_prediction_model.is_none());
+        assert_eq!(malformed.theme, "dark");
+    }
+
+    #[test]
+    fn invalid_composer_prediction_model_does_not_overwrite_saved_settings() {
+        let scratch = Scratch::new();
+        let path = scratch.path("settings.json");
+        let mut settings = AppSettings { composer_prediction_model: Some("saved-model".into()), ..Default::default() };
+        persist_settings_to(&mut settings, &path).unwrap();
+        settings.composer_prediction_model = Some("bad model".into());
+        assert!(persist_settings_to(&mut settings, &path).is_err());
+        let reopened: AppSettings = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(reopened.composer_prediction_model.as_deref(), Some("saved-model"));
     }
 
     #[test]
@@ -1776,6 +2333,270 @@ mod tests {
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("sidebarChatListMode"));
     }
+
+    #[test]
+    fn appearance_preset_and_accent_round_trip_and_normalize_unknown_values() {
+        let scratch = Scratch::new();
+        let path = scratch.path("settings.json");
+        let mut settings = AppSettings {
+            theme: "Light".to_string(),
+            theme_preset: Some(" warm ".to_string()),
+            accent_color: Some("Violet".to_string()),
+            ..AppSettings::default()
+        };
+        persist_settings_to(&mut settings, &path).unwrap();
+        let saved: AppSettings =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.theme, "light");
+        assert_eq!(saved.theme_preset.as_deref(), Some("warm"));
+        assert_eq!(saved.accent_color.as_deref(), Some("violet"));
+
+        settings.theme_preset = Some(" OBSIDIAN ".to_string());
+        persist_settings_to(&mut settings, &path).unwrap();
+        let saved: AppSettings =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.theme_preset.as_deref(), Some("obsidian"));
+
+        settings.theme_preset = Some(" BLACK-RED ".to_string());
+        persist_settings_to(&mut settings, &path).unwrap();
+        let saved: AppSettings =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.theme_preset.as_deref(), Some("black-red"));
+        assert_eq!(saved.accent_color.as_deref(), Some("violet"));
+
+        let mut unknown = AppSettings {
+            theme: "bogus".to_string(),
+            theme_preset: Some("neon-invalid".to_string()),
+            accent_color: Some("crimson".to_string()),
+            ..AppSettings::default()
+        };
+        persist_settings_to(&mut unknown, &path).unwrap();
+        assert_eq!(unknown.theme, "system");
+        assert_eq!(unknown.theme_preset, None);
+        assert_eq!(unknown.accent_color, None);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("themePreset"));
+        assert!(!raw.contains("accentColor"));
+    }
+
+    #[test]
+    fn chat_backdrop_settings_round_trip_and_clamp_out_of_range_values() {
+        let scratch = Scratch::new();
+        let path = scratch.path("settings.json");
+        let mut settings = AppSettings {
+            chat_backdrop: Some(ChatBackdropSettings {
+                preset: " SYNTH-HORIZON ".to_string(),
+                opacity: 2,
+                speed: 240,
+                scale: 5,
+                scrim: 180,
+                color_mode: "CUSTOM".to_string(),
+                color_palette: "CYBER-NEON".to_string(),
+                custom_color: "#FF8800".to_string(),
+                custom_secondary_color: "#00EEFF".to_string(),
+                image_file: "  G:/wallpapers/grid.png \0".to_string(),
+                blur: 99,
+                fit: "REPEAT".to_string(),
+                parallax: false,
+                scope: "CONVERSATION".to_string(),
+                glass_style: "CLEAR".to_string(),
+                position_x: 180,
+                position_y: 250,
+                zoom: 255,
+                brightness: 10,
+                contrast: 220,
+                saturation: 220,
+                vignette: 140,
+                adaptive_tint: false,
+                reading_surface: false,
+                recent_images: vec![
+                    " G:/wallpapers/a.png ".to_string(),
+                    "https://evil.example/bg.png".to_string(),
+                    "g:\\wallpapers\\a.png".to_string(),
+                ],
+            }),
+            ..AppSettings::default()
+        };
+        persist_settings_to(&mut settings, &path).unwrap();
+        let saved: AppSettings =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let backdrop = saved.chat_backdrop.unwrap();
+        assert_eq!(backdrop.preset, "synth-horizon");
+        assert_eq!(backdrop.opacity, 10);
+        assert_eq!(backdrop.speed, 200);
+        assert_eq!(backdrop.scale, 20);
+        assert_eq!(backdrop.scrim, 100);
+        assert_eq!(backdrop.color_mode, "custom");
+        assert_eq!(backdrop.color_palette, "cyber-neon");
+        assert_eq!(backdrop.custom_color, "#ff8800");
+        assert_eq!(backdrop.custom_secondary_color, "#00eeff");
+        assert_eq!(backdrop.image_file, "");
+        assert_eq!(backdrop.blur, 24);
+        assert_eq!(backdrop.fit, "repeat");
+        assert!(!backdrop.parallax);
+        assert_eq!(backdrop.scope, "conversation");
+        assert_eq!(backdrop.glass_style, "clear");
+        assert_eq!(backdrop.position_x, 100);
+        assert_eq!(backdrop.position_y, 100);
+        assert_eq!(backdrop.zoom, 180);
+        assert_eq!(backdrop.brightness, 50);
+        assert_eq!(backdrop.contrast, 140);
+        assert_eq!(backdrop.saturation, 160);
+        assert_eq!(backdrop.vignette, 100);
+        assert!(!backdrop.adaptive_tint);
+        assert!(!backdrop.reading_surface);
+        assert_eq!(backdrop.recent_images, vec!["G:/wallpapers/a.png".to_string()]);
+
+        // Legacy preset names migrate cleanly onto the curated preset set while
+        // backfilling new optical & glass defaults.
+        let mut legacy: AppSettings =
+            serde_json::from_str(r#"{"chatBackdrop":{"preset":"BAYER-DITHER"}}"#).unwrap();
+        assert!(legacy.chat_backdrop.as_ref().unwrap().parallax);
+        persist_settings_to(&mut legacy, &path).unwrap();
+        let migrated = legacy.chat_backdrop.as_ref().unwrap();
+        assert_eq!(migrated.preset, "bayer-wave");
+        assert_eq!(migrated.color_mode, "palette");
+        assert_eq!(migrated.color_palette, "aurora-borealis");
+        assert_eq!(migrated.custom_secondary_color, "#ec4899");
+        assert!(migrated.parallax);
+        assert_eq!(migrated.scope, "window");
+        assert_eq!(migrated.glass_style, "frosted");
+        assert_eq!(migrated.blur, 0);
+        assert_eq!(migrated.position_x, 50);
+        assert_eq!(migrated.position_y, 50);
+        assert_eq!(migrated.zoom, 100);
+        assert_eq!(migrated.brightness, 100);
+        assert_eq!(migrated.contrast, 100);
+        assert_eq!(migrated.saturation, 108);
+        assert_eq!(migrated.vignette, 28);
+        assert!(migrated.adaptive_tint);
+        assert!(migrated.reading_surface);
+
+        let mut invalid = AppSettings {
+            chat_backdrop: Some(ChatBackdropSettings {
+                preset: "unknown-mode".to_string(),
+                opacity: 200,
+                speed: 175,
+                scale: 120,
+                scrim: 60,
+                color_mode: "rainbow".to_string(),
+                color_palette: "nonexistent".to_string(),
+                custom_color: "not-a-color".to_string(),
+                custom_secondary_color: "also-bad".to_string(),
+                image_file: " D:/bg/wave.webp ".to_string(),
+                blur: 12,
+                fit: "stretch".to_string(),
+                parallax: true,
+                scope: "everywhere".to_string(),
+                glass_style: "metal".to_string(),
+                position_x: 50,
+                position_y: 50,
+                zoom: 50,
+                brightness: 200,
+                contrast: 10,
+                saturation: 10,
+                vignette: 28,
+                adaptive_tint: true,
+                reading_surface: true,
+                recent_images: Vec::new(),
+            }),
+            ..AppSettings::default()
+        };
+        persist_settings_to(&mut invalid, &path).unwrap();
+        let normalized = invalid.chat_backdrop.unwrap();
+        assert_eq!(normalized.preset, "aurora-silk");
+        assert_eq!(normalized.opacity, 100);
+        assert_eq!(normalized.speed, 175);
+        assert_eq!(normalized.scale, 100);
+        assert_eq!(normalized.color_mode, "palette");
+        assert_eq!(normalized.color_palette, "aurora-borealis");
+        assert_eq!(normalized.custom_color, "#06b6d4");
+        assert_eq!(normalized.custom_secondary_color, "#ec4899");
+        assert_eq!(normalized.image_file, "D:/bg/wave.webp");
+        assert_eq!(normalized.fit, "cover");
+        assert!(normalized.parallax);
+        assert_eq!(normalized.scope, "window");
+        assert_eq!(normalized.glass_style, "frosted");
+        assert_eq!(normalized.zoom, 100);
+        assert_eq!(normalized.brightness, 140);
+        assert_eq!(normalized.contrast, 70);
+        assert_eq!(normalized.saturation, 50);
+    }
+
+    #[test]
+    fn black_red_selected_row_images_round_trip_dedup_limit_and_legacy_compat() {
+        let scratch = Scratch::new();
+        let path = scratch.path("settings.json");
+
+        // Legacy settings.json without blackRedSelectedRowImages deserializes cleanly.
+        let legacy: AppSettings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert!(legacy.black_red_selected_row_images.is_empty());
+
+        let mut inputs = vec![
+            "  C:/Pictures/P5R/01-joker.png  ".to_string(),
+            "c:\\pictures\\p5r\\01-joker.png".to_string(), // duplicate on Windows path key
+            "https://example.com/joker.png".to_string(),
+            "data:image/png;base64,AAAA".to_string(),
+            "file:///C:/Pictures/P5R/02.png".to_string(),
+            "bad\0path.png".to_string(),
+            "   ".to_string(),
+        ];
+        for i in 2..=30 {
+            inputs.push(format!("C:/Pictures/P5R/{i:02}-member.png"));
+        }
+
+        let mut settings = AppSettings {
+            theme_preset: Some("black-red".to_string()),
+            black_red_selected_row_images: inputs,
+            ..AppSettings::default()
+        };
+        persist_settings_to(&mut settings, &path).unwrap();
+
+        let saved: AppSettings =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved.black_red_selected_row_images.len(),
+            MAX_BLACK_RED_SELECTED_ROW_IMAGES
+        );
+        assert_eq!(
+            saved.black_red_selected_row_images[0],
+            "C:/Pictures/P5R/01-joker.png"
+        );
+        assert_eq!(
+            saved.black_red_selected_row_images[1],
+            "C:/Pictures/P5R/02-member.png"
+        );
+        assert!(saved
+            .black_red_selected_row_images
+            .iter()
+            .all(|p| !p.starts_with("http") && !p.starts_with("data:") && !p.starts_with("file:")));
+    }
+
+    #[test]
+    fn leader_claude_account_normalizes_and_rejects_invalid_ids() {
+        assert_eq!(normalize_leader_claude_account(None).unwrap(), None);
+        assert_eq!(normalize_leader_claude_account(Some("   ")).unwrap(), None);
+        assert_eq!(
+            normalize_leader_claude_account(Some(" __local_settings_json__ ")).unwrap(),
+            Some(crate::config::LOCAL_PROVIDER_ID.to_owned())
+        );
+        let managed = format!(
+            "{}{}",
+            crate::claude_profiles::PREFIX,
+            uuid::Uuid::new_v4()
+        );
+        assert_eq!(
+            normalize_leader_claude_account(Some(&format!("  {managed}  "))).unwrap(),
+            Some(managed)
+        );
+        for bad in [
+            "custom-relay",
+            "__claude_profile__not-a-uuid",
+            "__local_settings_json__\nspoof",
+        ] {
+            assert!(normalize_leader_claude_account(Some(bad)).is_err(), "{bad}");
+        }
+    }
 }
 #[tauri::command]
 pub fn set_window_theme(app: tauri::AppHandle, dark: bool) -> Result<(), String> {
@@ -1795,6 +2616,7 @@ pub fn set_window_theme(app: tauri::AppHandle, dark: bool) -> Result<(), String>
 /// 立即重启应用。用于「标题栏样式」这类在启动时按设置建窗、只能重启生效的选项。
 #[tauri::command]
 pub fn restart_app(app: tauri::AppHandle) -> Result<(), String> {
+    crate::main_window_state::flush_main_window(&app);
     crate::handoff::record_restart_resumes_for_active_runs();
     #[cfg(windows)]
     {

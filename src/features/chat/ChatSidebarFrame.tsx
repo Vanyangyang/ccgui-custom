@@ -6,6 +6,8 @@ import {
   type AiChatRepoSection,
   type ThreadAction,
 } from "@/components/application/ai-chat/ai-chat-sidebar";
+import type { ThreadBatchDelete } from "@/components/application/ai-chat/sidebar-types";
+import type { SearchPaletteState } from "@/components/application/ai-chat/use-sidebar-state";
 import { cx } from "@/utils/cx";
 import { sessionKey, type ActiveSession } from "./store";
 
@@ -21,14 +23,18 @@ export function ChatSidebarFrame({
   resizerRef,
   onResizeStart,
   onClose,
+  showDragStrip,
+  searchPalette,
   repos,
   sections,
   onThreadSelect,
   onThreadAction,
+  onDeleteThreads,
   onCopyThreadId,
   onAddWorkspace,
   onRemoveWorkspace,
   onWorkspaceAlias,
+  onWorkspaceEngineAccess,
   onSetWorkspaceArchived,
   onNewWorktree,
   onDeleteWorktree,
@@ -50,15 +56,19 @@ export function ChatSidebarFrame({
   resizerRef: React.RefObject<HTMLDivElement>;
   onResizeStart: (e: React.PointerEvent) => void;
   onClose: () => void;
+  showDragStrip: boolean;
+  searchPalette: SearchPaletteState;
   repos: AiChatRepo[];
   /** Grouped repo tree (工作区二级分类); undefined = flat list. */
   sections?: AiChatRepoSection[];
   onThreadSelect: (id: string) => void;
   onThreadAction: (id: string, action: ThreadAction) => void;
+  onDeleteThreads: ThreadBatchDelete;
   onCopyThreadId: (id: string) => void;
   onAddWorkspace: () => void;
   onRemoveWorkspace: (workspaceId: string) => void;
   onWorkspaceAlias: (workspaceId: string) => void;
+  onWorkspaceEngineAccess: (workspaceId: string) => void;
   onSetWorkspaceArchived: (workspaceId: string, archived: boolean) => void;
   /** 右键菜单/WORKTREES ＋：打开 worktree 创建对话框。 */
   onNewWorktree: (workspaceId: string) => void;
@@ -93,9 +103,9 @@ export function ChatSidebarFrame({
           !dragging &&
             "transition-[width] duration-200 ease-out motion-reduce:transition-none",
           // On phones the sidebar floats over the chat as a drawer instead of
-          // squishing the layout. Absolute positioning bypasses ChatPage's
-          // padding, so the drawer needs its own top safe-area inset.
-          "max-md:absolute max-md:top-[env(safe-area-inset-top)] max-md:bottom-0 max-md:left-0 max-md:z-40 max-md:shadow-2xl",
+          // squishing the layout. The body starts below the window toolbar
+          // and device safe area, so the drawer only covers that body.
+          "max-md:absolute max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:shadow-2xl",
         )}
         repos={repos}
         sections={sections}
@@ -104,10 +114,12 @@ export function ChatSidebarFrame({
         }
         onThreadSelect={onThreadSelect}
         onThreadAction={onThreadAction}
+        onDeleteThreads={onDeleteThreads}
         onCopyThreadId={onCopyThreadId}
         onAddWorkspace={onAddWorkspace}
         onRemoveWorkspace={onRemoveWorkspace}
         onWorkspaceAlias={onWorkspaceAlias}
+        onWorkspaceEngineAccess={onWorkspaceEngineAccess}
         onSetWorkspaceArchived={onSetWorkspaceArchived}
         onNewWorktree={onNewWorktree}
         onDeleteWorktree={onDeleteWorktree}
@@ -122,6 +134,8 @@ export function ChatSidebarFrame({
         onCreateGroup={onCreateGroup}
         onOpenSettings={() => navigate("/settings")}
         onClose={onClose}
+        showDragStrip={showDragStrip}
+        searchPalette={searchPalette}
       />
       {/* Sidebar resize strip: full height, straddling the border. */}
       {!collapsed && (

@@ -4,6 +4,7 @@ import { commandRegistry } from "@ccgui/plugin-sdk";
 import { keywords } from "@/features/commands/builtins";
 import { registerShortcutHandler } from "@/features/shortcuts/runtime";
 import { ipc } from "@/lib/ipc";
+import { useFilesStore } from "@/features/files/store";
 import { useChatStore } from "./store";
 
 /** Mount-time store init, the focus-driven session rescan, and git status
@@ -15,6 +16,7 @@ export function useChatPageLifecycle(
 ) {
   useEffect(() => {
     void init();
+    void useFilesStore.getState().restoreOpenFiles();
   }, [init]);
 
   // Refocus rescan: 5min TTL, aligned with TokenTracker tier-1.

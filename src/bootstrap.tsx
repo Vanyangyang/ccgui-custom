@@ -3,7 +3,22 @@ import ReactDOM from "react-dom/client";
 import App from "./App";
 import i18n from "./lib/i18n";
 import { ipc } from "./lib/ipc";
-import { applyTheme, THEME_STORAGE_KEY } from "./features/settings/theme";
+import { isWeb } from "./lib/transport";
+import {
+  applyAppearanceFromSettings,
+  applyAppearanceTokens,
+  applyTheme,
+  readCachedAppearance,
+  THEME_STORAGE_KEY,
+} from "./features/settings/theme";
+import {
+  applyBackdropPreferences,
+  readCachedBackdropPreferences,
+} from "./features/settings/backdrop";
+import {
+  applyBlackRedRowImages,
+  readCachedBlackRedRowImages,
+} from "./features/settings/black-red-row-art";
 import { applyFontPreferences, readCachedFontPreferences } from "./features/settings/font";
 import { hydrateBetaFeatures } from "./features/settings/beta-features";
 import { initializePerformancePreference } from "./lib/performance-preference";
@@ -27,6 +42,7 @@ export function startApp() {
   // any component/effect can tear a listener down.
   installTauriUnlistenGuard();
 
+  let checkpointPending = false;
   const stopPerformanceMonitor = initializePerformancePreference(() => {
     const state = useChatStore.getState();
     const sessions = Object.values(state.bySession);
@@ -48,6 +64,12 @@ export function startApp() {
       timelineMounted: Number(Boolean(document.querySelector("[data-virtual-inner]"))),
       mountedProcessItems: document.querySelectorAll("[data-process-item-index]").length,
     };
+  }, isWeb ? undefined : (sample) => {
+    if (checkpointPending) return;
+    checkpointPending = true;
+    void ipc.performanceDiagnosticsCheckpoint(sample)
+      .catch(() => undefined)
+      .finally(() => { checkpointPending = false; });
   });
   if (import.meta.hot) import.meta.hot.dispose(stopPerformanceMonitor);
 
@@ -60,6 +82,9 @@ export function startApp() {
   // window never flashes the wrong color scheme while settings load.
   const cachedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
   if (cachedTheme) applyTheme(cachedTheme);
+  applyAppearanceTokens(readCachedAppearance(), false);
+  applyBackdropPreferences(readCachedBackdropPreferences(), false);
+  applyBlackRedRowImages(readCachedBlackRedRowImages(), false);
   // Same for the font preferences: set the root font variables before first
   // paint so custom UI/code fonts don't swap in visibly after settings load.
   applyFontPreferences(readCachedFontPreferences());
@@ -70,7 +95,7 @@ export function startApp() {
   void ipc
     .getAppSettings()
     .then((settings) => {
-      applyTheme(settings.theme);
+      applyAppearanceFromSettings(settings);
       applyFontPreferences({
         fontFamily: settings.fontFamily,
         codeFontFamily: settings.codeFontFamily,

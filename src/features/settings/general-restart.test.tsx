@@ -109,7 +109,7 @@ describe("General → restart feedback", () => {
     );
     expect(button.disabled).toBe(false);
     expect(container.querySelector('[data-setting-anchor="titlebar"]')?.textContent)
-      .toContain(i18n.t("settings.titlebarMac"));
+      .toContain(i18n.t("settings.titlebarCustom"));
     expect(container.querySelector('[data-setting-anchor="theme"]')?.textContent)
       .toContain(i18n.t("settings.themeLight"));
     expect(updateAppSettings).not.toHaveBeenCalled();

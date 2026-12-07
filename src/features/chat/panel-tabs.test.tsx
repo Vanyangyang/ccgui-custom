@@ -17,6 +17,11 @@ vi.mock("@/features/git/ChangesPanel", () => ({
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+vi.stubGlobal("ResizeObserver", class {
+  observe() {}
+  disconnect() {}
+});
+
 const active: ActiveSession = {
   engine: "dsh",
   sessionId: null,
@@ -37,6 +42,7 @@ describe("panel tabs registry integration (plan §4.2 #4)", () => {
           panelCollapsed={panelCollapsed}
           dragging={null}
           panelTab={panelTab}
+          onPanelTabChange={() => {}}
           onResizeStart={() => {}}
         />,
       );

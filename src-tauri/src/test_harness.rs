@@ -16,6 +16,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 static SERIAL: Mutex<()> = Mutex::new(());
 static CONTEXT: Mutex<Option<Context>> = Mutex::new(None);
 
+/// Install the real authenticated loopback host relay for an isolated mock-app
+/// process. It uses this fixture's database and native dispatchers; no renderer,
+/// installed engine, production profile or authentication bypass is involved.
+pub fn init_host_relay<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<(), String> {
+    use tauri::Manager;
+    crate::session_spawn::init(Arc::clone(&app.state::<crate::AppState>().db))?;
+    crate::host_chat::init_test_relay(app)
+}
+
 #[derive(Clone)]
 struct Context {
     root: PathBuf,
@@ -36,6 +45,7 @@ pub struct TestHarness {
     temp_parent: PathBuf,
     previous_env: Vec<(&'static str, Option<OsString>)>,
     processes: Mutex<Vec<Arc<crate::engine::ProcessRegistry>>>,
+    agy_services: Mutex<Vec<Arc<crate::engine::agy_acp::AgyAcpState>>>,
     databases: Mutex<Vec<Arc<crate::db::Db>>>,
     keepalives: Mutex<Vec<Box<dyn Any + Send + Sync>>>,
     _serial: MutexGuard<'static, ()>,
@@ -44,7 +54,16 @@ pub struct TestHarness {
 impl TestHarness {
     pub fn new() -> Result<Self, String> {
         let serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
-        let temp_parent = std::fs::canonicalize(std::env::temp_dir())
+        // Per-user TEMP sits below the real profile on Windows. Production
+        // project-config discovery intentionally walks ancestors, so an owned
+        // subdirectory there could still inspect real .codex/.cursor/.agents
+        // configuration. Use the OS scratch parent instead; never bypass those
+        // checks or fall back to the user's profile when this is unavailable.
+        #[cfg(windows)]
+        let temp = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Windows SystemRoot is unavailable")?).join("Temp");
+        #[cfg(not(windows))]
+        let temp = std::env::temp_dir();
+        let temp_parent = std::fs::canonicalize(temp)
             .map_err(|error| format!("resolve fixture parent: {error}"))?;
         let root = temp_parent.join(format!("ccgui-send-fixture-{}", uuid::Uuid::new_v4()));
         if root.to_str().is_none() {
@@ -57,6 +76,7 @@ impl TestHarness {
             temp_parent,
             previous_env: Vec::new(),
             processes: Mutex::new(Vec::new()),
+            agy_services: Mutex::new(Vec::new()),
             databases: Mutex::new(Vec::new()),
             keepalives: Mutex::new(Vec::new()),
             _serial: serial,
@@ -67,6 +87,8 @@ impl TestHarness {
             ".ccgui-next",
             ".claude",
             ".codex",
+            ".cursor",
+            ".gemini",
             ".omp",
             "appdata",
             "localappdata",
@@ -125,6 +147,7 @@ impl TestHarness {
             ("LOCALAPPDATA", "localappdata"),
             ("CLAUDE_CONFIG_DIR", ".claude"),
             ("CODEX_HOME", ".codex"),
+            ("CURSOR_CONFIG_DIR", ".cursor"),
             ("PI_CODING_AGENT_DIR", ".pi"),
             ("OMP_CODING_AGENT_DIR", ".omp"),
             ("KIMI_CODE_HOME", ".kimi-code"),
@@ -152,6 +175,14 @@ impl TestHarness {
             "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
             "OPENAI_API_KEY",
             "OPENAI_BASE_URL",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "ANTIGRAVITY_APP_DATA_DIR",
+            "GEMINI_DIR",
+            "CURSOR_API_KEY",
+            "CCGUI_AGY_DISABLE_ACP",
             "GROK_CONFIG_PATH",
             "GROK_AUTH_PATH",
         ] {
@@ -217,6 +248,10 @@ impl TestHarness {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(processes);
+    }
+
+    pub fn track_agy_service(&self, service: Arc<crate::engine::agy_acp::AgyAcpState>) {
+        self.agy_services.lock().unwrap_or_else(|error| error.into_inner()).push(service);
     }
 
     /// MockRuntime may retain managed state past App::drop. Only a database
@@ -289,6 +324,9 @@ impl Drop for TestHarness {
             .unwrap_or_else(|error| error.into_inner())
         {
             processes.kill_all();
+        }
+        for service in self.agy_services.get_mut().unwrap_or_else(|error| error.into_inner()) {
+            service.kill_spawned();
         }
         for db in self
             .databases

@@ -2,10 +2,15 @@ import { describe, expect, it, vi } from "vitest";
 import {
   COMPOSER_INSERTING_ATTR,
   FILE_TAG_CLASS,
+  SLASH_TAG_CLASS,
+  extractText,
+  getCaretOffset,
   insertTextAtCaret,
   mentionToken,
   renderFileTags,
+  setCaretOffset,
 } from "./file-tags";
+import { resolveLeadingSlashActivation } from "./slash-activation";
 
 describe("mentionToken", () => {
   it("normalizes Windows paths to the /-rooted mention form", () => {
@@ -37,6 +42,42 @@ describe("renderFileTags", () => {
     expect(chip?.getAttribute("data-file-path")).toBe(
       "/S:/AIWorker/desktop-cc-gui/tests",
     );
+  });
+
+  it("renders an active leading slash command as a pill, preserves raw text & caret, and unwraps when trailing space is deleted", () => {
+    const el = document.createElement("div");
+    el.contentEditable = "true";
+    document.body.appendChild(el);
+    const catalog = [
+      { name: "swarm", source: "global", kind: "skill" as const, engine: "agy" },
+    ];
+    const resolveSlash = (text: string) =>
+      resolveLeadingSlashActivation(text, catalog, "agy", {
+        requireTrailingWhitespace: true,
+      });
+
+    try {
+      el.textContent = "/swarm Audit repo";
+      setCaretOffset(el, el.textContent.length);
+      renderFileTags(el, resolveSlash);
+
+      const slashChip = el.querySelector(`.${SLASH_TAG_CLASS}`);
+      expect(slashChip).not.toBeNull();
+      expect(slashChip?.getAttribute("data-slash-token")).toBe("/swarm");
+      expect(slashChip?.getAttribute("data-slash-kind")).toBe("skill");
+      expect(extractText(el)).toBe("/swarm Audit repo");
+      expect(getCaretOffset(el)).toBe("/swarm Audit repo".length);
+
+      // If the user deletes back to bare "/swarm" (no trailing whitespace),
+      // sync unwraps the pill back into editable plain text.
+      const trailing = slashChip?.nextSibling;
+      if (trailing) trailing.textContent = "";
+      renderFileTags(el, resolveSlash);
+      expect(el.querySelector(`.${SLASH_TAG_CLASS}`)).toBeNull();
+      expect(extractText(el)).toBe("/swarm");
+    } finally {
+      el.remove();
+    }
   });
 });
 

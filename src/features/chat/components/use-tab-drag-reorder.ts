@@ -12,7 +12,7 @@ const DRAG_OUT_PX = 24;
  * native DnD only reordered in Chromium. A 5px threshold keeps plain clicks
  * intact.
  *
- * 纵向拖出页签条时交给 `onDragOut`（分屏层）：横向仍是排序，向下拖到对话
+ * 纵向拖出页签条时交给 `onDragOut`（分屏层）：横向仍是排序，向上拖到对话
  * 区就是分屏。一旦交接成功，这次拖拽不再参与排序/落点提示，由分屏层自己
  * 跟踪指针与落点。 */
 export function useTabDragReorder(
@@ -25,8 +25,8 @@ export function useTabDragReorder(
     startX: number;
     startY: number;
     dragging: boolean;
-    /** 页签条底边（clientY），拖过它才可能交接给分屏。 */
-    stripBottom: number | null;
+    /** 页签条顶边（clientY），向上拖过它才可能交接给分屏。 */
+    stripTop: number | null;
     handedOff: boolean;
   } | null>(null);
   const [dropTarget, setDropTarget] = useState<{
@@ -50,14 +50,18 @@ export function useTabDragReorder(
         startX: e.clientX,
         startY: e.clientY,
         dragging: false,
-        stripBottom: strip ? strip.getBoundingClientRect().bottom : null,
+        stripTop: strip?.getBoundingClientRect().top ?? null,
         handedOff: false,
       };
     };
   }
 
   useEffect(() => {
-    if (!onReorder && !onDragOut) return;
+    if (!onReorder && !onDragOut) {
+      dragStateRef.current = null;
+      setDropTarget(null);
+      return;
+    }
     const DRAG_THRESHOLD = 5;
     const swallowClick = () => {
       suppressClickRef.current = true;
@@ -91,8 +95,8 @@ export function useTabDragReorder(
       // 纵向拖出页签条：交给分屏层（成功交接后本 hook 不再跟这次拖拽）。
       if (
         onDragOut &&
-        st.stripBottom !== null &&
-        e.clientY > st.stripBottom + DRAG_OUT_PX &&
+        st.stripTop !== null &&
+        e.clientY < st.stripTop - DRAG_OUT_PX &&
         onDragOut(st.tab, e)
       ) {
         st.handedOff = true;

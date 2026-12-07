@@ -89,7 +89,7 @@ describe("unreadableUsageKeys", () => {
     const coordinator = await import("@/lib/runtime-checkpoint");
     coordinator.initializeRuntimeCheckpoint(undefined, { requiredParticipants: ["chat"] });
     const { useChatStore: firstStore } = await import("../store");
-    const tab = { engine: "claude", sessionId: "bc89db18", workspacePath: "G:/VESPERIX" };
+    const tab = { engine: "claude", sessionId: "bc89db18", workspacePath: "C:/Projects/ExampleProject" };
     firstStore.setState({
       initialized: true,
       openTabs: [tab],
@@ -117,7 +117,7 @@ describe("unreadableUsageKeys", () => {
           messages: [
             { seq: 1, role: "assistant", text: "old history", ts: null, durationMs: 300_000,
               usage: { input_tokens: 1000, output_tokens: 90 } },
-            { seq: 2, role: "assistant", text: "verified live total", ts: null, durationMs: 300_000,
+            { seq: 2, role: "assistant", text: "verified live total", ts: null, durationMs: 300_000, firstTextMs: 1_500,
               usage: { input_tokens: 1000, output_tokens: 6000, usage_scope: "turn", turn_status: "complete" } },
             { seq: 3, role: "assistant", text: "interrupted", ts: null, durationMs: 10_000,
               usage: { input_tokens: 1000, output_tokens: 400, usage_scope: "turn", turn_status: "partial" } },
@@ -142,6 +142,7 @@ describe("unreadableUsageKeys", () => {
     const cachedClaude = restoredStore.getState().bySession["claude/cached"];
     expect(cachedClaude.messages[0].usage).toMatchObject({ usage_scope: "unknown", output_tokens: 90 });
     expect(cachedClaude.messages.map(m => buildTurnSummary(m)?.outputTps)).toEqual([null, 20, null]);
+    expect(cachedClaude.messages.map(m => buildTurnSummary(m)?.firstTextMs)).toEqual([null, 1_500, null]);
     expect(cachedClaude.usage).toEqual({ input_tokens: 1000, output_tokens: 90 });
 
     nextCoord.resumeCommittedRuntimeCheckpoint();

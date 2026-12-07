@@ -8,11 +8,12 @@ import { PermissionMenu } from "@/components/application/ai-chat/permission-menu
 import type { ComposerPermission } from "@/components/application/ai-chat/permission-menu";
 import {
   CliMenu,
+  type ClaudeUltracodeRun,
   type EffortLevel,
   type ModelOption,
 } from "@/components/application/ai-chat/cli-menu";
 import { useCursorModelPrefs } from "@/components/application/ai-chat/cursor-model-picker";
-import { cursorContextTokens, matchCursorBase, type CursorModel } from "@/components/application/ai-chat/cursor-models";
+import { cursorContextTokens, matchCursorBase, type CursorCatalogError, type CursorModel } from "@/components/application/ai-chat/cursor-models";
 import {
   effectivePermission,
   useChatStore,
@@ -23,6 +24,7 @@ import {
 } from "../store";
 
 import { MessageTimeline } from "./MessageTimeline";
+import { ConversationBackdrop } from "./ConversationBackdrop";
 import { ConversationFooter } from "./ConversationFooter";
 import { ClaudeHaikuAssistControl } from "./ClaudeHaikuAssistControl";
 import { useComposerActions } from "./use-composer-actions";
@@ -34,15 +36,17 @@ import { useBranchSwitcher } from "./use-branch-switcher";
 import { useComposerImages } from "./use-composer-images";
 import { useEngineModels } from "./use-engine-models";
 import { useLeaderStore } from "@/features/leader/store";
-import { isManagedCodexChild } from "./child-service-tier";
+import { findManagedBranch, isManagedCodexChild } from "./child-service-tier";
 import { useTabModelDisplay } from "./use-tab-model-display";
-import { resolveClaudeUltracode, resolveSessionModel } from "../store/stream";
+import { resolveClaudeUltracode, resolveSessionModel, hasInlineTurnError } from "../store/stream";
 import type { EngineInfo, Workspace } from "@/lib/ipc";
 import type { OmpServiceTier } from "@/lib/omp-service-tier";
+import type { CodexServiceTier } from "@/lib/codex-service-tier";
 import { EmptyState } from "@/components/base/empty-state";
 import { parseUsage } from "../usage";
 import { rememberContextWindow, resolveContextMaxInfo } from "../context-window-memory";
 import { useWorkspaceUIHooks, workspaceAllowedEngines } from "../workspace-ui-bridge";
+import { deniedEnginesForWorkspacePath, normalizeEngineId } from "@/lib/workspace-engine-access";
 import { ConversationModePane, ConversationModePicker } from "@/features/plugins/conversation/ConversationModeHost";
 import { SessionScope } from "../split/session-scope";
 import { usePlanReviewGateActive } from "./PlanReviewDock";
@@ -50,6 +54,112 @@ import { useConversationMode } from "@/features/plugins/conversation/use-convers
 import { SidechatPanel } from "@/features/sidechat/SidechatPanel";
 import { SidechatToggle } from "@/features/sidechat/SidechatToggle";
 import { ImageAnnotationTargetProvider } from "./image-annotation-target";
+import ArrowRight from "lucide-react/dist/esm/icons/arrow-right";
+import Loader2 from "lucide-react/dist/esm/icons/loader-2";
+import { startHandoffFromSession, useHandoffStore } from "../session-cleanup";
+import { cx } from "@/utils/cx";
+
+/** Universal composer-toolbar `/handoff` trigger (all engines, all cache states)
+ *  plus quick return chip when a background handoff draft is already active in
+ *  this workspace. */
+const HandoffToolbarButton = memo(function HandoffToolbarButton({
+  active,
+  sessionKey: key,
+  streaming,
+  hasQueued,
+}: {
+  active: ActiveSession | null;
+  sessionKey: string;
+  streaming: boolean;
+  hasQueued: boolean;
+}) {
+  const { t } = useTranslation();
+  const pending = useHandoffStore((s) =>
+    active?.workspacePath ? s.byWorkspace[active.workspacePath] : undefined,
+  );
+  if (!active?.sessionId) return null;
+
+  if (pending) {
+    const compressing =
+      pending.grokStatus === "running" || pending.queuedRerunPending === true;
+    const failed = pending.mode === "grok" && pending.grokStatus === "error";
+    const label = compressing
+      ? t("chat.handoffReturnCompressing")
+      : failed
+        ? t("chat.handoffReturnFailed")
+        : t("chat.handoffReturnDraft");
+    return (
+      <button
+        type="button"
+        data-testid="composer-handoff-pending-btn"
+        title={label}
+        onClick={() => {
+          const targetEngine = pending.targetEngine ?? pending.sourceEngine;
+          useChatStore.getState().focusTab(targetEngine, null, active.workspacePath);
+        }}
+        className={cx(
+          "inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-caption-1-medium outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+          compressing || failed
+            ? "bg-background-tertiary-warning text-text-warning-primary hover:opacity-90"
+            : "bg-background-tertiary-default text-text-primary hover:bg-background-secondary-hover",
+        )}
+      >
+        {compressing ? (
+          <Loader2 className="size-3 animate-spin" aria-hidden />
+        ) : (
+          <ArrowRight className="size-3" aria-hidden />
+        )}
+        <span>{label}</span>
+      </button>
+    );
+  }
+
+  const disabled = streaming || hasQueued;
+  const label = streaming
+    ? t("chat.handoffWhileStreaming")
+    : hasQueued
+      ? t("chat.handoffHasPendingAction")
+      : t("chat.handoffToolbarButtonTooltip");
+  return (
+    <button
+      type="button"
+      data-testid="composer-handoff-btn"
+      aria-label={t("chat.handoffToolbarButton")}
+      title={label}
+      disabled={disabled}
+      onClick={() => {
+        if (disabled || !active.sessionId) return;
+        const stateNow = useChatStore.getState();
+        const meta = stateNow.sessions.find(
+          (item) => item.engine === active.engine && item.sessionId === active.sessionId,
+        );
+        if (meta) {
+          startHandoffFromSession(meta);
+          return;
+        }
+        const sourceState = stateNow.bySession[key];
+        const activeWorkflowWarning = Boolean(
+          sourceState?.nativeTasks?.some(
+            (task) => task.kind === "local_workflow" && (task.status === "running" || task.status === "paused"),
+          ),
+        );
+        useHandoffStore.getState().startHandoff({
+          workspacePath: active.workspacePath,
+          sourceEngine: active.engine,
+          sourceSessionId: active.sessionId,
+          sourceTitle: active.sessionId.slice(0, 8),
+          sourceState,
+          archiveSourceOnSend: false,
+          activeWorkflowWarning,
+        });
+      }}
+      className="flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-caption-1-medium text-text-tertiary outline-none transition-colors duration-150 hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:cursor-not-allowed disabled:opacity-40"
+    >
+      <ArrowRight aria-hidden className="size-3.5" />
+      <span className="max-sm:hidden">{t("chat.handoffToolbarButton")}</span>
+    </button>
+  );
+});
 
 
 const EMPTY_QUEUE: QueuedMessage[] = [];
@@ -128,7 +238,6 @@ function ConversationBody({
  * state, memoized so per-keystroke draft updates don't rebuild the menus. */
 function useConversationMenus({
   engines,
-  engineInfo,
   activeEngine,
   onPickFiles,
   onPickSkills,
@@ -136,12 +245,15 @@ function useConversationMenus({
   displayModels,
   displayEfforts,
   claudeUltracode,
+  claudeUltracodeRun,
   channelsByEngine,
   displayProviders,
   ompServiceTier,
   codexServiceTier,
   allowCodexFast,
   permission,
+  permissionEngine,
+  permissionLocked,
   setActiveEngine,
   setPermission,
   setModel,
@@ -153,10 +265,12 @@ function useConversationMenus({
   refreshModels,
   loadingEngines,
   allowedEngines,
+  deniedEngines,
   cursorModels,
+  cursorCatalogError,
+  menuScopeKey,
 }: {
   engines: EngineInfo[];
-  engineInfo: EngineInfo | undefined;
   activeEngine: string;
   onPickFiles: () => void;
   /** "Skills" add-menu row: opens the composer's `/` command picker. */
@@ -165,12 +279,15 @@ function useConversationMenus({
   displayModels: Record<string, string>;
   displayEfforts: Record<string, EffortLevel>;
   claudeUltracode: boolean;
+  claudeUltracodeRun?: ClaudeUltracodeRun;
   channelsByEngine: Record<string, { id: string; label: string }[]>;
   displayProviders: Record<string, string>;
   ompServiceTier: OmpServiceTier;
-  codexServiceTier: OmpServiceTier;
+  codexServiceTier: CodexServiceTier;
   allowCodexFast: boolean;
   permission: ComposerPermission;
+  permissionEngine: string;
+  permissionLocked: boolean;
   setActiveEngine: (engine: string) => void;
   setPermission: (permission: ComposerPermission) => void;
   setModel: (engine: string, model: string) => Promise<void>;
@@ -178,12 +295,16 @@ function useConversationMenus({
   setClaudeUltracode: (enabled: boolean) => Promise<void>;
   setProvider: (engine: string, providerId: string) => Promise<void>;
   setOmpServiceTier: (tier: OmpServiceTier) => Promise<void>;
-  setCodexServiceTier: (tier: OmpServiceTier) => Promise<void>;
+  setCodexServiceTier: (tier: CodexServiceTier) => Promise<void>;
   refreshModels: () => Promise<void>;
   loadingEngines: readonly string[];
   /** 接管工作区(桥返回非 null):仅列允许表内引擎(null = 不过滤)。 */
   allowedEngines: string[] | null;
+  /** 工作区访问限制禁用的引擎集合。 */
+  deniedEngines: ReadonlySet<string>;
   cursorModels?: CursorModel[];
+  cursorCatalogError?: CursorCatalogError | null;
+  menuScopeKey?: string;
 }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -193,10 +314,12 @@ function useConversationMenus({
   // 顺序跟随设置页 CLI 管理栏的拖拽排序(同一份 localStorage);设置页里
   // 拖动时这里通过 useCliNavOrder 的 change 事件同步更新。
   const cliNavOrder = useCliNavOrder();
-  const cliOptions = useMemo(
-    () => orderEngineOptions(filterEngineOptions(engines, allowedEngines, t), cliNavOrder),
-    [engines, allowedEngines, t, cliNavOrder],
-  );
+  const cliOptions = useMemo(() => {
+    const filtered = filterEngineOptions(engines, allowedEngines, t).filter(
+      (opt) => !deniedEngines.has(normalizeEngineId(opt.id)),
+    );
+    return orderEngineOptions(filtered, cliNavOrder);
+  }, [engines, allowedEngines, deniedEngines, t, cliNavOrder]);
   // Every CLI is switched off in settings: swap the picker for a placeholder
   // that deep-links to the CLI config page.
   const noEnabledEngines = engines.length > 0 && cliOptions.length === 0;
@@ -247,6 +370,7 @@ function useConversationMenus({
           efforts={displayEfforts}
           onEffortChange={handleEffortChange}
           claudeUltracode={claudeUltracode}
+          claudeUltracodeRun={claudeUltracodeRun}
           onClaudeUltracodeChange={handleClaudeUltracodeChange}
           channelsByEngine={channelsByEngine}
           selectedChannels={displayProviders}
@@ -259,6 +383,8 @@ function useConversationMenus({
           onRefreshModels={refreshModels}
           loadingEngines={loadingEngines}
           cursorModels={cursorModels}
+          cursorCatalogError={cursorCatalogError}
+          menuScopeKey={menuScopeKey}
         />
       ),
     [
@@ -274,6 +400,7 @@ function useConversationMenus({
       displayEfforts,
       handleEffortChange,
       claudeUltracode,
+      claudeUltracodeRun,
       handleClaudeUltracodeChange,
       channelsByEngine,
       displayProviders,
@@ -286,20 +413,23 @@ function useConversationMenus({
       refreshModels,
       loadingEngines,
       cursorModels,
+      cursorCatalogError,
+      menuScopeKey,
     ],
   );
-  const permissionMenu = useMemo(
-    () => (
+  const permissionMenu = useMemo(() => {
+    const permissionEngineInfo = engines.find((engine) => engine.id === permissionEngine);
+    return (
       <PermissionMenu
-        engine={activeEngine}
-        value={effectivePermission(engines, activeEngine, permission)}
+        engine={permissionEngine}
+        value={effectivePermission(engines, permissionEngine, permission)}
         onChange={setPermission}
-        supported={engineInfo?.permissions}
-        supportsAutoReview={engineInfo?.supportsAutoReview}
+        supported={permissionEngineInfo?.permissions}
+        supportsAutoReview={permissionEngineInfo?.supportsAutoReview}
+        locked={permissionLocked}
       />
-    ),
-    [engines, activeEngine, permission, setPermission, engineInfo],
-  );
+    );
+  }, [engines, permissionEngine, permission, setPermission, permissionLocked]);
 
   return { addMenu, cliMenu, permissionMenu, noEnabledEngines };
 }
@@ -336,9 +466,21 @@ export const ChatConversation = memo(function ChatConversation({
   const streaming = useChatStore((s) =>
     key ? !!(s.bySession[key]?.streaming || s.bySession[key]?.draftLaunching) : false,
   );
-  const sessionError = useChatStore((s) =>
-    key ? (s.bySession[key]?.error ?? null) : null,
-  );
+  const anySessionStreaming = useChatStore((s) => {
+    for (const k in s.bySession) {
+      if (s.bySession[k]?.streaming) return true;
+    }
+    return false;
+  });
+  const sessionError = useChatStore((s) => {
+    if (!key) return null;
+    const session = s.bySession[key];
+    if (!session?.error) return null;
+    if (hasInlineTurnError(session) && session.error === session.failedTurn?.error) {
+      return null;
+    }
+    return session.error;
+  });
   const dismissSessionError = useChatStore((s) => s.dismissSessionError);
   const queue = useChatStore((s) =>
     key ? (s.bySession[key]?.queue ?? EMPTY_QUEUE) : EMPTY_QUEUE,
@@ -354,6 +496,15 @@ export const ChatConversation = memo(function ChatConversation({
       ? resolveClaudeUltracode(active, s.bySession[key], s.defaultClaudeUltracode)
       : s.defaultClaudeUltracode,
   );
+  const claudeUltracodeRun = useChatStore(useShallow((s): ClaudeUltracodeRun | undefined => {
+    const session = s.bySession[key];
+    if (active?.engine !== "claude" || !session?.streaming || session.interrupted || !session.nativeTaskRunId) return;
+    const applied = session.claudeUltracodeApplied;
+    return {
+      launchRequested: session.liveLaunch?.claudeUltracode,
+      applied: applied?.runId === session.nativeTaskRunId ? applied : undefined,
+    };
+  }));
   const haikuAssistMainModel = useChatStore((s) => active?.engine === "claude"
     ? resolveSessionModel(active, s.bySession[key], s.models.claude) : undefined);
   const runningHaikuAssist = useChatStore((s) => {
@@ -412,11 +563,27 @@ export const ChatConversation = memo(function ChatConversation({
     dismissBranchError,
     reloadBranches,
   } = useBranchSwitcher(active);
-  // Permission mode lives in the store (persisted) and flows into every
-  // send; engines that cannot honor the selected mode fall back to their
-  // first supported one, which is what the chip displays.
-  const permission = useChatStore((s) => s.permission);
+  const defaultPermission = useChatStore((s) => s.permission);
   const setPermission = useChatStore((s) => s.setPermission);
+  const permissionOverride = useChatStore((s) => s.bySession[key]?.permissionOverride);
+  const { branchPermission, branchRunning } = useLeaderStore(useShallow(({ snapshot }) => {
+    const branch = findManagedBranch(snapshot.branches, active);
+    return {
+      branchPermission: branch ? snapshot.branchPermissions?.[branch.id] : undefined,
+      branchRunning: !!branch && (branch.state === "starting" || branch.state === "running"),
+    };
+  }));
+  const runningPermission = useChatStore((s) => {
+    const session = s.bySession[key];
+    return session?.streaming ? session.liveLaunch?.permission : undefined;
+  });
+  const permissionLocked = branchPermission !== undefined && (streaming || branchRunning);
+  const permission = permissionLocked
+    ? runningPermission ?? branchPermission ?? permissionOverride ?? defaultPermission
+    : permissionOverride ?? branchPermission ?? defaultPermission;
+  const handlePermissionChange = useCallback((mode: ComposerPermission) => {
+    setPermission(mode, branchPermission !== undefined ? key : undefined);
+  }, [setPermission, branchPermission, key]);
 
   const {
     images,
@@ -430,7 +597,23 @@ export const ChatConversation = memo(function ChatConversation({
     dismissImageError,
   } = useComposerImages(key || undefined);
 
-  const allowCodexFast = useLeaderStore((state) => !isManagedCodexChild(state.snapshot.branches, active));
+  const managedCodexChild = useLeaderStore((state) => isManagedCodexChild(state.snapshot.branches, active));
+  const sessionCodexServiceTier = useChatStore((s) => (key ? s.bySession[key]?.codexServiceTier : undefined));
+  const setSessionCodexServiceTier = useChatStore((s) => s.setSessionCodexServiceTier);
+  const effectiveCodexServiceTier: CodexServiceTier = managedCodexChild
+    ? (sessionCodexServiceTier ?? "default")
+    : codexServiceTier;
+  const handleCodexServiceTierChange = useCallback(
+    async (tier: CodexServiceTier) => {
+      if (managedCodexChild && active?.sessionId) {
+        await setSessionCodexServiceTier(active.sessionId, active.workspacePath, tier);
+        return;
+      }
+      await setCodexServiceTier(tier);
+    },
+    [managedCodexChild, active?.sessionId, active?.workspacePath, setSessionCodexServiceTier, setCodexServiceTier],
+  );
+  const allowCodexFast = true;
 
   const { displayModels, displayEfforts, displayProviders } = useTabModelDisplay({
     active,
@@ -446,6 +629,7 @@ export const ChatConversation = memo(function ChatConversation({
     modelsByEngine,
     channelsByEngine,
     cursorPickerModels,
+    cursorCatalogError,
     refresh: refreshModels,
     pendingEngines,
   } = useEngineModels(engines, models, pinModels, displayProviders, active?.workspacePath);
@@ -528,42 +712,51 @@ export const ChatConversation = memo(function ChatConversation({
     composerInputRef,
   });
   // 插件桥给出该工作区的引擎允许表(meta 形状留在插件侧,宿主不解释);
-  // null = 非接管工作区,按本机探针展示。
+  // null = 非接管工作区,按本机探针展示。再叠加工作区级引擎访问限制。
   const uiHooks = useWorkspaceUIHooks();
+  const workspaceDeniedEngines = useChatStore((s) => s.workspaceDeniedEngines);
   const allowedEngines = useMemo(
-    // uiHooks 进依赖:插件 activate/热重载换 hooks 后允许表及时重算。
     () => workspaceAllowedEngines(active?.workspacePath),
     [uiHooks, active?.workspacePath],
+  );
+  const deniedEngines = useMemo(
+    () => deniedEnginesForWorkspacePath(active?.workspacePath, workspaces, workspaceDeniedEngines),
+    [active?.workspacePath, workspaces, workspaceDeniedEngines],
   );
   const { addMenu, cliMenu, permissionMenu, noEnabledEngines } =
     useConversationMenus({
       engines,
-      engineInfo,
       activeEngine,
       allowedEngines,
+      deniedEngines,
       modelsByEngine,
       onPickFiles: handleAddAttachments,
       onPickSkills: handlePickSkills,
       displayModels,
       displayEfforts,
       claudeUltracode,
+      claudeUltracodeRun,
       channelsByEngine,
       displayProviders,
       ompServiceTier,
-      codexServiceTier,
+      codexServiceTier: effectiveCodexServiceTier,
       allowCodexFast,
       permission,
+      permissionEngine: active?.engine ?? activeEngine,
+      permissionLocked,
       setActiveEngine,
-      setPermission,
+      setPermission: handlePermissionChange,
       setModel,
       setEffort,
       setClaudeUltracode,
       setProvider,
       setOmpServiceTier,
-      setCodexServiceTier,
+      setCodexServiceTier: handleCodexServiceTierChange,
       refreshModels,
       loadingEngines,
       cursorModels: cursorPickerModels,
+      cursorCatalogError,
+      menuScopeKey: key,
     });
 
   if (active && conversationMode.exitBlocked && !conversationMode.mode) {
@@ -585,15 +778,18 @@ export const ChatConversation = memo(function ChatConversation({
       <ImageAnnotationTargetProvider value={annotationTarget}>
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden max-md:flex-col">
         {/* 【拖放】整列都是落点：消息区和输入区都能把文件拖进当前对话。 */}
-        <div data-conversation-file-drop="" className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-        <ConversationBody
-          active={active}
-          hasSession={hasSession}
-          sessionError={sessionError}
-          sessionKey={key}
-          onDismissError={() => dismissSessionError(key)}
-          onLoadEarlier={handleLoadEarlier}
-        />
+        <div data-conversation-file-drop="" className="conversation-layout relative isolate min-h-0 min-w-0 flex-1">
+        <ConversationBackdrop throttled={anySessionStreaming} />
+        <div data-conversation-body="" className="conversation-body flex min-h-0 min-w-0 flex-col">
+          <ConversationBody
+            active={active}
+            hasSession={hasSession}
+            sessionError={sessionError}
+            sessionKey={key}
+            onDismissError={() => dismissSessionError(key)}
+            onLoadEarlier={handleLoadEarlier}
+          />
+        </div>
 
         <ConversationFooter
           active={active}
@@ -622,7 +818,7 @@ export const ChatConversation = memo(function ChatConversation({
           cliMenu={<>{cliMenu}{active?.engine === "claude" && (
             <ClaudeHaikuAssistControl enabled={active.claudeHaikuAssist === true} mainModel={haikuAssistMainModel} runningEnabled={runningHaikuAssist}
               onChange={(enabled) => useChatStore.getState().setClaudeHaikuAssist(enabled, active)} />
-          )}<SidechatToggle active={active} /><ConversationModePicker disabled={!active || streaming || queue.length > 0 || planReviewGate} onSelect={conversationMode.onSelect} /></>}
+          )}<SidechatToggle active={active} /><HandoffToolbarButton active={active} sessionKey={key} streaming={streaming} hasQueued={queue.length > 0} /><ConversationModePicker disabled={!active || streaming || queue.length > 0 || planReviewGate} onSelect={conversationMode.onSelect} /></>}
           permissionMenu={permissionMenu}
           supportsImages={supportsImages}
           onPasteImages={pasteImages}
@@ -633,6 +829,8 @@ export const ChatConversation = memo(function ChatConversation({
           contextMax={contextMax}
           contextMaxKnown={contextMaxKnown}
           model={displayModel}
+          effort={displayEfforts[active?.engine ?? activeEngine]}
+          claudeUltracode={claudeUltracode}
           providerId={displayProviders[activeEngine]}
           branch={branch}
           branches={branches}

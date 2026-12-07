@@ -8,6 +8,9 @@ import { useChatStore } from "./store";
 import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
 import { sessionKey } from "./store/persistence";
 import { EMPTY_SESSION } from "./store/stream";
+import { hasOpenCard } from "./store/live-follow-up";
+import { registerLeaderBranchesReader } from "./components/child-service-tier";
+import type { LeaderBranch } from "@/features/leader/types";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
@@ -32,6 +35,7 @@ vi.mock("@/lib/events", () => ({
 vi.mock("@/lib/transport", () => ({ isWeb: false }));
 
 const KEY = sessionKey("claude", "s-1", "/tmp/ws");
+const TAB = { engine: "claude", sessionId: "s-1", workspacePath: "/tmp/ws" };
 
 function deps(): EngineEventDeps {
   return {
@@ -79,6 +83,25 @@ describe("permission denial grant flow", () => {
     });
   });
 
+  it("sends a managed branch with its recorded mode until a human selects another one", async () => {
+    const branch = { id: "branch", ...TAB, state: "completed" } as LeaderBranch;
+    registerLeaderBranchesReader(() => [branch], () => "auto");
+    try {
+      useChatStore.setState({ active: TAB, openTabs: [TAB], permission: "bypass" });
+      await useChatStore.getState().send("first", []);
+      expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ permission: "auto" }));
+      useChatStore.setState(({ bySession }) => ({
+        streamingByKey: {}, bySession: { ...bySession, [KEY]: { ...EMPTY_SESSION } },
+      }));
+      useChatStore.getState().setPermission("manual", KEY);
+      await useChatStore.getState().send("second", []);
+      expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ permission: "manual" }));
+      expect(useChatStore.getState().permission).toBe("bypass");
+    } finally {
+      registerLeaderBranchesReader(() => []);
+    }
+  });
+
   it("a denial event appends one pending grant card with the denied path", async () => {
     handleEngineEvents(
       [denialEvent("/data/secrets/key.pem", "Claude requested permissions...")],
@@ -100,6 +123,28 @@ describe("permission denial grant flow", () => {
       deps(),
     );
     expect(grantRows()).toHaveLength(1);
+  });
+
+  it("keeps already refused Bash calls out of permission wait state", () => {
+    const event = denialEvent(null);
+    handleEngineEvents([
+      { ...event, data: { tool: "Bash", message: "Bash call was denied" } },
+      { ...event, data: { tool: "Bash", message: "" } },
+    ], deps());
+    expect(grantRows()).toHaveLength(1);
+    expect(grantRows()[0].grant).toMatchObject({ status: "blocked", tool: "Bash" });
+    expect(hasOpenCard(useChatStore.getState().bySession[KEY])).toBe(false);
+    expect(ipc.grantScope).not.toHaveBeenCalled();
+  });
+
+  it("keeps a native role denial out of the persistent directory grant flow", () => {
+    for (const status of ["dispatchRequired", "useWorkspaceTool", "unavailable"]) {
+      const event = denialEvent("/plan/nested/asset.png");
+      handleEngineEvents([{ ...event, data: { ...event.data, collaboration: { status, error: "fixture" } } }], deps());
+    }
+    expect(grantRows()).toHaveLength(0);
+    expect(ipc.grantScope).not.toHaveBeenCalled();
+    expect(ipc.grantRoot).not.toHaveBeenCalled();
   });
 
   it("accept persists the grant via grant_root and flips the card", async () => {
@@ -186,19 +231,18 @@ describe("GrantCard", () => {
     expect(container.textContent).not.toContain(i18n.t("chat.grantAllow"));
   });
 
-  it("pathless denial explains instead of offering a dead allow button", () => {
+  it("shows a final refusal without prompting for a permission change", () => {
     render({
       seq: 9,
       role: "grant",
       text: "Claude requested permissions to use Bash, but you haven't granted it yet.",
       path: null,
       ts: null,
-      grant: { status: "pending" },
+      grant: { status: "blocked", tool: "Bash" },
     });
-    expect(container.textContent).toContain(i18n.t("chat.grantTitleAction"));
+    expect(container.textContent).toContain(i18n.t("chat.grantBlockedTool", { tool: "Bash" }));
     expect(container.textContent).toContain(i18n.t("chat.grantUnavailable"));
-    expect(container.textContent).toContain(i18n.t("chat.grantDismiss"));
-    expect(container.textContent).not.toContain(i18n.t("chat.grantAllow"));
-    expect(container.textContent).not.toContain(i18n.t("chat.grantDecline"));
+    expect(container.textContent).not.toContain(i18n.t("chat.permissionBypass"));
+    expect(container.querySelector("button")).toBeNull();
   });
 });

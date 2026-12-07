@@ -4,6 +4,7 @@ import { dismissCenterSurfaces } from "@/features/chat/center-surfaces";
 import { useShortcutsStore } from "@/features/shortcuts/store";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { useReleaseNotesTabStore } from "@/features/update/notes-tab";
+import { useSwarmBoardStore } from "@/features/swarm/store";
 
 /**
  * Builtin palette commands, registered through the same commandRegistry the
@@ -75,5 +76,13 @@ commandRegistry.register({
   keywords: keywords("commands.openShortcutsGuideKeywords"),
   run: () => {
     useShortcutsStore.getState().setGuideOpen(true);
+  },
+});
+commandRegistry.register({
+  id: "builtin:openSwarmBoard",
+  title: () => i18n.t("commands.openSwarmBoard"),
+  keywords: keywords("commands.openSwarmBoardKeywords"),
+  run: () => {
+    useSwarmBoardStore.getState().toggleBoard();
   },
 });

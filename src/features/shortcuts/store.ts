@@ -32,6 +32,7 @@ export const useShortcutsStore = create<ShortcutsState>((set) => ({
         toggleTerminalShortcut: settings.toggleTerminalShortcut,
         toggleSidebarShortcut: settings.toggleSidebarShortcut,
         toggleSidePanelShortcut: settings.toggleSidePanelShortcut,
+        openSwarmBoardShortcut: settings.openSwarmBoardShortcut,
         saveFileShortcut: settings.saveFileShortcut,
         openSettingsShortcut: settings.openSettingsShortcut,
         increaseUiScaleShortcut: settings.increaseUiScaleShortcut,

@@ -1,6 +1,7 @@
 import { ipc, type WorkspaceGroup } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { newId } from "@/lib/id";
+import { normalizeEngineId, normalizeWorkspaceDeniedEngines } from "@/lib/workspace-engine-access";
 import { pruneMentionIndex } from "@/components/application/ai-chat/mention-files";
 import { pruneSlashCommands } from "@/components/application/ai-chat/slash-commands";
 import { persistTabs, sessionKey, type ActiveSession } from "./persistence";
@@ -35,6 +36,7 @@ export function createWorkspaceActions(
   | "assignWorkspaceGroup"
   | "setWorkspaceAlias"
   | "setWorkspaceArchived"
+  | "setWorkspaceDeniedEngines"
 > {
   const { set, get, activateTab, forgetClosedTabs } = deps;
 
@@ -253,6 +255,25 @@ export function createWorkspaceActions(
         );
         if (archived) next.push(workspaceId);
         return { archivedWorkspaces: next };
+      });
+    },
+    setWorkspaceDeniedEngines: async (workspaceId, deniedEngines) => {
+      const normalizedList = [
+        ...new Set(deniedEngines.map(normalizeEngineId).filter(Boolean)),
+      ];
+      const nextLocal = normalizeWorkspaceDeniedEngines({
+        ...get().workspaceDeniedEngines,
+        [workspaceId]: normalizedList,
+      });
+      if (normalizedList.length === 0) delete nextLocal[workspaceId];
+      set({ workspaceDeniedEngines: nextLocal });
+      await persistSettings((settings) => {
+        const next = normalizeWorkspaceDeniedEngines({
+          ...(settings.workspaceDeniedEngines ?? {}),
+          [workspaceId]: normalizedList,
+        });
+        if (normalizedList.length === 0) delete next[workspaceId];
+        return { workspaceDeniedEngines: next };
       });
     },
   };

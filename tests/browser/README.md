@@ -64,6 +64,53 @@ must not overflow horizontally; console/page errors fail the run. Require
 readability. This is browser component acceptance, not a real native save
 dialog, CLI permission test, or production project import.
 
+## 黑红剪贴（black-red）chat shell and ⌘K palette
+
+Run `node scripts/test-black-red-chat.mjs` from the repository root. It verifies
+port 1437 is free (`BLACK_RED_CHAT_PORT`), starts its own loopback Vite, opens
+`/tests/browser/black-red-chat.html` in headless Chrome (`BLACK_RED_CHAT_BROWSER`)
+and refuses every non-loopback request. The page mounts the production sidebar,
+session tab strip, ChatConversation (long Markdown with code, table, alerts and a
+collapsed long prompt), DiffView, CommandPalette with the real builtin commands
+and shortcut runtime, ShortcutsGuideModal, and the real GeneralSection behind
+打开设置. Storage and IPC are document-local; the store's `send` appends a local
+placeholder reply and `interrupt` only clears the simulated running state, so no
+model request or engine run happens.
+
+Thirteen scenarios cover the production main window and the synthetic theme
+fixture. The conversation status check uses `?statusSample=1` to compare the
+session strip with a rounded turn summary in light and dark mode. It checks
+full metric wrapping at 390 px and keyboard access to context details. The main window starts with its tabs collapsed, opens them below the
+conversation, supports keyboard selection and focus return, and keeps the left
+sidebar and right-panel tabs reachable at 1440px and 390px. Custom window controls
+are checked at the right end of the full-width top toolbar before and after
+collapsing the sidebar. The fixture exercises toolbar search and focus return,
+keyboard window commands, and the saved custom
+setting while the system title bar is still visible. Theme checks cover
+dark/light chrome and contrast, the dimmed bubble and a
+pattern-free reading area, the send/stop slabs, tab and session-row focus strokes
+not cropped, ⌘K search + ↑/↓ + Enter (aria-activedescendant, Tab stays in the
+field), click execution, Escape / backdrop close with focus returned to the
+composer, an immediate reopen that must start from an empty query, preset
+switching through Settings (persisted and cached), the four other presets
+unchanged, chrome scoped to `[data-chat-shell]`, a 390 px window, reduced motion,
+danger / diff colors distinct from the vermilion, macOS ⌘ keycaps (emulated
+`navigator.platform`), forced-colors outlines, and legible dark diff additions
+under `mist`. The port defaults to 1437; pass `BLACK_RED_CHAT_PORT` when a
+manual review server already holds it. Require `passed: true`,
+empty `console`, `pageErrors` and `externalRequests`, and `cleanup: true` in
+`.artifacts/black-red-chat/<time>/report.json`; inspect the screenshots beside it.
+
+For manual review, serve the repository with Vite on a free loopback port and
+open the same page (`?theme=light`, `&preset=mist|warm|aurora|classic`,
+`&lang=en`, `&backdrop=none`). The floating 演示 panel switches theme/preset,
+toggles the running state and the chat canvas backdrop, and shows a state readout. This is browser evidence for the frontend, not
+native WebView2 acceptance of the installed client.
+
+### 黑红剪贴选中任务行随机背景（`black-red` selected row art）
+
+Run `node scripts/test-black-red-row-art.mjs` from the repository root. It verifies port 1439 (`BLACK_RED_ROW_ART_PORT`), starts an owned loopback Vite, opens `/tests/browser/black-red-row-art.html` in headless Chrome (`BLACK_RED_ROW_ART_BROWSER`), and aborts every non-loopback request. It mounts the real `AiChatSidebar` and `GeneralSection` against mocked `read_backdrop_image` and native file-dialog IPC, covering light/dark row geometry (28 px height, 4 px vermilion bar, -2 px focus stroke, portrait between the title and workspace label with the row's click target intact), stable conversation cards across selection, streaming, and reload, stale async-race isolation, 196 px sidebar/390 px viewport with the portrait hidden and title width preserved, Settings import/skip-unsupported/clear and preset-switch fallback, missing-file degradation, reduced motion, and forced colors. Inspect `.artifacts/black-red-row-art/<time>/report.json` (`passed: true`, zero console/page/external errors, `cleanup: true`) and the generated screenshots. This verifies frontend rendering and bounded mock IPC, not live native WebView2 or production settings files.
+
 ## Hidden plugin update closure (no engine tasks)
 
 Use `scripts/test-plugin-update-close.mjs` for workbench update acceptance. It
@@ -283,6 +330,29 @@ position/size/visibility/focus and available monitor bounds/scales. A single-mon
 run cannot establish cross-monitor or mixed-DPI correctness; browser screenshots
 cannot establish native click-through or focus. These are acceptance scenarios,
 not a claim that native GUI acceptance has passed.
+
+Seed a debate for either source. Verify the reminder shows both summaries and
+offers a direct choice or Expand comparison. Expand it and check that the
+separate window is centered on the CCGUI main window, with both arguments above
+the choice buttons and identities hidden. Close the comparison, reopen it and
+choose one view. Check the destination draft, window dismissal after confirmation,
+and the model names when opening the closed comparison from recent history.
+Compare a regular debate with a long one using the Long Debate seed. Verify a
+short comparison fits its content and a long comparison stops growing at the
+height limit. Scroll through the evidence, confirm the choice buttons stay in
+view, and collapse both arguments to check that the window shrinks again while
+the top edge stays put. The fixture's scroll and collapse buttons also exercise
+the real comparison WebView without sending user input to other windows.
+The owned scratch
+SQLite database exposes `debate_exposures` and `debate_selection_rates` during
+the run. While a comparison is open, seed a second round and switch the main
+window to the other source. Choose from the open comparison and check that only
+the bound round is recorded, the main window returns to the original session,
+and the second round stays pending. Open the second comparison, then choose
+directly from its reminder and verify both surfaces close for the same ID.
+Repeat with Ignore and confirm the second window closes without a choice.
+Recreating the reminder overlay must retain one exposure per ID. Clear a draft
+and check that the recorded choice still has the same value.
 
 The fixture's End button, main-window close and 15-minute watchdog exit only this
 test process. Stop only the frontend server started for this run. Normal exit
@@ -553,6 +623,16 @@ IPC call are mocked before imports; no native config, model, or Tauri app is use
 Use `?engine=agy&manual=1` to check grouped model variants: choosing a level
 changes the complete model ID and the composer summary, without changing the
 independent effort value. The custom model retains separate effort controls.
+Gemini 4 Hydrogen must have one row with low/medium/high/xhigh in that order;
+selecting XHigh shows 极高 (Chinese) / XHigh (English) in the composer summary,
+keeps `gemini-4-hydrogen-xhigh` as the selected ID, and hides independent effort.
+At narrow widths, tier buttons may wrap below the readable model name; they must
+not collapse its label or overflow the panel.
+Without `manual=1`, `?engine=agy` cycles all four Hydrogen model IDs and checks
+that the trigger width and popover position stay fixed, including XHigh.
+In manual mode, switching from Hydrogen to Orchestrator removes both the
+independent effort controls and the summary's effort label; selecting Custom
+model again restores its three independent effort choices.
 Use `?engine=codex&manual=1&lang=en` to check all six named choices and Fast mode.
 
 Open `/tests/browser/usage-pane.html` to check the usage page against a seeded

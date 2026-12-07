@@ -132,7 +132,9 @@ describe("ProcessDisclosure bounded history", () => {
     const items = tools(120);
     await render(items);
     expect(findTimelineMatches([{ kind: "process", firstSeq: 1, items }], "中文")).toHaveLength(120);
-    expect(findTimelineMatches([{ kind: "process", firstSeq: 1, items }], items[0].text)).toEqual([{ rowIndex: 0 }]);
+    expect(findTimelineMatches([{ kind: "process", firstSeq: 1, items }], items[0].text)).toEqual([
+      { rowIndex: 0, itemIndex: 0, occurrence: 0, occurrenceCount: 1 },
+    ]);
     expect(container.textContent).not.toContain(items[0].text);
     await clickButton(i18n.t("chat.processPreviousPage"));
     await clickButton(i18n.t("chat.processPreviousPage"));
@@ -396,5 +398,18 @@ describe("ProcessDisclosure thinking expansion", () => {
       header!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     expect(headerExpanded()).toBe(false);
+  });
+
+  it("classifies AGY ACP Run invoke_subagent as task instead of shell", async () => {
+    await render([
+      {
+        type: "tool",
+        text: "Run invoke_subagent",
+        args: { TypeName: "teamwork", Role: "Teamwork", Prompt: "继续" },
+      },
+    ]);
+    expect(container.textContent).toContain("Run invoke_subagent");
+    expect(container.textContent).toContain("引擎任务");
+    expect(container.textContent).not.toContain("命令行");
   });
 });

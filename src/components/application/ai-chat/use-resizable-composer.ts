@@ -61,14 +61,9 @@ function readInitialSize(): SizeState {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const obj = JSON.parse(raw) as Record<string, unknown>;
-      let wrapperHeightPx =
-        typeof obj.wrapperHeightPx === "number" && Number.isFinite(obj.wrapperHeightPx)
-          ? obj.wrapperHeightPx
-          : null;
-      if (wrapperHeightPx !== null && wrapperHeightPx < DEFAULT_MIN_WRAPPER_HEIGHT_PX) {
-        wrapperHeightPx = null;
-      }
-      return { wrapperHeightPx, isCollapsed: obj.isCollapsed === true };
+      // Manual drag height is ephemeral to the current draft; never let a stale
+      // persisted wrapperHeightPx permanently disable auto-grow / auto-shrink.
+      return { wrapperHeightPx: null, isCollapsed: obj.isCollapsed === true };
     }
   } catch {
     // fall through to default size
@@ -103,6 +98,10 @@ export function useResizableComposer({
   manualHeightPx: number | null;
   getHandleProps: () => ComponentPropsWithoutRef<"div">;
   nudge: (delta: { wrapperHeightPx?: number }) => void;
+  /** Clear manual drag height without altering collapsed state (used on send/clear/tab switch). */
+  clearManualHeight: () => void;
+  /** Restore auto-grow / auto-shrink height and expand if collapsed (double-click shortcut). */
+  resetHeight: () => void;
 } {
   const [size, setSize] = useState<SizeState>(readInitialSize);
   const sizeRef = useRef<SizeState>(size);
@@ -223,14 +222,15 @@ export function useResizableComposer({
     [applyTransition],
   );
 
-  // Persist size changes (best-effort).
+  // Persist collapsed preference only (best-effort); manual drag height stays
+  // scoped to the current draft so sending/reloading returns to auto-grow.
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(size));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ isCollapsed: size.isCollapsed }));
     } catch {
       // ignore
     }
-  }, [size]);
+  }, [size.isCollapsed]);
 
   // Clamp persisted size on window resize (e.g. user shrinks the window).
   useEffect(() => {
@@ -439,6 +439,20 @@ export function useResizableComposer({
     };
   }, [clearPendingExpandResizeUnlock, clearPendingTransition, editableRef]);
 
+  const clearManualHeight = useCallback(() => {
+    setSize((prev) =>
+      prev.wrapperHeightPx === null ? prev : { ...prev, wrapperHeightPx: null },
+    );
+  }, []);
+
+  const resetHeight = useCallback(() => {
+    setSize((prev) =>
+      prev.wrapperHeightPx === null && !prev.isCollapsed
+        ? prev
+        : { wrapperHeightPx: null, isCollapsed: false },
+    );
+  }, []);
+
   const manualHeightPx = size.isCollapsed ? null : size.wrapperHeightPx;
 
   return {
@@ -447,5 +461,7 @@ export function useResizableComposer({
     manualHeightPx,
     getHandleProps,
     nudge,
+    clearManualHeight,
+    resetHeight,
   };
 }

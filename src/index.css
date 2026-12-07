@@ -134,10 +134,40 @@ body {
 /* 对话内搜索（⌘F / Ctrl+F）命中底色：Custom Highlight API 注册的 Range
    用 ::highlight 伪元素上色——不动 DOM，选择/复制行为不变。 */
 ::highlight(ccgui-chat-search) {
-  background-color: color-mix(in srgb, #eab308 35%, transparent);
+  color: var(--color-text-on-search-match);
+  background-color: var(--color-background-search-match);
+  text-shadow: none;
 }
 ::highlight(ccgui-chat-search-current) {
-  background-color: color-mix(in srgb, #f97316 55%, transparent);
+  color: var(--color-text-on-search-match);
+  background-color: var(--color-background-search-current);
+  text-decoration: underline;
+  text-shadow: none;
+}
+[data-timeline-search-current]::before {
+  content: "";
+  position: absolute;
+  inset-block: 0.5rem;
+  inset-inline-start: -0.625rem;
+  width: 3px;
+  border-radius: 3px;
+  background-color: var(--color-background-search-current);
+  box-shadow: var(--shadow-search-current);
+  pointer-events: none;
+}
+@media (forced-colors: active) {
+  ::highlight(ccgui-chat-search) {
+    color: MarkText;
+    background-color: Mark;
+  }
+  ::highlight(ccgui-chat-search-current) {
+    color: HighlightText;
+    background-color: Highlight;
+  }
+  [data-timeline-search-current]::before {
+    forced-color-adjust: none;
+    background-color: Highlight;
+  }
 }
 /* Horizontal scroll strips (tab bar) without a visible scrollbar. */
 .scrollbar-none {
@@ -162,6 +192,10 @@ body {
   /* File-link green ported from desktop-cc-gui (itself from
      idea-claude-code-gui): light #107c10 / dark #a5d6a7. */
   --md-link-color: #107c10;
+  /* Internal CC GUI conversation links ride the active accent token so
+     chat-jump links stay visually distinct from local file links across all
+     theme presets (including black-red). */
+  --md-chat-link-color: var(--color-accent-600);
   /* GitHub alert accents (light-theme values; dark overrides below). */
   --md-alert-note: #0969da;
   --md-alert-tip: #1a7f37;
@@ -172,6 +206,7 @@ body {
 }
 .dark {
   --md-link-color: #a5d6a7;
+  --md-chat-link-color: var(--color-accent-400);
   --md-alert-note: #4493f8;
   --md-alert-tip: #3fb950;
   --md-alert-important: #ab7df8;
@@ -338,6 +373,29 @@ body {
 .prose-chat a:hover {
   text-decoration-thickness: 2px;
   opacity: 0.95;
+}
+.prose-chat a.md-chat-link,
+.prose-chat a.md-chat-link:visited,
+.prose-chat a.md-chat-link code {
+  color: var(--md-chat-link-color);
+}
+.prose-chat a.md-chat-link {
+  text-decoration-style: solid;
+  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+  text-underline-offset: 3px;
+}
+.prose-chat a.md-chat-link:hover {
+  text-decoration-color: currentColor;
+  text-decoration-thickness: 1.5px;
+}
+.prose-chat a.md-chat-link .md-chat-link-icon {
+  display: inline-block;
+  width: 0.9em;
+  height: 0.9em;
+  margin-right: 0.3em;
+  vertical-align: -0.14em;
+  flex-shrink: 0;
+  opacity: 0.85;
 }
 
 /* ---- Code ---- */

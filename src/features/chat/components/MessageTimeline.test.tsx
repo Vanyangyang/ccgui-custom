@@ -9,7 +9,11 @@ import { useChatStore } from "../store";
 import { buildAgentBlock } from "./agent-block";
 import i18n from "@/lib/i18n";
 
-const searchHarness = vi.hoisted(() => ({ handlers: new Map<string, () => void>(), scrollToIndex: vi.fn() }));
+const searchHarness = vi.hoisted(() => ({
+  handlers: new Map<string, () => void>(),
+  scrollToIndex: vi.fn(),
+  scrollToOffset: vi.fn(),
+}));
 
 vi.mock("@/features/shortcuts/runtime", () => ({
   registerShortcutHandler: (name: string, handler: () => void) => {
@@ -24,6 +28,7 @@ vi.mock("@tanstack/react-virtual", () => ({
     getTotalSize: () => options.count * 72,
     measureElement: () => {},
     scrollToIndex: searchHarness.scrollToIndex,
+    scrollToOffset: searchHarness.scrollToOffset,
   }),
 }));
 
@@ -48,6 +53,7 @@ describe("timeline search within bounded process history", () => {
   beforeEach(async () => {
     await i18n.changeLanguage("zh");
     searchHarness.scrollToIndex.mockClear();
+    searchHarness.scrollToOffset.mockClear();
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -85,6 +91,34 @@ describe("timeline search within bounded process history", () => {
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
   }
+
+  it("centers each selected occurrence within the same mounted message", async () => {
+    const message: Message = { seq: 1, role: "user", text: "第一处焚石\n\n第二处焚石", ts: null };
+    await act(async () => root.render(<MessageTimeline session={{ ...EMPTY_SESSION, messages: [message] }} streaming={false} onLoadEarlier={() => {}} workspacePath="/ws" />));
+    const viewport = container.querySelector("[data-virtual-inner]")!.parentElement!;
+    Object.defineProperty(viewport, "clientHeight", { value: 400 });
+    const rangeRects = Object.getOwnPropertyDescriptor(Range.prototype, "getClientRects");
+    Object.defineProperty(Range.prototype, "getClientRects", {
+      configurable: true,
+      value(this: Range) { return [new DOMRect(120, this.startOffset === 3 ? 600 : 1600, 20, 16)]; },
+    });
+    const nextFrame = () => act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    try {
+      await search("焚石");
+      await nextFrame();
+      expect(searchHarness.scrollToOffset).toHaveBeenLastCalledWith(408);
+      expect(container.querySelector("[data-timeline-search-current]")).toBeTruthy();
+      await click(i18n.t("chat.searchNextMatch"));
+      await nextFrame();
+      expect(searchHarness.scrollToOffset).toHaveBeenLastCalledWith(1408);
+      expect(searchHarness.scrollToIndex).not.toHaveBeenCalled();
+      await click(i18n.t("chat.searchClose"));
+      expect(container.querySelector("[data-timeline-search-current]")).toBeNull();
+    } finally {
+      if (rangeRects) Object.defineProperty(Range.prototype, "getClientRects", rangeRects);
+      else Reflect.deleteProperty(Range.prototype, "getClientRects");
+    }
+  });
 
   it("opens a manually collapsed group and navigates matches across its pages", async () => {
     await renderTimeline();
@@ -538,7 +572,7 @@ describe("user bubble copy affordance", () => {
     expect(shown).toContain("↓2.2k");
   });
 
-  it("hides independent effort readout when an Antigravity model already encodes its tier", async () => {
+  it.each(["gemini-4-argon-high", "gemini-4-hydrogen-xhigh", "gemini-pro-orchestrator", "gemini-pro-orchestrator-neon"])("hides unsupported independent effort readout for %s", async (model) => {
     await i18n.changeLanguage("zh");
     const messages: Message[] = [
       { seq: 1, role: "user", text: "你好", ts: null },
@@ -547,7 +581,7 @@ describe("user bubble copy affordance", () => {
         role: "assistant",
         text: "已完成",
         ts: null,
-        model: "gemini-4-argon-high",
+        model,
         effort: "medium",
       },
     ];
@@ -559,7 +593,7 @@ describe("user bubble copy affordance", () => {
             ...EMPTY_SESSION,
             messages,
             streaming: true,
-            activeModel: "gemini-4-argon-high",
+            activeModel: model,
             activeEffort: "medium",
           }}
           streaming
@@ -569,7 +603,7 @@ describe("user bubble copy affordance", () => {
       );
     });
     const statusText = container.querySelector('[role="status"]')?.textContent ?? "";
-    expect(statusText).toContain("模型 gemini-4-argon-high");
+    expect(statusText).toContain(`模型 ${model}`);
     expect(statusText).not.toContain("推理档位");
 
     await act(async () => {
@@ -583,7 +617,7 @@ describe("user bubble copy affordance", () => {
       );
     });
     const rowText = container.textContent ?? "";
-    expect(rowText).toContain("模型 gemini-4-argon-high");
+    expect(rowText).toContain(`模型 ${model}`);
     expect(rowText).not.toContain("推理档位");
   });
 });

@@ -5,7 +5,7 @@ static DEV_PROFILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Resolve before any lock, directory creation, settings read or service startup.
 /// An explicit profile never falls back to the production profile on failure.
-pub(crate) fn initialize_profile(requested: Option<&Path>) -> Result<(), String> {
+pub fn initialize_profile(requested: Option<&Path>) -> Result<(), String> {
     let Some(requested) = requested else {
         return Ok(());
     };
@@ -296,7 +296,6 @@ mod dev_profile_tests {
         let fixture = TestHarness::new().unwrap();
         assert_eq!(app_home(), fixture.root().join(".ccgui-next"));
         assert!(!is_dev_profile());
-        assert_eq!(service_args("--computer-use-mcp"), ["--computer-use-mcp"]);
         assert_eq!(service_args("--host-chat-mcp"), ["--host-chat-mcp"]);
         initialize_profile(None).unwrap();
         assert_eq!(app_home(), fixture.root().join(".ccgui-next"));
@@ -329,7 +328,7 @@ mod dev_profile_tests {
             std::fs::read(&production_settings).unwrap(),
             br#"{"language":"en"}"#
         );
-        for mode in ["--computer-use-mcp", "--host-chat-mcp"] {
+        for mode in ["--task-worker", "--host-chat-mcp"] {
             let args = service_args(mode);
             assert_eq!(args, [mode, "--dev-profile", canonical.to_str().unwrap()]);
             let options = crate::startup::options(

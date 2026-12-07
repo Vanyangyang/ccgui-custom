@@ -20,9 +20,10 @@ type Chip = {
 function formatBreakdownParts(
   breakdown: TurnSpeedBreakdown,
   t: (key: string, options?: Record<string, unknown>) => string,
+  codex = false,
 ): string {
   const parts: string[] = [
-    t("chat.throughputBreakdownModel", { value: formatDuration(breakdown.modelMs) ?? "0.0s" }),
+    t(codex ? "chat.throughputCodexBreakdownModel" : "chat.throughputBreakdownModel", { value: formatDuration(breakdown.modelMs) ?? "0.0s" }),
   ];
   if (breakdown.toolMs >= 50) {
     parts.push(t("chat.throughputBreakdownTool", { value: formatDuration(breakdown.toolMs) ?? "0.1s" }));
@@ -37,26 +38,36 @@ function formatBreakdownParts(
   return parts.join(" · ");
 }
 
-/** What the finished reply cost, kept visible under it: total time, tokens,
- *  cache hits, reasoning, tool calls and unified model inference speed. Every
+/** What the finished reply cost, kept visible under it: total time, first-text
+ *  latency, tokens, cache hits, reasoning, tools and model inference speed. Every
  *  figure is something the engine reported or the turn measured; a missing one
  *  is left out instead of being shown as zero. */
 export const TurnSummaryBar = memo(function TurnSummaryBar({
   message,
   tools,
+  engine,
 }: {
   message: Message;
   tools: number;
+  engine?: string;
 }) {
   const { t } = useTranslation();
-  const { usage, durationMs } = message;
+  const { usage, durationMs, firstTextMs } = message;
   const chips = useMemo<Chip[]>(() => {
-    const summary = buildTurnSummary({ usage, durationMs }, tools);
+    const summary = buildTurnSummary({ usage, durationMs, firstTextMs }, tools, engine);
     if (!summary) return [];
     const list: Chip[] = [];
     const duration = formatDuration(summary.durationMs);
     if (duration) {
       list.push({ key: "duration", icon: Clock, text: duration, tip: t("chat.turnSummaryDuration") });
+    }
+    if (summary.firstTextMs !== null) {
+      const value = summary.firstTextMs < 1000 ? `${summary.firstTextMs} ms` : formatDuration(summary.firstTextMs);
+      list.push({
+        key: "firstText",
+        text: t("chat.turnSummaryFirstTextValue", { value }),
+        tip: t("chat.turnSummaryFirstText"),
+      });
     }
     if (summary.input || summary.output) {
       const parts: string[] = [];
@@ -72,11 +83,17 @@ export const TurnSummaryBar = memo(function TurnSummaryBar({
       });
     }
     if (summary.cacheHitPercent != null) {
+      const percent = summary.cacheHitPercent;
+      const value = `${percent}%`;
+      const lastRequest = summary.cacheHitScope === "last_request";
+      const reported = summary.cacheHitScope === "reported";
       list.push({
         key: "cache",
         icon: Database,
-        text: `${summary.cacheHitPercent}%`,
-        tip: t("chat.turnSummaryCache", { percent: summary.cacheHitPercent }),
+        text: lastRequest ? t("chat.turnSummaryLastRequest", { value })
+          : reported ? t("chat.turnSummaryReported", { value }) : value,
+        tip: t(lastRequest ? "chat.turnSummaryCacheLastRequest"
+          : reported ? "chat.turnSummaryCacheReported" : "chat.turnSummaryCache", { percent }),
       });
     }
     if (summary.reasoning != null) {
@@ -97,14 +114,17 @@ export const TurnSummaryBar = memo(function TurnSummaryBar({
     }
     if (summary.outputTps != null) {
       const tps = summary.outputTps;
-      const tip =
-        summary.speedBasis === "model"
-          ? summary.breakdown
-            ? t("chat.turnSummaryModelSpeedBreakdown", {
-                breakdown: formatBreakdownParts(summary.breakdown, t),
-              })
-            : t("chat.turnSummaryModelSpeed")
-          : t("chat.turnSummarySpeed");
+      const codex = engine === "codex";
+      let tip = t(codex ? "chat.throughputEndToEndHint" : "chat.turnSummarySpeed");
+      if (summary.speedBasis === "model") {
+        const breakdown = summary.breakdown && formatBreakdownParts(summary.breakdown, t, codex);
+        if (codex) {
+          tip = t("chat.throughputCodexAverageHint");
+          if (breakdown) tip += ` ${breakdown}`;
+        } else {
+          tip = breakdown ? t("chat.turnSummaryModelSpeedBreakdown", { breakdown }) : t("chat.turnSummaryModelSpeed");
+        }
+      }
       list.push({
         key: "speed",
         icon: Zap,
@@ -113,7 +133,7 @@ export const TurnSummaryBar = memo(function TurnSummaryBar({
       });
     }
     return list;
-  }, [durationMs, t, tools, usage]);
+  }, [durationMs, engine, firstTextMs, t, tools, usage]);
   if (chips.length === 0) return null;
   return (
     <div

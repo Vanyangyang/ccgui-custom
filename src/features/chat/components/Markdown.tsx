@@ -21,16 +21,30 @@ import { openExternal } from "@/lib/platform";
 import { useTranslation } from "react-i18next";
 import Copy from "lucide-react/dist/esm/icons/copy";
 import Check from "lucide-react/dist/esm/icons/check";
+import MessageSquare from "lucide-react/dist/esm/icons/message-square";
 import { useFilesStore } from "@/features/files/store";
+import { useChatStore } from "@/features/chat/store";
 import { markdownRegistry, useRegistry } from "@ccgui/plugin-sdk";
 import { useCopied } from "@/hooks/use-copied";
 import { FileLinkContextMenu } from "./FileLinkContextMenu";
+import { ChatLinkContextMenu } from "./ChatLinkContextMenu";
+import { openChatLink } from "@/features/chat/chat-link-navigation";
 import { resolveChatProjectFileLink } from "@/features/chat/project-file-links";
+import { isDesktopVideoLink, openVideoFileLink } from "@/features/chat/video-file-links";
 import { INTERACTIVE_LANGUAGE, isClosedInteractiveFence } from "@/features/interactive-answer/protocol";
+import {
+  formatChatLinkTarget,
+  isChatLinkUrl,
+  normalizeChatLink,
+  parseChatLink,
+  resolveChatLinkInList,
+  type ChatLinkTarget,
+} from "@/lib/chatLinks";
 import {
   decodeFileLink,
   isFileLinkUrl,
   isLinkableFilePath,
+  localFileUrlPath,
   resolveFilePath,
   toFileLink,
 } from "@/lib/fileLinks";
@@ -41,6 +55,7 @@ const REMARK_PLUGINS = [...cjk.remarkPluginsBefore, remarkGfm, remarkMath, remar
 const InteractiveAnswer = lazy(() => import("@/features/interactive-answer/InteractiveAnswer"));
 const InteractiveContext = createContext<{ enabled: boolean; source: string; streaming: boolean; identity?: string }>({ enabled: false, source: "", streaming: false });
 const FileOpenContext = createContext<((path: string) => void) | undefined>(undefined);
+const ChatOpenContext = createContext<((href: string) => void) | undefined>(undefined);
 /** ReactMarkdown's plugin-list prop type, derived here instead of importing
  * `PluggableList` from unified (a transitive dep we don't declare). */
 type PluginListProp = NonNullable<
@@ -90,7 +105,14 @@ function FileLink({
         onClick={(event) => {
           event.preventDefault();
           event.stopPropagation();
-          if (onOpenFile) onOpenFile(path); else openFileFromChat(path, workspacePath);
+          if (onOpenFile) {
+            onOpenFile(path);
+          } else if (isDesktopVideoLink(resolved)) {
+            // A double-click also emits two click events; launch once.
+            if (event.detail <= 1) void openVideoFileLink(path, workspacePath);
+          } else {
+            openFileFromChat(path, workspacePath);
+          }
         }}
         onContextMenu={(event) => {
           if (onOpenFile) return;
@@ -104,6 +126,62 @@ function FileLink({
       {menu && (
         <FileLinkContextMenu
           menu={{ ...menu, path, resolvedPath: resolved, workspacePath }}
+          onClose={() => setMenu(null)}
+        />
+      )}
+    </>
+  );
+}
+
+/** Accent-colored internal link that jumps directly to a saved CC GUI chat. */
+function ChatLink({
+  href,
+  target,
+  children,
+}: {
+  href: string;
+  target: ChatLinkTarget;
+  children: ReactNode;
+}) {
+  const { t } = useTranslation();
+  const onOpenChat = useContext(ChatOpenContext);
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  // Primitive selector so unrelated session metadata churn never re-renders links.
+  const resolvedTitle = useChatStore((s) => {
+    const match = resolveChatLinkInList(target, s.sessions);
+    return match.kind === "found" ? (match.session.customTitle || match.session.title || "") : "";
+  });
+  const tooltip = resolvedTitle
+    ? t("chat.chatLinkTooltip", { title: resolvedTitle })
+    : t("chat.chatLinkTooltipFallback", { target: formatChatLinkTarget(target) });
+  return (
+    <>
+      <a
+        className="md-chat-link"
+        href={href}
+        title={tooltip}
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          if (onOpenChat) {
+            onOpenChat(href);
+          } else {
+            void openChatLink(href);
+          }
+        }}
+        onContextMenu={(event) => {
+          if (onOpenChat) return;
+          event.preventDefault();
+          event.stopPropagation();
+          setMenu({ x: event.clientX, y: event.clientY });
+        }}
+      >
+        <MessageSquare className="md-chat-link-icon" aria-hidden />
+        {children}
+      </a>
+      {menu && (
+        <ChatLinkContextMenu
+          menu={{ ...menu, href, target }}
           onClose={() => setMenu(null)}
         />
       )}
@@ -179,6 +257,7 @@ export default memo(function Markdown({
   interactive = false,
   interactiveIdentity,
   onOpenFile,
+  onOpenChat,
 }: {
   text: string;
   workspacePath: string;
@@ -186,6 +265,7 @@ export default memo(function Markdown({
   interactive?: boolean;
   interactiveIdentity?: string;
   onOpenFile?: (path: string) => void;
+  onOpenChat?: (href: string) => void;
 }) {
   const contributions = useRegistry(markdownRegistry);
   // External rehype plugins may mutate highlighted nodes in place. Avoid
@@ -227,6 +307,17 @@ export default memo(function Markdown({
         // A preview button cannot be nested inside a navigable anchor.
         if (node && containsImage(node)) return <span>{children}</span>;
         const url = href ?? "";
+        if (isChatLinkUrl(url)) {
+          const target = parseChatLink(url);
+          if (target) {
+            return (
+              <ChatLink href={url} target={target}>
+                {children}
+              </ChatLink>
+            );
+          }
+          return <span>{children}</span>;
+        }
         if (isFileLinkUrl(url)) {
           return (
             <FileLink href={url} path={decodeFileLink(url)} workspacePath={workspacePath}>
@@ -256,7 +347,7 @@ export default memo(function Markdown({
             </FileLink>
           );
         }
-        // Unrecognized or blocked scheme (blanked by urlTransform, file:,
+        // Unrecognized or blocked scheme (blanked by urlTransform,
         // in-page "#" which would hit HashRouter, ...): render the label as
         // plain text, never a navigable anchor.
         return <span>{children}</span>;
@@ -264,8 +355,22 @@ export default memo(function Markdown({
       code: ({ className, children }) => {
         // Block code (inside <pre>) carries the hljs class — leave it alone.
         if (className) return <code className={className}>{children}</code>;
-        const value = extractText(children).trim();
-        if (!value || !isLinkableFilePath(value)) return <code>{children}</code>;
+        const raw = extractText(children);
+        const value = raw.trim();
+        if (!value || raw.includes("\n")) return <code>{children}</code>;
+        if (isChatLinkUrl(value)) {
+          const target = parseChatLink(value);
+          const normalized = target ? normalizeChatLink(value) : null;
+          if (target && normalized) {
+            return (
+              <ChatLink href={normalized} target={target}>
+                <code>{children}</code>
+              </ChatLink>
+            );
+          }
+          return <code>{children}</code>;
+        }
+        if (!isLinkableFilePath(value) && localFileUrlPath(value) === null) return <code>{children}</code>;
         return (
           <FileLink href={toFileLink(value)} path={value} workspacePath={workspacePath}>
             <code>{children}</code>
@@ -329,7 +434,7 @@ export default memo(function Markdown({
   }, [hostComponents, contributions]);
 
   return (
-    <FileOpenContext.Provider value={onOpenFile}><InteractiveContext.Provider value={interactiveContext}>
+    <ChatOpenContext.Provider value={onOpenChat}><FileOpenContext.Provider value={onOpenFile}><InteractiveContext.Provider value={interactiveContext}>
     <div className="prose-chat text-body-regular text-text-primary">
       <ReactMarkdown
         remarkPlugins={remarkPlugins}
@@ -338,8 +443,11 @@ export default memo(function Markdown({
         urlTransform={(url, key, node) =>
           // Images are validated by ChatImage before any browser/IPC access.
           key === "src" && node.tagName === "img" ? url :
-          // file: is deliberately excluded: model output must not smuggle in
-          // local-file URLs. Real file paths are handled via FileLink above.
+          // Internal CC GUI chat links resolve in-app, never WebView navigation.
+          isChatLinkUrl(url) ? (normalizeChatLink(url) ?? "") :
+          // Local file URLs use our file action, never WebView navigation.
+          // Preserve URL encoding until resolveFilePath to avoid double decoding.
+          /^file:/i.test(url) ? (localFileUrlPath(url) === null ? "" : toFileLink(url)) :
           isFileLinkUrl(url) ||
           /^(https?|mailto):/i.test(url) ||
           url.startsWith("#") ||
@@ -354,6 +462,6 @@ export default memo(function Markdown({
         {mathText}
       </ReactMarkdown>
     </div>
-    </InteractiveContext.Provider></FileOpenContext.Provider>
+    </InteractiveContext.Provider></FileOpenContext.Provider></ChatOpenContext.Provider>
   );
 });

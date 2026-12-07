@@ -42,7 +42,8 @@ afterEach(() => { drainPending(key); });
 describe("Codex summary uses the current response's native throughput", () => {
   it("uses 6000 / 300 seconds and leaves last-request context usage unchanged", () => {
     emit(event("delta", 1, "reply"), event("throughput", 2, sample), event("done", 3, { usage: lastUsage }));
-    expect(summaries().at(-1)).toMatchObject({ outputTps: 20, output: 6000, usageComplete: false, cacheHitPercent: null });
+    expect(summaries().at(-1)).toMatchObject({ outputTps: 20, output: 6000, usageComplete: false,
+      cacheHitPercent: 80, cacheHitScope: "last_request" });
     expect(session().usage).toEqual(lastUsage);
     const messages = session().messages;
     emit(event("throughput", 4, { ...sample, outputTokens: 99999 }), event("done", 5, { usage: lastUsage }));
@@ -67,8 +68,9 @@ describe("Codex summary uses the current response's native throughput", () => {
       event("turn_complete", 3, { usage: lastUsage }), event("activity", 4, { state: "waiting" }));
     expect(summaries().at(-1)?.outputTps).toBe(20);
     await useChatStore.getState().sendWhileBusy("follow-up", [], undefined, tab);
-    emit(event("delta", 5, "second"), event("turn_complete", 6, { usage: lastUsage }));
+    emit(event("delta", 5, "second"), event("turn_complete", 6, { usage: { input_tokens: 20, output_tokens: 3 } }));
     expect(summaries().map(s => s?.outputTps)).toEqual([20, null]);
+    expect(summaries().map(s => s?.cacheHitPercent)).toEqual([80, null]);
   });
 
   it("does not pair an earlier completion with a later observation", () => {

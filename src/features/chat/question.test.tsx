@@ -119,6 +119,36 @@ describe("ask-user-question flow", () => {
     expect(cardRows()).toHaveLength(1);
   });
 
+  it("question_settled with answers marks a pending card answered (parent/tool answered path)", () => {
+    handleEngineEvents([questionEvent("req-ext")], deps());
+    expect(cardRows()[0].question?.status).toBe("pending");
+    handleEngineEvents(
+      [
+        {
+          ...settledEvent("req-ext"),
+          data: { requestId: "req-ext", answers: { [QUESTION_TEXT]: "A" } },
+        },
+      ],
+      deps(),
+    );
+    expect(cardRows()[0].question?.status).toBe("answered");
+    expect(cardRows()[0].question?.answers).toEqual({ [QUESTION_TEXT]: "A" });
+  });
+
+  it("question_settled with dismissed marks a pending card dismissed", () => {
+    handleEngineEvents([questionEvent("req-skip")], deps());
+    handleEngineEvents(
+      [
+        {
+          ...settledEvent("req-skip"),
+          data: { requestId: "req-skip", dismissed: true },
+        },
+      ],
+      deps(),
+    );
+    expect(cardRows()[0].question?.status).toBe("dismissed");
+  });
+
   it("answering sends the picked labels and flips the card", async () => {
     handleEngineEvents([questionEvent()], deps());
     const seq = cardRows()[0].seq;

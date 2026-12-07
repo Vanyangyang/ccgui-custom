@@ -18,6 +18,22 @@ pub struct ProviderSection {
     pub providers: serde_json::Map<String, Value>,
     #[serde(default)]
     pub current: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "claudeProfiles")]
+    pub(crate) claude_profiles: Vec<crate::claude_profiles::ClaudeProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "claudeLocalAccountName")]
+    pub(crate) claude_local_account_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "claudeArchivedProfiles")]
+    pub(crate) claude_archived_profiles: Vec<crate::claude_profiles::ClaudeProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "claudeAccountDrafts")]
+    pub(crate) claude_account_drafts: Vec<crate::claude_profiles::ClaudeAccountDraft>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "claudePendingAccountIds")]
+    pub(crate) legacy_claude_pending_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "claudeProfileScanRoot")]
+    pub(crate) claude_profile_scan_root: Option<std::path::PathBuf>,
+    // Preserve old installations' data for rollback. Claude uses the
+    // application's protected proxy and never consumes this record.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "claudeEgress")]
+    pub(crate) _legacy_claude_egress: Option<Value>,
     /// Provider that was current when the engine was disabled via the
     /// enable switch, restored on re-enable. Absent while enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,7 +100,51 @@ pub fn read_config() -> Result<CliConfig, String> {
     if content.trim().is_empty() {
         return Ok(CliConfig::default());
     }
-    serde_json::from_str(&content).map_err(|e| format!("parse {}: {e}", path.display()))
+    decode_config(&content).map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
+fn decode_config(content: &str) -> Result<CliConfig, serde_json::Error> {
+    let mut config: CliConfig = serde_json::from_str(content)?;
+    let pending = std::mem::take(&mut config.claude.legacy_claude_pending_ids);
+    let drafts = &mut config.claude.claude_account_drafts;
+    config.claude.claude_profiles.retain(|profile| {
+        if !pending.contains(&profile.id) {
+            return true;
+        }
+        if !drafts.iter().any(|draft| draft.id == profile.id) {
+            // A stable attempt also lets a check promote a legacy draft
+            // before the first operation re-saves the normalized config.
+            drafts.push(crate::claude_profiles::ClaudeAccountDraft::new(
+                profile.clone(),
+                format!("legacy:{}", profile.id),
+            ));
+        }
+        false
+    });
+    Ok(config)
+}
+
+#[cfg(test)]
+#[test]
+fn claude_pending_registry_entries_are_only_exposed_as_drafts() {
+    let source = serde_json::json!({
+        "claude": {
+            "claudePendingAccountIds": ["draft"],
+            "claudeProfiles": [
+                {"id": "active", "name": "Active", "directory": "C:/Claude/active"},
+                {"id": "draft", "name": "Draft", "directory": "C:/Claude/draft"}
+            ]
+        }
+    }).to_string();
+    let config = decode_config(&source).unwrap();
+    assert_eq!(config.claude.claude_profiles.len(), 1);
+    assert_eq!(config.claude.claude_profiles[0].id, "active");
+    assert_eq!(config.claude.claude_account_drafts.len(), 1);
+    assert_eq!(config.claude.claude_account_drafts[0].id, "draft");
+    assert_eq!(config.claude.claude_account_drafts, decode_config(&source).unwrap().claude.claude_account_drafts);
+    let normalized = serde_json::to_string(&config).unwrap();
+    assert!(!normalized.contains("claudePendingAccountIds"));
+    assert_eq!(config.claude.claude_account_drafts, decode_config(&normalized).unwrap().claude.claude_account_drafts);
 }
 
 fn write_config(config: &CliConfig) -> Result<(), String> {
@@ -205,7 +265,9 @@ pub(crate) fn resolve_provider(
     let section = config
         .section(engine)
         .ok_or_else(|| format!("unknown engine: {engine}"))?;
-    crate::provider_files::migrate_legacy(engine, section)?;
+    if !provider_id.is_some_and(crate::claude_profiles::is_profile_id) {
+        crate::provider_files::migrate_legacy(engine, section)?;
+    }
     resolve_provider_in_section(engine, section, provider_id)
 }
 
@@ -225,6 +287,13 @@ fn resolve_provider_in_section(engine: &str, section: &ProviderSection, provider
     }
     if is_official_provider(id) {
         return Ok(None);
+    }
+    if crate::claude_profiles::is_profile_id(id) {
+        return if explicit.is_some() && engine == "claude" && section.claude_profiles.iter().any(|profile| profile.id == id) {
+            Ok(None)
+        } else {
+            Err("claude_profile_missing".into())
+        };
     }
 
     if let Some((_matched_key, provider)) = find_provider(section, id)? {
@@ -281,6 +350,19 @@ fn mutate_section(
     mutate_section_unlocked(engine, mutate)
 }
 
+// Account metadata does not change a third-party channel and must not run
+// the legacy provider migration against the native Claude settings.
+pub(crate) fn mutate_claude_accounts<T>(
+    store: &ConfigStore,
+    mutate: impl FnOnce(&mut ProviderSection) -> Result<T, String>,
+) -> Result<T, String> {
+    let _guard = store.0.lock().map_err(|error| error.to_string())?;
+    let mut config = read_config()?;
+    let result = mutate(&mut config.claude)?;
+    write_config(&config)?;
+    Ok(result)
+}
+
 #[tauri::command]
 pub fn upsert_provider(
     state: tauri::State<'_, crate::AppState>,
@@ -300,6 +382,9 @@ fn upsert_provider_inner(
     id: String,
     json: Value,
 ) -> Result<(), String> {
+    if crate::claude_profiles::is_profile_id(&id) {
+        return Err("claude_profile_reserved_id".into());
+    }
     mutate_section(&store, &engine, |section| {
         section.providers.insert(id.clone(), json);
         Ok(())
@@ -386,6 +471,9 @@ fn set_current_provider_inner(
     id: String,
 ) -> Result<(), String> {
     mutate_section(&store, &engine, |section| {
+        if crate::claude_profiles::is_profile_id(&id) {
+            return Err("claude_profile_session_bound".into());
+        }
         if id != LOCAL_PROVIDER_ID
             && id != DISABLED_PROVIDER_ID
             && id != LEGACY_LOCAL_CONFIG_TOML_ID
@@ -432,7 +520,7 @@ pub fn reorder_providers(
     result
 }
 
-fn announce_config(emitter: &dyn crate::event_sink::Emit, engine: &str) {
+pub(crate) fn announce_config(emitter: &dyn crate::event_sink::Emit, engine: &str) {
     emitter.emit_json("engine-config://changed", &serde_json::json!({"engine":engine}).to_string());
 }
 

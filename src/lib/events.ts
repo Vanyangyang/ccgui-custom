@@ -2,6 +2,17 @@ import { listen } from "./transport";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { performanceRecorder } from "./performance-diagnostics";
 
+export interface NativeTaskWorkflowStats {
+  totalPhases?: number;
+  currentPhase?: number;
+  totalAgents: number;
+  completedAgents: number;
+  failedAgents: number;
+  runningAgents: number;
+  rateLimited?: boolean;
+  workflowName?: string;
+}
+
 export interface NativeTask {
   id: string;
   kind: string;
@@ -10,12 +21,23 @@ export interface NativeTask {
   toolUseId?: string;
   summary?: string;
   progress?: string;
+  workflowStats?: NativeTaskWorkflowStats;
   background?: boolean;
   /** Housekeeping/watchers are visible tasks, but do not keep a run busy. */
   ambient?: boolean;
+  /** Host epoch ms when the task was first observed running. */
+  startedAt?: number;
+  /** Host epoch ms of the latest output growth, progress event, or state transition. */
+  lastProgressAt?: number;
 }
 
 export type NativeActivity = "running" | "waiting" | "requires_action";
+
+export interface ClaudeUltracodeState {
+  enabled: boolean;
+  requested?: boolean;
+  available?: boolean;
+}
 
 /** `turn_complete` data. `interrupted` marks a response that ended because the
  *  user's interrupt was acknowledged (native Esc): the run itself lives on, so
@@ -38,6 +60,7 @@ export interface EngineEventPayload {
     | "usage"
     | "throughput"
     | "tasks"
+    | "claude_ultracode"
     | "activity"
     | "turn_complete"
     | "error"
@@ -56,6 +79,8 @@ export interface EngineEventPayload {
   /** Emit-side timestamp (Unix ms), stamped in TurnState::push. Absent from
    *  payloads produced before SDK 0.3.8. */
   ts?: number;
+  /** The host confirmed exit and the native journal lacked a terminal event. */
+  workerExited?: boolean;
   /** Host-measured generation window (ms) for `usage`/`done` reports: the
    *  model's actual stream span (first delta / message_start → message_stop
    *  / usage), with tool execution and idle time excluded. Absent when the
@@ -74,21 +99,33 @@ export interface EngineEventPayload {
   };
 }
 
+const countedEngineBatches = new WeakSet<EngineEventPayload[]>();
+
 /** Batched engine events arrive as an array under a single event name. */
 export function listenEngineEvents(
   cb: (events: EngineEventPayload[]) => void,
+  kinds?: readonly EngineEventPayload["kind"][],
 ): Promise<UnlistenFn> {
+  const filter = kinds && new Set(kinds);
   return listen<EngineEventPayload[]>("engine://event", (event) => {
-    if (!performanceRecorder.isEnabled()) { cb(event.payload); return; }
-    const startedAt = performance.now();
-    performanceRecorder.count("engineEvents", event.payload.length);
-    for (const item of event.payload) {
-      if (item.kind === "delta" || item.kind === "thinking") performanceRecorder.count("textEvents", 1);
-      if (item.kind === "message" && item.data && typeof item.data === "object" && "role" in item.data &&
-        (item.data.role === "tool" || item.data.role === "tool_result")) performanceRecorder.count("toolEvents", 1);
+    const enabled = performanceRecorder.isEnabled();
+    const startedAt = enabled ? performance.now() : 0;
+    const batch = event.payload;
+    if (enabled && !countedEngineBatches.has(batch)) {
+      countedEngineBatches.add(batch);
+      performanceRecorder.count("engineEvents", batch.length);
+      for (const item of batch) {
+        if (item.kind === "delta" || item.kind === "thinking") performanceRecorder.count("textEvents", 1);
+        if (item.kind === "message" && item.data && typeof item.data === "object" && "role" in item.data &&
+          (item.data.role === "tool" || item.data.role === "tool_result")) performanceRecorder.count("toolEvents", 1);
+      }
     }
-    try { cb(event.payload); }
-    finally { performanceRecorder.duration("engineBatch", performance.now() - startedAt); }
+    try {
+      const selected = filter ? batch.filter(item => filter.has(item.kind)) : batch;
+      if (!filter || selected.length) cb(selected);
+    } finally {
+      if (enabled) performanceRecorder.duration("engineBatch", performance.now() - startedAt);
+    }
   });
 }
 

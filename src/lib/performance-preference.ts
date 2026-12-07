@@ -1,10 +1,11 @@
 import { ipc } from "./ipc";
 import { listen } from "./transport";
-import { performanceRecorder, type PerformanceContext } from "./performance-diagnostics";
+import { performanceRecorder, type PerformanceContext, type RendererSample } from "./performance-diagnostics";
 import { startPerformanceMonitor } from "./performance-monitor";
 
 let enabled: boolean | null = null;
 let context: (() => PerformanceContext) | undefined;
+let checkpoint: ((sample: RendererSample) => void) | undefined;
 let stop: (() => void) | undefined;
 let generation = 0;
 let revision = 0;
@@ -20,7 +21,7 @@ function apply(enabledNext: boolean) {
   enabled = enabledNext;
   if (!enabledNext) { stop?.(); stop = undefined; }
   performanceRecorder.setEnabled(enabledNext);
-  if (enabledNext && context && !stop) stop = startPerformanceMonitor(context);
+  if (enabledNext && context && !stop) stop = startPerformanceMonitor(context, checkpoint);
   subscribers.forEach((callback) => callback());
 }
 
@@ -38,9 +39,13 @@ export async function synchronizePerformancePreference() {
   if (generation === currentGeneration && revision === currentRevision) apply(saved);
 }
 
-export function initializePerformancePreference(readContext: () => PerformanceContext) {
+export function initializePerformancePreference(
+  readContext: () => PerformanceContext,
+  writeCheckpoint?: (sample: RendererSample) => void,
+) {
   generation += 1;
   context = readContext;
+  checkpoint = writeCheckpoint;
   enabled = null;
   performanceRecorder.setEnabled(false);
   let disposed = false;
@@ -67,6 +72,7 @@ export function initializePerformancePreference(readContext: () => PerformanceCo
     stop?.();
     stop = undefined;
     context = undefined;
+    checkpoint = undefined;
     performanceRecorder.setEnabled(false);
   };
 }

@@ -20,7 +20,7 @@ import {
 } from "@/components/application/ai-chat/workspace-sortable-list";
 import { Input } from "@/components/base/input/input";
 import { SettingsAnchorFlashProvider } from "./settings-rows";
-import { WindowControls } from "@/components/application/window-controls";
+import { WindowTitlebar } from "@/components/application/window-controls";
 import { needsWindowControls, useTitlebarStyle } from "@/features/settings/titlebar";
 import { IS_MAC } from "@/lib/platform";
 import { cx } from "@/utils/cx";
@@ -466,8 +466,6 @@ function RailGroupSection({
  *  list with its progressive top fade. */
 function SettingsRail({
   ariaLabel,
-  customControls,
-  trafficLightInset,
   query,
   onQueryChange,
   onClose,
@@ -483,8 +481,6 @@ function SettingsRail({
   onRailScrolled,
 }: {
   ariaLabel: string;
-  customControls: boolean;
-  trafficLightInset: boolean;
   query: string;
   onQueryChange: (value: string) => void;
   onClose: () => void;
@@ -517,11 +513,9 @@ function SettingsRail({
         data-tauri-drag-region="deep"
         className={cx(
           "hidden w-full shrink-0 items-center md:flex md:-mb-3",
-          trafficLightInset ? "h-6.25" : "h-3",
+          IS_MAC ? "h-6.25" : "h-3",
         )}
-      >
-        {customControls && <WindowControls className="pl-2" />}
-      </div>
+      />
       {/* Back + search — vertical rail only; mobile closes via the X. */}
       <div className="hidden md:flex md:w-full md:shrink-0 md:flex-col md:gap-1.5">
         <button
@@ -644,6 +638,7 @@ function SettingsRail({
  *  the scrollable page body on the shared reading column. */
 function SettingsContent({
   ariaLabel,
+  hasWindowTitlebar,
   page,
   titles,
   renderHeaderActions,
@@ -654,6 +649,7 @@ function SettingsContent({
   onClose,
 }: {
   ariaLabel: string;
+  hasWindowTitlebar: boolean;
   page: string;
   titles: Record<string, string>;
   renderHeaderActions?: (key: string) => ReactNode;
@@ -740,7 +736,10 @@ function SettingsContent({
           shifts that axis. */}
       <div
         data-tauri-drag-region="deep"
-        className="grid shrink-0 items-center px-4 pt-4 pb-3 md:px-8 md:pt-16 select-none"
+        className={cx(
+          "grid shrink-0 items-center px-4 pt-4 pb-3 md:px-8 select-none",
+          hasWindowTitlebar ? "md:pt-6" : "md:pt-16",
+        )}
       >
         <div
           className={cx(
@@ -803,12 +802,8 @@ export function SettingsShell({
   renderHeaderActions,
   searchEntries = NO_SEARCH_ENTRIES,
 }: SettingsShellProps) {
-  // macOS Overlay titlebar: the system traffic lights float over the
-  // rail's top-left; Windows 仿 mac mode draws its own controls instead.
-  // Both need the rail's first content row pushed below them.
   const titlebarStyle = useTitlebarStyle();
-  const customControls = needsWindowControls(titlebarStyle);
-  const trafficLightInset = IS_MAC || customControls;
+  const hasWindowTitlebar = needsWindowControls(titlebarStyle);
   const { t, i18n } = useTranslation();
   const firstKey = groups[0]?.items[0]?.key ?? "general";
   // The page renders above any surface, including the native browser
@@ -944,40 +939,42 @@ export function SettingsShell({
       open
       aria-label={ariaLabel}
       className={cx(
-        "fixed inset-0 z-100 m-0 flex h-full max-h-none w-full max-w-none flex-col border-0 bg-background-full p-0 md:flex-row",
+        "fixed inset-0 z-100 m-0 flex h-full max-h-none w-full max-w-none flex-col border-0 bg-background-full p-0",
         "transition-opacity duration-200 ease-out",
         entered ? "opacity-100" : "opacity-0",
       )}
     >
-      <SettingsRail
-        ariaLabel={ariaLabel}
-        customControls={customControls}
-        trafficLightInset={trafficLightInset}
-        query={query}
-        onQueryChange={setQuery}
-        onClose={onClose}
-        searching={searching}
-        visibleGroups={visibleGroups}
-        resultGroups={resultGroups}
-        page={page}
-        expandedGroups={expandedGroups}
-        onToggleGroup={toggleGroup}
-        onSelect={selectPage}
-        onSelectHit={selectHit}
-        railScrolled={railScrolled}
-        onRailScrolled={setRailScrolled}
-      />
-      <SettingsContent
-        ariaLabel={ariaLabel}
-        page={page}
-        titles={titles}
-        renderHeaderActions={renderHeaderActions}
-        renderPage={renderPage}
-        anchorRequest={anchorRequest}
-        contentScrolled={contentScrolled}
-        onContentScrolled={setContentScrolled}
-        onClose={onClose}
-      />
+      {hasWindowTitlebar && <WindowTitlebar />}
+      <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+        <SettingsRail
+          ariaLabel={ariaLabel}
+          query={query}
+          onQueryChange={setQuery}
+          onClose={onClose}
+          searching={searching}
+          visibleGroups={visibleGroups}
+          resultGroups={resultGroups}
+          page={page}
+          expandedGroups={expandedGroups}
+          onToggleGroup={toggleGroup}
+          onSelect={selectPage}
+          onSelectHit={selectHit}
+          railScrolled={railScrolled}
+          onRailScrolled={setRailScrolled}
+        />
+        <SettingsContent
+          ariaLabel={ariaLabel}
+          hasWindowTitlebar={hasWindowTitlebar}
+          page={page}
+          titles={titles}
+          renderHeaderActions={renderHeaderActions}
+          renderPage={renderPage}
+          anchorRequest={anchorRequest}
+          contentScrolled={contentScrolled}
+          onContentScrolled={setContentScrolled}
+          onClose={onClose}
+        />
+      </div>
     </dialog>
   );
 }

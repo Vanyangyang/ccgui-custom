@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PERMISSION_PREF_KEY } from "./persistence";
-import { readPermissionPref } from "./permissions";
+import { effectivePermission, readPermissionPref } from "./permissions";
 
 const runtime = vi.hoisted(() => ({ web: false }));
 vi.mock("@/lib/transport", () => ({ get isWeb() { return runtime.web; } }));
@@ -11,8 +11,8 @@ beforeEach(() => {
 });
 
 describe.each([
-  { web: true, fallback: "auto" },
-  { web: false, fallback: "auto" },
+  { web: true, fallback: "bypass" },
+  { web: false, fallback: "bypass" },
 ])("permission preference (web=$web)", ({ web, fallback }) => {
   beforeEach(() => { runtime.web = web; });
 
@@ -30,4 +30,9 @@ describe.each([
     localStorage.setItem(PERMISSION_PREF_KEY, permission);
     expect(readPermissionPref()).toBe(permission);
   });
+});
+
+it("uses the engine's supported fallback when bypass is unavailable", () => {
+  const engine = { id: "fixture", available: true, enabled: true, supportsImages: false, permissions: ["auto"] };
+  expect(effectivePermission([engine], engine.id, readPermissionPref())).toBe("auto");
 });

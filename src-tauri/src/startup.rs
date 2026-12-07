@@ -6,8 +6,8 @@ use std::path::PathBuf;
 pub(crate) enum Mode {
     Gui,
     HostChatMcp,
-    ComputerUseMcp,
     TaskWorker,
+    AgyAcpService,
     TaskWorkerProbe,
     WorkerRecovery,
     UpdateSupervisor,
@@ -29,9 +29,10 @@ fn parse_options(
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     allow_profile: bool,
 ) -> Result<Options, &'static str> {
-    let (mut host, mut computer, mut worker, mut probe) = (false, false, false, false);
+    let (mut host, mut worker, mut probe) = (false, false, false);
     let mut supervisor = false;
     let mut recovery = false;
+    let mut acp_service = false;
     let mut resume = None;
     let mut profile = None;
     let mut args = args
@@ -65,30 +66,31 @@ fn parse_options(
             || arg == OsStr::new("--decisions-remove-key")
         {
             return Err("Decisions support has been removed");
+        } else if arg == OsStr::new(crate::computer_use::RETIRED_MCP_MODE) {
+            return Err("This computer-use entry point was retired. Run cua-driver mcp.");
         } else {
             host |= arg == OsStr::new("--host-chat-mcp");
-            computer |= arg == OsStr::new("--computer-use-mcp");
             worker |= arg == OsStr::new("--task-worker");
             probe |= arg == OsStr::new("--task-worker-probe");
             supervisor |= arg == OsStr::new("--live-update-supervisor");
             recovery |= arg == OsStr::new("--worker-recovery");
+            acp_service |= arg == OsStr::new("--agy-acp-service");
             if let Some(id) = arg.to_str().and_then(|arg| arg.strip_prefix("--live-update-resume=")) {
                 if resume.is_some() || id.len() != 36 || uuid::Uuid::parse_str(id).is_err() { return Err("Invalid update recovery identity"); }
                 resume = Some(id.to_string());
             }
         }
     }
-    if [host, computer, worker, probe, supervisor, recovery].iter().filter(|enabled| **enabled).count() > 1 {
+    if [host, worker, probe, supervisor, recovery, acp_service].iter().filter(|enabled| **enabled).count() > 1 {
         return Err("Conflicting MCP service modes");
     }
-    let mode = match (host, computer) {
-        (true, true) => return Err("Conflicting MCP service modes"),
-        (true, false) => Mode::HostChatMcp,
-        (false, true) => Mode::ComputerUseMcp,
+    let mode = match () {
+        _ if host => Mode::HostChatMcp,
         _ if worker => Mode::TaskWorker,
         _ if probe => Mode::TaskWorkerProbe,
         _ if supervisor => Mode::UpdateSupervisor,
         _ if recovery => Mode::WorkerRecovery,
+        _ if acp_service => Mode::AgyAcpService,
         _ => Mode::Gui,
     };
     if resume.is_some() && mode != Mode::Gui { return Err("Update recovery requires GUI mode"); }
@@ -175,12 +177,12 @@ mod tests {
                 "fixture",
                 "--dev-profile",
                 "fixture-path",
-                "--computer-use-mcp",
+                "--task-worker",
             ],
             true,
         )
         .unwrap();
-        assert_eq!(parsed.mode, Mode::ComputerUseMcp);
+        assert_eq!(parsed.mode, Mode::TaskWorker);
         assert_eq!(parsed.profile, Some(PathBuf::from("fixture-path")));
         assert_eq!(
             parse_options(
@@ -200,7 +202,7 @@ mod tests {
             vec![
                 "fixture",
                 "--host-chat-mcp",
-                "--computer-use-mcp",
+                "--task-worker",
                 "--dev-profile=a",
             ],
         ] {
@@ -225,7 +227,7 @@ mod tests {
     }
 
     #[test]
-    fn gui_and_both_mcp_services_are_distinct_modes() {
+    fn gui_and_host_chat_mcp_are_distinct_modes() {
         assert_eq!(mode(["ccgui-next.exe"]), Ok(Mode::Gui));
         assert_eq!(mode(["ccgui-next.exe", "--task-worker"]), Ok(Mode::TaskWorker));
         assert_eq!(mode(["ccgui-next.exe", "--task-worker-probe"]), Ok(Mode::TaskWorkerProbe));
@@ -235,25 +237,35 @@ mod tests {
             Ok(Mode::HostChatMcp)
         );
         assert_eq!(
-            mode(["ccgui-next.exe", "--computer-use-mcp"]),
-            Ok(Mode::ComputerUseMcp)
-        );
-        assert_eq!(
-            mode(["ccgui-next.exe", "--host-chat-mcp", "--computer-use-mcp"]),
-            Err("Conflicting MCP service modes")
-        );
-        assert_eq!(
             mode(["ccgui-next.exe", "--host-chat-mcp-extra"]),
             Ok(Mode::Gui)
         );
     }
 
     #[test]
+    fn retired_computer_use_launcher_is_rejected_without_starting_gui() {
+        assert_eq!(
+            mode(["ccgui-next.exe", crate::computer_use::RETIRED_MCP_MODE]),
+            Err("This computer-use entry point was retired. Run cua-driver mcp.")
+        );
+    }
+
+    #[test]
     fn worker_recovery_is_an_explicit_exclusive_service() {
         assert_eq!(mode(["ccgui", "--worker-recovery"]), Ok(Mode::WorkerRecovery));
-        for flag in ["--task-worker", "--task-worker-probe", "--host-chat-mcp", "--computer-use-mcp", "--live-update-supervisor",
+        for flag in ["--task-worker", "--task-worker-probe", "--host-chat-mcp", "--live-update-supervisor",
             "--live-update-resume=11111111-1111-4111-8111-111111111111"] {
             assert!(mode(["ccgui", "--worker-recovery", flag]).is_err());
+        }
+    }
+
+    #[test]
+    fn acp_pool_is_an_explicit_exclusive_service() {
+        assert_eq!(mode(["ccgui", "--agy-acp-service"]), Ok(Mode::AgyAcpService));
+        for flag in ["--task-worker", "--task-worker-probe", "--host-chat-mcp",
+            "--live-update-supervisor", "--worker-recovery",
+            "--live-update-resume=11111111-1111-4111-8111-111111111111"] {
+            assert!(mode(["ccgui", "--agy-acp-service", flag]).is_err());
         }
     }
 

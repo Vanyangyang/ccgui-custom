@@ -383,7 +383,7 @@ async function rawListen(name: string, cb: Listener): Promise<UnlistenFn> {
 
 const publicListeners = new Map<string, Set<Listener>>();
 let workerEvents: WorkerEventTransport | undefined;
-let engineListenerReady: Promise<void> | undefined;
+let engineListenerReady: Promise<UnlistenFn> | undefined;
 const deliveryReceipts = new Map<string, { name: string; callbacks: Listener[]; next: number }>();
 let receiptCallbacks = 0;
 const pendingRunAttachments = new Set<string>();
@@ -591,6 +591,36 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
   return rawInvoke<T>(cmd, args);
 }
 
+async function openEngineListener(subscribers: Set<Listener>): Promise<UnlistenFn> {
+  const unlisten = await rawListen("engine://event", payload => {
+    if (publicListeners.get("engine://event") !== subscribers) return;
+    let failed = false;
+    let firstError: unknown;
+    for (const callback of [...subscribers]) {
+      try { callback(payload); }
+      catch (error) {
+        if (!failed) firstError = error;
+        failed = true;
+      }
+    }
+    if (failed) throw firstError;
+  });
+  try {
+    if (workerSupport !== false) {
+      try { await workers().start(); }
+      catch (error) {
+        if (!isMissingWorkerCommand(error, "runtime_worker_sources")) throw error;
+      }
+    }
+    assertTransportActive("listen:engine://event");
+    return unlisten;
+  } catch (error) {
+    try { await unlisten(); }
+    catch { console.error("Engine event subscription cleanup failed"); }
+    throw error;
+  }
+}
+
 /** Drop-in for @tauri-apps/api/event listen (same payload-wrapped shape). */
 export async function listen<T>(
   name: string,
@@ -601,22 +631,38 @@ export async function listen<T>(
   const subscribers = publicListeners.get(name) ?? new Set<Listener>();
   subscribers.add(callback);
   publicListeners.set(name, subscribers);
+  if (name === "engine://event") {
+    // Share the native subscription, but keep subscribers separate for worker
+    // receipts. Worker replay must resume at the callback that failed.
+    const ready = engineListenerReady ??= openEngineListener(subscribers);
+    try {
+      const unlisten = await ready;
+      assertTransportActive("listen:engine://event");
+      return () => {
+        subscribers.delete(callback);
+        if (subscribers.size !== 0 || engineListenerReady !== ready) return;
+        engineListenerReady = undefined;
+        publicListeners.delete(name);
+        return unlisten();
+      };
+    } catch (error) {
+      subscribers.delete(callback);
+      if (engineListenerReady === ready) {
+        engineListenerReady = undefined;
+        publicListeners.delete(name);
+      }
+      throw error;
+    }
+  }
+
   let unlisten: UnlistenFn | undefined;
   const ready = (async () => {
     unlisten = await rawListen(name, callback);
     assertTransportActive(`listen:${name}`);
-    if (name === "engine://event" && workerSupport !== false) {
-      try { await workers().start(); }
-      catch (error) {
-        if (!isMissingWorkerCommand(error, "runtime_worker_sources")) throw error;
-      }
-    }
   })();
-  if (name === "engine://event") engineListenerReady = ready;
   try { await ready; assertTransportActive(`listen:${name}`); }
   catch (error) {
     unlisten?.(); subscribers.delete(callback);
-    if (engineListenerReady === ready) engineListenerReady = undefined;
     if (subscribers.size === 0) publicListeners.delete(name);
     throw error;
   }
@@ -632,6 +678,12 @@ export async function listen<T>(
 
 if (import.meta.hot) import.meta.hot.dispose(() => {
   moduleDisposed = true;
+  const engineListener = engineListenerReady;
+  engineListenerReady = undefined;
+  if (engineListener) void engineListener.then(
+    async unlisten => { try { await unlisten(); } catch { console.error("Engine event subscription cleanup failed"); } },
+    () => { /* Setup already reports and cleans up its own failure. */ },
+  );
   workerEvents?.dispose();
   disposeWebBridge();
   if (attachmentRetry !== undefined) clearTimeout(attachmentRetry);

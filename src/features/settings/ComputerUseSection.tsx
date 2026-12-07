@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/base/buttons/button";
 import { Chip } from "@/components/base/chips/chip";
@@ -16,38 +16,39 @@ import { useChatStore } from "@/features/chat/store";
 import { engineSupportsComputerUse } from "@/features/chat/computer-use";
 
 /**
- * 设置 → 电脑操控: what the computer-use driver needs, how to grant it, and
- * which engines can receive it.
- *
- * There is deliberately no on/off switch here. A computer-use turn is opt-in
- * per send (`/ccgui-cua <task>` in the composer), never a global mode: the
- * driver pre-approves machine input, so it must not be reachable from an
- * ordinary message that the user did not mean as a machine command. This
- * page is the setup/status surface that command points at.
- *
- * The virtual pointer is not a setting either — the app draws it for the
- * whole run (src-tauri/src/cu_overlay.rs); the model has no tool that can
- * hide it. The copy says so, because "can I see what it is doing" is the
- * first question this page has to answer.
+ * Setup and capability status for the per-turn `/ccgui-cua <task>` command.
+ * Cua Driver supplies the permissions guide and draws the agent cursor.
  */
 export function ComputerUseSection() {
   const { t } = useTranslation();
   const engines = useChatStore((s) => s.engines);
   const [status, setStatus] = useState<ComputerUsePermissionStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const latestStatusRequest = useRef(0);
 
   const refreshStatus = useCallback(() => {
+    const request = ++latestStatusRequest.current;
     void ipc
       .computerUsePermissionStatus()
       .then((next) => {
+        if (request !== latestStatusRequest.current) return;
         setStatus(next);
         setError(null);
       })
-      .catch((e) => setError(errorText(e)));
-  }, []);
+      .catch((e) => {
+        if (request !== latestStatusRequest.current) return;
+        const message = errorText(e);
+        setError(message.startsWith("CUA_DRIVER_NOT_FOUND:") ? t("settings.computerUseDriverMissing") : message);
+      });
+  }, [t]);
 
   useEffect(() => {
     refreshStatus();
+    window.addEventListener("focus", refreshStatus);
+    return () => {
+      window.removeEventListener("focus", refreshStatus);
+      latestStatusRequest.current += 1;
+    };
   }, [refreshStatus]);
 
   const openPane = useCallback(
@@ -74,54 +75,56 @@ export function ComputerUseSection() {
         </p>
       )}
 
-      <div className="flex w-full flex-col gap-2">
-        <SettingsSectionLabel>{t("settings.computerUsePermissions")}</SettingsSectionLabel>
-        <SettingsCard>
-          {status && !status.osPermissionsRequired ? (
-            <SettingsRow
-              label={t("settings.computerUseNoGrantNeeded")}
-              description={t("settings.computerUseNoGrantNeededDesc")}
-            />
-          ) : (
-            <>
+      {status && !error && (
+        <div className="flex w-full flex-col gap-2">
+          <SettingsSectionLabel>{t("settings.computerUsePermissions")}</SettingsSectionLabel>
+          <SettingsCard>
+            {!status.osPermissionsRequired ? (
               <SettingsRow
-                label={t("settings.computerUseAccessibility")}
-                description={t("settings.computerUseAccessibilityDesc")}
-              >
-                <div className="flex items-center gap-2">
-                  {granted(status?.accessibility)}
-                  {IS_MAC && (
-                    <Button
-                      variant="secondary"
-                      size="small"
-                      onClick={() => openPane("accessibility")}
-                    >
-                      {t("settings.computerUseOpenPane")}
-                    </Button>
-                  )}
-                </div>
-              </SettingsRow>
-              <SettingsRow
-                label={t("settings.computerUseScreenRecording")}
-                description={t("settings.computerUseScreenRecordingDesc")}
-              >
-                <div className="flex items-center gap-2">
-                  {granted(status?.screenRecording)}
-                  {IS_MAC && (
-                    <Button
-                      variant="secondary"
-                      size="small"
-                      onClick={() => openPane("screenRecording")}
-                    >
-                      {t("settings.computerUseOpenPane")}
-                    </Button>
-                  )}
-                </div>
-              </SettingsRow>
-            </>
-          )}
-        </SettingsCard>
-      </div>
+                label={t("settings.computerUseNoGrantNeeded")}
+                description={t("settings.computerUseNoGrantNeededDesc")}
+              />
+            ) : (
+              <>
+                <SettingsRow
+                  label={t("settings.computerUseAccessibility")}
+                  description={t("settings.computerUseAccessibilityDesc")}
+                >
+                  <div className="flex items-center gap-2">
+                    {granted(status?.accessibility)}
+                    {IS_MAC && (
+                      <Button
+                        variant="secondary"
+                        size="small"
+                        onClick={() => openPane("accessibility")}
+                      >
+                        {t("settings.computerUseOpenPane")}
+                      </Button>
+                    )}
+                  </div>
+                </SettingsRow>
+                <SettingsRow
+                  label={t("settings.computerUseScreenRecording")}
+                  description={t("settings.computerUseScreenRecordingDesc")}
+                >
+                  <div className="flex items-center gap-2">
+                    {granted(status?.screenRecording)}
+                    {IS_MAC && (
+                      <Button
+                        variant="secondary"
+                        size="small"
+                        onClick={() => openPane("screenRecording")}
+                      >
+                        {t("settings.computerUseOpenPane")}
+                      </Button>
+                    )}
+                  </div>
+                </SettingsRow>
+              </>
+            )}
+          </SettingsCard>
+        </div>
+      )}
 
       <div className="flex w-full flex-col gap-2">
         <SettingsSectionLabel>{t("settings.computerUseUsage")}</SettingsSectionLabel>

@@ -121,6 +121,19 @@ it("does not select the desktop overlay bootstrap from a web URL", async () => {
   expect(overlay).not.toHaveBeenCalled();
 });
 
+it("isolates the comparison label without starting chat, plugins or update recovery", async () => {
+  vi.stubGlobal("window", { location: { hash: "#/assistant-notice-debate" }, __TAURI_INTERNALS__: {} });
+  const start = vi.fn(), forbidden = vi.fn();
+  vi.doMock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ label: "assistant-notice-debate" }) }));
+  vi.doMock("./features/assistant-notices/bootstrap", () => ({ startAssistantNoticesApp: start }));
+  vi.doMock("./lib/react-scan", () => ({ installReactScanHook: forbidden, isReactScanEnabled: () => false }));
+  vi.doMock("./lib/live-update-bootstrap", () => { forbidden("recovery"); return {}; });
+  vi.doMock("./bootstrap", () => { forbidden("chat/plugins"); return {}; });
+  await import("./main");
+  await vi.waitFor(() => expect(start).toHaveBeenCalledWith(true));
+  expect(forbidden).not.toHaveBeenCalled();
+});
+
 it("unfreezes crash controls on boot failure without starting the update watcher", async () => {
   const error = new Error("Runtime checkpoint is blocked: chat:ledger-not-restored");
   const report = vi.fn();

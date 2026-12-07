@@ -125,7 +125,7 @@
   /* Git refresh-button click feedback: one snappy lap per iteration. The
    * swap-to-check timing in the shared action-feedback module mirrors this
    * duration (SPIN_MS), so the arrow is upright when the check replaces it.
-   * Rules: docs/ui-ux-spec.zh-CN.md §4.1. */
+   * Rules: docs/ui-ux-spec.zh-CN.md §3.1. */
   --animate-refresh-spin: refresh-spin 0.6s linear infinite;
   @keyframes refresh-spin {
     to { transform: rotate(360deg); }
@@ -186,55 +186,64 @@
 
   /* Foreground (icons + on-fill content) */
   --color-foreground-full:               var(--color-white);
-  --color-foreground-icon-primary:       var(--color-neutral-950);
+  --color-foreground-icon-primary:       #0f172a;
   --color-foreground-icon-hover:         var(--color-black);
-  --color-foreground-icon-secondary:     var(--color-neutral-500);
-  --color-foreground-icon-tertiary:      var(--color-neutral-400);
-  --color-foreground-icon-quaternary:    var(--color-neutral-300);
+  --color-foreground-icon-secondary:     #475569;
+  --color-foreground-icon-tertiary:      #64748b;
+  --color-foreground-icon-quaternary:    #cbd5e1;
   --color-foreground-icon-error:         var(--color-red-600);
-  --color-foreground-icon-disabled:      var(--color-neutral-300);
-  --color-foreground-disabled:           var(--color-neutral-400);
+  --color-foreground-icon-disabled:      #cbd5e1;
+  --color-foreground-disabled:           #94a3b8;
   --color-foreground-disabled-danger:    var(--color-red-300);
-  --color-input-disabled-foreground:     var(--color-neutral-300);
-  --color-icon-button-disabled-foreground: var(--color-neutral-300);
-  --color-button-primary-disabled-foreground: var(--color-neutral-400);
+  --color-input-disabled-foreground:     #cbd5e1;
+  --color-icon-button-disabled-foreground: #cbd5e1;
+  --color-button-primary-disabled-foreground: #94a3b8;
 
   /* Text */
-  --color-text-primary:         var(--color-neutral-950);
-  --color-text-secondary:       var(--color-neutral-500);
-  --color-text-tertiary:        var(--color-neutral-400);
-  --color-text-disabled:        var(--color-neutral-300);
+  --color-text-primary:         #0f172a;
+  --color-text-secondary:       #475569;
+  --color-text-tertiary:        #64748b;
+  --color-text-disabled:        #cbd5e1;
   --color-text-disabled-danger: var(--color-red-300);
-  --color-text-placeholder:     var(--color-neutral-400);
+  --color-text-placeholder:     #94a3b8;
   --color-text-error-primary:   var(--color-red-500);
   --color-text-warning-primary: var(--color-orange-600);
-  --color-input-disabled-text:  var(--color-neutral-300);
+  --color-input-disabled-text:  #cbd5e1;
   --color-text-white:           var(--color-white);
 
-  /* Background */
-  --color-background-full:              var(--color-white);
-  --color-background-primary-default:   var(--color-white);
-  --color-background-inner-default:     var(--color-white);
-  --color-background-primary-hover:     var(--color-neutral-100);
-  --color-background-primary-active:    var(--color-neutral-200);
-  --color-background-primary-disabled:  var(--color-neutral-100);
-  --color-input-disabled-background:    var(--color-neutral-100);
-  --color-background-secondary-default: var(--color-neutral-100);
-  --color-background-secondary-hover:   var(--color-neutral-200);
-  --color-background-tertiary-default:  var(--color-neutral-200);
-  --color-background-tertiary-hover:    var(--color-neutral-300);
+  /* Background — default light preset ("mist") */
+  --color-background-full:              #f6f8fc;
+  --color-background-primary-default:   #ffffff;
+  --color-background-inner-default:     #ffffff;
+  --color-background-primary-hover:     #f3f6fb;
+  --color-background-primary-active:    #e8eef6;
+  --color-background-primary-disabled:  #f1f4f9;
+  --color-input-disabled-background:    #f1f4f9;
+  --color-background-secondary-default: #f1f4f9;
+  --color-background-secondary-hover:   #e5eaf2;
+  --color-background-tertiary-default:  #e6ebf3;
+  --color-background-tertiary-hover:    #d5dde9;
   --color-background-tertiary-error:    var(--color-red-100);
   --color-background-tertiary-warning:  var(--color-orange-100);
   /* Figma background/quaternary/default — first used by the Storage
    * dropzone's upload-icon disc (node 4106:26587). */
-  --color-background-quaternary-default: var(--color-neutral-300);
-  --color-background-quaternary-hover:   var(--color-neutral-400);
+  --color-background-quaternary-default: #cbd5e1;
+  --color-background-quaternary-hover:   #94a3b8;
   --color-background-quaternary-error:   var(--color-red-200);
 
   /* Chat bubbles + overlay scrims */
   /* User message bubble: accent-500 in light, stepping down to accent-600 in
    * dark so the filled bubble keeps the same weight against the dark canvas. */
   --color-bubble-user:      var(--color-accent-500);
+  /* Search fills stay opaque across presets and custom conversation wallpapers. */
+  --color-background-search-match: var(--color-yellow-200);
+  --color-background-search-current: var(--color-cyan-300);
+  --color-text-on-search-match: var(--color-slate-950);
+  --shadow-search-current: 0 0 0 1px var(--color-text-on-search-match);
+  /* Text and on-bubble controls inside the user bubble. White on the accent
+   * fill everywhere except presets whose bubble is a paper/charcoal surface
+   * (black-red), which pair it with ink or paper text instead. */
+  --color-bubble-user-foreground: var(--color-text-white);
   /* Modal/dialog scrim. Dark mode deepens it rather than flipping it. */
   --color-overlay-backdrop: rgb(0 0 0 / 0.4);
   /* Max-effort flame overlay (effort-flame): deep-space wash behind the
@@ -248,24 +257,64 @@
   --color-status-unseen:    var(--color-green-500);
 
   /* Border */
-  --color-border-button-default:   var(--color-neutral-200);
-  --color-border-button-hover:     var(--color-neutral-300);
-  --color-border-button-active:    var(--color-neutral-400);
+  --color-border-primary:          var(--color-separator-border-strong);
+  --color-border-secondary:        var(--color-separator-border);
+  --color-border-button-default:   #dce3ee;
+  --color-border-button-hover:     #c5d0e0;
+  --color-border-button-active:    #94a3b8;
   --color-border-button-white:     var(--color-white);
   /* The system had no red border. Matches text/error/primary so an invalid
      field's edge and its message are the same red. */
   --color-border-error-default:    var(--color-red-500);
-  --color-border-checkbox-default: var(--color-neutral-300);
-  --color-border-checkbox-hover:   var(--color-neutral-400);
-  --color-border-checkbox-active:  var(--color-neutral-400);
-  --color-border-component-detail-container: var(--color-neutral-200);
-  --color-border-ai-profile-card:             var(--color-neutral-200);
-  --color-border-table:            var(--color-neutral-200);
-  --color-border-button-group:     var(--color-neutral-200);
-  --color-border-sidebar-profile-hover: var(--color-neutral-300);
-  --color-separator-border:        var(--color-neutral-200);
-  --color-separator-border-strong: var(--color-neutral-200);
+  --color-border-checkbox-default: #cbd5e1;
+  --color-border-checkbox-hover:   #94a3b8;
+  --color-border-checkbox-active:  #94a3b8;
+  --color-border-component-detail-container: #e2e8f0;
+  --color-border-ai-profile-card:             #e2e8f0;
+  --color-border-table:            #e2e8f0;
+  --color-border-button-group:     #dce3ee;
+  --color-border-sidebar-profile-hover: #c5d0e0;
+  --color-separator-border:        #e2e8f0;
+  --color-separator-border-strong: #cbd5e1;
   --color-border-focus-ring:       var(--color-accent-500);
+
+  /* Surface polish tokens (overridden per theme preset) */
+  --surface-main-backdrop: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--color-accent-500) 2.5%, #f8fafd) 0%,
+    #ffffff 120px
+  );
+  --surface-sidebar-backdrop: none;
+  --shadow-main-panel: -3px 0 16px -6px rgb(15 23 42 / 0.06);
+  --color-sidebar-row-selected-bg: #ffffff;
+  --shadow-sidebar-row-selected:
+    0 1px 2px 0 rgb(15 23 42 / 0.06),
+    0 0 0 1px rgb(15 23 42 / 0.06);
+  --color-tabstrip-bg: color-mix(in srgb, #f1f4f9 55%, #ffffff);
+  --color-tab-active-bg: #ffffff;
+  --color-tab-active-border: rgb(15 23 42 / 0.08);
+  --shadow-tab-active: 0 1px 2px 0 rgb(15 23 42 / 0.06);
+  --gradient-bubble-user: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--color-bubble-user) 92%, white) 0%,
+    var(--color-bubble-user) 100%
+  );
+  --shadow-bubble-user:
+    0 2px 8px -2px color-mix(in srgb, var(--color-bubble-user) 35%, transparent),
+    0 1px 2px 0 rgb(15 23 42 / 0.08);
+  --color-composer-bg: var(--color-background-inner-default);
+  --color-composer-border: var(--color-separator-border);
+  --shadow-composer:
+    0 4px 18px -4px rgb(15 23 42 / 0.07),
+    0 1px 2px 0 rgb(15 23 42 / 0.04);
+  --color-composer-focus-border: color-mix(
+    in srgb,
+    var(--color-accent-500) 55%,
+    var(--color-separator-border)
+  );
+  --shadow-composer-focus:
+    0 6px 22px -4px color-mix(in srgb, var(--color-accent-500) 16%, transparent),
+    0 0 0 3px color-mix(in srgb, var(--color-accent-500) 10%, transparent);
 
   /* State */
   --color-state-success-text: var(--color-lime-800);
@@ -273,13 +322,13 @@
 
   /* Selected control interiors remain light on colored tracks in both themes. */
   --color-control-indicator-background:        var(--color-white);
-  --color-control-indicator-background-subtle: var(--color-neutral-100);
+  --color-control-indicator-background-subtle: var(--color-background-secondary-default);
   /* Stepped against the composer: the pill is white and the add button is the
    * subtle grey sitting on it, so the control separates from the surface it
    * shares an edge with. Dark mode keeps its own pair, where the pill is the
    * lighter of the two and the button steps the other way. */
-  --color-ai-chat-composer-add-background:       var(--color-neutral-100);
-  --color-ai-chat-composer-add-hover-background: var(--color-neutral-200);
+  --color-ai-chat-composer-add-background:       var(--color-background-secondary-default);
+  --color-ai-chat-composer-add-hover-background: var(--color-background-secondary-hover);
   --color-agent-progress-ring:                     var(--color-white);
   --color-button-ghost-background:                var(--color-accent-100);
   --color-button-ghost-hover:                     var(--color-accent-200);
@@ -287,13 +336,13 @@
   --color-button-ghost-disabled:                  var(--color-accent-50);
   --color-button-ghost-foreground:                var(--color-accent-700);
   --color-button-ghost-disabled-foreground:       var(--color-accent-300);
-  --color-dropdown-item-hover-background:        var(--color-neutral-100);
+  --color-dropdown-item-hover-background:        var(--color-background-secondary-hover);
 
   /* Recently shipped component badge. Kept semantic so its compact blue
    * surface can retain the same hierarchy in both themes. */
-  --color-badge-neutral-background: var(--color-neutral-200);
+  --color-badge-neutral-background: var(--color-background-tertiary-default);
   --color-pill-tab-blue-selected-background: var(--color-accent-50);
-  --color-pill-tab-blue-hover-background: var(--color-neutral-100);
+  --color-pill-tab-blue-hover-background: var(--color-background-secondary-default);
 
   /* Notification status-icon surfaces. */
   --color-notification-success-foreground:     var(--color-lime-600);
@@ -474,8 +523,14 @@
   --color-badge-neutral-background: var(--color-neutral-800);
 
   --color-notification-success-foreground:     var(--color-lime-300);
+  /* Success text (diff additions, +N counts, saved notes). Light mode's
+   * lime-800 sat at ~2:1 on the dark canvas, so diff additions were nearly
+   * unreadable next to red-300 deletions. */
+  --color-state-success-text: var(--color-lime-400);
 
   /* Borders and separators */
+  --color-border-primary:          var(--color-neutral-700);
+  --color-border-secondary:        var(--color-neutral-800);
   --color-border-button-default:   var(--color-neutral-700);
   --color-border-button-hover:     var(--color-neutral-500);
   --color-border-button-active:    var(--color-neutral-600);
@@ -491,6 +546,38 @@
   --color-border-sidebar-profile-hover: var(--color-neutral-600);
   --color-separator-border:        var(--color-neutral-800);
   --color-separator-border-strong: var(--color-neutral-700);
+
+  /* Surface polish tokens (dark mode defaults) */
+  --surface-main-backdrop: none;
+  --surface-sidebar-backdrop: none;
+  --shadow-main-panel: -3px 0 16px -6px rgb(0 0 0 / 0.35);
+  --color-sidebar-row-selected-bg: var(--color-neutral-850);
+  --shadow-sidebar-row-selected:
+    0 1px 2px 0 rgb(0 0 0 / 0.28),
+    0 0 0 1px rgb(255 255 255 / 0.07);
+  --color-tabstrip-bg: var(--color-background-primary-default);
+  --color-tab-active-bg: var(--color-background-secondary-hover);
+  --color-tab-active-border: rgb(255 255 255 / 0.08);
+  --shadow-tab-active: 0 1px 2px 0 rgb(0 0 0 / 0.25);
+  --gradient-bubble-user: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--color-bubble-user) 92%, white) 0%,
+    var(--color-bubble-user) 100%
+  );
+  --shadow-bubble-user: 0 2px 8px -2px rgb(0 0 0 / 0.35);
+  --color-composer-bg: color-mix(in srgb, var(--color-white) 3%, var(--color-background-primary-default));
+  --color-composer-border: var(--color-separator-border-strong);
+  --shadow-composer:
+    0 4px 18px -4px rgb(0 0 0 / 0.35),
+    0 1px 2px 0 rgb(0 0 0 / 0.24);
+  --color-composer-focus-border: color-mix(
+    in srgb,
+    var(--color-accent-500) 55%,
+    var(--color-separator-border-strong)
+  );
+  --shadow-composer-focus:
+    0 6px 22px -4px color-mix(in srgb, var(--color-accent-500) 22%, transparent),
+    0 0 0 3px color-mix(in srgb, var(--color-accent-500) 14%, transparent);
 
   /* Figma's dark table status pairs. */
   --color-status-lime-background:   color-mix(in srgb, var(--color-lime-950) 60%, transparent);
@@ -529,6 +616,538 @@
   --color-chart-neutral: var(--color-neutral-800);
   --color-chart-agents-bar:        var(--color-purple-500);
   --color-chart-agents-bar-active: var(--color-purple-600);
+}
+
+/* ---------------------------------------------------------------------------
+ * Accent color overrides (html[data-accent="..."])
+ * --------------------------------------------------------------------------- */
+html[data-accent="indigo"] {
+  --color-accent-50:  var(--color-indigo-50);
+  --color-accent-100: var(--color-indigo-100);
+  --color-accent-200: var(--color-indigo-200);
+  --color-accent-300: var(--color-indigo-300);
+  --color-accent-400: var(--color-indigo-400);
+  --color-accent-500: var(--color-indigo-500);
+  --color-accent-600: var(--color-indigo-600);
+  --color-accent-700: var(--color-indigo-700);
+  --color-accent-800: var(--color-indigo-800);
+  --color-accent-900: var(--color-indigo-900);
+  --color-accent-950: var(--color-indigo-950);
+}
+html[data-accent="indigo"]:not(.dark) {
+  --color-bubble-user: var(--color-accent-600);
+}
+
+html[data-accent="violet"] {
+  --color-accent-50:  var(--color-violet-50);
+  --color-accent-100: var(--color-violet-100);
+  --color-accent-200: var(--color-violet-200);
+  --color-accent-300: var(--color-violet-300);
+  --color-accent-400: var(--color-violet-400);
+  --color-accent-500: var(--color-violet-500);
+  --color-accent-600: var(--color-violet-600);
+  --color-accent-700: var(--color-violet-700);
+  --color-accent-800: var(--color-violet-800);
+  --color-accent-900: var(--color-violet-900);
+  --color-accent-950: var(--color-violet-950);
+}
+html[data-accent="violet"]:not(.dark) {
+  --color-bubble-user: var(--color-accent-600);
+}
+
+html[data-accent="teal"] {
+  --color-accent-50:  var(--color-teal-50);
+  --color-accent-100: var(--color-teal-100);
+  --color-accent-200: var(--color-teal-200);
+  --color-accent-300: var(--color-teal-300);
+  --color-accent-400: var(--color-teal-400);
+  --color-accent-500: var(--color-teal-500);
+  --color-accent-600: var(--color-teal-600);
+  --color-accent-700: var(--color-teal-700);
+  --color-accent-800: var(--color-teal-800);
+  --color-accent-900: var(--color-teal-900);
+  --color-accent-950: var(--color-teal-950);
+}
+html[data-accent="teal"]:not(.dark) {
+  --color-bubble-user: var(--color-accent-600);
+}
+
+html[data-accent="emerald"] {
+  --color-accent-50:  var(--color-emerald-50);
+  --color-accent-100: var(--color-emerald-100);
+  --color-accent-200: var(--color-emerald-200);
+  --color-accent-300: var(--color-emerald-300);
+  --color-accent-400: var(--color-emerald-400);
+  --color-accent-500: var(--color-emerald-500);
+  --color-accent-600: var(--color-emerald-600);
+  --color-accent-700: var(--color-emerald-700);
+  --color-accent-800: var(--color-emerald-800);
+  --color-accent-900: var(--color-emerald-900);
+  --color-accent-950: var(--color-emerald-950);
+}
+html[data-accent="emerald"]:not(.dark) {
+  --color-bubble-user: var(--color-accent-600);
+}
+
+html[data-accent="amber"] {
+  --color-accent-50:  var(--color-amber-50);
+  --color-accent-100: var(--color-amber-100);
+  --color-accent-200: var(--color-amber-200);
+  --color-accent-300: var(--color-amber-300);
+  --color-accent-400: var(--color-amber-500);
+  --color-accent-500: var(--color-amber-600);
+  --color-accent-600: var(--color-amber-700);
+  --color-accent-700: var(--color-amber-800);
+  --color-accent-800: var(--color-amber-900);
+  --color-accent-900: var(--color-amber-950);
+  --color-accent-950: var(--color-amber-950);
+}
+html[data-accent="amber"]:not(.dark) {
+  --color-bubble-user: var(--color-accent-600);
+}
+
+/* ---------------------------------------------------------------------------
+ * Theme presets (html[data-theme-preset="..."])
+ * Default light (:root) is "mist".
+ * --------------------------------------------------------------------------- */
+html[data-theme-preset="warm"]:not(.dark) {
+  --color-foreground-icon-primary:       #1f1c18;
+  --color-foreground-icon-secondary:     #575046;
+  --color-foreground-icon-tertiary:      #7d7468;
+  --color-foreground-icon-quaternary:    #d2c8b8;
+  --color-foreground-icon-disabled:      #d2c8b8;
+  --color-foreground-disabled:           #9e9487;
+  --color-input-disabled-foreground:     #d2c8b8;
+  --color-icon-button-disabled-foreground: #d2c8b8;
+  --color-button-primary-disabled-foreground: #9e9487;
+
+  --color-text-primary:     #1f1c18;
+  --color-text-secondary:   #575046;
+  --color-text-tertiary:    #7d7468;
+  --color-text-disabled:    #d2c8b8;
+  --color-text-placeholder: #9e9487;
+  --color-input-disabled-text: #d2c8b8;
+
+  --color-background-full:              #f8f5ef;
+  --color-background-primary-default:   #fbf9f5;
+  --color-background-inner-default:     #fffefb;
+  --color-background-primary-hover:     #f3ede3;
+  --color-background-primary-active:    #e9e1d4;
+  --color-background-primary-disabled:  #f1ece3;
+  --color-input-disabled-background:    #f1ece3;
+  --color-background-secondary-default: #f1ece3;
+  --color-background-secondary-hover:   #e6dfd3;
+  --color-background-tertiary-default:  #e7dfd2;
+  --color-background-tertiary-hover:    #d8cebe;
+  --color-background-quaternary-default: #d2c8b8;
+  --color-background-quaternary-hover:   #b8ac99;
+
+  --color-border-button-default:        #ddd5c6;
+  --color-border-button-hover:          #c8beac;
+  --color-border-button-active:         #9e9487;
+  --color-border-checkbox-default:      #c8beac;
+  --color-border-checkbox-hover:        #9e9487;
+  --color-border-checkbox-active:       #9e9487;
+  --color-border-component-detail-container: #e3dcd0;
+  --color-border-ai-profile-card:       #e3dcd0;
+  --color-border-table:                 #e3dcd0;
+  --color-border-button-group:          #ddd5c6;
+  --color-border-sidebar-profile-hover: #c8beac;
+  --color-separator-border:             #e3dcd0;
+  --color-separator-border-strong:      #d2c8b8;
+
+  --surface-main-backdrop: linear-gradient(
+    180deg,
+    color-mix(in srgb, #f5efe6 45%, #fbf9f5) 0%,
+    #fbf9f5 140px
+  );
+  --surface-sidebar-backdrop: none;
+  --shadow-main-panel: -3px 0 16px -6px rgb(45 34 20 / 0.07);
+  --color-sidebar-row-selected-bg: #fffdf9;
+  --shadow-sidebar-row-selected:
+    0 1px 2px 0 rgb(45 34 20 / 0.06),
+    0 0 0 1px rgb(45 34 20 / 0.07);
+  --color-tabstrip-bg: #f5f0e7;
+  --color-tab-active-bg: #fffdf9;
+  --color-tab-active-border: rgb(45 34 20 / 0.09);
+  --shadow-tab-active: 0 1px 2px 0 rgb(45 34 20 / 0.06);
+  --shadow-composer:
+    0 4px 18px -4px rgb(45 34 20 / 0.08),
+    0 1px 2px 0 rgb(45 34 20 / 0.04);
+}
+
+html.dark[data-theme-preset="warm"] {
+  --color-text-primary:     #ece7df;
+  --color-text-secondary:   #c7bfb3;
+  --color-text-tertiary:    #9f968a;
+  --color-text-placeholder: #7a7267;
+
+  --color-background-full:              #12100e;
+  --color-background-primary-default:   #1c1917;
+  --color-background-secondary-default: #161412;
+  --color-background-secondary-hover:   #221f1c;
+  --color-background-tertiary-default:  #26221f;
+  --color-background-tertiary-hover:    #342e2a;
+  --color-separator-border:             #2e2925;
+  --color-separator-border-strong:      #3d3630;
+  --color-border-primary:               #3d3630;
+  --color-border-secondary:             #2e2925;
+  --color-border-button-default:        #3d3630;
+  --color-border-button-hover:          #574e46;
+  --color-border-button-active:         #4a423b;
+  --color-border-component-detail-container: #2e2925;
+  --color-border-ai-profile-card:       #2e2925;
+  --color-border-table:                 #2e2925;
+
+  --color-sidebar-row-selected-bg: #26221f;
+  --color-tabstrip-bg: #1c1917;
+  --color-tab-active-bg: #26221f;
+  --color-composer-bg: #231f1c;
+}
+
+html[data-theme-preset="aurora"]:not(.dark) {
+  --color-background-full:
+    color-mix(in srgb, var(--color-accent-50) 40%, #f6f8fc);
+  --color-background-secondary-default:
+    color-mix(in srgb, var(--color-accent-50) 50%, #f1f4f9);
+  --color-background-secondary-hover:
+    color-mix(in srgb, var(--color-accent-100) 45%, #e5eaf2);
+  --color-separator-border:
+    color-mix(in srgb, var(--color-accent-200) 32%, #e2e8f0);
+  --surface-sidebar-backdrop: radial-gradient(
+    120% 60% at 0% 0%,
+    color-mix(in srgb, var(--color-accent-400) 10%, transparent) 0%,
+    transparent 70%
+  );
+  --surface-main-backdrop: radial-gradient(
+    90% 180px at 50% 0%,
+    color-mix(in srgb, var(--color-accent-400) 8%, transparent) 0%,
+    transparent 100%
+  );
+  --shadow-sidebar-row-selected:
+    0 1px 3px 0 color-mix(in srgb, var(--color-accent-500) 12%, rgb(15 23 42 / 0.05)),
+    0 0 0 1px color-mix(in srgb, var(--color-accent-500) 22%, transparent);
+  --color-tabstrip-bg:
+    color-mix(in srgb, var(--color-accent-50) 38%, #f8fafd);
+  --color-tab-active-border:
+    color-mix(in srgb, var(--color-accent-500) 22%, transparent);
+  --shadow-tab-active:
+    0 1px 3px 0 color-mix(in srgb, var(--color-accent-500) 12%, rgb(15 23 42 / 0.05));
+}
+
+html.dark[data-theme-preset="aurora"] {
+  --surface-sidebar-backdrop: radial-gradient(
+    120% 60% at 0% 0%,
+    color-mix(in srgb, var(--color-accent-400) 11%, transparent) 0%,
+    transparent 70%
+  );
+  --surface-main-backdrop: radial-gradient(
+    90% 180px at 50% 0%,
+    color-mix(in srgb, var(--color-accent-400) 9%, transparent) 0%,
+    transparent 100%
+  );
+  --shadow-sidebar-row-selected:
+    0 1px 3px 0 rgb(0 0 0 / 0.35),
+    0 0 0 1px color-mix(in srgb, var(--color-accent-400) 26%, transparent);
+  --color-tab-active-border:
+    color-mix(in srgb, var(--color-accent-400) 24%, transparent);
+}
+
+html[data-theme-preset="classic"]:not(.dark) {
+  --color-foreground-icon-primary:       var(--color-neutral-950);
+  --color-foreground-icon-secondary:     var(--color-neutral-500);
+  --color-foreground-icon-tertiary:      var(--color-neutral-400);
+  --color-foreground-icon-quaternary:    var(--color-neutral-300);
+  --color-foreground-icon-disabled:      var(--color-neutral-300);
+  --color-foreground-disabled:           var(--color-neutral-400);
+  --color-input-disabled-foreground:     var(--color-neutral-300);
+  --color-icon-button-disabled-foreground: var(--color-neutral-300);
+  --color-button-primary-disabled-foreground: var(--color-neutral-400);
+
+  --color-text-primary:     var(--color-neutral-950);
+  --color-text-secondary:   var(--color-neutral-500);
+  --color-text-tertiary:    var(--color-neutral-400);
+  --color-text-disabled:    var(--color-neutral-300);
+  --color-text-placeholder: var(--color-neutral-400);
+  --color-input-disabled-text: var(--color-neutral-300);
+
+  --color-background-full:              var(--color-white);
+  --color-background-primary-default:   var(--color-white);
+  --color-background-inner-default:     var(--color-white);
+  --color-background-primary-hover:     var(--color-neutral-100);
+  --color-background-primary-active:    var(--color-neutral-200);
+  --color-background-primary-disabled:  var(--color-neutral-100);
+  --color-input-disabled-background:    var(--color-neutral-100);
+  --color-background-secondary-default: var(--color-neutral-100);
+  --color-background-secondary-hover:   var(--color-neutral-200);
+  --color-background-tertiary-default:  var(--color-neutral-200);
+  --color-background-tertiary-hover:    var(--color-neutral-300);
+  --color-background-quaternary-default: var(--color-neutral-300);
+  --color-background-quaternary-hover:   var(--color-neutral-400);
+
+  --color-border-button-default:        var(--color-neutral-200);
+  --color-border-button-hover:          var(--color-neutral-300);
+  --color-border-button-active:         var(--color-neutral-400);
+  --color-border-checkbox-default:      var(--color-neutral-300);
+  --color-border-checkbox-hover:        var(--color-neutral-400);
+  --color-border-checkbox-active:       var(--color-neutral-400);
+  --color-border-component-detail-container: var(--color-neutral-200);
+  --color-border-ai-profile-card:       var(--color-neutral-200);
+  --color-border-table:                 var(--color-neutral-200);
+  --color-border-button-group:          var(--color-neutral-200);
+  --color-border-sidebar-profile-hover: var(--color-neutral-300);
+  --color-separator-border:             var(--color-neutral-200);
+  --color-separator-border-strong:      var(--color-neutral-200);
+
+  --surface-main-backdrop: none;
+  --surface-sidebar-backdrop: none;
+  --shadow-main-panel: none;
+  --color-sidebar-row-selected-bg: var(--color-neutral-200);
+  --shadow-sidebar-row-selected: none;
+  --color-tabstrip-bg: var(--color-white);
+  --color-tab-active-bg: var(--color-neutral-100);
+  --color-tab-active-border: transparent;
+  --shadow-tab-active: 0 1px 1px 0 rgb(0 0 0 / 0.04);
+}
+
+/* ---------------------------------------------------------------------------
+ * 黑红剪贴（原型）— html[data-theme-preset="black-red"]
+ *
+ * Two layers, kept apart on purpose:
+ *   - The semantic overrides below (warm paper in light, charcoal in dark)
+ *     are ordinary tokens. Every surface — settings, detached plugin
+ *     windows, diff, terminal chrome — inherits them as plain colors.
+ *   - src/styles/black-red.css uses the collage palette for the sidebar nav,
+ *     session tabs, send/stop, ⌘K palette and window controls.
+ * Vermilion also fills primary action buttons, including those in popovers.
+ * The accent still drives links, checkboxes and general focus rings.
+ * Danger text darkens to red-800 and warning moves to
+ * amber in light mode, so error, low quota and diff deletions never read as
+ * the chrome vermilion. Values were settled in an aesthetic review (Gemini 4
+ * Neon, 2026-11-24). Rules: docs/specs/app-shell-and-themes.md.
+ * --------------------------------------------------------------------------- */
+html[data-theme-preset="black-red"] {
+  /* Same vermilion in both themes: paper text on it is 5.1:1, hover 4.5:1,
+   * and it clears 3:1 against the charcoal and kraft surfaces. */
+  --collage-vermilion:       #cc2b22;
+  --collage-vermilion-hover: #da3026;
+  --collage-on-vermilion:    #fff9f0;
+  --collage-ink:             #171315;
+  --collage-paper:           #f6efe3;
+  --collage-paper-bright:    #fffaf2;
+  /* Hard offset plate behind slabs (send, 新建会话, palette rows): ink on
+   * paper here, parchment on charcoal in dark — a mirrored pair. */
+  --collage-plate:           #171315;
+  /* Keyboard/input focus stroke: maximum contrast against the canvas,
+   * independent of both the vermilion and the user's accent. */
+  --collage-focus:           #171315;
+  --collage-halftone:        rgb(23 19 21 / 0.30);
+  --collage-chip-hover:      rgb(23 19 21 / 0.07);
+  --collage-tab-active-bg:   #171315;
+  --collage-tab-active-fg:   #fff9f0;
+  --collage-palette-bg:      #f8f1e6;
+  --collage-palette-plate:   #171315;
+  --collage-field-bg:        #fffaf2;
+  --collage-field-line:      rgb(23 19 21 / 0.42);
+  --collage-row-line:        rgb(23 19 21 / 0.10);
+  --collage-row-bar:         #171315;
+  --collage-stop-bg:         #171315;
+  --collage-stop-fg:         #fff9f0;
+  /* Muted fill and foreground for disabled buttons. */
+  --collage-slab-disabled:   #dfd4c3;
+  --collage-icon-disabled:   #7a6e6a;
+  /* 运行中「引导」: neutral ink-on-paper outline, ranked between 排队 (thin
+   * border) and the stop slab; never the accent or the vermilion. */
+  --collage-steer-bg:        #efe6d7;
+  --collage-steer-bg-hover:  #e5dac8;
+  --collage-steer-fg:        #171315;
+  --collage-steer-line:      #171315;
+  /* Slant offset shared by nav slabs and the send button. */
+  --collage-cut:             10px;
+}
+
+html[data-theme-preset="black-red"] button.bg-button-primary {
+  --gradient-button-primary-default: linear-gradient(var(--collage-vermilion), var(--collage-vermilion));
+  --gradient-button-primary-hover: linear-gradient(var(--collage-vermilion-hover), var(--collage-vermilion-hover));
+  --gradient-button-primary-active: linear-gradient(var(--collage-vermilion), var(--color-red-800));
+  --gradient-button-primary-disabled: linear-gradient(var(--collage-slab-disabled), var(--collage-slab-disabled));
+  --color-text-white: var(--collage-on-vermilion);
+  --color-button-primary-disabled-foreground: var(--collage-icon-disabled);
+}
+
+/* Standalone settings actions also use a filled accent background. */
+html[data-theme-preset="black-red"] button.bg-accent-500 {
+  background-color: var(--collage-vermilion);
+}
+
+html.dark[data-theme-preset="black-red"] {
+  --collage-plate:           #cfc2b0;
+  --collage-focus:           #fff2dc;
+  --collage-halftone:        rgb(15 11 12 / 0.34);
+  --collage-chip-hover:      rgb(241 233 221 / 0.07);
+  /* 炭底页签上的纸色当前页签，压一档明度不刺眼（字 12.6:1） */
+  --collage-tab-active-bg:   #dfd3c1;
+  --collage-tab-active-fg:   #171315;
+  --collage-palette-bg:      #1c1719;
+  --collage-palette-plate:   var(--collage-vermilion);
+  --collage-field-bg:        #131011;
+  --collage-field-line:      rgb(241 233 221 / 0.34);
+  --collage-row-line:        rgb(241 233 221 / 0.08);
+  --collage-row-bar:         #f6efe3;
+  --collage-stop-bg:         #dfd3c1;
+  --collage-stop-fg:         #171315;
+  --collage-slab-disabled:   #2d2628;
+  --collage-icon-disabled:   #8b7f76;
+  --collage-steer-bg:        #262022;
+  --collage-steer-bg-hover:  #31292c;
+  --collage-steer-fg:        #f1e9dd;
+  --collage-steer-line:      #d9cebf;
+}
+
+html[data-theme-preset="black-red"]:not(.dark) {
+  --color-foreground-icon-primary:       #171315;
+  --color-foreground-icon-secondary:     #4a4144;
+  --color-foreground-icon-tertiary:      #685d60;
+  --color-foreground-icon-quaternary:    #cdbfab;
+  --color-foreground-icon-disabled:      #cdbfab;
+  --color-foreground-disabled:           #968a83;
+  --color-input-disabled-foreground:     #cdbfab;
+  --color-icon-button-disabled-foreground: #cdbfab;
+  --color-button-primary-disabled-foreground: #968a83;
+
+  --color-text-primary:     #171315;
+  --color-text-secondary:   #4a4144;
+  /* ≥4.5:1 on both the kraft sidebar and the paper main panel. */
+  --color-text-tertiary:    #685d60;
+  --color-text-disabled:    #cdbfab;
+  --color-text-placeholder: #968a83;
+  --color-input-disabled-text: #cdbfab;
+  /* Danger reads as deep crimson, warning (low quota) as amber: both stay
+   * apart from the brighter chrome vermilion. */
+  --color-text-error-primary:   var(--color-red-800);
+  --color-text-warning-primary: var(--color-amber-800);
+  --color-border-error-default: var(--color-red-800);
+
+  --color-background-full:              #ebe1d0;
+  --color-background-primary-default:   #f6efe3;
+  --color-background-inner-default:     #fffaf2;
+  --color-background-primary-hover:     #efe6d7;
+  --color-background-primary-active:    #e6dbc9;
+  --color-background-primary-disabled:  #eee5d6;
+  --color-input-disabled-background:    #eee5d6;
+  --color-background-secondary-default: #ebe1d0;
+  --color-background-secondary-hover:   #e1d5c1;
+  --color-background-tertiary-default:  #e5dac8;
+  --color-background-tertiary-hover:    #d6c8b2;
+  --color-background-quaternary-default: #cdbfab;
+  --color-background-quaternary-hover:   #b3a38c;
+
+  --color-border-button-default:        #d6c9b5;
+  --color-border-button-hover:          #bfae95;
+  --color-border-button-active:         #968a83;
+  --color-border-checkbox-default:      #bfae95;
+  --color-border-checkbox-hover:        #968a83;
+  --color-border-checkbox-active:       #968a83;
+  --color-border-component-detail-container: #ddd1be;
+  --color-border-ai-profile-card:       #ddd1be;
+  --color-border-table:                 #d6c9b5;
+  --color-border-button-group:          #d6c9b5;
+  --color-border-sidebar-profile-hover: #bfae95;
+  --color-separator-border:             #ddd1be;
+  --color-separator-border-strong:      #c9b9a2;
+
+  /* No pattern in shared surface tokens: detached plugin windows paint
+   * --surface-main-backdrop too, and the reading area stays plain. */
+  --surface-main-backdrop: none;
+  --surface-sidebar-backdrop: none;
+  --shadow-main-panel: -1px 0 0 0 rgb(23 19 21 / 0.18);
+  /* Selected session: clean bright paper with a 4px vermilion edge bar (the
+   * bar is the non-color cue), no pink wash. */
+  --color-sidebar-row-selected-bg: #fffaf2;
+  --shadow-sidebar-row-selected:
+    inset 4px 0 0 0 var(--collage-vermilion),
+    0 0 0 1px rgb(23 19 21 / 0.16);
+  --color-tabstrip-bg: #efe6d7;
+  --color-tab-active-bg: #fffaf2;
+  --color-tab-active-border: rgb(23 19 21 / 0.16);
+  --shadow-tab-active: none;
+  --color-bubble-user: #fffaf2;
+  --color-bubble-user-foreground: #171315;
+  --gradient-bubble-user: none;
+  --shadow-bubble-user:
+    0 0 0 1px rgb(23 19 21 / 0.16),
+    0 1px 0 0 rgb(23 19 21 / 0.06);
+  --color-composer-bg: #fffaf2;
+  --color-composer-border: #c9b9a2;
+  --shadow-composer: 0 1px 0 0 rgb(23 19 21 / 0.06);
+  --color-composer-focus-border: var(--collage-focus);
+  --shadow-composer-focus: 0 0 0 1px var(--collage-focus);
+}
+
+html.dark[data-theme-preset="black-red"] {
+  --color-foreground-icon-primary:    #efe6d9;
+  --color-foreground-icon-secondary:  #cdc2b4;
+  --color-foreground-icon-tertiary:   #a3978a;
+  --color-foreground-icon-quaternary: #5b5052;
+  --color-foreground-icon-disabled:   #3e3537;
+  --color-foreground-disabled:        #5b5052;
+
+  --color-text-primary:     #f1e9dd;
+  --color-text-secondary:   #cdc2b4;
+  --color-text-tertiary:    #a3978a;
+  --color-text-placeholder: #7d7268;
+  --color-text-disabled:    #4a4042;
+  --color-text-warning-primary: var(--color-amber-300);
+
+  --color-background-full:              #0d0b0c;
+  --color-background-primary-default:   #161314;
+  --color-background-secondary-default: #0f0c0d;
+  --color-background-secondary-hover:   #1d1819;
+  --color-background-tertiary-default:  #221c1e;
+  --color-background-tertiary-hover:    #2f2729;
+  --color-background-quaternary-default: #3a3133;
+  --color-background-quaternary-hover:   #4a3f41;
+
+  --color-separator-border:             #2a2325;
+  --color-separator-border-strong:      #3b3234;
+  --color-border-primary:               #3b3234;
+  --color-border-secondary:             #2a2325;
+  --color-border-button-default:        #3b3234;
+  --color-border-button-hover:          #5a4d4f;
+  --color-border-button-active:         #4a3f41;
+  --color-border-checkbox-default:      #3b3234;
+  --color-border-checkbox-hover:        #5a4d4f;
+  --color-border-checkbox-active:       #5a4d4f;
+  --color-border-component-detail-container: #2a2325;
+  --color-border-ai-profile-card:       #2a2325;
+  --color-border-table:                 #3b3234;
+  --color-border-sidebar-profile-hover: #5a4d4f;
+
+  --surface-main-backdrop: none;
+  --surface-sidebar-backdrop: none;
+  --shadow-main-panel: -1px 0 0 0 rgb(0 0 0 / 0.55);
+  --color-sidebar-row-selected-bg: color-mix(in srgb, var(--collage-vermilion) 12%, #201a1c);
+  --shadow-sidebar-row-selected:
+    inset 4px 0 0 0 var(--collage-vermilion),
+    inset 0 0 0 1px rgb(241 233 221 / 0.10);
+  /* Deeper scrim so the charcoal palette's edge does not melt into the
+   * dimmed window behind it. */
+  --color-overlay-backdrop: rgb(6 4 5 / 0.62);
+  --color-tabstrip-bg: #120f10;
+  --color-tab-active-bg: #221c1e;
+  --color-tab-active-border: rgb(241 233 221 / 0.10);
+  --shadow-tab-active: none;
+  /* Dimmed bubble: a warm charcoal step instead of the bright accent fill,
+   * so long user prompts do not glare against the dark reading area. */
+  --color-bubble-user: #2a2325;
+  --color-bubble-user-foreground: #ece3d6;
+  --gradient-bubble-user: none;
+  --shadow-bubble-user: 0 0 0 1px rgb(241 233 221 / 0.10);
+  --color-composer-bg: #1c1719;
+  --color-composer-border: #3f3537;
+  --shadow-composer: none;
+  --color-composer-focus-border: var(--collage-focus);
+  --shadow-composer-focus: 0 0 0 1px var(--collage-focus);
 }
 
 /* Re-export semantic tokens as Tailwind utilities. The `inline` form means
@@ -578,9 +1197,12 @@
   --color-background-quaternary-error:   var(--color-background-quaternary-error);
 
   --color-bubble-user:      var(--color-bubble-user);
+  --color-bubble-user-foreground: var(--color-bubble-user-foreground);
   --color-overlay-backdrop: var(--color-overlay-backdrop);
   --color-effort-flame-wash: var(--color-effort-flame-wash);
 
+  --color-border-primary:          var(--color-border-primary);
+  --color-border-secondary:        var(--color-border-secondary);
   --color-border-button-default:   var(--color-border-button-default);
   --color-border-button-hover:     var(--color-border-button-hover);
   --color-border-button-active:    var(--color-border-button-active);

@@ -10,7 +10,7 @@ export interface SessionTabItem {
   key: string;
   label: string;
   streaming: boolean;
-  /** 会话页签的会话身份：向下拖出页签条分屏时用它作为拖拽载荷。
+  /** 会话页签的会话身份：向上拖出页签条分屏时用它作为拖拽载荷。
    *  非会话页签（文件/浏览器/插件/差异）没有这个字段。 */
   session?: ActiveSession;
   /** Provider backoff on the running turn — keep the dot but stop its pulse. */
@@ -137,6 +137,7 @@ export function SessionTab({
   return (
     <div
       data-tab-key={tab.key}
+      data-active={isActive || undefined}
       role="presentation"
       title={tab.title ?? tab.label}
       onContextMenu={(e) => {
@@ -148,8 +149,8 @@ export function SessionTab({
         "group relative flex h-7 max-w-48 shrink-0 cursor-default items-center gap-1.5 rounded-lg px-2.5 text-body-medium transition-colors",
         dragged && "opacity-50",
         isActive
-          ? "bg-background-secondary-default text-text-primary"
-          : "text-text-tertiary hover:bg-background-secondary-hover hover:text-text-secondary",
+          ? "bg-[color:var(--color-tab-active-bg)] text-text-primary [box-shadow:var(--shadow-tab-active)] ring-1 ring-inset ring-[color:var(--color-tab-active-border)]"
+          : "text-text-tertiary hover:bg-background-secondary-hover/70 hover:text-text-secondary",
       )}
     >
       <div

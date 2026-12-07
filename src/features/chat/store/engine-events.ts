@@ -1,13 +1,14 @@
 import { ipc, type Message, type QuestionSpec, type SessionMeta } from "@/lib/ipc";
+import i18n from "@/lib/i18n";
 import type { PlanReview, PlanReviewStatus } from "@/lib/ipc";
-import type { EngineEventPayload, TurnCompletePayload } from "@/lib/events";
+import type { ClaudeUltracodeState, EngineEventPayload, TurnCompletePayload } from "@/lib/events";
 import {
   applyPlanDraft,
   applyPlanReview,
   applyPlanSettled,
 } from "./plan-review";
 import { errorText } from "@/lib/errors";
-import { encodedModelEffort } from "@/components/application/ai-chat/model-effort";
+import { supportsIndependentModelEffort } from "@/components/application/ai-chat/model-effort";
 import { desktopTaskMayContinue } from "../run-error";
 import { abortAutoReviews, readAutoReview, upsertAutoReview } from "./auto-review";
 import { dedupeTabs, parseDraftSessionKey, persistTabs, sessionKey } from "./persistence";
@@ -38,7 +39,10 @@ import {
   touchRun,
   untrackRun,
   updatePendingStreamModel,
+  findLastTurnAssistantIndex,
+  findLastTurnUserSeq,
   type HandoffState,
+  type SessionState,
   type ToolMessageInput,
 } from "./stream";
 import type { ChatStore } from "../store";
@@ -51,12 +55,12 @@ import {
   takeAskEditor,
   type AskLoop,
 } from "./ask-loop";
-import { mergeUsage, parseUsage, reportedContextWindow, type ParsedUsage } from "../usage";
+import { hasAcpContextUsage, mergeUsage, parseUsageForAccounting, reportedContextWindow, type ParsedUsage } from "../usage";
 import { usageTrackingEnabled } from "@/features/settings/usage-tracking";
 import { migrateSelectedAgent } from "@/features/agents/selected-agent";
 import { handleSideRunEvent, isSideRunEvent, migrateSidechatSessionKey } from "@/features/sidechat/store";
-import { emitLeaderStreamDelta, isReclaimedLeaderSession, leaderEventAllowed, markLeaderSession, rememberLeaderSession } from "@/features/leader/event-state";
-import { beginNativeRun, mergeNativeTaskSnapshot, readNativeTasks } from "./native-tasks";
+import { emitLeaderStreamDeltas, isReclaimedLeaderSession, leaderEventAllowed, markLeaderSession, rememberLeaderSession, type LeaderStreamDelta } from "@/features/leader/event-state";
+import { beginNativeRun, mergeNativeTaskSnapshot, readNativeTasks, supportsNativeTasks } from "./native-tasks";
 import { followUpGuardActive, runsEffort, runsModel } from "./live-follow-up";
 import { persistClaudeUltracode } from "./claude-ultracode";
 import { averageTps, beginThroughput, MAX_PLAUSIBLE_TPS, mergeThroughput, MIN_COMPLETE_WINDOW_MS, parseThroughput, settleThroughput, updateThroughput, type ThroughputSample, type ThroughputState } from "../throughput";
@@ -139,8 +143,28 @@ export interface EngineEventDeps {
   refreshSessionUsage?: (key: string) => Promise<void>;
 }
 
-/** Collapse whitespace and cap a prompt for use as a session title. */
+const HANDOFF_NOTICE_PREFIX_RE = /^(?:【交接目录说明】[\s\S]*?(?:\r?\n){2}|\[Handoff Directory Notice\][\s\S]*?(?:\r?\n){2})/i;
+const HANDOFF_HEADER_ZH_RE = /^承接上一会话「([^」\r\n]+)」/;
+const HANDOFF_HEADER_EN_RE = /^Continuing from previous session ["“]([^"”\r\n]+)["”]/i;
+const HANDOFF_NEXT_TASK_RE = /(?:^|\r?\n)(?:接下来请继续[：:]|Next task:)[ \t]*([^\r\n]+)/i;
+
+/** Collapse whitespace and cap a prompt for use as a session title.
+ *  Handoff prompts skip the directory notice / template boilerplate and prefer
+ *  the user's next task or the source session title. */
 export function firstLineTitle(text: string): string {
+  const cleaned = text.trim().replace(HANDOFF_NOTICE_PREFIX_RE, "").trim();
+  const zhHeader = HANDOFF_HEADER_ZH_RE.exec(cleaned);
+  const enHeader = !zhHeader ? HANDOFF_HEADER_EN_RE.exec(cleaned) : null;
+  if (zhHeader || enHeader) {
+    const nextMatch = HANDOFF_NEXT_TASK_RE.exec(cleaned);
+    const nextTask = nextMatch?.[1]?.replace(/\s+/g, " ").trim();
+    if (nextTask) return nextTask.slice(0, 40);
+    const sourceTitle = (zhHeader?.[1] ?? enHeader?.[1] ?? "").replace(/\s+/g, " ").trim();
+    if (sourceTitle) {
+      const prefix = zhHeader ? "承接：" : "Handoff: ";
+      return `${prefix}${sourceTitle}`.slice(0, 40);
+    }
+  }
   return text.replace(/\s+/g, " ").trim().slice(0, 40);
 }
 
@@ -231,7 +255,7 @@ function stampedEffort(
     (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   );
   const model = stampedModel(deps, engine, key);
-  if (model && encodedModelEffort(engine, model)) return null;
+  if (model && !supportsIndependentModelEffort(engine, model)) return null;
   return resolveSessionEffort(tab, s.bySession[key], s.efforts[engine], s.models[engine]) || null;
 }
 
@@ -248,7 +272,7 @@ function onModel(
   const current = deps.get().bySession[key]?.activeModel ?? "";
   const model =
     current === reported || current.endsWith(`/${reported}`) ? current : reported;
-  const clearEffort = Boolean(encodedModelEffort(event.engine, model));
+  const clearEffort = !supportsIndependentModelEffort(event.engine, model);
   updatePendingStreamModel(key, model, clearEffort ? null : undefined);
   deps.set((s) => {
     const cur = s.bySession[key];
@@ -304,7 +328,7 @@ function onEffort(
   deps.set((s) => {
     const cur = s.bySession[key];
     if (!cur || cur.activeEffort === reported) return {};
-    if (cur.activeModel && encodedModelEffort(event.engine, cur.activeModel)) return {};
+    if (cur.activeModel && !supportsIndependentModelEffort(event.engine, cur.activeModel)) return {};
     // Same as onModel: the report is what the live process runs, recorded
     // beside the launch spelling.
     let liveLaunch = cur.liveLaunch;
@@ -333,14 +357,29 @@ function onEffort(
  *  than reading `bySession` for every streamed token. */
 const retryingKeys = new Set<string>();
 
+function recordFirstText(event: ChatEngineEvent, key: string, deps: EngineEventDeps, text: unknown) {
+  const session = deps.get().bySession[key];
+  const timing = session?.firstTextTiming;
+  if (!timing || timing.runId !== event.runId || timing.elapsedMs !== undefined ||
+    session.turnStartedAt == null || event.seq <= (responseCompleteSeqs.get(event.runId) ?? -1) ||
+    typeof text !== "string" || !text.trim()) return;
+  const elapsedMs = Date.now() - session.turnStartedAt;
+  if (elapsedMs >= 0) patchSession(deps.set, key, { firstTextTiming: { ...timing, elapsedMs } });
+}
+
+function scheduleStreamFlush(deps: EngineEventDeps) {
+  scheduleDeltaFlush(deps.set, () => {
+    const active = deps.get().active;
+    return active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : null;
+  });
+}
+
 function onDelta(
   event: ChatEngineEvent,
   key: string,
   deps: EngineEventDeps,
 ) {
-  if (event.leader && typeof event.data === "string" && event.data) {
-    emitLeaderStreamDelta(event.leader.branchId, event.runId, event.data);
-  }
+  recordFirstText(event, key, deps, event.data);
   resumeThroughput(event, key, deps);
   responseCompletedRuns.delete(event.runId);
   clearComposerPrediction(key, { resetTurn: true });
@@ -353,7 +392,7 @@ function onDelta(
     stampedModel(deps, event.engine, key),
     stampedEffort(deps, event.engine, key),
   );
-  scheduleDeltaFlush(deps.set);
+  scheduleStreamFlush(deps);
 }
 
 function onThinking(
@@ -373,7 +412,7 @@ function onThinking(
     stampedModel(deps, event.engine, key),
     stampedEffort(deps, event.engine, key),
   );
-  scheduleDeltaFlush(deps.set);
+  scheduleStreamFlush(deps);
 }
 
 function onMessage(
@@ -389,6 +428,7 @@ function onMessage(
     images?: string[];
   };
   if (data.role !== "assistant") return;
+  recordFirstText(event, key, deps, data.text);
   resumeThroughput(event, key, deps);
   responseCompletedRuns.delete(event.runId);
   clearComposerPrediction(key, { resetTurn: true });
@@ -629,6 +669,20 @@ function onSession(
     // events that beat this session event to the native key — spreading it
     // last would silently drop a queue the user filled mid-flight. cur keeps
     // only what arrived under the native key: usage tails and settle records.
+    const curTasks = cur?.nativeTasks;
+    const prevTasks = prev.nativeTasks;
+    const curSeq = cur?.nativeTaskSeq ?? -1;
+    const prevSeq = prev.nativeTaskSeq ?? -1;
+    const preferCurNative =
+      curTasks !== undefined &&
+      (prevTasks === undefined ||
+        curSeq > prevSeq ||
+        (curSeq === prevSeq && curTasks.length >= prevTasks.length));
+    const curUltracode = cur?.claudeUltracodeApplied;
+    const prevUltracode = prev.claudeUltracodeApplied;
+    const claudeUltracodeApplied =
+      curUltracode?.runId === event.runId && (prevUltracode?.runId !== event.runId || curUltracode.seq > prevUltracode.seq)
+        ? curUltracode : prevUltracode;
     const bySession = {
       ...s.bySession,
       [newKey]: {
@@ -638,12 +692,16 @@ function onSession(
         draftLaunching: undefined,
         messages,
         usage: cur?.usage ?? prev.usage,
-        nativeTasks: cur?.nativeTasks ?? prev.nativeTasks,
-        nativeTaskRunId: cur?.nativeTaskRunId ?? prev.nativeTaskRunId,
-        nativeTaskSeq: cur?.nativeTaskSeq ?? prev.nativeTaskSeq,
+        nativeTasks: preferCurNative ? curTasks : (prevTasks ?? curTasks),
+        nativeTaskRunId: (preferCurNative ? cur?.nativeTaskRunId : prev.nativeTaskRunId) ?? cur?.nativeTaskRunId ?? prev.nativeTaskRunId,
+        nativeTaskSeq: (preferCurNative ? cur?.nativeTaskSeq : prev.nativeTaskSeq) ?? cur?.nativeTaskSeq ?? prev.nativeTaskSeq,
         nativeActivity: cur?.nativeActivity ?? prev.nativeActivity,
+        claudeUltracodeApplied,
         turnUsage: cur?.turnUsage ?? prev.turnUsage,
         throughput: ownsPlaceholder && throughput?.runId !== event.runId ? startThroughput(event.runId) : throughput,
+        firstTextTiming: ownsPlaceholder && prev.firstTextTiming && prev.firstTextTiming.runId === origin?.localRunId
+          ? { ...prev.firstTextTiming, runId: event.runId }
+          : prev.firstTextTiming,
         ...(ownsPlaceholder && event.engine === "codex" ? { codexRunId: event.runId } : {}),
         settledRunIds: [
           ...new Set([
@@ -819,7 +877,7 @@ export function settleOrphanedRuns(
       const messages = cur ? abortAutoReviews(cur.messages) : undefined;
       if (cur) {
         if (bySession === s.bySession) bySession = { ...s.bySession };
-        bySession[key] = { ...cur, messages: messages!, settledRunIds: rememberSettledRun(cur, runId), streaming: false, turnStartedAt: null, retry: null, compaction: null, handoff: null, throughput: settleThroughput(cur.throughput, undefined, true) };
+        bySession[key] = { ...cur, messages: messages!, settledRunIds: rememberSettledRun(cur, runId), streaming: false, turnStartedAt: null, firstTextTiming: undefined, retry: null, compaction: null, handoff: null, throughput: settleThroughput(cur.throughput, undefined, true) };
       }
     }
     return { bySession, streamingByKey, retryingByKey };
@@ -831,11 +889,15 @@ function onUsage(
   key: string,
   deps: EngineEventDeps,
 ) {
-  const parsed = parseUsage(event.data);
+  const parsed = parseUsageForAccounting(event.data, event.engine);
   // Claude's live snapshots (including compact boundaries) are occupancy,
   // not additive bills. Only result.usage reports the whole response's cost.
   const billable = parsed && event.engine !== "claude";
-  const totals = billable ? addTurnUsage(event.runId, parsed) : null;
+  // Grok forwards its last-request result again on Done. Preserve the scope
+  // instead of stamping that one snapshot as a complete turn total.
+  const lastGrokRequest = event.engine === "grok" &&
+    (event.data as Record<string, unknown> | null)?.usage_scope === "last_request";
+  const totals = billable && !lastGrokRequest ? addTurnUsage(event.runId, parsed) : null;
   // A compaction report carries only the new occupancy, so the window is
   // taken from the last snapshot that had one: the gauge must not drop to
   // the assumed 200k just because this report is narrower (see mergeUsage).
@@ -850,12 +912,16 @@ function onUsage(
 /** Fold one report into its run's running total. */
 function addTurnUsage(runId: string, parsed: ParsedUsage): ParsedUsage {
   const prev = turnUsageTotals.get(runId);
+  const promptTokens = parsed.promptTokens !== undefined && (!prev || prev.promptTokens !== undefined)
+    ? (prev?.promptTokens ?? 0) + parsed.promptTokens
+    : undefined;
   const totals: ParsedUsage = {
     input: (prev?.input ?? 0) + parsed.input,
     output: (prev?.output ?? 0) + parsed.output,
     cacheRead: (prev?.cacheRead ?? 0) + parsed.cacheRead,
     cacheWrite: (prev?.cacheWrite ?? 0) + parsed.cacheWrite,
     total: 0,
+    promptTokens,
     ...(prev?.reasoning != null || parsed.reasoning != null
       ? { reasoning: (prev?.reasoning ?? 0) + (parsed.reasoning ?? 0) }
       : {}),
@@ -886,6 +952,7 @@ interface TurnThroughputPayload {
   tool_ms?: number;
   wait_ms?: number;
   startup_ms?: number;
+  verified_tool_timing?: true;
 }
 
 interface SettledTurnThroughput {
@@ -924,6 +991,7 @@ function settledTurnThroughput(
       throughput: {
         output_tokens: sample.outputTokens,
         elapsed_ms: sample.elapsedMs,
+        ...(sample.verifiedToolTiming ? { verified_tool_timing: true } : {}),
         ...(sample.breakdown
           ? {
               wall_ms: sample.breakdown.wallMs,
@@ -954,8 +1022,16 @@ function settledTurnThroughput(
   ) {
     return { throughput: null, excludedReason: null };
   }
+  const throughput: TurnThroughputPayload = { output_tokens: outputTokens, elapsed_ms: elapsedMs };
+  if (rec.verified_tool_timing === true) {
+    throughput.verified_tool_timing = true;
+    for (const key of ["wall_ms", "tool_ms", "wait_ms", "startup_ms"] as const) {
+      const ms = rec[key];
+      if (typeof ms === "number" && Number.isFinite(ms) && ms >= 0) throughput[key] = ms;
+    }
+  }
   return {
-    throughput: { output_tokens: outputTokens, elapsed_ms: elapsedMs },
+    throughput,
     excludedReason: null,
   };
 }
@@ -1021,12 +1097,13 @@ function usageForTurnRow(
 
 /** Engine-shaped snapshot of a running total: parseUsage reads it back, and
  *  every consumer downstream (strip, row, breakdown) stays engine-agnostic. */
-function usageSnapshot(totals: ParsedUsage): Record<string, number> {
+function usageSnapshot(totals: ParsedUsage): Record<string, number | boolean> {
   return {
     input_tokens: totals.input,
     output_tokens: totals.output,
-    cache_read_input_tokens: totals.cacheRead,
+    ...(totals.promptTokens !== undefined || totals.cacheRead > 0 ? { cache_read_input_tokens: totals.cacheRead } : {}),
     cache_creation_input_tokens: totals.cacheWrite,
+    cache_counts_complete: totals.promptTokens !== undefined,
     ...(totals.reasoning != null ? { reasoning_output_tokens: totals.reasoning } : {}),
     ...(totals.input + totals.output + totals.cacheRead + totals.cacheWrite === 0 && totals.total > 0
       ? { total_tokens: totals.total }
@@ -1108,25 +1185,42 @@ function onError(
         : cur.messages,
     );
     messages = abortAutoReviews(messages);
+    if (event.workerExited) {
+      messages = messages.map((message) => message.question?.runId === event.runId &&
+        message.question.status === "pending"
+        ? { ...message, question: { ...message.question, status: "cancelled", submitting: false } }
+        : message);
+    }
     const durationMs = cur.turnStartedAt
       ? Math.max(0, Date.now() - cur.turnStartedAt)
       : null;
+    const firstTextTiming = cur.firstTextTiming?.runId === event.runId ? cur.firstTextTiming : undefined;
     if (durationMs != null && !responseCompletedRuns.has(event.runId)) {
-      for (let i = messages.length - 1; i >= 0; i--) {
-        if (messages[i].role === "user") {
-          if (messages[i].steer) continue;
-          break;
-        }
-        if (messages[i].role === "assistant") {
-          messages = [
-            ...messages.slice(0, i),
-            { ...messages[i], durationMs },
-            ...messages.slice(i + 1),
-          ];
-          break;
-        }
+      const i = findLastTurnAssistantIndex(messages);
+      if (i >= 0) {
+        messages = [
+          ...messages.slice(0, i),
+          { ...messages[i], durationMs, ...(firstTextTiming?.elapsedMs !== undefined ? { firstTextMs: firstTextTiming.elapsedMs } : {}) },
+          ...messages.slice(i + 1),
+        ];
       }
     }
+    const nativeTasks =
+      cur.nativeTaskRunId === event.runId &&
+      cur.nativeTasks?.some((t) => t.status === "running" || t.status === "paused")
+        ? cur.nativeTasks.map((t) =>
+            t.status === "running" || t.status === "paused"
+              ? { ...t, status: "unknown" as const }
+              : t,
+          )
+        : cur.nativeTasks;
+    const failedUserSeq = findLastTurnUserSeq(messages);
+    const errorTextValue =
+      typeof event.data === "string"
+        ? event.data
+        : event.data != null
+          ? String(event.data)
+          : "";
     return {
       bySession: {
         ...s.bySession,
@@ -1134,12 +1228,18 @@ function onError(
           ...cur,
           messages,
           error: event.data as string,
+          failedTurn:
+            failedUserSeq !== null && errorTextValue
+              ? { userSeq: failedUserSeq, error: errorTextValue }
+              : null,
           streaming: false,
           turnStartedAt: null,
+          firstTextTiming: undefined,
           turnUsage: null,
           throughput: settleThroughput(cur.throughput, event.runId, true, event.seq),
           handoff: null,
           nativeActivity: null,
+          nativeTasks,
           followUpAt: null,
           queueParked: desktopUnconfirmed,
           interruptRequestedAt: null,
@@ -1234,9 +1334,8 @@ export function patchQuestionBySeq(
   });
 }
 
-/** A permission denial arrives mid-turn (tool_result) and again in the
- * final result's permission_denials; one card per denied path. The card is
- * the actionable surface: grant → next launch gets --add-dir. */
+/** Repeated reports from tool_result and the final result share a card.
+ * Only a directory denial can be resolved by granting access. */
 function onPermissionDenied(
   event: ChatEngineEvent,
   key: string,
@@ -1246,8 +1345,15 @@ function onPermissionDenied(
     tool?: string | null;
     path?: string | null;
     message?: string;
+    collaboration?: { status?: string; error?: string };
   };
+  if (data.collaboration?.status === "dispatchRequired" || data.collaboration?.status === "useWorkspaceTool") return;
+  if (data.collaboration?.status === "unavailable") {
+    patchSession(deps.set, key, { error: i18n.t("collaborationDispatch.failed", { error: data.collaboration.error ?? "" }) });
+    return;
+  }
   const path = data.path?.trim() || null;
+  const tool = data.tool?.trim() || undefined;
   const message = (data.message ?? "").trim();
   // Fold unflushed chunks first so the card lands after the streamed text.
   const pending = drainPending(key);
@@ -1262,13 +1368,15 @@ function onPermissionDenied(
         )
       : cur.messages;
     const messages = settleLiveRows(base);
-    const dup = messages.some(
+    const previous = path ? messages : messages.slice(messages.findLastIndex((m) => m.role === "user") + 1);
+    const dup = previous.some(
       (m) =>
         m.role === "grant" &&
-        (path ? m.path === path : m.text === message) &&
-        m.grant?.status !== "declined",
+        (path
+          ? m.path === path && m.grant?.status !== "declined"
+          : m.grant?.status === "blocked" && m.grant.runId === event.runId && m.grant.tool === tool),
     );
-    if (dup) return {};
+    if (dup) return pending ? { bySession: { ...s.bySession, [key]: { ...cur, messages } } } : {};
     const seq = messages.length ? messages[messages.length - 1].seq + 1 : 1;
     rowSeq = seq;
     return {
@@ -1284,7 +1392,7 @@ function onPermissionDenied(
               path,
               ts: new Date().toISOString(),
               seq,
-              grant: { status: "pending" as const },
+              grant: path ? { status: "pending" as const } : { status: "blocked" as const, tool, runId: event.runId },
             },
           ],
         },
@@ -1526,14 +1634,25 @@ function onQuestionSettled(
   key: string,
   deps: EngineEventDeps,
 ) {
-  const data = event.data as { requestId?: string; answers?: Record<string, string | string[]> };
+  const data = event.data as {
+    requestId?: string;
+    answers?: Record<string, string | string[]>;
+    dismissed?: boolean;
+  };
   const requestId = data?.requestId?.trim();
   if (!requestId) return;
   patchQuestionByRequestId(deps.set, key, event.runId, requestId, (question) => {
     if (question.codexApproval && ["allow_once", "decline"].includes(String(data.answers?.decision))) {
       return { ...question, status: "answered", answers: data.answers, submitting: false, error: undefined };
     }
-    return question.status === "pending" ? { ...question, status: "cancelled", submitting: false } : question;
+    if (question.status !== "pending") return question;
+    if (!question.codexApproval && data.answers && typeof data.answers === "object") {
+      return { ...question, status: "answered", answers: data.answers, submitting: false, error: undefined };
+    }
+    if (!question.codexApproval && data.dismissed) {
+      return { ...question, status: "dismissed", submitting: false, error: undefined };
+    }
+    return { ...question, status: "cancelled", submitting: false };
   });
   // A settled frame ends its round: whatever the CLI was waiting on is gone.
   const loop = askLoops.get(key);
@@ -1636,6 +1755,25 @@ function onTasks(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   }
 }
 
+function onClaudeUltracode(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+  const session = deps.get().bySession[key];
+  if (event.engine !== "claude" || !session?.streaming || session.interrupted ||
+      session.nativeTaskRunId !== event.runId || session.settledRunIds?.includes(event.runId)) return;
+  const previous = session.claudeUltracodeApplied;
+  if (previous?.runId === event.runId && event.seq <= previous.seq) return;
+  const data = event.data as Partial<ClaudeUltracodeState> | null;
+  if (typeof data?.enabled !== "boolean") return;
+  patchSession(deps.set, key, {
+    claudeUltracodeApplied: {
+      runId: event.runId,
+      seq: event.seq,
+      enabled: data.enabled,
+      ...(typeof data.requested === "boolean" ? { requested: data.requested } : {}),
+      ...(typeof data.available === "boolean" ? { available: data.available } : {}),
+    },
+  });
+}
+
 function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, responseOnly = false) {
   if (responseOnly && event.seq <= (responseCompleteSeqs.get(event.runId) ?? -1)) return;
   const responseAlreadyComplete = !responseOnly && responseCompletedRuns.has(event.runId);
@@ -1658,7 +1796,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
       ? (data.usage as Record<string, unknown>)
       : null;
   const cleanDoneUsage = stripTurnThroughput(data.usage);
-  const tokensReported = turnTotals !== undefined || parseUsage(cleanDoneUsage) !== null;
+  const tokensReported = turnTotals !== undefined || parseUsageForAccounting(cleanDoneUsage, event.engine) !== null;
   const contextReported =
     rawDoneUsage?.context_usage != null || reportedContextWindow(cleanDoneUsage) !== undefined;
   let settledUsage = tokensReported
@@ -1669,8 +1807,10 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
   const claudeLiveContext = event.engine === "claude" &&
     (prev.usage as Record<string, unknown> | null)?.usage_scope === "last_request";
   if (claudeLiveContext) settledUsage = stripTurnThroughput(prev.usage);
+  if (hasAcpContextUsage(cleanDoneUsage)) settledUsage = mergeUsage(cleanDoneUsage, settledUsage);
   const finalWindow = reportedContextWindow(cleanDoneUsage);
-  if (finalWindow && settledUsage && typeof settledUsage === "object") {
+  if (finalWindow && settledUsage && typeof settledUsage === "object" &&
+    (!hasAcpContextUsage(settledUsage) || hasAcpContextUsage(cleanDoneUsage))) {
     settledUsage = { ...settledUsage, model_context_window: finalWindow };
   }
   // The row tells the reader what the reply cost: every report of this run
@@ -1702,6 +1842,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
     messages = abortAutoReviews(messages);
     const turnStart = cur.turnStartedAt ?? prev.turnStartedAt;
     const durationMs = turnStart ? Math.max(0, Date.now() - turnStart) : null;
+    const firstTextTiming = cur.firstTextTiming?.runId === event.runId ? cur.firstTextTiming : undefined;
     const model = stampedModel(deps, event.engine, key);
     const effort = stampedEffort(deps, event.engine, key);
     const interrupted = Boolean(data.interrupted || cur.interrupted);
@@ -1726,33 +1867,22 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
       turnTotals !== undefined,
       partial,
     );
-    // Stamp usage, durationMs, effort, and model onto the turn's last assistant message.
-    for (let i = responseAlreadyComplete ? -1 : messages.length - 1; i >= 0; i--) {
-      // The user's message starts the turn: an assistant row before it is an
-      // older reply, not this response's (a response with only thinking or tool
-      // calls has no row of its own to carry the metadata).
-      if (messages[i].role === "user") {
-        if (messages[i].steer) continue;
-        break;
-      }
-      if (messages[i].role === "assistant") {
-        // A background result can have usage without new assistant text.
-        // Its metadata must not rewrite the already sealed parent response.
-        if (lastResponseAssistant !== undefined && messages[i].seq <= lastResponseAssistant) break;
-        stampedAssistantSeq = messages[i].seq;
-        messages = [
-          ...messages.slice(0, i),
-          {
-            ...messages[i],
-            ...(rowUsage ? { usage: rowUsage } : {}),
-            ...(durationMs != null ? { durationMs } : {}),
-            ...(effort ? { effort } : model && encodedModelEffort(event.engine, model) ? { effort: null } : {}),
-            ...(model ? { model } : {}),
-          },
-          ...messages.slice(i + 1),
-        ];
-        break;
-      }
+    const i = responseAlreadyComplete ? -1 : findLastTurnAssistantIndex(messages);
+    // A background result without new assistant text must not rewrite the sealed reply.
+    if (i >= 0 && (lastResponseAssistant === undefined || messages[i].seq > lastResponseAssistant)) {
+      stampedAssistantSeq = messages[i].seq;
+      messages = [
+        ...messages.slice(0, i),
+        {
+          ...messages[i],
+          ...(rowUsage ? { usage: rowUsage } : {}),
+          ...(durationMs != null ? { durationMs } : {}),
+          ...(firstTextTiming?.elapsedMs !== undefined ? { firstTextMs: firstTextTiming.elapsedMs } : {}),
+          ...(effort ? { effort } : model && !supportsIndependentModelEffort(event.engine, model) ? { effort: null } : {}),
+          ...(model ? { model } : {}),
+        },
+        ...messages.slice(i + 1),
+      ];
     }
     settledMessages = messages;
     return {
@@ -1762,8 +1892,10 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
           ...cur,
           messages,
           error: null,
+          failedTurn: responseOnly ? cur.failedTurn : null,
           streaming: responseOnly ? cur.streaming : false,
           turnStartedAt: responseOnly ? cur.turnStartedAt : null,
+          firstTextTiming: responseOnly && !firstTextTiming ? cur.firstTextTiming : undefined,
           usage: settledUsage,
           turnUsage: null,
           throughput: settledThroughput,
@@ -1795,27 +1927,47 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
   );
   if (
     !interruptedTurn &&
+    !prev.historyReloadRequired &&
     prev.queue.length === 0 &&
     !hasPendingInteractiveCard
   ) {
-    requestComposerPrediction(key, settledMessages, () => {
-      const latest = deps.get().bySession[key];
-      return Boolean(
-        latest &&
-          (!latest.streaming ||
-            latest.nativeActivity === "waiting" ||
-            !latest.messages.some((m) => m.live)) &&
-          !latest.draftLaunching &&
-          !latest.interrupted &&
-          latest.queue.length === 0 &&
-          !latest.messages.some(
-            (m) =>
-              m.question?.status === "pending" ||
-              m.grant?.status === "pending" ||
-              ["awaiting_review", "deferred", "submitting"].includes(m.planReview?.status ?? ""),
-          ),
+    const predictionWorkspace = (() => {
+      const store = deps.get();
+      if (store.active && sessionKey(store.active.engine, store.active.sessionId, store.active.workspacePath) === key) {
+        return store.active.workspacePath;
+      }
+      const tab = store.openTabs.find(
+        (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
       );
-    });
+      if (tab) return tab.workspacePath;
+      const meta = store.sessions.find(
+        (s) => sessionKey(s.engine, s.sessionId, s.workspacePath) === key,
+      );
+      return meta?.workspacePath;
+    })();
+    requestComposerPrediction(
+      key,
+      settledMessages,
+      () => {
+        const latest = deps.get().bySession[key];
+        return Boolean(
+          latest &&
+            (!latest.streaming ||
+              latest.nativeActivity === "waiting" ||
+              !latest.messages.some((m) => m.live)) &&
+            !latest.draftLaunching &&
+            !latest.interrupted &&
+            latest.queue.length === 0 &&
+            !latest.messages.some(
+              (m) =>
+                m.question?.status === "pending" ||
+                m.grant?.status === "pending" ||
+                ["awaiting_review", "deferred", "submitting"].includes(m.planReview?.status ?? ""),
+            ),
+        );
+      },
+      predictionWorkspace,
+    );
   }
   if (responseOnly) {
     if (data.usage != null) recordTurnUsage(deps, event, key, ledgerUsage);
@@ -1825,7 +1977,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps, resp
     // The final done can be far away (background wait, auto-continuations), so
     // the meter's occupancy correction cannot wait for it. A stopped session
     // is re-read by the stop path itself.
-    if (event.engine === "claude" && !prev.interrupted) scheduleUsageReread(deps, event.runId, key);
+    if (supportsNativeTasks(event.engine) && !prev.interrupted) scheduleUsageReread(deps, event.runId, key);
     return;
   }
   // The run is over: drop its routing entry so the map cannot grow forever.
@@ -1869,7 +2021,7 @@ function recordTurnUsage(
 ) {
   if (!usageTrackingEnabled()) return;
   if (liveLedgerRuns.delete(event.runId)) return;
-  const parsed = parseUsage(usage);
+  const parsed = parseUsageForAccounting(usage, event.engine);
   if (!parsed) return;
   writeUsageRow(deps, event, key, parsed, 1);
 }
@@ -1911,7 +2063,7 @@ function adoptObservedRun(
     // steer, even when an old route still exists under this session.
     patchSession(deps.set, key, { codexRunId: undefined, liveLaunch: undefined });
   }
-  if (event.engine === "claude" && cur?.nativeTaskRunId !== event.runId) {
+  if (supportsNativeTasks(event.engine) && cur?.nativeTaskRunId !== event.runId) {
     if (cur?.nativeTaskRunId) {
       // The superseded run must not remain an orphan whose later sweep could
       // clear the newer run's streaming flag under the same session key.
@@ -2037,10 +2189,32 @@ function adoptLeaderSession(event: ChatEngineEvent, nativeId: string | null, dep
   routeAndReconcileRun(deps.set, event.runId, key);
 }
 
+/** Terminal evidence for an attached worker never takes over a successor or
+ * adopts an idle historical session. A checkpoint keeps the exact run id. */
+function workerExitForCurrentTurn(event: ChatEngineEvent, deps: EngineEventDeps): ChatEngineEvent | null {
+  const state = deps.get();
+  const currentRun = (session: SessionState) =>
+    session.firstTextTiming?.runId ?? session.throughput?.runId ?? session.nativeTaskRunId;
+  const key = runRouting.get(event.runId) ?? Object.keys(state.bySession).find((key) =>
+    state.bySession[key].streaming && currentRun(state.bySession[key]) === event.runId
+  );
+  if (!key) return null;
+  const session = state.bySession[key];
+  if (!session?.streaming || session.settledRunIds?.includes(event.runId)) return null;
+  const activeRunId = currentRun(session);
+  if (activeRunId && activeRunId !== event.runId) return null;
+  if ([...runRouting].some(([runId, routed]) => routed === key && runId !== event.runId)) return null;
+  const engine = parseDraftSessionKey(key)?.engine ?? key.split("/", 1)[0];
+  if (!engine || (event.engine && event.engine !== engine)) return null;
+  routeRun(event.runId, key);
+  return event.engine ? event : { ...event, engine };
+}
+
 export function handleEngineEvents(
   events: ChatEngineEvent[],
   deps: EngineEventDeps,
 ) {
+  const leaderDeltas: LeaderStreamDelta[] = [];
   let toolBatch: { event: ChatEngineEvent; key: string; tools: ToolMessageInput[] } | undefined;
   const flushTools = () => {
     if (!toolBatch) return;
@@ -2048,7 +2222,9 @@ export function handleEngineEvents(
     toolBatch = undefined;
     appendToolMessages(deps.set, key, tools, stampedModel(deps, event.engine, key));
   };
-  for (const event of events) {
+  for (const incoming of events) {
+    const event = incoming.workerExited ? workerExitForCurrentTurn(incoming, deps) : incoming;
+    if (!event) continue;
     if (isSideRunEvent(event)) {
       handleSideRunEvent(event);
       continue;
@@ -2152,8 +2328,12 @@ export function handleEngineEvents(
       onThroughput(event, key, deps);
       continue;
     }
-    const retiredRun = event.engine === "claude" && !!session?.retiredNativeRunIds?.includes(event.runId);
-    const stoppedRun = event.engine === "claude" && !!session?.interrupted && session.nativeTaskRunId === event.runId;
+    if (event.kind === "claude_ultracode") {
+      onClaudeUltracode(event, key, deps);
+      continue;
+    }
+    const retiredRun = supportsNativeTasks(event.engine) && !!session?.retiredNativeRunIds?.includes(event.runId);
+    const stoppedRun = supportsNativeTasks(event.engine) && !!session?.interrupted && session.nativeTaskRunId === event.runId;
     // Card bookkeeping outlives its run: the reader teardown settles parked
     // questions/plans under the killed run's id (before its terminal done), so
     // these must still reach their cards after a Stop or a takeover by a newer
@@ -2225,6 +2405,9 @@ export function handleEngineEvents(
     switch (event.kind) {
       case "delta":
         onDelta(event, key, deps);
+        if (event.leader && typeof event.data === "string" && event.data) {
+          leaderDeltas.push({ branchId: event.leader.branchId, runId: event.runId, delta: event.data });
+        }
         break;
       case "thinking":
         onThinking(event, key, deps);
@@ -2333,4 +2516,5 @@ export function handleEngineEvents(
     }
   }
   flushTools();
+  emitLeaderStreamDeltas(leaderDeltas);
 }

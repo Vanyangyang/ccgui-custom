@@ -1,4 +1,4 @@
-import { useFilesStore } from "@/features/files/store";
+import { markOpenFilesCheckpointRestored, useFilesStore } from "@/features/files/store";
 import { useGitStore } from "@/features/git/store";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
@@ -64,6 +64,7 @@ export function restoreAppRuntimeCheckpoint(value: unknown): void {
     throw new Error("Invalid app UI checkpoint");
   }
   restoreLayoutPanelRuntime(state.panel);
+  markOpenFilesCheckpointRestored();
   useFilesStore.setState(Object.fromEntries(FILE_KEYS.map((key) => [key, state.files[key]])) as FileSnapshot);
   useGitStore.setState({ diffView: state.diffView });
   usePluginHubStore.setState({ open: state.pluginHub.open, active: state.pluginHub.active, view: state.pluginHub.view });

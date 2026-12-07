@@ -36,7 +36,7 @@ export interface NativePerformanceDiagnostics {
   retentionMs: number;
   sampleCapacity: number;
   processLimit: number;
-  persistence: "currentSessionOnly";
+  persistence: "currentSessionOnly" | "rollingLocalFiles";
   status: "starting" | "running" | "unavailable" | "stale" | "stopped" | "disabled";
   limitations: string[];
   samples: NativePerformanceSample[];

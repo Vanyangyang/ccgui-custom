@@ -5,6 +5,7 @@ import { commandRegistry } from "@ccgui/plugin-sdk";
 import type { CommandDef, Disposer } from "@ccgui/plugin-sdk";
 import { CommandPalette } from "./CommandPalette";
 import { startShortcutRuntime } from "@/features/shortcuts/runtime";
+import { useShortcutsStore } from "@/features/shortcuts/store";
 
 // The palette toggle key lives in the shortcut runtime; its settings load
 // and backend listener are mocked so defaults (⌘K) apply.
@@ -157,6 +158,101 @@ describe("CommandPalette", () => {
     keydown({ key: "Enter" });
     expect(second).toHaveBeenCalledTimes(1);
     expect(first).not.toHaveBeenCalled();
+  });
+
+  it("keeps focus in the combobox and points aria-activedescendant at the highlighted row", () => {
+    register({ id: "test:alpha", title: () => "Combo Alpha", run: () => {} });
+    register({ id: "test:beta", title: () => "Combo Beta", run: () => {} });
+    openPalette();
+    const input = document.querySelector("input")!;
+    typeQuery(input, "combo");
+
+    expect(input.getAttribute("role")).toBe("combobox");
+    const listbox = document.querySelector('[role="listbox"]')!;
+    expect(input.getAttribute("aria-controls")).toBe(listbox.id);
+    const options = [...document.querySelectorAll<HTMLElement>('[role="option"]')];
+    // Rows are pointer targets, not tab stops.
+    expect(options.map((option) => option.tabIndex)).toEqual([-1, -1]);
+    expect(input.getAttribute("aria-activedescendant")).toBe(options[0].id);
+
+    keydown({ key: "ArrowDown" });
+    expect(input.getAttribute("aria-activedescendant")).toBe(options[1].id);
+    expect(options[1].getAttribute("aria-selected")).toBe("true");
+    expect(options[0].getAttribute("aria-selected")).toBe("false");
+
+    typeQuery(input, "nothing-matches-this");
+    expect(input.hasAttribute("aria-activedescendant")).toBe(false);
+  });
+
+  it("reopens with an empty field before the dialog shows (no stale query to type into)", () => {
+    openPalette();
+    typeQuery(document.querySelector("input")!, "previous query");
+    keydown({ key: "Escape" });
+
+    // showModal() focuses the field; whatever it holds then is what keys
+    // typed right after the shortcut get appended to.
+    const original = HTMLDialogElement.prototype.showModal;
+    let valueWhenShown: string | undefined;
+    HTMLDialogElement.prototype.showModal = function showModal(this: HTMLDialogElement) {
+      valueWhenShown = this.querySelector("input")?.value;
+      original.call(this);
+    };
+    try {
+      openPalette();
+    } finally {
+      HTMLDialogElement.prototype.showModal = original;
+    }
+    expect(valueWhenShown).toBe("");
+    expect(document.querySelector("input")!.value).toBe("");
+  });
+
+  it("Tab stays in the search field instead of leaving the modal", () => {
+    openPalette();
+    const input = document.querySelector("input")!;
+    for (const shiftKey of [false, true]) {
+      const event = new KeyboardEvent("keydown", { key: "Tab", shiftKey, bubbles: true, cancelable: true });
+      act(() => {
+        window.dispatchEvent(event);
+      });
+      expect(event.defaultPrevented).toBe(true);
+      expect(document.activeElement).toBe(input);
+    }
+    expect(dialog()!.open).toBe(true);
+  });
+
+  it("a pointer click runs that row's command and closes the palette", () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    register({ id: "test:click-first", title: () => "Click First", run: first });
+    register({ id: "test:click-second", title: () => "Click Second", run: second });
+    openPalette();
+    typeQuery(document.querySelector("input")!, "click");
+
+    const target = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(
+      (option) => option.textContent === "Click Second",
+    )!;
+    act(() => target.click());
+    expect(second).toHaveBeenCalledTimes(1);
+    expect(first).not.toHaveBeenCalled();
+    expect(dialog()!.open).toBe(false);
+  });
+
+  it("header keycaps follow the configured palette shortcut", () => {
+    const keycaps = () =>
+      [...document.querySelectorAll("[data-command-palette-header] kbd")].map((el) => el.textContent);
+    pinPlatform("Win32");
+    keydown({ key: "k", ctrlKey: true });
+    expect(keycaps()).toEqual(["Ctrl", "K"]);
+    keydown({ key: "Escape" });
+
+    act(() => useShortcutsStore.setState({ values: { commandPaletteShortcut: "ctrl+shift+p" } }));
+    try {
+      keydown({ key: "p", ctrlKey: true, shiftKey: true });
+      expect(dialog()!.open).toBe(true);
+      expect(keycaps()).toEqual(["Ctrl", "Shift", "P"]);
+    } finally {
+      act(() => useShortcutsStore.setState({ values: {} }));
+    }
   });
 
   it("a throwing command is logged and the palette stays alive", () => {

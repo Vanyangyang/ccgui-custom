@@ -3,12 +3,7 @@ import MessageSquarePlus from "lucide-react/dist/esm/icons/message-square-plus";
 import Plus from "lucide-react/dist/esm/icons/plus";
 import { useCallback, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { ReactNode } from "react";
-import { needsWindowControls, useTitlebarStyle } from "@/features/settings/titlebar";
-import { IS_MAC } from "@/lib/platform";
-import { WindowControls } from "@/components/application/window-controls";
 import { ContextMenu } from "@/components/context-menu";
-import { cx } from "@/utils/cx";
 import { useOptionalSplitDrag } from "../split/drag";
 import { SessionTab, type SessionTabItem } from "./SessionTab";
 import { useTabDragReorder } from "./use-tab-drag-reorder";
@@ -35,22 +30,13 @@ interface SessionTabStripProps {
    *  button's context menu offers 新建会话 and 新建浏览器; left-click stays
    *  onNew. Right-clicking the strip's blank area opens the same menu. */
   onNewBrowser?: () => void;
-  /** Buttons pinned to the strip's right edge, outside the scrolling tabs. */
-  actions?: ReactNode;
-  /** Node pinned left of the tabs (e.g. a sidebar expand button). */
-  leading?: ReactNode;
-  /** Reserve the macOS traffic-light inset; turn off while the full-height
-   *  sidebar owns the titlebar's left edge. Default true. */
-  trafficLightInset?: boolean;
+  /** False while the bottom drawer is collapsed. */
+  visible?: boolean;
 }
 
 /**
- * Conversation tab strip doubling as the window drag region (overlay
- * titlebar). data-tauri-drag-region="deep" lets Tauri drag the window —
- * and toggle maximize on double-click — from any non-interactive spot in
- * the strip (its own padding, the scroll container's blank tail); tabs and
- * buttons stay clickable. Tabs scroll horizontally without a scrollbar and
- * vertical wheel deltas translate to horizontal scroll, like VSCode.
+ * The on-demand strip for open conversations and other center views.
+ * Vertical wheel deltas scroll tabs horizontally.
  */
 export function SessionTabStrip({
   tabs,
@@ -61,20 +47,18 @@ export function SessionTabStrip({
   onCloseInactive,
   closeLabel,
   onReorder,
-  actions,
   onNew,
   onNewBrowser,
-  leading,
-  trafficLightInset = true,
+  visible = true,
 }: SessionTabStripProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const { t } = useTranslation();
-  // 页签向下拖出页签条 = 拖到对话区分屏（横向仍是排序）。没有分屏 provider 时
+  // 页签向上拖出底栏 = 拖到对话区分屏（横向仍是排序）。没有分屏 provider 时
   // （独立渲染/测试）保持原行为。
   const splitDrag = useOptionalSplitDrag();
   const handleDragOut = useCallback(
     (tab: SessionTabItem, event: PointerEvent) => {
-      if (!splitDrag || !tab.session) return false;
+      if (!splitDrag || !tab.session || event.pointerType === "touch") return false;
       // 交接发生在 pointermove 上：那里 `button` 是 -1（“没有按键变化”），
       // 按拖拽起点重建一个显式的左键事件，拖拽层才认。
       splitDrag.startDrag(
@@ -91,39 +75,27 @@ export function SessionTabStrip({
     [splitDrag],
   );
   const { dropTarget, suppressClickRef, handleTabPointerDown } = useTabDragReorder(
-    onReorder,
-    splitDrag ? handleDragOut : undefined,
+    visible ? onReorder : undefined,
+    visible && splitDrag ? handleDragOut : undefined,
   );
-  const titlebarStyle = useTitlebarStyle();
-  // 左侧红绿灯区：macOS 系统原生红绿灯 或 Windows 仿 mac 自绘按钮。
-  const customControls = needsWindowControls(titlebarStyle);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   // "+" button right-click menu (新建会话 / 新建浏览器), separate anchor
   // state from the tab menu.
   const [newMenu, setNewMenu] = useState<{ x: number; y: number } | null>(null);
   const { handleTabListKeyDown } = useTabStripChrome({
     scrollRef,
-    activeKey,
+    activeKey: visible ? activeKey : null,
     tabCount: tabs.length,
   });
 
   return (
     <div
-      data-tauri-drag-region="deep"
       data-tab-strip=""
-      className={cx(
-        "flex h-10 shrink-0 items-center border-b border-separator-border bg-background-primary-default select-none",
-        (IS_MAC || customControls) && trafficLightInset && "pl-[80px]",
-      )}
+      className="flex h-10 shrink-0 items-center border-t border-separator-border bg-[color:var(--color-tabstrip-bg)] select-none"
     >
-      {customControls && trafficLightInset && (
-        <div className="flex h-full shrink-0 items-center pl-3 pr-4">
-          <WindowControls />
-        </div>
-      )}
-      {leading && <div className="flex h-full shrink-0 items-center pl-2">{leading}</div>}
       <div
         ref={scrollRef}
+        data-tab-scroller=""
         onKeyDown={handleTabListKeyDown}
         onContextMenu={
           onNew && onNewBrowser
@@ -139,7 +111,7 @@ export function SessionTabStrip({
         }
         className="group scrollbar-none flex min-w-0 flex-1 items-center overflow-x-auto px-2"
       >
-      <div role="tablist" aria-label="tabs" className="flex min-w-0 items-center gap-1">
+      <div role="tablist" aria-label={t("chat.openPages")} className="flex min-w-0 items-center gap-1">
       {tabs.map((tab) => (
         <SessionTab
           key={tab.key}
@@ -151,7 +123,7 @@ export function SessionTabStrip({
           onShowMenu={onCloseAll || onCloseInactive ? setMenu : undefined}
           onSelect={onSelect}
           onClose={onClose}
-          onPointerDown={onReorder ? handleTabPointerDown(tab) : undefined}
+          onPointerDown={visible && (onReorder || splitDrag) ? handleTabPointerDown(tab) : undefined}
           suppressClickRef={suppressClickRef}
         />
       ))}
@@ -176,11 +148,6 @@ export function SessionTabStrip({
         </button>
       )}
       </div>
-      {actions && (
-        <div className="flex h-full shrink-0 items-center">
-          {actions}
-        </div>
-      )}
       <TabStripContextMenu
         menu={menu}
         onCloseAll={onCloseAll}

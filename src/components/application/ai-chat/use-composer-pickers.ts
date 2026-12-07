@@ -52,6 +52,7 @@ import { type AgentConfig, type CustomPromptEntry, type SlashCommandEntry } from
 import { useSelectedAgent } from "@/features/agents/selected-agent";
 import { useChatStore } from "@/features/chat/store";
 import { useMcpPanel } from "@/features/mcp/panel";
+import { useSwarmBoardStore } from "@/features/swarm/store";
 import { joinPath } from "@/features/files/store";
 
 export interface UseComposerPickersArgs {
@@ -213,15 +214,22 @@ export function useComposerPickers({
     [workspacePath, emitChange, syncTags, setMention, editableRef],
   );
   /** Replace the active `/query` trigger with the picked command
-   *  (+ trailing space). Plain text, no chip: the CLI expands `/name args`
-   *  itself when the prompt is sent. The `/mcp` app command acts on the
-   *  click instead — it opens a panel, not a prompt. */
+   *  (+ trailing space); `syncTags()` renders the leading `/name` as an
+   *  active pill while `extractText` still serializes `/name args` verbatim
+   *  for the CLI. Panel-only app commands (`/mcp`, `/swarm board`) act on the
+   *  click instead of inserting prompt text. */
   const handleSlashSelect = useCallback(
     (entry: SlashCommandEntry) => {
       if (entry.kind === "app" && entry.name === "mcp") {
         setSlash(null);
         editableRef.current?.focus();
         useMcpPanel.getState().openPanel();
+        return;
+      }
+      if (entry.kind === "app" && entry.name === "swarm board") {
+        setSlash(null);
+        editableRef.current?.focus();
+        useSwarmBoardStore.getState().openBoard();
         return;
       }
       const el = editableRef.current;

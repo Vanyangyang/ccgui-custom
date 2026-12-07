@@ -37,6 +37,20 @@ const generalEntries: SettingsSearchEntry[] = [
     labelKey: "settings.theme",
     sectionKey: "settings.appearance",
   },
+  {
+    page: "general",
+    anchor: "themePreset",
+    labelKey: "settings.themePreset",
+    sectionKey: "settings.appearance",
+    keywords: ["style", "preset", "warm", "aurora", "mist", "black-red", "row art", "配色", "风格", "护眼", "暖色", "黑红剪贴", "选中行背景", "怪盗"],
+  },
+  {
+    page: "general",
+    anchor: "accentColor",
+    labelKey: "settings.accentColor",
+    sectionKey: "settings.appearance",
+    keywords: ["accent", "color", "tint", "强调色", "主题色", "颜色"],
+  },
   // 标题栏样式只在原生 Windows 渲染；其他平台不索引，避免搜索结果
   // 命中一个当前平台根本没渲染的行。
   ...(IS_WINDOWS && !isWeb
@@ -86,6 +100,39 @@ const generalEntries: SettingsSearchEntry[] = [
     sectionKey: "settings.appearance",
     keywords: ["onboarding", "guide", "tour", "引导", "教程", "新手"],
   },
+  {
+    page: "general",
+    anchor: "chatBackdrop",
+    labelKey: "settings.chatBackdrop",
+    sectionKey: "settings.appearance",
+    keywords: [
+      "backdrop",
+      "background",
+      "wallpaper",
+      "aurora",
+      "synthwave",
+      "horizon",
+      "matrix",
+      "starfield",
+      "nebula",
+      "komorebi",
+      "palette",
+      "diy",
+      "contrast",
+      "背景",
+      "壁纸",
+      "极光",
+      "赛博",
+      "代码雨",
+      "星轨",
+      "波浪",
+      "撞色",
+      "调色板",
+      "对比度",
+      "护眼",
+      "自定义背景",
+    ],
+  },
   // 行为
   {
     page: "general",
@@ -98,6 +145,13 @@ const generalEntries: SettingsSearchEntry[] = [
     anchor: "thinkingAutoCollapse",
     labelKey: "settings.thinkingAutoCollapse",
     sectionKey: "settings.behavior",
+  },
+  {
+    page: "general",
+    anchor: "sessionCreate",
+    labelKey: "settings.sessionCreate",
+    sectionKey: "settings.behavior",
+    keywords: ["session_create", "agent", "chat", "智能体", "新建会话", "独立会话"],
   },
   {
     page: "general",
@@ -126,6 +180,13 @@ const generalEntries: SettingsSearchEntry[] = [
     labelKey: "settings.composerPrediction",
     sectionKey: "settings.behavior",
     keywords: ["prediction", "suggest", "ghost", "codex", "gpt", "tab", "预测", "补全", "输入框"],
+  },
+  {
+    page: "general",
+    anchor: "composerPredictionModel",
+    labelKey: "settings.composerPredictionModel",
+    sectionKey: "settings.behavior",
+    keywords: ["prediction", "model", "codex", "gpt", "预测", "模型", "输入框"],
   },
   {
     page: "general",
@@ -385,19 +446,27 @@ export const builtinSearchEntries: SettingsSearchEntry[] = [
 
   ...webAccessEntries,
 
+  {
+    page: "leader",
+    anchor: "leaderClaudeAccount",
+    labelKey: "settings.leaderClaudeAccount",
+    sectionKey: "settings.engines.claude",
+    keywords: ["claude", "account", "profile", "collaboration", "task", "session_create", "账号", "协作", "独立会话"],
+  },
+
   ...["claude", "codex", "agy", "cursor"].map((engine) => ({
     page: "leader",
     anchor: `leaderModels:${engine}`,
     labelKey: "settings.leaderRestrictModels",
     sectionKey: `settings.engines.${engine}`,
-    keywords: [engine, "model", "child", "task", "collaboration", "模型", "子任务", "协作"],
+    keywords: [engine, "model", "child", "task", "collaboration", "模型", "协作会话", "子任务", "协作"],
   })),
 
   ...ENGINE_IDS.flatMap(cliPageEntries),
 
-  ...(!isWeb ? ["enabled", "sources", "observerEnabled", "paused", "focusMode", "observerModel", "observerEffort", "voiceEnabled", "completionAudioMode", "chimeVolume", "voiceVolume", "quietHours", "displayTarget", "bodyTextPercent", "titleTextPercent", "interfaceTextPercent"].map(anchor => ({
+  ...(!isWeb ? ["enabled", "sources", "observerEnabled", "paused", "focusMode", "observerModel", "observerEffort", "adversarialEnabled", "adversarialModel", "adversarialEffort", "voiceEnabled", "completionAudioMode", "chimeVolume", "voiceVolume", "quietHours", "displayTarget", "bodyTextPercent", "titleTextPercent", "interfaceTextPercent"].map(anchor => ({
     page: "assistantNotices", anchor, labelKey: `assistantNotices.${anchor}`, sectionKey: "assistantNotices.title",
-    keywords: ["assistant", "aside", "reminder", "voice", "chime", "sound", "volume", "preview", "quiet", "助手", "旁白", "播报", "提示音", "人声", "音量", "试听", "静音"],
+    keywords: ["assistant", "aside", "reminder", "adversarial", "debate", "persona", "voice", "chime", "sound", "volume", "preview", "quiet", "助手", "旁白", "对抗", "辩论", "个性", "播报", "提示音", "人声", "音量", "试听", "静音"],
   })) : []),
 
   ...agentsPromptsEntries,

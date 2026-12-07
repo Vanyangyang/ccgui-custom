@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import ChevronDown from "lucide-react/dist/esm/icons/chevron-down";
 import ChevronUp from "lucide-react/dist/esm/icons/chevron-up";
@@ -5,6 +6,14 @@ import ImageIcon from "lucide-react/dist/esm/icons/image";
 import ListOrdered from "lucide-react/dist/esm/icons/list-ordered";
 import SendHorizontal from "lucide-react/dist/esm/icons/send-horizontal";
 import X from "lucide-react/dist/esm/icons/x";
+import {
+  extractLeadingSlashToken,
+  resolveQueuedSlashActivation,
+  splitLeadingSlashActivation,
+} from "@/components/application/ai-chat/slash-activation";
+import { SlashCommandPill } from "@/components/application/ai-chat/slash-command-pill";
+import { useSlashCommandStore } from "@/components/application/ai-chat/slash-commands";
+import { stripAgentBlock } from "@/features/chat/components/agent-block";
 import type { QueuedMessage, QueueMoveDirection } from "@/features/chat/store";
 import { cx } from "@/utils/cx";
 
@@ -45,11 +54,44 @@ export interface MessageQueueProps {
   onClear?: () => void;
   /** Header text; defaults to the composer queue's title. */
   title?: string;
+  /** Optional workspace + engine context for live fallback when an item has
+   *  no snapshot or the session engine changed before delivery. */
+  workspacePath?: string;
+  engine?: string;
   className?: string;
 }
 
-export function MessageQueue({ queue, onRemove, onMove, onSendNow, sendNowLabel, sendNowTitle, onClear, title, className }: MessageQueueProps) {
+export function MessageQueue({
+  queue,
+  onRemove,
+  onMove,
+  onSendNow,
+  sendNowLabel,
+  sendNowTitle,
+  onClear,
+  title,
+  workspacePath,
+  engine,
+  className,
+}: MessageQueueProps) {
   const { t } = useTranslation();
+  const needsCatalog = queue.some((item) => {
+    const stripped = stripAgentBlock(item.text).text;
+    if (!extractLeadingSlashToken(stripped)) return false;
+    const engineChanged = Boolean(
+      engine && item.queuedEngine && item.queuedEngine !== engine,
+    );
+    return item.slashActivation === undefined || engineChanged;
+  });
+  const catalog = useSlashCommandStore((s) =>
+    needsCatalog && workspacePath ? s.byRoot[workspacePath] : undefined,
+  );
+  useEffect(() => {
+    if (needsCatalog && workspacePath) {
+      useSlashCommandStore.getState().ensure(workspacePath);
+    }
+  }, [needsCatalog, workspacePath]);
+
   if (queue.length === 0) return null;
 
   return (
@@ -83,6 +125,16 @@ export function MessageQueue({ queue, onRemove, onMove, onSendNow, sendNowLabel,
           // Top row is the last queued message, bottom row the next to send.
           const canMoveUp = reversedIndex > 0;
           const canMoveDown = reversedIndex < queue.length - 1;
+          const stripped = stripAgentBlock(item.text).text;
+          const activation = resolveQueuedSlashActivation({
+            slashActivation: item.slashActivation,
+            queuedEngine: item.queuedEngine,
+            strippedText: stripped,
+            engine,
+            catalog,
+          });
+          const slashSplit = splitLeadingSlashActivation(stripped, activation);
+          const restPreview = slashSplit ? preview(slashSplit.restText) : "";
           return (
             <div
               key={item.id}
@@ -105,7 +157,18 @@ export function MessageQueue({ queue, onRemove, onMove, onSendNow, sendNowLabel,
                     {item.images.length}
                   </span>
                 )}
-                {preview(item.text)}
+                {slashSplit ? (
+                  <>
+                    <SlashCommandPill
+                      activation={slashSplit.activation}
+                      tokenText={slashSplit.tokenText}
+                      compact
+                    />
+                    {restPreview ? ` ${restPreview}` : ""}
+                  </>
+                ) : (
+                  preview(stripped)
+                )}
               </span>
               <span className="flex shrink-0 items-center gap-0.5">
                 {onMove && queue.length > 1 && (

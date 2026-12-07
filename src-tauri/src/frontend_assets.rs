@@ -111,11 +111,8 @@ fn frontend_manifest(
         || !entries
             .iter()
             .any(|file| file.path == "frontend/index.html")
-        || !entries
-            .iter()
-            .any(|file| file.path == "frontend/cursor.html")
     {
-        return Err("frontend entry points missing or file count exceeds limit".into());
+        return Err("frontend entry point missing or file count exceeds limit".into());
     }
     let total = entries
         .iter()
@@ -282,7 +279,6 @@ mod tests {
                         .unwrap(),
                     ),
                     ("frontend/index.html", b"<html>new frontend</html>".to_vec()),
-                    ("frontend/cursor.html", b"<html>cursor</html>".to_vec()),
                     ("frontend/assets/main.js", b"new javascript".to_vec()),
                 ]);
             }
@@ -413,7 +409,8 @@ mod tests {
             serde_json::to_value(&context.config().app.security).unwrap(),
             security
         );
-        assert_eq!(context.assets().iter().count(), 3);
+        let asset_keys: Vec<_> = context.assets().iter().map(|(key, _)| key.into_owned()).collect();
+        assert_eq!(asset_keys, ["/assets/main.js", "/index.html"]);
         assert_eq!(
             context
                 .assets()
@@ -467,11 +464,11 @@ mod tests {
     #[test]
     fn missing_corrupt_undeclared_and_traversing_assets_are_rejected() {
         let mut fixture = Fixture::new(true);
-        fs::remove_file(fixture.root.join("frontend/cursor.html")).unwrap();
+        fs::remove_file(fixture.root.join("frontend/index.html")).unwrap();
         assert!(fixture.snapshot().is_err());
         fs::write(
-            fixture.root.join("frontend/cursor.html"),
-            b"<html>cursor</html>",
+            fixture.root.join("frontend/index.html"),
+            b"<html>new frontend</html>",
         )
         .unwrap();
         fs::write(
@@ -508,10 +505,10 @@ mod tests {
         fixture
             .manifest
             .files
-            .retain(|file| file.path != "frontend/cursor.html");
-        fs::remove_file(fixture.root.join("frontend/cursor.html")).unwrap();
+            .retain(|file| file.path != "frontend/index.html");
+        fs::remove_file(fixture.root.join("frontend/index.html")).unwrap();
         fixture.write_manifest();
-        assert!(fixture.snapshot().unwrap_err().contains("entry points"));
+        assert!(fixture.snapshot().unwrap_err().contains("entry point"));
         fixture.manifest.files.retain(|file| file.path != SIDECAR);
         fs::remove_file(fixture.root.join(SIDECAR)).unwrap();
         fixture.write_manifest();

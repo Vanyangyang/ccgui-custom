@@ -1,0 +1,695 @@
+/* ---------------------------------------------------------------------------
+ * 黑红剪贴（原型）— main window chrome for html[data-theme-preset="black-red"].
+ *
+ * theme.css owns this preset's semantic colors; they reach every surface as
+ * plain tokens. This file only adds the collage *shapes* — slants, hard
+ * offset plates and a strip of halftone — and only on six chrome groups of
+ * the main window:
+ *   1. sidebar nav and session rows   [data-chat-shell] [data-sidebar-*]
+ *   2. session tabs                   [data-chat-shell] [data-tab-strip]
+ *   3. composer send / stop           [data-chat-shell] [data-composer-action]
+ *   4. the ⌘K command palette         [data-command-palette]
+ *   5. custom window buttons          [data-window-action]
+ *   6. conversation status strip      [data-chat-shell] [data-conversation-status]
+ * Besides shapes it only tones down the procedural chat backdrop canvas (the
+ * user's saved backdrop setting is left as is) and squares off the running
+ * turn's 排队 / 引导 buttons. The reading column (messages, Markdown, code,
+ * tables), diff, terminal, plugin content and detached plugin windows get no
+ * slants, plates or dots.
+ *
+ * Shapes are painted on ::before (plate) / ::after (slab) with clip-path, so
+ * the real element keeps its rectangular box and its focus outline is never
+ * clipped by a cut corner. Plates sit inside the element box (insets, not
+ * offsets) so scroll containers do not crop them either. Keyboard focus uses
+ * --collage-focus (ink on paper, paper on charcoal), independent of the
+ * vermilion and of the user's accent. Rules: docs/specs/app-shell-and-themes.md.
+ * --------------------------------------------------------------------------- */
+
+/* ---- 1. Sidebar nav ------------------------------------------------------ */
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-nav-item] {
+  position: relative;
+  isolation: isolate;
+  border-radius: 0;
+  background-color: transparent;
+  --collage-slab: var(--collage-vermilion);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-nav-item]::before,
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-nav-item]::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  clip-path: polygon(0 0, 100% 0, calc(100% - var(--collage-cut)) 100%, 0 100%);
+}
+/* Secondary entries: a slanted paper/charcoal chip with a vermilion edge bar,
+ * shown on hover only, so the column stays quiet at rest. */
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-nav-item]:not([data-emphasis="primary"])::after {
+  inset: 0;
+  z-index: -1;
+  background-color: transparent;
+  box-shadow: inset 3px 0 0 0 transparent;
+  transition:
+    background-color 150ms ease,
+    box-shadow 150ms ease;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-nav-item]:not([data-emphasis="primary"]):hover::after {
+  background-color: var(--collage-chip-hover);
+  box-shadow: inset 3px 0 0 0 var(--collage-vermilion);
+}
+/* Primary entry (新建会话): vermilion slab, hard plate, halftone tail. The
+ * slab gives up 3px on the right/bottom to its plate, so the row pads the
+ * same 3px to keep the label centred on the slab. */
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-nav-item][data-emphasis="primary"] {
+  padding-right: calc(0.5rem + 3px);
+  padding-bottom: calc(0.5rem + 3px);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-nav-item][data-emphasis="primary"]:hover {
+  --collage-slab: var(--collage-vermilion-hover);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-nav-item][data-emphasis="primary"] :is(svg, span) {
+  color: var(--collage-on-vermilion);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-nav-item][data-emphasis="primary"] span {
+  font-weight: 700;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-nav-item][data-emphasis="primary"]::before {
+  inset: 3px 0 0 3px;
+  z-index: -2;
+  background-color: var(--collage-plate);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-nav-item][data-emphasis="primary"]::after {
+  inset: 0 3px 3px 0;
+  z-index: -1;
+  background:
+    linear-gradient(90deg, var(--collage-slab) 56%, transparent 92%),
+    radial-gradient(circle, var(--collage-halftone) 0.85px, transparent 1.05px) 0 0 / 5px 5px,
+    var(--collage-slab);
+  transition: translate 120ms ease;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-nav-item][data-emphasis="primary"]:active::after {
+  translate: 2px 2px;
+}
+/* Inset stroke: the sidebar list is a scroll container flush with the rows,
+ * so an outset outline would be cropped at its left/right edges. */
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-nav-item]:focus-visible {
+  outline: 2px solid var(--collage-focus);
+  outline-offset: -2px;
+}
+
+/* ---- 1b. Sidebar session rows -------------------------------------------
+ * Selection itself is token-driven (theme.css: paper / charcoal fill + 4px
+ * vermilion edge bar from --color-sidebar-row-selected-bg / -shadow-). Here
+ * we add the corner, the selected title weight, the engine-mark tint, and the
+ * optional portrait in the free space left after the title and inline status. */
+[data-sidebar-row-art] {
+  display: none;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-thread-row] {
+  border-radius: 2px;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-thread-row][data-selected] {
+  --color-accent-600: var(--collage-vermilion);
+  --color-accent-400: var(--collage-vermilion-hover);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-thread-row][data-selected] > [data-thread-select]:has(> [data-sidebar-row-art]) > [data-thread-title] {
+  flex: 0 1 auto;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-thread-row][data-selected] > [data-thread-select] > [data-sidebar-row-art] {
+  display: block;
+  position: relative;
+  flex: 1 0 0px;
+  align-self: stretch;
+  min-width: 0;
+  /* Cancel the button's flex gap so a zero-width slot leaves the title alone. */
+  margin-inline-start: calc(var(--spacing) * -1.5);
+  container: sidebar-row-art / inline-size;
+  pointer-events: none;
+  user-select: none;
+}
+[data-sidebar-row-art] > [data-sidebar-row-art-image] {
+  display: none;
+  position: absolute;
+  inset-block: -3px;
+  inset-inline-end: 0;
+  width: min(100%, 80px);
+  background-repeat: no-repeat;
+  background-size: auto 275%;
+  background-position: right 4px top 10%;
+  opacity: 0.72;
+  filter: saturate(0.85) contrast(1.05);
+  mask-image: linear-gradient(90deg, transparent, #000 30%, #000 88%, transparent);
+  animation: black-red-row-art-in 160ms ease-out both;
+}
+html.dark [data-sidebar-row-art] > [data-sidebar-row-art-image] {
+  opacity: 0.68;
+  filter: saturate(0.85) brightness(0.92) contrast(1.05);
+}
+@container sidebar-row-art (min-width: 30px) {
+  [data-sidebar-row-art] > [data-sidebar-row-art-image] {
+    display: block;
+  }
+}
+@keyframes black-red-row-art-in {
+  from {
+    opacity: 0;
+  }
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-thread-row][data-selected] [data-thread-select] > span[title],
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-thread-row][data-selected] [data-thread-select] > span[title] > .font-medium {
+  font-weight: 600;
+}
+/* Keyboard focus on a row: the same inset stroke as the nav (the list is a
+ * flush scroll container), drawn on the whole row rather than the button. */
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-thread-row] [data-thread-select]:focus-visible {
+  outline: none;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-thread-row]:has([data-thread-select]:focus-visible) {
+  outline: 2px solid var(--collage-focus);
+  outline-offset: -2px;
+}
+
+/* ---- 2. Session tabs ----------------------------------------------------- */
+/* The scroller is a flex item centred in the 40px strip; stretch it so the
+ * 28px tabs get 6px above/below for their plate and focus outline instead of
+ * being cropped by overflow-x:auto. */
+html[data-theme-preset="black-red"] [data-chat-shell] [data-tab-strip] [data-tab-scroller] {
+  align-self: stretch;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-tab-strip] [role="tablist"] {
+  --color-accent-500: var(--collage-vermilion);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-tab-strip] [data-tab-key] {
+  isolation: isolate;
+  border-radius: 0;
+  background-color: transparent;
+  box-shadow: none;
+  /* The card gives its bottom/right 3px to the plate; pad the same 3px at
+   * the bottom so icon, title and × sit optically centred on the card. */
+  padding: 0 16px 3px 14px;
+  --collage-tab-slant: 7px;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-tab-strip] [data-tab-key]::before,
+html[data-theme-preset="black-red"] [data-chat-shell] [data-tab-strip] [data-tab-key]::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  clip-path: polygon(
+    var(--collage-tab-slant) 0,
+    100% 0,
+    calc(100% - var(--collage-tab-slant)) 100%,
+    0 100%
+  );
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-tab-strip] [data-tab-key]::after {
+  inset: 0 3px 3px 0;
+  z-index: -1;
+  background-color: transparent;
+  transition: background-color 150ms ease;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-tab-strip] [data-tab-key]:not([data-active]):hover::after {
+  background-color: var(--collage-chip-hover);
+}
+/* Current tab: inverted paper/ink card on a vermilion plate. The plate is a
+ * shape cue that survives without color (it is the only tab with one). */
+html[data-theme-preset="black-red"] [data-chat-shell] [data-tab-strip] [data-tab-key][data-active] {
+  color: var(--collage-tab-active-fg);
+  --color-text-primary: var(--collage-tab-active-fg);
+  --color-foreground-icon-primary: var(--collage-tab-active-fg);
+  --color-foreground-icon-secondary: color-mix(in srgb, var(--collage-tab-active-fg) 80%, transparent);
+  --color-foreground-icon-tertiary: color-mix(in srgb, var(--collage-tab-active-fg) 72%, transparent);
+  --color-background-tertiary-hover: color-mix(in srgb, var(--collage-tab-active-fg) 16%, transparent);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-tab-strip] [data-tab-key][data-active]::after {
+  background-color: var(--collage-tab-active-bg);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-tab-strip] [data-tab-key][data-active]::before {
+  inset: 3px 0 0 3px;
+  z-index: -2;
+  background-color: var(--collage-vermilion);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-tab-strip] [data-tab-key][data-active] > [role="tab"] span {
+  font-weight: 600;
+}
+/* Focus: the tab body is the inner role="tab"; draw the stroke around the
+ * whole tab (body + close button) instead of the inner box. */
+html[data-theme-preset="black-red"] [data-chat-shell] [data-tab-strip] [data-tab-key] > [role="tab"]:focus-visible {
+  outline: none;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-tab-strip] [data-tab-key]:has(> [role="tab"]:focus-visible) {
+  outline: 2px solid var(--collage-focus);
+  outline-offset: 2px;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-tab-strip] [data-tab-key] > button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 0;
+}
+
+/* ---- 3. Composer send / stop -------------------------------------------- */
+/* The base button rides the bg-button-primary utility (gradient + hover
+ * layer on ::before); here ::before becomes the hard plate and ::after the
+ * slanted slab. The utility already hides ::before while pressed (press =
+ * slab drops onto its plate) and when disabled (flat, no plate). */
+html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-action] {
+  width: 2.75rem;
+  border-radius: 0;
+  background-image: none;
+  background-color: transparent;
+  --collage-slab: var(--collage-vermilion);
+  --collage-slab-shape: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-action]:hover:not(:disabled) {
+  --collage-slab: var(--collage-vermilion-hover);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-action]::before {
+  inset: 3px 0 0 3px;
+  z-index: -2;
+  border-radius: 0;
+  background-image: none;
+  background-color: var(--collage-plate);
+  opacity: 1;
+  transition: none;
+  clip-path: var(--collage-slab-shape);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-action]::after {
+  content: "";
+  position: absolute;
+  inset: 0 3px 3px 0;
+  z-index: -1;
+  pointer-events: none;
+  clip-path: var(--collage-slab-shape);
+  /* Halftone only on the live send slab, pushed into the trailing slant. */
+  background:
+    linear-gradient(108deg, var(--collage-slab) 64%, transparent 98%),
+    radial-gradient(circle, var(--collage-halftone) 0.8px, transparent 1px) 0 0 / 4px 4px,
+    var(--collage-slab);
+  transition: translate 120ms ease;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-action]:active:not(:disabled)::after {
+  translate: 3px 3px;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-action] svg {
+  color: var(--collage-on-vermilion);
+  translate: -1.5px -1.5px;
+}
+/* Stop is the inverse slab (ink in light, paper in dark) on a vermilion
+ * plate: the swap reads by shape and icon, not by color alone. Solid, no
+ * dots — they muddied the paper slab and crowded the icon. */
+html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-action="stop"] {
+  --collage-slab: var(--collage-stop-bg);
+  --collage-plate: var(--collage-vermilion);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-action="stop"]:hover:not(:disabled) {
+  --collage-slab: var(--collage-stop-bg);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-action="stop"]::after {
+  background: var(--collage-slab);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-action="stop"] svg {
+  color: var(--collage-stop-fg);
+}
+/* Disabled send: no plate (the utility hides ::before), so the slab takes
+ * the whole box and the icon sits back at the centre; a solid low-contrast
+ * fill reads as unavailable without the old 60% wash. */
+html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-action]:disabled {
+  opacity: 1;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-action]:disabled::after {
+  inset: 0;
+  background: var(--collage-slab-disabled);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-action]:disabled svg {
+  color: var(--collage-icon-disabled);
+  translate: none;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-action]:focus-visible {
+  outline: 2px solid var(--collage-focus);
+  outline-offset: 2px;
+}
+
+/* ---- 3b. Running-turn 排队 / 引导 ----------------------------------------- */
+/* Shared Buttons kept as buttons (no slant, dots or vermilion); only their
+ * geometry follows the slabs, and 引导 drops the accent gradient for a
+ * neutral ink/paper outline: 排队 (thin border) < 引导 (bold outline) < stop
+ * (inverse slab on a vermilion plate). Focus uses the collage stroke because
+ * the Button's ring is a box-shadow. */
+html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-followup] {
+  height: 30px;
+  border-radius: 4px;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-followup="steer"] {
+  border: 1.5px solid var(--collage-steer-line);
+  background-image: none;
+  background-color: var(--collage-steer-bg);
+  color: var(--collage-steer-fg);
+  font-weight: 600;
+  box-shadow: none;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-followup="steer"]::before {
+  display: none;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-followup="steer"]:hover:not(:disabled) {
+  background-color: var(--collage-steer-bg-hover);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-followup="steer"]:disabled {
+  opacity: 0.5;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-followup]:focus-visible {
+  outline: 2px solid var(--collage-focus);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+
+/* ---- 3b. Conversation status -------------------------------------------- */
+html[data-theme-preset="black-red"] [data-chat-shell] [data-conversation-status] {
+  background-color: var(--color-composer-bg);
+  border: 1px solid var(--color-border-button-default);
+  border-inline-start: 3px solid var(--collage-vermilion);
+  gap: 0 0.375rem;
+  padding: 1px 2px;
+  font-variant-numeric: tabular-nums;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-conversation-status-metrics] {
+  gap: 0;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-conversation-status] :is(
+  [data-conversation-status-location],
+  [data-conversation-status-metrics] > button
+) {
+  min-inline-size: 0;
+  min-block-size: 24px;
+  max-inline-size: 100%;
+  justify-content: flex-start;
+  padding: 0.125rem 0.5rem;
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+  text-align: start;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-conversation-status] [data-conversation-status-location] {
+  max-inline-size: min(260px, 100%);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-conversation-status] :is(
+  [data-conversation-status-location] + [data-conversation-status-location],
+  [data-conversation-status-metrics] > button + button
+) {
+  border-inline-start: 1px solid var(--collage-row-line);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-conversation-status] [data-conversation-status-location] > span {
+  min-inline-size: 0;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-conversation-status] [data-conversation-status-location="workspace"] > span > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-conversation-status-metrics] > button :is(span, time) {
+  max-inline-size: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-conversation-status] :is(
+  button[data-conversation-status-location],
+  [data-conversation-status-metrics] > button
+):is(:hover, [aria-expanded="true"]) {
+  background-color: var(--collage-chip-hover);
+}
+html[data-theme-preset="black-red"] [data-chat-shell] [data-conversation-status] :is(
+  button[data-conversation-status-location],
+  [data-conversation-status-metrics] > button
+):focus-visible {
+  box-shadow: none;
+  outline: 2px solid var(--collage-focus);
+  outline-offset: -2px;
+}
+
+/* ---- 4. ⌘K command palette ---------------------------------------------- */
+/* The panel stays a plain rectangle (no clip-path, overflow visible) so the
+ * search field's focus stroke is never cut; the cut-corner card and its hard
+ * plate are pseudo-elements behind the content. */
+html[data-theme-preset="black-red"] [data-command-palette] {
+  --collage-palette-cut: 14px;
+  --collage-palette-shape: polygon(
+    var(--collage-palette-cut) 0,
+    100% 0,
+    100% calc(100% - var(--collage-palette-cut)),
+    calc(100% - var(--collage-palette-cut)) 100%,
+    0 100%,
+    0 var(--collage-palette-cut)
+  );
+}
+html[data-theme-preset="black-red"] [data-command-palette-panel] {
+  position: relative;
+  isolation: isolate;
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+html[data-theme-preset="black-red"] [data-command-palette-panel]::before,
+html[data-theme-preset="black-red"] [data-command-palette-panel]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  clip-path: var(--collage-palette-shape);
+}
+html[data-theme-preset="black-red"] [data-command-palette-panel]::before {
+  z-index: -2;
+  translate: 6px 6px;
+  background-color: var(--collage-palette-plate);
+}
+/* A 1px inner edge keeps the card's outline readable over the scrim (it is
+ * clipped with the card, so the cut corners stay die-cut). */
+html[data-theme-preset="black-red"] [data-command-palette-panel]::after {
+  z-index: -1;
+  background-color: var(--collage-palette-bg);
+  box-shadow: inset 0 0 0 1px rgb(23 19 21 / 0.20);
+}
+html.dark[data-theme-preset="black-red"] [data-command-palette-panel]::after {
+  box-shadow: inset 1px 1px 0 0 rgb(241 233 221 / 0.16);
+}
+html[data-theme-preset="black-red"] [data-command-palette-header] {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px 10px calc(var(--collage-palette-cut) + 10px);
+  color: var(--collage-on-vermilion);
+  background:
+    linear-gradient(90deg, var(--collage-vermilion) 60%, transparent 98%),
+    radial-gradient(circle, var(--collage-halftone) 0.9px, transparent 1.1px) 0 0 / 6px 6px,
+    var(--collage-vermilion);
+  clip-path: polygon(
+    var(--collage-palette-cut) 0,
+    100% 0,
+    100% 100%,
+    0 100%,
+    0 var(--collage-palette-cut)
+  );
+}
+html[data-theme-preset="black-red"] [data-command-palette-title] {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 1.125rem;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html[data-theme-preset="black-red"] [data-command-palette] kbd {
+  height: 1.375rem;
+  min-width: 1.375rem;
+  border: 1.5px solid var(--collage-ink);
+  border-radius: 3px;
+  background: var(--collage-paper-bright);
+  color: var(--collage-ink);
+  font-weight: 700;
+  box-shadow: 2px 2px 0 0 var(--collage-ink);
+}
+html[data-theme-preset="black-red"] [data-command-palette-search] {
+  margin: 14px 16px 8px;
+  border: 1.5px solid var(--collage-field-line);
+  background-color: var(--collage-field-bg);
+}
+/* Independent high-contrast stroke while the field holds focus (the field
+ * itself stays flat: .palette-search-field in globals.css). The box keeps its
+ * own field line so the two frames do not stack in the same color. */
+html[data-theme-preset="black-red"] [data-command-palette-search]:focus-within {
+  outline: 2px solid var(--collage-focus);
+  outline-offset: 2px;
+}
+html[data-theme-preset="black-red"] [data-command-palette] [role="listbox"] {
+  max-height: min(320px, 46vh);
+  padding: 4px 16px 10px;
+}
+html[data-theme-preset="black-red"] [data-command-palette] [role="option"] {
+  gap: 10px;
+  border-radius: 0;
+  border-bottom: 1px solid var(--collage-row-line);
+  padding: 8px 12px 8px 14px;
+}
+/* Active row: vermilion slab plus two non-color cues — a 4px edge bar and
+ * the Enter glyph — and a hard plate that stays inside the list padding. */
+html[data-theme-preset="black-red"] [data-command-palette] [role="option"][aria-selected="true"] {
+  border-bottom-color: transparent;
+  background-color: var(--collage-vermilion);
+  box-shadow:
+    inset 4px 0 0 0 var(--collage-row-bar),
+    3px 3px 0 0 var(--collage-plate);
+}
+html[data-theme-preset="black-red"] [data-command-palette] [role="option"][aria-selected="true"] > span {
+  color: var(--collage-on-vermilion);
+  font-weight: 700;
+}
+html[data-theme-preset="black-red"] [data-command-palette] [role="option"][aria-selected="true"] [data-command-palette-enter] {
+  display: block;
+  color: var(--collage-on-vermilion);
+}
+html[data-theme-preset="black-red"] [data-command-palette-footer] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px 18px;
+  border-top: 1px solid var(--collage-row-line);
+  padding: 10px calc(var(--collage-palette-cut) + 10px) 12px 16px;
+  color: var(--color-text-secondary);
+}
+/* Footer hints stay quieter than the header keycaps. */
+html[data-theme-preset="black-red"] [data-command-palette-footer] kbd {
+  border: 1px solid rgb(23 19 21 / 0.55);
+  box-shadow: 1px 1px 0 0 rgb(23 19 21 / 0.45);
+}
+html.dark[data-theme-preset="black-red"] [data-command-palette-footer] kbd {
+  border: 1px solid rgb(241 233 221 / 0.42);
+  background: #262022;
+  color: #e6dac9;
+  box-shadow: 1px 1px 0 0 rgb(241 233 221 / 0.22);
+}
+
+@media (max-width: 480px) {
+  html[data-theme-preset="black-red"] [data-command-palette] {
+    --collage-palette-cut: 12px;
+  }
+  html[data-theme-preset="black-red"] [data-command-palette-title] {
+    font-size: 1.0625rem;
+  }
+  html[data-theme-preset="black-red"] [data-command-palette-search] {
+    margin-inline: 12px;
+  }
+  html[data-theme-preset="black-red"] [data-command-palette] [role="listbox"] {
+    padding-inline: 12px;
+  }
+}
+
+/* ---- Main panel edge ----------------------------------------------------- */
+html[data-theme-preset="black-red"] [data-chat-shell] [data-chat-main-panel] {
+  border-radius: 0;
+}
+
+/* ---- Chat canvas backdrop ------------------------------------------------ */
+/* The procedural backdrop is the user's own setting (default aurora-silk).
+ * Its cold full-saturation hues fight the paper/charcoal print palette, so
+ * this preset only tones the canvas down — the saved setting and every other
+ * preset are untouched, and custom images keep their own colors. Not scoped
+ * to the chat shell so Settings' live backdrop preview matches the chat. */
+html[data-theme-preset="black-red"] [data-conversation-backdrop]:not([data-conversation-backdrop="custom-image"]) > canvas {
+  opacity: 0.26;
+  filter: saturate(0.2) sepia(0.16);
+}
+html.dark[data-theme-preset="black-red"] [data-conversation-backdrop]:not([data-conversation-backdrop="custom-image"]) > canvas {
+  opacity: 0.34;
+  filter: saturate(0.28) brightness(0.78);
+}
+
+/* ---- 5. Window controls ------------------------------------------------- */
+html[data-theme-preset="black-red"] [data-window-action] {
+  position: relative;
+  isolation: isolate;
+  border-radius: 0;
+  background-color: transparent;
+  color: var(--collage-paper-bright);
+  --window-action-fill: var(--collage-ink);
+}
+html[data-theme-preset="black-red"] [data-window-action]:hover {
+  --window-action-fill: color-mix(in srgb, var(--collage-ink) 84%, var(--collage-paper));
+}
+html[data-theme-preset="black-red"] [data-window-action="close"] {
+  color: var(--collage-on-vermilion);
+  --window-action-fill: var(--collage-vermilion);
+}
+html[data-theme-preset="black-red"] [data-window-action="close"]:hover {
+  --window-action-fill: var(--collage-vermilion-hover);
+}
+html[data-theme-preset="black-red"] [data-window-action]::before,
+html[data-theme-preset="black-red"] [data-window-action]::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  clip-path: polygon(5px 0, 100% 0, calc(100% - 5px) 100%, 0 100%);
+}
+html[data-theme-preset="black-red"] [data-window-action]::before {
+  inset: 2px 0 0 2px;
+  z-index: -2;
+  background-color: var(--collage-plate);
+}
+html[data-theme-preset="black-red"] [data-window-action]::after {
+  inset: 0 2px 2px 0;
+  z-index: -1;
+  background-color: var(--window-action-fill);
+  transition: background-color 150ms ease, translate 120ms ease;
+}
+html[data-theme-preset="black-red"] [data-window-action]:active::after {
+  translate: 2px 2px;
+}
+html[data-theme-preset="black-red"] [data-window-action]:focus-visible {
+  outline: 2px solid var(--collage-focus);
+}
+
+/* ---- Motion and forced colors ------------------------------------------- */
+/* Selectors mirror the specificity of the rules they neutralise. Under
+ * reduced motion a press only drops the plate (no slab travel). */
+@media (prefers-reduced-motion: reduce) {
+  html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-nav-item]:not([data-emphasis="primary"])::after,
+  html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-nav-item][data-emphasis="primary"]::after,
+  html[data-theme-preset="black-red"] [data-chat-shell] [data-tab-strip] [data-tab-key]::after,
+  html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-action]::after,
+  html[data-theme-preset="black-red"] [data-window-action]::after {
+    transition: none;
+  }
+  [data-sidebar-row-art] > [data-sidebar-row-art-image] {
+    animation: none;
+  }
+  html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-nav-item][data-emphasis="primary"]:active::after,
+  html[data-theme-preset="black-red"] [data-chat-shell] [data-composer-action]:active:not(:disabled)::after,
+  html[data-theme-preset="black-red"] [data-window-action]:active::after {
+    translate: none;
+  }
+}
+
+/* Windows high-contrast mode drops the painted slabs; keep the states legible
+ * with system-colored outlines. */
+@media (forced-colors: active) {
+  html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-thread-row][data-selected] > [data-thread-select] > [data-sidebar-row-art] {
+    display: none;
+  }
+  html[data-theme-preset="black-red"] [data-window-action] {
+    border: 1px solid ButtonText;
+    background-color: ButtonFace;
+    color: ButtonText;
+  }
+  html[data-theme-preset="black-red"] [data-window-action]::before,
+  html[data-theme-preset="black-red"] [data-window-action]::after {
+    display: none;
+  }
+  html[data-theme-preset="black-red"] [data-window-action]:focus-visible {
+    outline-color: Highlight;
+  }
+  html[data-theme-preset="black-red"] [data-chat-shell] [data-sidebar-thread-row][data-selected],
+  html[data-theme-preset="black-red"] [data-command-palette] [role="option"][aria-selected="true"],
+  html[data-theme-preset="black-red"] [data-chat-shell] [data-tab-strip] [data-tab-key][data-active] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}

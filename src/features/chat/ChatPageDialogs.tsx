@@ -12,9 +12,13 @@ import { worktreeMetaOf, type SessionMeta, type Workspace } from "@/lib/ipc";
 import { RenameSessionDialog } from "./RenameSessionDialog";
 import { useChatStore } from "./store";
 import { ProjectMemberNameDialog } from "@/features/projects/ProjectMemberNameDialog";
+import type { AiChatRepo } from "@/components/application/ai-chat/sidebar-types";
+import { NewSessionWorkspaceDialog } from "./NewSessionWorkspaceDialog";
+import { WorkspaceEngineAccessDialog } from "@/components/application/ai-chat/workspace-engine-access-dialog";
 
 /** Modal dialogs owned by the chat page. */
 export type ChatPageDialog =
+  | { kind: "newSession"; workspaceId: string }
   | { kind: "rename"; session: SessionMeta }
   // anchor: pointer position of the delete click — the confirmation opens
   // next to the cursor (ConfirmPopover) instead of screen center; absent
@@ -22,6 +26,7 @@ export type ChatPageDialog =
   | { kind: "delete"; session: SessionMeta; anchor?: { x: number; y: number } }
   | { kind: "removeWorkspace"; workspaceId: string }
   | { kind: "workspaceAlias"; workspaceId: string }
+  | { kind: "workspaceEngineAccess"; workspaceId: string }
   | { kind: "projectMemberName"; projectId: string; memberId: string }
   /** 新建 worktree（目标是该 id 对应的父仓库工作区）。 */
   | { kind: "createWorktree"; workspaceId: string }
@@ -36,9 +41,13 @@ export type ChatPageDialog =
 export function ChatPageDialogs({
   dialog,
   onClose,
+  newSessionRepos = [],
+  onNewSessionInWorkspace,
 }: {
   dialog: ChatPageDialog | null;
   onClose: () => void;
+  newSessionRepos?: AiChatRepo[];
+  onNewSessionInWorkspace?: (workspaceId: string) => void;
 }) {
   const { t } = useTranslation();
   const { renameSession, removeWorkspace, setWorkspaceAlias, setWorkspaceArchived } = useChatStore(
@@ -57,6 +66,10 @@ export function ChatPageDialogs({
 
   return (
     <>
+      {dialog?.kind === "newSession" && onNewSessionInWorkspace && (
+        <NewSessionWorkspaceDialog repos={newSessionRepos} workspaceId={dialog.workspaceId}
+          onSelect={onNewSessionInWorkspace} onClose={onClose} />
+      )}
       {dialog?.kind === "rename" && (
         <RenameSessionDialog
           // A rename opened for another session starts fresh (draft,
@@ -95,6 +108,13 @@ export function ChatPageDialogs({
             void setWorkspaceAlias(dialog.workspaceId, alias);
           }}
           onCancel={onClose}
+        />
+      )}
+      {dialog?.kind === "workspaceEngineAccess" && (
+        <WorkspaceEngineAccessDialog
+          key={dialog.workspaceId}
+          workspaceId={dialog.workspaceId}
+          onClose={onClose}
         />
       )}
       {dialog?.kind === "projectMemberName" && <ProjectMemberNameDialog

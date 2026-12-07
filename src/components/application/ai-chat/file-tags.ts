@@ -1,6 +1,11 @@
 import DOMPurify from "dompurify";
 import { getFileTreeIconSvg } from "@/features/files/fileIcons";
+import type { SlashEntryKind } from "@/lib/ipc";
 import i18n from "@/lib/i18n";
+import {
+  splitLeadingSlashActivation,
+  type SlashActivation,
+} from "./slash-activation";
 /** An active `@` autocomplete trigger at the caret: `start` is the offset
  * of the `@` itself, `query` is the text typed after it. */
 export interface MentionTrigger {
@@ -44,6 +49,7 @@ export function findMentionTrigger(text: string, caret: number): MentionTrigger 
  */
 
 export const FILE_TAG_CLASS = "composer-file-tag";
+export const SLASH_TAG_CLASS = "composer-slash-tag";
 
 /**
  * Set on the editable while `insertTextAtCaret` is applying an editing
@@ -109,6 +115,10 @@ function flatten(root: Node): string {
       // Round-trip the original token so quoted (spaced) paths survive
       // chip → text → chip cycles intact.
       out += element.getAttribute("data-mention") ?? "";
+      return;
+    }
+    if (element.classList.contains(SLASH_TAG_CLASS)) {
+      out += element.getAttribute("data-slash-token") ?? "";
       return;
     }
     if (element.tagName === "BR") {
@@ -196,6 +206,10 @@ export function setCaretOffset(el: HTMLElement, target: number) {
       offset += (element.getAttribute("data-mention") ?? "").length;
       return;
     }
+    if (element.classList.contains(SLASH_TAG_CLASS)) {
+      offset += (element.getAttribute("data-slash-token") ?? "").length;
+      return;
+    }
     if (element.tagName === "BR") {
       offset += 1;
       return;
@@ -239,19 +253,65 @@ function chipHtml(path: string): string {
   );
 }
 
-/** Build the editable's innerHTML from plain text (mentions → chips). */
-export function htmlFromText(text: string): string {
+function slashIconSvg(kind: SlashEntryKind): string {
+  if (kind === "skill") {
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/></svg>`;
+  }
+  if (kind === "app") {
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>`;
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>`;
+}
+
+function slashChipHtml(activation: SlashActivation, rawToken: string): string {
+  const icon = slashIconSvg(activation.kind);
+  const kindLabel =
+    activation.kind === "app"
+      ? i18n.t("chat.slashKindApp")
+      : activation.kind === "skill"
+        ? i18n.t("chat.slashKindSkill")
+        : i18n.t("chat.slashKindCommand");
+  const title = activation.description
+    ? `${kindLabel} · ${rawToken} — ${activation.description}`
+    : `${kindLabel} · ${rawToken}`;
+  const escapedToken = escapeHtmlText(rawToken);
+  const escapedKind = escapeHtmlText(activation.kind);
+  const escapedTitle = escapeHtmlText(title);
+  const escapedRemove = escapeHtmlText(
+    i18n.t("chat.removeTag", { name: rawToken }),
+  );
+  return (
+    `<span class="${SLASH_TAG_CLASS}" contenteditable="false" data-slash-token="${escapedToken}" data-slash-kind="${escapedKind}" title="${escapedTitle}">` +
+    `<span class="${SLASH_TAG_CLASS}-icon" aria-hidden="true">${icon}</span>` +
+    `<span class="${SLASH_TAG_CLASS}-text">${escapedToken}</span>` +
+    `<span class="${SLASH_TAG_CLASS}-close" role="button" aria-label="${escapedRemove}">&times;</span>` +
+    `</span>`
+  );
+}
+
+/** Build the editable's innerHTML from plain text (leading slash + mentions → chips). */
+export function htmlFromText(
+  text: string,
+  slashActivation?: SlashActivation | null,
+): string {
   const parts: string[] = [];
+  let startOffset = 0;
+  const split = splitLeadingSlashActivation(text, slashActivation);
+  if (split && split.restText.length > 0 && /\s/.test(split.restText[0])) {
+    parts.push(slashChipHtml(split.activation, split.tokenText));
+    startOffset = split.tokenText.length;
+  }
+  const remainder = text.slice(startOffset);
   let lastIndex = 0;
   MENTION_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
-  while ((match = MENTION_RE.exec(text)) !== null) {
-    const before = text.slice(lastIndex, match.index);
+  while ((match = MENTION_RE.exec(remainder)) !== null) {
+    const before = remainder.slice(lastIndex, match.index);
     parts.push(escapeHtmlText(before).replace(/\n/g, "<br>"));
     parts.push(chipHtml(match[1] ?? match[2]));
     lastIndex = match.index + match[0].length;
   }
-  parts.push(escapeHtmlText(text.slice(lastIndex)).replace(/\n/g, "<br>"));
+  parts.push(escapeHtmlText(remainder.slice(lastIndex)).replace(/\n/g, "<br>"));
   return parts.join("");
 }
 
@@ -267,11 +327,16 @@ export function sanitizeEditableHtml(html: string): string {
 }
 
 /**
- * Convert every unrendered mention in the editable into a chip, preserving
- * the caret. No-op when no text node contains a full mention token (so
- * typing `@` or a partial path never rebuilds the DOM).
+ * Convert every unrendered mention and active leading `/command` in the
+ * editable into a chip (or unwrap a leading slash chip whose trailing
+ * whitespace or engine eligibility was removed), preserving the caret.
+ * No-op when the DOM already matches so ordinary typing never rebuilds
+ * innerHTML or disrupts undo history.
  */
-export function renderFileTags(el: HTMLElement): void {
+export function renderFileTags(
+  el: HTMLElement,
+  resolveSlash?: (text: string) => SlashActivation | null,
+): void {
   let hasUnrendered = false;
   const walk = (node: Node) => {
     if (hasUnrendered) return;
@@ -284,15 +349,53 @@ export function renderFileTags(el: HTMLElement): void {
       return;
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
-    if ((node as HTMLElement).classList.contains(FILE_TAG_CLASS)) return;
+    const htmlEl = node as HTMLElement;
+    if (
+      htmlEl.classList.contains(FILE_TAG_CLASS) ||
+      htmlEl.classList.contains(SLASH_TAG_CLASS)
+    ) {
+      return;
+    }
     node.childNodes.forEach(walk);
   };
   el.childNodes.forEach(walk);
-  if (!hasUnrendered) return;
+
+  const slashNodes = el.querySelectorAll<HTMLElement>(`.${SLASH_TAG_CLASS}`);
+  const firstChild = el.firstChild;
+  const mayHaveSlashText =
+    Boolean(resolveSlash) &&
+    firstChild?.nodeType === Node.TEXT_NODE &&
+    (firstChild.textContent ?? "").startsWith("/");
+
+  let needsSlashSync = false;
+  let expectedSlash: SlashActivation | null = null;
+  let fullText: string | null = null;
+
+  if (slashNodes.length > 0 || mayHaveSlashText || hasUnrendered) {
+    fullText = extractText(el);
+    const candidate = resolveSlash ? resolveSlash(fullText) : null;
+    const split = splitLeadingSlashActivation(fullText, candidate);
+    if (split && split.restText.length > 0 && /\s/.test(split.restText[0])) {
+      expectedSlash = split.activation;
+    }
+    if (!expectedSlash) {
+      needsSlashSync = slashNodes.length > 0;
+    } else {
+      const firstIsMatchingChip =
+        slashNodes.length === 1 &&
+        firstChild === slashNodes[0] &&
+        slashNodes[0].getAttribute("data-slash-token") ===
+          (expectedSlash.rawToken ?? `/${expectedSlash.name}`) &&
+        slashNodes[0].getAttribute("data-slash-kind") === expectedSlash.kind;
+      needsSlashSync = !firstIsMatchingChip;
+    }
+  }
+
+  if (!hasUnrendered && !needsSlashSync) return;
 
   const caret = getCaretOffset(el);
-  const text = extractText(el);
-  el.innerHTML = sanitizeEditableHtml(htmlFromText(text));
+  const text = fullText ?? extractText(el);
+  el.innerHTML = sanitizeEditableHtml(htmlFromText(text, expectedSlash));
   if (caret >= 0) setCaretOffset(el, caret);
 }
 

@@ -1,5 +1,5 @@
 import type { TFunction } from "i18next";
-import { errorText } from "@/lib/errors";
+import { errorText } from "../../lib/errors.ts";
 
 /** `[codex-desktop:<code>] <English text>`, then Desktop's own words on the
  *  following lines (the backend's `codex_desktop::banner`). */
@@ -18,6 +18,22 @@ export function desktopTaskMayContinue(message: unknown): boolean {
  *  build does not know, is shown exactly as the engine wrote it. */
 export function localizeRunError(message: string | null, t: TFunction): string | null {
   if (message !== null) message = errorText(message);
+  if (message?.replace(/^Error: /, "").startsWith("CUA_DRIVER_NOT_FOUND:")) {
+    return t("settings.computerUseDriverMissing");
+  }
+  const nativeMessage = message?.replace(/^Error: /, "");
+  const claudeProfile = nativeMessage?.match(/^claude_profile_([a-z_]+)$/)?.[1];
+  if (claudeProfile) {
+    const key = `chat.claudeProfileErrors.${claudeProfile}`;
+    const text = t(key);
+    if (text && text !== key) return text;
+  }
+  if (nativeMessage?.startsWith("NATIVE_WORKER_EXITED:")) {
+    return t("chat.nativeWorkerExited");
+  }
+  if (nativeMessage?.startsWith("AGY_STALLED:")) {
+    return t("chat.agyStalled");
+  }
   // Error objects stringified by the send path retain this prefix. Strip it
   // only for recognized banners; ordinary errors keep their original text.
   if (message?.startsWith("Error: ")) {

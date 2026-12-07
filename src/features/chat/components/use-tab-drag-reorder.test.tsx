@@ -37,7 +37,7 @@ afterEach(async () => {
   node.remove();
 });
 
-/** 页签条内一个 tab（带 data-tab-key，供命中判定），底下 600px 是「对话区」。 */
+/** 两个支持命中判定的页签，位于对话区下方。 */
 function Harness({
   onReorder,
   onDragOut,
@@ -71,13 +71,13 @@ async function render(props: Parameters<typeof Harness>[0]) {
   const strip = node.querySelector<HTMLElement>("[data-tab-strip]");
   if (!strip) throw new Error("strip missing");
   strip.getBoundingClientRect = () =>
-    ({ left: 0, top: 0, width: 800, height: 40, right: 800, bottom: 40, x: 0, y: 0 }) as DOMRect;
+    ({ left: 0, top: 200, width: 800, height: 40, right: 800, bottom: 240, x: 0, y: 200 }) as DOMRect;
   return [
     ...node.querySelectorAll<HTMLElement>("[data-tab-key]"),
   ] as HTMLElement[];
 }
 
-function down(tab: HTMLElement, x = 50, y = 16) {
+function down(tab: HTMLElement, x = 50, y = 216) {
   return act(async () => {
     tab.dispatchEvent(
       new MouseEvent("pointerdown", { bubbles: true, clientX: x, clientY: y, button: 0 }),
@@ -90,15 +90,15 @@ describe("useTabDragReorder", () => {
     const onReorder = vi.fn();
     const [tabA, tabB] = await render({ onReorder });
     tabB.getBoundingClientRect = () =>
-      ({ left: 110, top: 0, width: 100, height: 32, right: 210, bottom: 32, x: 110, y: 0 }) as DOMRect;
+      ({ left: 110, top: 204, width: 100, height: 32, right: 210, bottom: 236, x: 110, y: 204 }) as DOMRect;
     document.elementFromPoint = () => tabB;
     await down(tabA);
-    await act(async () => pointer("pointermove", 150, 16));
-    await act(async () => pointer("pointerup", 150, 16));
+    await act(async () => pointer("pointermove", 150, 216));
+    await act(async () => pointer("pointerup", 150, 216));
     expect(onReorder).toHaveBeenCalledWith("claude/a", "claude/b", true);
   });
 
-  it("hands a drag that leaves the strip downward to the split layer", async () => {
+  it("hands off an upward drag from the bottom strip to the split layer", async () => {
     const onReorder = vi.fn();
     const onDragOut = vi.fn().mockReturnValue(true);
     const [tabA] = await render({ onReorder, onDragOut });
@@ -118,11 +118,11 @@ describe("useTabDragReorder", () => {
     const onDragOut = vi.fn().mockReturnValue(false);
     const [tabA, tabB] = await render({ onReorder, onDragOut });
     tabB.getBoundingClientRect = () =>
-      ({ left: 110, top: 0, width: 100, height: 32, right: 210, bottom: 32, x: 110, y: 0 }) as DOMRect;
+      ({ left: 110, top: 204, width: 100, height: 32, right: 210, bottom: 236, x: 110, y: 204 }) as DOMRect;
     document.elementFromPoint = () => tabB;
     await down(tabA);
     await act(async () => pointer("pointermove", 60, 120));
-    await act(async () => pointer("pointerup", 150, 16));
+    await act(async () => pointer("pointerup", 150, 216));
     expect(onDragOut).toHaveBeenCalled();
     expect(onReorder).toHaveBeenCalledWith("claude/a", "claude/b", true);
   });
@@ -135,7 +135,7 @@ describe("useTabDragReorder", () => {
     tabA.append(button);
     await act(async () => {
       button.dispatchEvent(
-        new MouseEvent("pointerdown", { bubbles: true, clientX: 60, clientY: 16, button: 0 }),
+        new MouseEvent("pointerdown", { bubbles: true, clientX: 60, clientY: 216, button: 0 }),
       );
     });
     await act(async () => pointer("pointermove", 60, 120));

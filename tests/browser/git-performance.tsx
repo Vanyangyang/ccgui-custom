@@ -73,6 +73,7 @@ function Fixture() {
           panelCollapsed={collapsed}
           dragging={null}
           panelTab={panelTab}
+          onPanelTabChange={setPanelTab}
           onResizeStart={() => {}}
         />
       </div>

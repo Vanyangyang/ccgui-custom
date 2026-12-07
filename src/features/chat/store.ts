@@ -3,7 +3,10 @@ import { ipc, type SessionMeta, type SessionPage } from "@/lib/ipc";
 import { invoke, isWeb, listen } from "@/lib/transport";
 import {
   ENGINE_PREF_KEY,
+  flushPersistedDrafts,
   persistTabs,
+  readPersistedDrafts,
+  schedulePersistDrafts,
   sessionKey,
 } from "./store/persistence";
 import { patchSession } from "./store/stream";
@@ -162,13 +165,14 @@ export const useChatStore = create<ChatStore>((set, get) => {
     workspaceGroups: [],
     workspaceAliases: {},
     archivedWorkspaces: [],
+    workspaceDeniedEngines: {},
     sendShortcut: "enter",
     thinkingAutoCollapse: true,
     bySession: {},
     streamingByKey: {},
     retryingByKey: {},
     unseen: {},
-    drafts: {},
+    drafts: readPersistedDrafts(),
     pendingMention: null,
     actionError: null,
     initialized: false,
@@ -185,6 +189,23 @@ export const useChatStore = create<ChatStore>((set, get) => {
 // Registration restores synchronously before any importer can render or send.
 eventTeardowns.push(registerChatCheckpoint(useChatStore, useChatStore.getState, () => resumeCheckpointQueues()));
 eventTeardowns.push(sessionMemoryCache!.connect(listener => useChatStore.subscribe(listener)));
+eventTeardowns.push(
+  useChatStore.subscribe((state, prev) => {
+    if (state.drafts !== prev.drafts) {
+      schedulePersistDrafts(state.drafts);
+    }
+  }),
+);
+if (typeof window !== "undefined") {
+  const flushDrafts = () => flushPersistedDrafts();
+  window.addEventListener("pagehide", flushDrafts);
+  window.addEventListener("beforeunload", flushDrafts);
+  eventTeardowns.push(() => {
+    flushPersistedDrafts();
+    window.removeEventListener("pagehide", flushDrafts);
+    window.removeEventListener("beforeunload", flushDrafts);
+  });
+}
 
 // Dev-only handle for poking the store from the webview console; stripped
 // from production builds by the env guard.

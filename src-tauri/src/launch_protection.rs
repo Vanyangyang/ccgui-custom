@@ -439,13 +439,43 @@ fn verify(executable: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-fn powershell_exe() -> PathBuf {
+pub(crate) fn powershell_exe() -> PathBuf {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
     PathBuf::from(root)
         .join("System32")
         .join("WindowsPowerShell")
         .join("v1.0")
         .join("powershell.exe")
+}
+
+#[cfg(windows)]
+pub(crate) async fn verify_profile_firewall(bin: &Path) -> Result<(), String> {
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from)
+        .ok_or("claude_profile_protection_required")?;
+    let expected = home.join(".local/bin/claude.exe");
+    let settings = crate::settings::read_settings()?;
+    reviewed_configuration(
+        settings.system_proxy_enabled,
+        settings.system_proxy_url.as_deref(),
+        Some(bin),
+        &expected,
+    ).map_err(|_| "claude_profile_protection_required")?;
+    let script = home.join("plugins/claude-supervisor/scripts/firewall.ps1");
+    if !script.is_file() || !expected.is_file() {
+        return Err("claude_profile_firewall_unverified".into());
+    }
+    let args = [
+        "-NoProfile".into(), "-NonInteractive".into(), "-ExecutionPolicy".into(),
+        "Bypass".into(), "-File".into(), script.into_os_string(),
+        "-Mode".into(), "Check".into(), "-ClaudeExe".into(), expected.into_os_string(),
+    ];
+    ensure_ready_async(&powershell_exe(), &args, "claude_profile_firewall_unverified")
+        .await.map_err(|failure| failure.code.into())
+}
+
+#[cfg(not(windows))]
+pub(crate) async fn verify_profile_firewall(_bin: &Path) -> Result<(), String> {
+    Err("claude_profile_protection_required".into())
 }
 
 async fn ensure_ready_async(program: &Path, args: &[OsString], failure: &'static str) -> Result<(), Failure> {

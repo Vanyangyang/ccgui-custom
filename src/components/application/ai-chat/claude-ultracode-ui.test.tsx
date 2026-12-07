@@ -2,7 +2,7 @@ import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
-import { CliMenu } from "./cli-menu";
+import { CliMenu, type ClaudeUltracodeRun } from "./cli-menu";
 import { EngineModelPanel } from "./engine-model-panel";
 import type { EffortLevel } from "./effort-levels";
 
@@ -25,7 +25,11 @@ function PanelHarness({ engine = "claude", initialEffort = "medium" }: { engine?
     onClaudeUltracodeChange={(enabled) => { onUltracodeChange(enabled); setUltracode(enabled); }} />;
 }
 
-function MenuHarness({ initialUltracode = false, initialEffort = "medium" }: { initialUltracode?: boolean; initialEffort?: EffortLevel }) {
+function MenuHarness({ initialUltracode = false, initialEffort = "medium", run }: {
+  initialUltracode?: boolean;
+  initialEffort?: EffortLevel;
+  run?: ClaudeUltracodeRun;
+}) {
   const [effort, setEffort] = useState(initialEffort);
   const [ultracode, setUltracode] = useState(initialUltracode);
   return <CliMenu options={[{ id: "claude", label: "Claude Code" }]} value="claude" onChange={() => {}}
@@ -33,6 +37,7 @@ function MenuHarness({ initialUltracode = false, initialEffort = "medium" }: { i
     onModelChange={() => {}} efforts={{ claude: effort }}
     onEffortChange={(id, level) => { onEffortChange(id, level); setEffort(level); }}
     claudeUltracode={ultracode}
+    claudeUltracodeRun={run}
     onClaudeUltracodeChange={(enabled) => { onUltracodeChange(enabled); setUltracode(enabled); }}
     ompServiceTier={null} onOmpServiceTierChange={async () => {}}
     codexServiceTier={null} onCodexServiceTierChange={async () => {}} />;
@@ -146,5 +151,52 @@ describe("Claude effort and independent Ultracode UI", () => {
     expect(onEffortChange).toHaveBeenLastCalledWith("claude", "low");
     expect(toggle().checked).toBe(false);
     expect(onUltracodeChange).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])("shows the applied mode and the next launch separately on mobile=%s", async (isMobile) => {
+    mobile = isMobile;
+    const appliedOn = { enabled: true, requested: true, available: true };
+    const appliedOff = { enabled: false, requested: false, available: true };
+    await render(<MenuHarness initialUltracode run={{ applied: appliedOn, launchRequested: true }} />);
+    const trigger = container.querySelector<HTMLButtonElement>("button")!;
+    const modeLabel = () => trigger.getAttribute("aria-label");
+    expect(modeLabel()).toContain(`Ultracode ${i18n.t("chat.ultracodeOn")}`);
+    expect(modeLabel()).not.toContain(i18n.t("chat.ultracodeNextOff"));
+    await click(trigger);
+    if (isMobile) {
+      const row = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+        .find((button) => button.textContent?.trim() === "Claude Code")!;
+      await click(row);
+    }
+    expect(toggle().checked).toBe(true);
+    await click(toggle());
+    expect(toggle().checked).toBe(false);
+    expect(modeLabel()).toContain(`Ultracode ${i18n.t("chat.ultracodeOn")} · ${i18n.t("chat.ultracodeNextOff")}`);
+    const description = () => document.getElementById(toggle().getAttribute("aria-describedby")!)?.textContent;
+    expect(description()).toContain(i18n.t("chat.ultracodeNextOff"));
+    await click(toggle());
+    expect(modeLabel()).not.toContain(i18n.t("chat.ultracodeNextOff"));
+    expect(modeLabel()).not.toContain(i18n.t("chat.ultracodeNextOn"));
+
+    await click(toggle());
+    await render(<MenuHarness run={{ applied: appliedOff, launchRequested: false }} />);
+    expect(modeLabel()).toContain(`Ultracode ${i18n.t("chat.ultracodeOff")}`);
+    expect(modeLabel()).not.toContain(i18n.t("chat.ultracodeNextOff"));
+    await click(toggle());
+    expect(modeLabel()).toContain(`Ultracode ${i18n.t("chat.ultracodeOff")} · ${i18n.t("chat.ultracodeNextOn")}`);
+    expect(onEffortChange).not.toHaveBeenCalled();
+  });
+
+  it("reports unavailable and unconfirmed modes without treating the selected switch as an active mode", async () => {
+    const applied = { enabled: false, requested: true, available: false };
+    await render(<MenuHarness initialUltracode run={{ applied, launchRequested: true }} />);
+    const trigger = () => container.querySelector<HTMLButtonElement>("button")!.getAttribute("aria-label");
+    expect(trigger()).toContain(i18n.t("chat.ultracodeUnavailable"));
+    expect(trigger()).not.toContain(i18n.t("chat.ultracodeNextOn"));
+    await render(<MenuHarness initialUltracode run={{ launchRequested: true }} />);
+    expect(trigger()).toContain(i18n.t("chat.ultracodeLaunchOn"));
+    expect(trigger()).not.toContain(`Ultracode ${i18n.t("chat.ultracodeOn")}`);
+    await render(<MenuHarness initialUltracode run={{}} />);
+    expect(trigger()).toContain(i18n.t("chat.ultracodeUnconfirmed"));
   });
 });

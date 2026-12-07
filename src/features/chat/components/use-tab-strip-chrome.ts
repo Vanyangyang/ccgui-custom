@@ -17,6 +17,14 @@ function useHorizontalWheelScroll(scrollRef: RefObject<HTMLDivElement | null>) {
   }, [scrollRef]);
 }
 
+/** Reveal a tab without scrolling the chat shell or the document vertically. */
+function revealTab(scroller: HTMLDivElement, tab: HTMLElement) {
+  const bounds = scroller.getBoundingClientRect();
+  const { left, right } = tab.getBoundingClientRect();
+  if (left < bounds.left) scroller.scrollLeft -= bounds.left - left;
+  else if (right > bounds.right) scroller.scrollLeft += right - bounds.right;
+}
+
 /** Keep the active tab in view as tabs stream in/out of the strip. */
 function useActiveTabInView(
   scrollRef: RefObject<HTMLDivElement | null>,
@@ -26,8 +34,8 @@ function useActiveTabInView(
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || !activeKey) return;
-    el.querySelector(`[data-tab-key="${CSS.escape(activeKey)}"]`)
-      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const tab = el.querySelector<HTMLElement>(`[data-tab-key="${CSS.escape(activeKey)}"]`);
+    if (tab) revealTab(el, tab);
   }, [scrollRef, activeKey, tabCount]);
 }
 
@@ -48,15 +56,14 @@ function handleTabListKeyDown(
     e.key === "ArrowRight"
       ? (current + 1) % tabEls.length
       : (current - 1 + tabEls.length) % tabEls.length;
-  tabEls[next]?.focus();
+  const tab = tabEls[next];
+  tab.focus({ preventScroll: true });
+  revealTab(el, tab.closest<HTMLElement>("[data-tab-key]") ?? tab);
 }
 
 /**
  * Chrome behaviors of the tab strip: wheel-to-horizontal scroll,
- * active-tab scroll-into-view, and roving-tabindex arrow keys. Window drag
- * and double-click maximize come from the strip's
- * data-tauri-drag-region="deep" attribute (Tauri handles both, skipping
- * interactive children). Returns the handlers the strip's JSX wires up.
+ * active-tab scroll-into-view, and roving-tabindex arrow keys.
  */
 export function useTabStripChrome({
   scrollRef,

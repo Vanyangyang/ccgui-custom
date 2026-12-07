@@ -1,9 +1,13 @@
 const COUNTERS = ["engineEvents", "toolEvents", "textEvents"] as const;
-const DURATIONS = ["engineBatch", "liveRenderCommit", "eventLoopLag", "longTask"] as const;
+export const PERFORMANCE_DURATIONS = [
+  "engineBatch", "liveRenderCommit", "eventLoopLag", "longTask",
+  "inputQueueDelay", "inputProcessing", "inputPresentationDelay", "inputToNextPaint",
+  "leaderSnapshotWait", "leaderSnapshotPublish",
+] as const;
 const RETENTION_MS = 300_000;
 
 type Counter = typeof COUNTERS[number];
-type Duration = typeof DURATIONS[number];
+type Duration = typeof PERFORMANCE_DURATIONS[number];
 type DurationSummary = { count: number; totalMs: number; maxMs: number };
 type Totals = {
   counters: Partial<Record<Counter, number>>;
@@ -19,7 +23,20 @@ export type PerformanceContext = {
   timelineMounted?: number;
   mountedProcessItems?: number;
 };
-type RendererSample = Totals & { at: number; hidden: boolean; contextAvailable: boolean; context: PerformanceContext };
+type InputTiming = {
+  startedAtMs: number;
+  queueMs: number;
+  processingMs: number;
+  presentationMs: number;
+  totalMs: number;
+};
+export type RendererSample = Totals & {
+  at: number;
+  hidden: boolean;
+  contextAvailable: boolean;
+  context: PerformanceContext;
+  slowestInput?: InputTiming;
+};
 
 function finite(value: number) {
   return Number.isFinite(value) && value >= 0;
@@ -37,6 +54,7 @@ export class PerformanceRecorder {
   private samples: RendererSample[] = [];
   private totals: Totals = { counters: {}, durations: {} };
   private previousBeat: { at: number; hidden: boolean } | null = null;
+  private slowestInput?: InputTiming;
   readonly startedAt = Date.now();
 
   constructor(private capacity = 60, private heartbeatMs = 1000) {}
@@ -49,6 +67,7 @@ export class PerformanceRecorder {
     if (!enabled) {
       this.samples = [];
       this.totals = { counters: {}, durations: {} };
+      this.slowestInput = undefined;
     }
   }
 
@@ -58,12 +77,21 @@ export class PerformanceRecorder {
   }
 
   duration(key: Duration, milliseconds: number) {
-    if (!this.enabled || !DURATIONS.includes(key) || !finite(milliseconds)) return;
+    if (!this.enabled || !PERFORMANCE_DURATIONS.includes(key) || !finite(milliseconds)) return;
     const summary = this.totals.durations[key] ?? { count: 0, totalMs: 0, maxMs: 0 };
     summary.count += 1;
     summary.totalMs += milliseconds;
     summary.maxMs = Math.max(summary.maxMs, milliseconds);
     this.totals.durations[key] = summary;
+  }
+
+  input(timing: InputTiming) {
+    if (!this.enabled || !Object.values(timing).every(finite)) return;
+    this.duration("inputQueueDelay", timing.queueMs);
+    this.duration("inputProcessing", timing.processingMs);
+    this.duration("inputPresentationDelay", timing.presentationMs);
+    this.duration("inputToNextPaint", timing.totalMs);
+    if (!this.slowestInput || timing.totalMs > this.slowestInput.totalMs) this.slowestInput = timing;
   }
 
   heartbeat(at: number, hidden: boolean) {
@@ -77,8 +105,9 @@ export class PerformanceRecorder {
   sample(at: number, hidden: boolean, context?: PerformanceContext) {
     if (!this.enabled) return;
     const numeric = (value: number | undefined) => value !== undefined && finite(value) ? value : 0;
-    this.samples.push({
+    const sample: RendererSample = {
       at, hidden, ...this.totals,
+      slowestInput: this.slowestInput,
       contextAvailable: context !== undefined && [context.sessions, context.messages, context.streaming].every(finite),
       context: {
         sessions: numeric(context?.sessions), messages: numeric(context?.messages), streaming: numeric(context?.streaming),
@@ -88,10 +117,13 @@ export class PerformanceRecorder {
         timelineMounted: numeric(context?.timelineMounted),
         mountedProcessItems: numeric(context?.mountedProcessItems),
       },
-    });
+    };
+    this.samples.push(sample);
     this.samples = this.samples.filter((sample) => at - sample.at < RETENTION_MS);
     if (this.samples.length > this.capacity) this.samples.splice(0, this.samples.length - this.capacity);
     this.totals = { counters: {}, durations: {} };
+    this.slowestInput = undefined;
+    return sample;
   }
 
   snapshot() {
