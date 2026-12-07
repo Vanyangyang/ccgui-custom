@@ -115,7 +115,10 @@ describe("ChatConversation mode integration", () => {
 
   it("replaces timeline and composer with exactly one plugin surface and restores unchanged normal state", () => {
     expect(container.querySelector('[data-testid="timeline"]')).not.toBeNull();
-    expect(container.querySelector('[data-testid="footer"]')?.textContent).toContain("CLI selectorRelay");
+    const footer = container.querySelector('[data-testid="footer"]')!;
+    expect(footer.textContent).toContain("CLI selector");
+    expect(footer.querySelector('[data-testid="composer-handoff-btn"]')).not.toBeNull();
+    expect([...footer.querySelectorAll("button")].map((button) => button.textContent)).toContain("Relay");
     expect(container.querySelector<HTMLTextAreaElement>('[data-testid="normal-composer"]')?.value).toBe("Untouched ordinary draft");
     expect(useChatStore.getState().drafts[key]).toBe("Untouched ordinary draft");
     enter();

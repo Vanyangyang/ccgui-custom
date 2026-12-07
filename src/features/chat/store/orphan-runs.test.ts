@@ -48,7 +48,7 @@ beforeEach(() => {
     },
     streamingByKey: { [KEY]: true, [OTHER]: true }, retryingByKey: {},
     models: {}, efforts: {}, drafts: {}, archivedSessionKeys: {},
-    openTabs: [], active: null,
+    openTabs: [], active: null, sessions: [],
   }) as unknown as ChatStore);
   deps = { set: store.setState, get: store.getState, drainQueue: vi.fn(),
     markUnseenIfBackground: vi.fn(), upsertSessionMeta: vi.fn() };
