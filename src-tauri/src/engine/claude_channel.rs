@@ -28,6 +28,113 @@ const ROUTING_KEYS: &[&str] = &[
     "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
 ];
 
+/// Mutating, execution, subagent, network and MCP tool patterns forced to go
+/// through `--permission-prompt-tool stdio` (`can_use_tool`) on forked
+/// read-only Claude `/btw` and `/sidechat` runs.
+///
+/// Using `permissions.ask` (evaluated before `permissions.allow` in Claude Code)
+/// overrides any user-configured allow rules without removing tools from the
+/// Anthropic API `tools` schema array, preserving a 100% identical prompt cache
+/// prefix with the parent conversation.
+pub(super) const READ_ONLY_ASK_TOOLS: &[&str] = &[
+    "Bash",
+    "PowerShell",
+    "Edit",
+    "Write",
+    "MultiEdit",
+    "NotebookEdit",
+    "Agent",
+    "Task",
+    "Workflow",
+    "RunWorkflow",
+    "WebFetch",
+    "WebSearch",
+    "Skill",
+    "SlashCommand",
+    "AskUserQuestion",
+    "EnterPlanMode",
+    "ExitPlanMode",
+    "EnterWorktree",
+    "ExitWorktree",
+    "CronCreate",
+    "CronDelete",
+    "ScheduleWakeup",
+    "SendMessage",
+    "Monitor",
+    "RemoteTrigger",
+    "mcp__*",
+];
+
+/// Merge `permissions.ask` into the single `--settings` overlay for a forked
+/// read-only Claude run, preserving the parent's `ultracode`, hooks, and
+/// channel configuration so the LLM prompt cache prefix stays identical.
+pub(super) fn apply_fork_read_only_settings(
+    built: &mut BuiltCommand,
+    claude_ultracode: Option<bool>,
+) -> Result<(), String> {
+    let ask = Value::Array(
+        READ_ONLY_ASK_TOOLS
+            .iter()
+            .map(|tool| Value::String((*tool).to_string()))
+            .collect(),
+    );
+    let args: Vec<_> = built
+        .command
+        .as_std()
+        .get_args()
+        .map(|a| a.to_os_string())
+        .collect();
+    let overlays: Vec<_> = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--settings")
+        .map(|pair| pair[1].clone())
+        .collect();
+    if overlays.is_empty() {
+        let mut settings = Map::new();
+        if let Some(enabled) = claude_ultracode {
+            settings.insert("ultracode".into(), Value::Bool(enabled));
+            if !enabled {
+                settings.insert("workflowKeywordTriggerEnabled".into(), Value::Bool(false));
+            }
+        }
+        settings.insert(
+            "permissions".into(),
+            serde_json::json!({ "ask": ask }),
+        );
+        built
+            .command
+            .args(["--settings", &Value::Object(settings).to_string()]);
+        return Ok(());
+    }
+    if overlays.len() != 1 {
+        return Err("Forked read-only Claude requires one host settings overlay".into());
+    }
+    let path = std::path::PathBuf::from(&overlays[0]);
+    if !built.cleanup_files.contains(&path) {
+        return Err("Forked read-only Claude refuses a non-host settings overlay".into());
+    }
+    let mut value: Value = serde_json::from_slice(
+        &std::fs::read(&path).map_err(|_| "Cannot read host settings overlay")?,
+    )
+    .map_err(|_| "Invalid host settings overlay")?;
+    let object = value
+        .as_object_mut()
+        .ok_or("Invalid host settings overlay")?;
+    let permissions = object
+        .entry("permissions".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let perm_obj = permissions
+        .as_object_mut()
+        .ok_or("Invalid host settings overlay permissions")?;
+    perm_obj.insert("ask".into(), ask);
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&value).map_err(|_| "Cannot serialize host settings overlay")?,
+    )
+    .map_err(|_| "Cannot update host settings overlay")?;
+    Ok(())
+}
+
 /// Merge restrictions into the single overlay we own, never into a user's
 /// settings file and never by appending a second ambiguous --settings flag.
 pub(super) fn restrict_read_only(built: &mut BuiltCommand) -> Result<(), String> {
@@ -291,6 +398,38 @@ mod tests {
         assert_eq!(value["workflowKeywordTriggerEnabled"], false);
         assert_eq!(value["model"], "chosen-model");
         assert_eq!(value["env"]["ANTHROPIC_BASE_URL"], "https://channel.invalid");
+        super::super::cleanup_staged_files(&custom.cleanup_files);
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn fork_read_only_settings_preserve_ultracode_and_hooks_with_ask_rules() {
+        let mut official = built();
+        apply_fork_read_only_settings(&mut official, Some(true)).unwrap();
+        let args: Vec<_> = official.command.as_std().get_args().collect();
+        assert_eq!(args.iter().filter(|arg| **arg == "--settings").count(), 1);
+        let value: Value = serde_json::from_str(&args[1].to_string_lossy()).unwrap();
+        assert_eq!(value["ultracode"], true);
+        assert!(value.get("disableAllHooks").is_none());
+        assert!(value.get("apiKeyHelper").is_none());
+        let ask = value["permissions"]["ask"].as_array().unwrap();
+        assert!(ask.contains(&Value::String("Bash".into())));
+        assert!(ask.contains(&Value::String("Edit".into())));
+        assert!(ask.contains(&Value::String("mcp__*".into())));
+
+        let directory = std::env::temp_dir().join(format!("ccgui-fork-ro-overlay-{}", uuid::Uuid::new_v4()));
+        let mut custom = built();
+        let env = HashMap::from([("ANTHROPIC_BASE_URL".into(), "https://channel.invalid".into())]);
+        let mut extra = Map::new();
+        extra.insert("ultracode".into(), Value::Bool(true));
+        stage_with(&mut custom, &serde_json::json!({}), &env, Some("chosen-model"), &directory, &extra).unwrap();
+        apply_fork_read_only_settings(&mut custom, Some(true)).unwrap();
+        assert_eq!(custom.command.as_std().get_args().filter(|arg| *arg == "--settings").count(), 1);
+        let value: Value = serde_json::from_slice(&std::fs::read(&custom.cleanup_files[0]).unwrap()).unwrap();
+        assert_eq!(value["ultracode"], true);
+        assert!(value.get("disableAllHooks").is_none());
+        assert_eq!(value["model"], "chosen-model");
+        assert!(value["permissions"]["ask"].as_array().unwrap().contains(&Value::String("mcp__*".into())));
         super::super::cleanup_staged_files(&custom.cleanup_files);
         std::fs::remove_dir(directory).unwrap();
     }

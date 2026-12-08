@@ -8,12 +8,8 @@ import { useChatStore, sessionKey as toSessionKey, type ActiveSession } from "..
 import {
   resolveLiveSessionKey,
   resolveLiveSessionTab,
-  resolveSessionEffort,
-  resolveSessionModel,
-  resolveSessionProvider,
 } from "../store/stream";
-import { cursorLaunchModel } from "@/components/application/ai-chat/cursor-models";
-import { resolveSessionPermission } from "../store/permissions";
+import { resolveSideLaunch } from "@/features/sidechat/launch";
 import { isSidechatSupportedEngine, useSidechatStore } from "@/features/sidechat/store";
 import { engineSupportsCompact, parseAppCommand, parseHandoffCommandArgs } from "@/components/application/ai-chat/app-commands";
 import {
@@ -297,31 +293,8 @@ export function useComposerActions({
           if ((now.drafts[targetKey] ?? now.drafts[liveKey]) === value) setDraft(targetKey, "");
           if (source.current.mounted && resolveLiveSessionKey(source.current.key, now.openTabs) === targetKey) clearSubmittedImages();
         };
-        const sessionState = current.bySession[liveKey];
-        const storedModel =
-          resolveSessionModel(
-            liveActive,
-            sessionState,
-            current.models[liveActive.engine],
-          ) || null;
-        const launchModel =
-          liveActive.engine === "cursor"
-            ? cursorLaunchModel(storedModel)
-            : storedModel;
-        const effort =
-          resolveSessionEffort(
-            liveActive,
-            sessionState,
-            current.efforts[liveActive.engine],
-            current.models[liveActive.engine],
-          ) ?? null;
-        const provider =
-          resolveSessionProvider(
-            liveActive,
-            sessionState,
-            current.providers[liveActive.engine],
-          ) ?? null;
-        const parentMessages = sessionState?.messages ?? [];
+        const launch = resolveSideLaunch(liveActive, current);
+        if (!launch) return;
 
         if (appCommand.command === "btw") {
           if (!appCommand.arg && images.length === 0) {
@@ -330,35 +303,40 @@ export function useComposerActions({
           }
           recordPrompt(value);
           void useSidechatStore.getState().askBtw({
-            sessionKey: liveKey,
-            engine: liveActive.engine,
-            workspacePath: liveActive.workspacePath,
-            parentSessionId: liveActive.sessionId,
+            sessionKey: launch.sessionKey,
+            engine: launch.engine,
+            workspacePath: launch.workspacePath,
+            parentSessionId: launch.parentSessionId,
             question: appCommand.arg,
             images,
             onAccepted,
-            parentMessages,
-            model: launchModel,
-            effort,
-            providerId: provider,
+            parentMessages: launch.parentMessages,
+            model: launch.model,
+            effort: launch.effort,
+            providerId: launch.providerId,
+            parentPermission: launch.parentPermission,
+            claudeUltracode: launch.claudeUltracode,
+            codexServiceTierOverride: launch.codexServiceTierOverride,
           });
           return;
         }
 
         recordPrompt(value);
         void useSidechatStore.getState().openSidechat({
-          sessionKey: liveKey,
-          engine: liveActive.engine,
-          workspacePath: liveActive.workspacePath,
-          parentSessionId: liveActive.sessionId,
+          sessionKey: launch.sessionKey,
+          engine: launch.engine,
+          workspacePath: launch.workspacePath,
+          parentSessionId: launch.parentSessionId,
           initialQuestion: appCommand.arg || undefined,
-          parentPermission: resolveSessionPermission(current.engines, liveActive, current.permission),
+          parentPermission: launch.parentPermission,
           images,
           onAccepted,
-          parentMessages,
-          model: launchModel,
-          effort,
-          providerId: provider,
+          parentMessages: launch.parentMessages,
+          model: launch.model,
+          effort: launch.effort,
+          providerId: launch.providerId,
+          claudeUltracode: launch.claudeUltracode,
+          codexServiceTierOverride: launch.codexServiceTierOverride,
         });
         return;
       }

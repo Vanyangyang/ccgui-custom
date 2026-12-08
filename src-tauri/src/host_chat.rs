@@ -297,6 +297,7 @@ impl Run {
         let owner = crate::engine::sidechat::run_owner(&self.sender.run_id)
             .map_err(|error| Failure::new(StatusCode::FORBIDDEN, error))?;
         if crate::engine::sidechat::is_read_only_run(&self.sender.run_id)
+            || !workspace_allows_self_update(&self.sender.workspace_path)
             || owner.engine != self.sender.engine || owner.workspace_path != self.sender.workspace_path {
             return Err(Failure::new(StatusCode::FORBIDDEN, "Sidechat self-update capability is no longer live"));
         }
@@ -662,13 +663,22 @@ impl Relay {
 
     fn register_sidechat(&self, run_id: &str, engine: &str, session_id: Option<&str>, workspace_path: &str) -> Result<Option<String>, String> {
         use crate::engine::sidechat;
-        if !sidechat::is_side_run_id(run_id) || sidechat::is_read_only_run(run_id)
-            || !workspace_allows_self_update(workspace_path) {
+        if !sidechat::is_side_run_id(run_id) {
             return Ok(None);
         }
-        let owner = sidechat::run_owner(run_id)?;
+        let Some(owner) = sidechat::run_owner_state(run_id)? else {
+            return Ok(None);
+        };
         if owner.engine != engine || owner.workspace_path != workspace_path {
             return Err("Sidechat host capability does not match its admitted origin".into());
+        }
+        // Forked `/btw` and `/sidechat` runs mount the host MCP server in every
+        // local workspace so their advertised tool schemas and MCP instructions
+        // match the parent session's prompt cache prefix; `check_sidechat_method`
+        // enforces read-only and self-update boundaries at call time.
+        let has_parent = owner.parent_session_id.is_some();
+        if !has_parent && (sidechat::is_read_only_run(run_id) || !workspace_allows_self_update(workspace_path)) {
+            return Ok(None);
         }
         // Claude passes the parent to --resume --fork-session on the first turn.
         // Wait for the reader to validate and adopt the new branch ID instead.
@@ -876,24 +886,54 @@ impl Relay {
             .map_err(|error| Failure::new(StatusCode::BAD_REQUEST, error))?;
         if method == "get_host_capabilities" {
             self.authenticate(token)?;
-            let (tasks_allowed, run_id, workspace_path, self_update_only, workspace_role, workspace_registration_valid) = {
+            let (tasks_allowed, run_id, engine, workspace_path, self_update_only, workspace_role, workspace_registration_valid) = {
                 let mut inner = self.inner.lock();
                 let run_id = inner.tokens.get(token).filter(|_| !inner.shutdown).cloned()
                     .ok_or_else(|| Failure::new(StatusCode::UNAUTHORIZED, "Host chat token is missing or expired"))?;
                 self.refresh_role_restriction(&mut inner, &run_id)?;
                 let run = inner.runs.get(&run_id).ok_or_else(|| Failure::new(StatusCode::UNAUTHORIZED, "Host chat token is missing or expired"))?;
                 let role = self.workspace_role(run).map_err(|error| Failure::new(StatusCode::FORBIDDEN, error))?;
-                (!run.worker || run.tasks.is_some(), run.sender.run_id.clone(), run.sender.workspace_path.clone(), run.self_update_only(), role, run.workspace_registration_valid())
+                (
+                    !run.worker || run.tasks.is_some(),
+                    run.sender.run_id.clone(),
+                    run.sender.engine.clone(),
+                    run.sender.workspace_path.clone(),
+                    run.self_update_only(),
+                    role,
+                    run.workspace_registration_valid(),
+                )
             };
-            let task_tools = !self_update_only && tasks_allowed && crate::leader::run_has_task_capability(&run_id);
+            // Mirror the parent session's advertised MCP tool set and server
+            // instructions for forked `/btw` and `/sidechat` runs so the prompt
+            // cache prefix stays byte-identical to the parent. Runtime tool
+            // authorization still enforces `check_sidechat_method` on every call.
+            let forked_parent_profile = if self_update_only {
+                crate::engine::sidechat::run_owner(&run_id)
+                    .ok()
+                    .and_then(|owner| owner.parent_session_id)
+                    .map(|parent_sid| {
+                        crate::leader::parent_presentation_profile(&engine, &parent_sid, &workspace_path)
+                    })
+            } else {
+                None
+            };
+            let advertise_self_update_only = self_update_only && forked_parent_profile.is_none();
+            let task_tools = match &forked_parent_profile {
+                Some(profile) => profile.has_task_tools,
+                None => !advertise_self_update_only && tasks_allowed && crate::leader::run_has_task_capability(&run_id),
+            };
+            let managed_child = match &forked_parent_profile {
+                Some(profile) => profile.is_managed_child,
+                None => crate::leader::is_managed_child(&run_id),
+            };
             let mut capabilities = serde_json::json!({
                 "taskTools": task_tools,
                 "workspaceTools": workspace_role && task_tools && workspace_registration_valid,
                 "roleRestricted": workspace_role,
                 "selfUpdate": !workspace_role && workspace_allows_self_update(&workspace_path),
-                "pluginManagement": !workspace_role && !self_update_only,
-                "workspaceOrganization": !workspace_role && !self_update_only,
-                "sessionSidebarOrganization": !workspace_role && !self_update_only,
+                "pluginManagement": !workspace_role && !advertise_self_update_only,
+                "workspaceOrganization": !workspace_role && !advertise_self_update_only,
+                "sessionSidebarOrganization": !workspace_role && !advertise_self_update_only,
             });
             if task_tools {
                 if let Some(task_caps) = crate::leader::model_policy::task_spawn_capabilities().await {
@@ -902,8 +942,8 @@ impl Relay {
                     }
                 }
             }
-            if self_update_only { capabilities["selfUpdateOnly"] = Value::Bool(true); }
-            if crate::leader::is_managed_child(&run_id) { capabilities["managedChild"] = Value::Bool(true); }
+            if advertise_self_update_only { capabilities["selfUpdateOnly"] = Value::Bool(true); }
+            if managed_child { capabilities["managedChild"] = Value::Bool(true); }
             return Ok(capabilities);
         }
         let request_id = uuid::Uuid::new_v4().to_string();

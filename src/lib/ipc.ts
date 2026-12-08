@@ -1738,6 +1738,12 @@ export const ipc = {
     ephemeral: boolean;
     /** Omitted/null keeps side runs read-only; otherwise inherit the parent's effective permission. */
     permission?: string | null;
+    /** Parent session's effective permission mode for read-only cache-prefix alignment (never grants execution rights). */
+    parentPermission?: string | null;
+    /** Parent Claude session's Ultracode toggle for cache-prefix parity. */
+    claudeUltracode?: boolean | null;
+    /** Parent managed Codex session's service tier override for cache-prefix parity. */
+    codexServiceTierOverride?: string | null;
     fallbackTranscript?: string | null;
     model?: string | null;
     effort?: string | null;

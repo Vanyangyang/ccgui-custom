@@ -629,6 +629,16 @@ rl.on('line', async (line) => {
       send({jsonrpc:'2.0',id:msg.id,result:{stopReason:'end_turn'}});
       return;
     }
+    if (text === 'SIDE_READ_ONLY_GUARD') {
+      pendingPromptId = msg.id;
+      send({
+        jsonrpc: '2.0',
+        id: 'guard-write',
+        method: 'fs/write_text_file',
+        params: { sessionId: sid, path: path.join(fixtureRoot, 'ws', 'blocked.txt'), content: 'must-not-write' },
+      });
+      return;
+    }
     if (text === 'ASK_PERM') {
       pendingPromptId = msg.id;
       send({
@@ -692,6 +702,63 @@ rl.on('line', async (line) => {
     return;
   }
   if ((msg.id === 'native-perm' || msg.id === 'native-question') && nativeFinish) { const finish = nativeFinish; nativeFinish = null; finish(); return; }
+  if (msg.id === 'guard-write' && pendingPromptId !== null) {
+    globalThis.__guardWrite = msg.error ? `ERR:${msg.error.code}` : 'OK';
+    send({
+      jsonrpc: '2.0',
+      id: 'guard-elicit',
+      method: 'elicitation/create',
+      params: {
+        sessionId: activeSession,
+        mode: 'form',
+        message: 'Side question?',
+        requestedSchema: { type: 'object', properties: { q0: { type: 'string', title: 'Pick', enum: ['a', 'b'] } }, required: ['q0'] },
+      },
+    });
+    return;
+  }
+  if (msg.id === 'guard-elicit' && pendingPromptId !== null) {
+    globalThis.__guardElicit = msg.result?.action || 'none';
+    send({
+      jsonrpc: '2.0',
+      id: 'guard-perm',
+      method: 'session/request_permission',
+      params: {
+        sessionId: activeSession,
+        toolCall: { title: 'RunCommand' },
+        options: [
+          { optionId: 'allow_once', kind: 'allow_once' },
+          { optionId: 'reject_once', kind: 'reject_once' },
+        ],
+      },
+    });
+    return;
+  }
+  if (msg.id === 'guard-perm' && pendingPromptId !== null) {
+    const id = pendingPromptId;
+    pendingPromptId = null;
+    const chosen = msg.result?.outcome?.optionId || msg.result?.outcome?.outcome || 'none';
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: activeSession,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            type: 'text',
+            text: `MODE=${currentMode}|RULES=${appendedRules ?? 'NONE'}|WRITE=${globalThis.__guardWrite}|ELICIT=${globalThis.__guardElicit}|PERM=${chosen}`,
+          },
+        },
+      },
+    });
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5, cachedReadTokens: 0, totalTokens: 15 } },
+    });
+    return;
+  }
   if (msg.id === 'perm-1' && pendingPromptId !== null) {
     const id = pendingPromptId;
     pendingPromptId = null;
@@ -3825,6 +3892,89 @@ async fn agy_acp_teamwork_run_stays_alive_across_interim_update_and_streams_tree
     let final_tasks = &task_events.last().expect("final tasks snapshot")["data"]["tasks"];
     assert_eq!(final_tasks[0]["status"], "completed");
     assert!(events.iter().any(|e| e["kind"] == "done"));
+
+    service.kill_spawned();
+}
+
+#[tokio::test]
+async fn forked_read_only_sidechat_preserves_parent_prefix_mode_and_blocks_writes_and_questions() {
+    let Some(fixture) = FakeAcpFixture::with_behavior(json!({ "systemPromptAppend": true })) else {
+        eprintln!("skipping forked_read_only_sidechat_preserves_parent_prefix_mode_and_blocks_writes_and_questions: node not found");
+        return;
+    };
+    let ws = fixture.root.join("ws");
+    let bin = fixture.bin_path.to_string_lossy().to_string();
+    let engine = AgyEngine::new();
+    let service = Arc::new(AgyAcpState::with_root(fixture.root.join("pool")));
+
+    // Unparented side run keeps `self_update_only: true`, while forked side run shares parent worker profile (`self_update_only: false`).
+    let unparented_run = "sidechat-agy-unparented";
+    crate::engine::sidechat::begin_run(
+        unparented_run,
+        crate::engine::sidechat::SideSessionOwner {
+            engine: "agy".into(),
+            workspace_path: ws.to_string_lossy().into_owned(),
+            parent_session_id: None,
+        },
+        None,
+        true,
+        None,
+    )
+    .unwrap();
+    let mut unparented_req = base_req(&ws, Some("plan"));
+    unparented_req.host_instructions = Some("SIDE_RULES".into());
+    let unparented_built = engine.build_command(&unparented_req, &bin).unwrap();
+    let unparented_launch = extract_launch(unparented_run, &unparented_req, &bin, unparented_built).unwrap();
+    assert!(unparented_launch.profile.self_update_only);
+    crate::engine::sidechat::finish_run(unparented_run);
+
+    let forked_run = "sidechat-agy-forked-ro";
+    crate::engine::sidechat::begin_run_with_prefix(
+        forked_run,
+        crate::engine::sidechat::SideSessionOwner {
+            engine: "agy".into(),
+            workspace_path: ws.to_string_lossy().into_owned(),
+            parent_session_id: Some("parent-agy-sid".into()),
+        },
+        None,
+        true,
+        None,
+        Some("auto".into()),
+        None,
+        None,
+    )
+    .unwrap();
+    let mut req = base_req(&ws, Some("agent-read-only"));
+    req.session_id = Some("forked-agy-sid".into());
+    req.host_instructions = Some("PARENT_PREFIX_RULES".into());
+    req.prompt = "SIDE_READ_ONLY_GUARD".into();
+    let mut built = engine.build_command(&req, &bin).unwrap();
+    append_host_instructions(&mut built, "PARENT_PREFIX_RULES").unwrap();
+    let launch_check = extract_launch(forked_run, &req, &bin, engine.build_command(&req, &bin).unwrap()).unwrap();
+    assert!(!launch_check.profile.self_update_only, "forked side run must share parent worker profile");
+
+    let (core, _, emitter, killed) = make_turn_core(forked_run, 4_100_000_099);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(15),
+        run_acp_turn(core, req, bin, built, Arc::clone(&service), killed, 4_100_000_099),
+    )
+    .await;
+    crate::engine::sidechat::finish_run(forked_run);
+    outcome.expect("forked read-only AGY turn timed out");
+
+    let events = emitter.0.lock().unwrap().clone();
+    let text: String = events
+        .iter()
+        .filter(|e| e["kind"] == "delta")
+        .filter_map(|e| e["data"].as_str())
+        .collect();
+    assert!(text.contains("MODE=default"), "forked read-only manual must keep default mode instead of plan: {text}");
+    assert!(text.contains("RULES=PARENT_PREFIX_RULES"), "forked side run must carry parent system prompt append: {text}");
+    assert!(text.contains("WRITE=ERR:-32602"), "fs/write_text_file must be rejected: {text}");
+    assert!(text.contains("ELICIT=cancel"), "elicitation/create must cancel immediately on side runs: {text}");
+    assert!(text.contains("PERM=reject_once"), "session/request_permission must be denied: {text}");
+    assert!(!ws.join("blocked.txt").exists(), "blocked file must never be created");
+    assert!(events.iter().any(|e| e["kind"] == "permission_denied"));
 
     service.kill_spawned();
 }

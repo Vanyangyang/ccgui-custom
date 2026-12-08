@@ -34,6 +34,15 @@ struct SideRun {
     db: Option<Arc<crate::db::Db>>,
     // The fork inherits this channel before its native session ID is known.
     fork_provider_id: Option<String>,
+    // Parent session's permission mode for cache-prefix alignment (never grants
+    // execution authority to a read-only run).
+    parent_permission: Option<String>,
+    // Parent session's Claude ultracode setting, persisted onto the forked
+    // session ID so follow-ups and promotions preserve the same prefix.
+    fork_claude_ultracode: Option<bool>,
+    // Parent session's Codex service tier override (managed child sessions),
+    // persisted onto the forked session ID so follow-ups and promotions match.
+    fork_codex_service_tier: Option<String>,
 }
 static SIDE_RUNS: LazyLock<Mutex<HashMap<String, SideRun>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -44,6 +53,20 @@ pub fn begin_run(
     db: Option<Arc<crate::db::Db>>,
     read_only: bool,
     fork_provider_id: Option<String>,
+) -> Result<(), String> {
+    begin_run_with_prefix(run_id, owner, db, read_only, fork_provider_id, None, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn begin_run_with_prefix(
+    run_id: &str,
+    owner: SideSessionOwner,
+    db: Option<Arc<crate::db::Db>>,
+    read_only: bool,
+    fork_provider_id: Option<String>,
+    parent_permission: Option<String>,
+    fork_claude_ultracode: Option<bool>,
+    fork_codex_service_tier: Option<String>,
 ) -> Result<(), String> {
     let mut runs = SIDE_RUNS.lock().unwrap_or_else(|p| p.into_inner());
     if runs.contains_key(run_id) {
@@ -58,6 +81,9 @@ pub fn begin_run(
             sessions: HashSet::new(),
             db,
             fork_provider_id,
+            parent_permission,
+            fork_claude_ultracode,
+            fork_codex_service_tier,
         },
     );
     Ok(())
@@ -106,6 +132,40 @@ pub fn run_owner(run_id: &str) -> Result<SideSessionOwner, String> {
         Some(_) => Err("Sidechat request was cancelled".into()),
         None => Err("Sidechat run has no ownership registration".into()),
     }
+}
+
+pub fn run_owner_state(run_id: &str) -> Result<Option<SideSessionOwner>, String> {
+    let runs = SIDE_RUNS.lock().unwrap_or_else(|p| p.into_inner());
+    match runs.get(run_id) {
+        Some(run) if !run.cancelled => Ok(Some(run.owner.clone())),
+        Some(_) => Err("Sidechat request was cancelled".into()),
+        None => Ok(None),
+    }
+}
+
+pub fn parent_session_id(run_id: &str) -> Option<String> {
+    SIDE_RUNS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(run_id)
+        .and_then(|run| run.owner.parent_session_id.clone())
+}
+
+pub fn has_parent_session(run_id: &str) -> bool {
+    is_side_run_id(run_id)
+        && SIDE_RUNS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(run_id)
+            .is_some_and(|run| run.owner.parent_session_id.is_some())
+}
+
+pub fn parent_permission(run_id: &str) -> Option<String> {
+    SIDE_RUNS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(run_id)
+        .and_then(|run| run.parent_permission.clone())
 }
 
 fn persist_owners(db: &crate::db::Db, owners: &HashMap<(String, String), SideSessionOwner>) {
@@ -163,6 +223,30 @@ pub fn register_owned_session(
                     .unwrap_or_default()
                     .as_millis() as i64;
                 db.remember_session_provider(&owner.engine, session_id, provider, now)?;
+            }
+            if !is_ephemeral_run_id(run_id) {
+                if let (Some(db), Some(ultracode)) = (db, run.fork_claude_ultracode) {
+                    if owner.engine == "claude" {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as i64;
+                        let _ = db.0.lock().execute(
+                            "INSERT INTO session_claude_options(session_id, ultracode, updated_at) VALUES(?1, ?2, ?3)
+                             ON CONFLICT(session_id) DO UPDATE SET ultracode=excluded.ultracode, updated_at=excluded.updated_at",
+                            rusqlite::params![session_id, if ultracode { 1i64 } else { 0i64 }, now],
+                        );
+                    }
+                }
+                if let (Some(db), Some(tier)) = (db, run.fork_codex_service_tier.as_deref()) {
+                    if owner.engine == "codex" {
+                        let _ = crate::db::codex_session_service_tier::set_session(
+                            &db.0.lock(),
+                            session_id,
+                            Some(tier),
+                        );
+                    }
+                }
             }
             run.sessions.insert(session_id.to_string());
         }
@@ -230,7 +314,31 @@ pub fn is_read_only_run(run_id: &str) -> bool {
             .get(run_id).is_none_or(|run| run.read_only))
 }
 
+/// A read-only side run forked from an existing parent conversation keeps the
+/// parent's prompt cache prefix (tools, MCP schemas, host instructions) and
+/// enforces read-only boundaries at execution time.
+pub fn is_forked_read_only_run(run_id: &str) -> bool {
+    is_read_only_run(run_id) && has_parent_session(run_id)
+}
+
+/// An unparented read-only side run (such as a controlled plugin discussion or
+/// a fresh draft tab with no parent conversation) has no parent cache prefix to
+/// mirror and keeps hard startup tool/MCP lockdown.
+pub fn is_unparented_read_only_run(run_id: &str) -> bool {
+    is_read_only_run(run_id) && !has_parent_session(run_id)
+}
+
 pub fn resolve_side_permission(engine: &str, ephemeral: bool, permission: Option<&str>) -> Result<String, String> {
+    resolve_side_permission_for_fork(engine, ephemeral, permission, None, false)
+}
+
+pub fn resolve_side_permission_for_fork(
+    engine: &str,
+    ephemeral: bool,
+    permission: Option<&str>,
+    parent_permission: Option<&str>,
+    has_parent: bool,
+) -> Result<String, String> {
     if let Some(permission) = permission {
         if ephemeral {
             return Err("An ephemeral side question must remain read-only".into());
@@ -241,10 +349,21 @@ pub fn resolve_side_permission(engine: &str, ephemeral: bool, permission: Option
         }
         return Ok(permission.to_string());
     }
+    let parent_is_plan = has_parent && parent_permission == Some("plan");
     match engine {
-        "claude" | "codex" => Ok("manual".into()),
-        "agy" => Ok("plan".into()),
-        "cursor" => Ok("ask".into()),
+        "claude" | "codex" => Ok(if parent_is_plan { "plan" } else { "manual" }.into()),
+        "agy" => Ok(if has_parent {
+            if parent_is_plan { "plan" } else { "agent-read-only" }
+        } else {
+            "plan"
+        }
+        .into()),
+        "cursor" => Ok(if has_parent {
+            if parent_is_plan { "plan-read-only" } else { "agent-read-only" }
+        } else {
+            "ask"
+        }
+        .into()),
         _ => Err("Unsupported Sidechat engine".into()),
     }
 }
@@ -477,15 +596,18 @@ pub fn format_side_prompt(
 }
 
 /// Add `--fork-session` and/or `--no-session-persistence` to a Claude command.
+/// Only unparented read-only runs strip built-in tools and ambient MCP servers;
+/// forked runs keep the parent's tool/MCP prefix intact and enforce read-only
+/// via `permissions.ask` + `--permission-prompt-tool stdio` denials.
 pub fn apply_claude_flags(
     command: &mut tokio::process::Command,
     fork_session: bool,
     ephemeral: bool,
-    read_only: bool,
+    strict_read_only: bool,
 ) {
-    // A user-configured permission allow rule must not turn a side question
-    // into a write. Restrict built-ins and disable ambient MCP capabilities.
-    if read_only || ephemeral { command.args([
+    // Unparented read-only discussions have no parent prompt cache to share.
+    // Restrict built-ins and disable ambient MCP capabilities up front.
+    if strict_read_only { command.args([
         "--tools",
         "Read,Grep,Glob",
         "--strict-mcp-config",
@@ -1313,18 +1435,28 @@ mod tests {
     }
 
     #[test]
-    fn claude_side_runs_disable_mutating_tools_and_ambient_mcp() {
-        let mut command = tokio::process::Command::new("claude");
-        apply_claude_flags(&mut command, true, true, true);
-        let args: Vec<_> = command
+    fn claude_unparented_read_only_restricts_tools_while_forked_preserves_prefix() {
+        let mut unparented = tokio::process::Command::new("claude");
+        apply_claude_flags(&mut unparented, false, false, true);
+        let args: Vec<_> = unparented
             .as_std()
             .get_args()
             .map(|a| a.to_string_lossy().to_string())
             .collect();
         assert!(args.windows(2).any(|a| a == ["--tools", "Read,Grep,Glob"]));
         assert!(args.contains(&"--strict-mcp-config".into()));
-        assert!(args.contains(&"--fork-session".into()));
-        assert!(args.contains(&"--no-session-persistence".into()));
+
+        // Forked `/btw` keeps built-in tools & MCP config intact for cache reuse.
+        let mut forked_btw = tokio::process::Command::new("claude");
+        apply_claude_flags(&mut forked_btw, true, true, false);
+        let btw_args: Vec<_> = forked_btw
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(btw_args, ["--fork-session", "--no-session-persistence"]);
+        assert!(!btw_args.contains(&"--tools".into()));
+        assert!(!btw_args.contains(&"--strict-mcp-config".into()));
     }
 
     #[test]
@@ -1354,6 +1486,18 @@ mod tests {
             assert!(resolve_side_permission(engine, false, None).is_ok());
             assert!(resolve_side_permission(engine, true, None).is_ok());
         }
+        // Forked read-only runs align permission mode with parent's plan vs
+        // non-plan mode while keeping unparented runs on hard defaults.
+        assert_eq!(resolve_side_permission_for_fork("claude", true, None, Some("bypass"), true).unwrap(), "manual");
+        assert_eq!(resolve_side_permission_for_fork("claude", true, None, Some("plan"), true).unwrap(), "plan");
+        assert_eq!(resolve_side_permission_for_fork("codex", true, None, Some("bypass"), true).unwrap(), "manual");
+        assert_eq!(resolve_side_permission_for_fork("codex", true, None, Some("plan"), true).unwrap(), "plan");
+        assert_eq!(resolve_side_permission_for_fork("agy", true, None, Some("auto"), true).unwrap(), "agent-read-only");
+        assert_eq!(resolve_side_permission_for_fork("agy", true, None, Some("plan"), true).unwrap(), "plan");
+        assert_eq!(resolve_side_permission_for_fork("agy", false, None, Some("auto"), false).unwrap(), "plan");
+        assert_eq!(resolve_side_permission_for_fork("cursor", true, None, Some("bypass"), true).unwrap(), "agent-read-only");
+        assert_eq!(resolve_side_permission_for_fork("cursor", true, None, Some("plan"), true).unwrap(), "plan-read-only");
+        assert_eq!(resolve_side_permission_for_fork("cursor", false, None, Some("bypass"), false).unwrap(), "ask");
     }
 
     #[test]

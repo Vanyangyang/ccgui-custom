@@ -903,6 +903,28 @@ impl TurnCore {
                 tool_use_id,
                 input,
             } => {
+                // Sidechat and `/btw` do not render interactive question cards;
+                // deny in place so the CLI never parks waiting on stdin.
+                if super::sidechat::is_side_run_id(&self.run_id) {
+                    let registry = Arc::clone(&self.registry);
+                    let run_id = self.run_id.clone();
+                    let line = serde_json::json!({
+                        "type": "control_response",
+                        "response": {
+                            "subtype": "success",
+                            "request_id": request_id,
+                            "response": {
+                                "behavior": "deny",
+                                "message": "Sidechat and /btw cannot show interactive question prompts; answer directly based on available context.",
+                            },
+                        },
+                    })
+                    .to_string();
+                    tokio::spawn(async move {
+                        let _ = registry.write_line(&run_id, line).await;
+                    });
+                    return;
+                }
                 // Park the ask: the answer command rebuilds updatedInput from
                 // this exact input (the control protocol wants the full tool
                 // input back, with the answers merged in).
@@ -1058,6 +1080,15 @@ impl TurnCore {
                 // the CLI is already dead and its own deadline settles.
                 let registry = Arc::clone(&self.registry);
                 let run_id = self.run_id.clone();
+                let message = if super::sidechat::is_read_only_run(&self.run_id) {
+                    format!(
+                        "This side question/read-only branch cannot execute {tool_name}. Answer directly from the conversation context or read-only inspection only."
+                    )
+                } else {
+                    format!(
+                        "This client cannot show tool-permission prompts; the {tool_name} call was denied. Work around it, or tell the user what you would have run so they can approve it another way."
+                    )
+                };
                 let line = serde_json::json!({
                     "type": "control_response",
                     "response": {
@@ -1065,9 +1096,7 @@ impl TurnCore {
                         "request_id": request_id,
                         "response": {
                             "behavior": "deny",
-                            "message": format!(
-                                "This client cannot show tool-permission prompts; the {tool_name} call was denied. Work around it, or tell the user what you would have run so they can approve it another way."
-                            ),
+                            "message": message,
                         },
                     },
                 })

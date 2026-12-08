@@ -2010,7 +2010,7 @@ async fn drive(
     decision: Option<&DecisionCheck>,
 ) -> Result<(), String> {
     view.perf.started_at.get_or_insert_with(Instant::now);
-    if super::sidechat::is_read_only_run(&core.run_id) {
+    if super::sidechat::is_unparented_read_only_run(&core.run_id) {
         sidechat_codex::configure(command);
         // No thread/model operation during discovery. CLI overrides merge
         // maps, so mcp_servers={} cannot disable inherited servers.
@@ -2467,7 +2467,8 @@ async fn handshake_and_start(
     // turn — there is no degraded fallback.
     view.auto_review = req.role_policy.is_none() && codex_auto_review::enabled(req.permission.as_deref());
     let side_run = super::sidechat::is_side_run_id(&core.run_id);
-    let side_read_only = super::sidechat::is_read_only_run(&core.run_id);
+    let strict_side_read_only = super::sidechat::is_unparented_read_only_run(&core.run_id);
+    let forked_side_read_only = super::sidechat::is_forked_read_only_run(&core.run_id);
     let experimental = side_run || view.auto_review || codex_read_only::requested(req)
         || decision.is_some()
         || req.permission.as_deref() == Some("plan");
@@ -2543,7 +2544,7 @@ async fn handshake_and_start(
             }
         }
     }
-    if side_read_only {
+    if strict_side_read_only {
         let cfg_started = Instant::now();
         let key = server.request("config/read", json!({"cwd":req.workspace.to_string_lossy(),"includeLayers":false})).await?;
         let response = server.pump("config/read", Expect::Reply(&key), Some(Instant::now() + RPC_HANDSHAKE_TIMEOUT),
@@ -2555,11 +2556,12 @@ async fn handshake_and_start(
             .saturating_add(cfg_started.elapsed().as_millis() as u64);
         sidechat_codex::validate_config(&response)?;
     }
-    // Read the effective configuration only for managed role turns. Append to
-    // the user's own developer instructions; never replace them with our role
-    // guidance or write it to config.toml. Empty guidance clears a disabled role.
-    let developer_instructions = if req.role_policy.is_some() || req.host_instructions.is_some() {
-        let role = req.host_instructions.as_deref().unwrap_or("");
+    // Read the effective configuration for role/host instructions (and for
+    // forked read-only runs so `web_search` defaults match a bypass parent).
+    // Append to the user's own developer instructions; never replace them or
+    // write them to config.toml. Empty guidance clears a disabled role.
+    let mut preserve_live_web_search = false;
+    let developer_instructions = if req.role_policy.is_some() || req.host_instructions.is_some() || forked_side_read_only {
         let cfg_started = Instant::now();
         let key = server.request("config/read", json!({
             "cwd": req.workspace.to_string_lossy(), "includeLayers": false,
@@ -2575,9 +2577,24 @@ async fn handshake_and_start(
             .perf
             .config_read_ms
             .saturating_add(cfg_started.elapsed().as_millis() as u64);
-        Some(append_host_instructions(config.pointer("/config/developer_instructions").and_then(Value::as_str), role))
+        if forked_side_read_only
+            && super::sidechat::parent_permission(&core.run_id).as_deref() == Some("bypass")
+            && config.pointer("/config/web_search").is_none_or(Value::is_null)
+        {
+            // A bypass (`danger-full-access`) parent defaults `web_search` to
+            // `"live"` (`external_web_access: true`) when unconfigured; keep the
+            // same tool schema under the forked read-only sandbox so the prompt
+            // cache prefix matches byte-for-byte.
+            preserve_live_web_search = true;
+        }
+        if req.role_policy.is_some() || req.host_instructions.is_some() {
+            let role = req.host_instructions.as_deref().unwrap_or("");
+            Some(append_host_instructions(config.pointer("/config/developer_instructions").and_then(Value::as_str), role))
+        } else {
+            None
+        }
     } else { None };
-    if !codex_read_only::requested(req) && !side_read_only {
+    if !codex_read_only::requested(req) && !strict_side_read_only {
         // A cold server can fall back to metadata with a 272K cap if the
         // provider catalog is temporarily unavailable. Give this same server
         // a chance to load it before thread startup resolves the context window.
@@ -2651,8 +2668,10 @@ async fn handshake_and_start(
     if let Some(instructions) = developer_instructions {
         params["developerInstructions"] = json!(instructions);
     }
-    if side_read_only {
+    if strict_side_read_only {
         sidechat_codex::apply_thread_read_only(&mut params);
+    } else if forked_side_read_only {
+        sidechat_codex::apply_forked_thread_read_only(&mut params);
     }
     if codex_read_only::requested(req) {
         params["ephemeral"] = json!(true);
@@ -2668,6 +2687,7 @@ async fn handshake_and_start(
         for (key, value) in [
             ("model_reasoning_effort", req.effort.as_deref()),
             ("service_tier", req.service_tier.as_deref()),
+            ("web_search", preserve_live_web_search.then_some("live")),
         ] {
             if let Some(value) = value {
                 if let Some(obj) = params.as_object_mut() {
@@ -2742,7 +2762,11 @@ async fn handshake_and_start(
     // Adopt the newly created branch before a capability failure so its
     // transcript remains owned/hidden and can be reclaimed on every exit.
     let side_needs_goal_clear = if side_run {
-        if side_read_only { sidechat_codex::validate_thread(&result)?; }
+        if strict_side_read_only {
+            sidechat_codex::validate_thread(&result)?;
+        } else if forked_side_read_only {
+            sidechat_codex::validate_forked_read_only_thread(&result)?;
+        }
         sidechat_codex::requires_goal_clear(&result, super::sidechat::is_ephemeral_run_id(&core.run_id))?
     } else { false };
     if side_needs_goal_clear {
@@ -2782,8 +2806,10 @@ async fn handshake_and_start(
         verify_plan_item(server, core, state, view, &thread_id, check, killed).await?;
     }
     let mut turn_params = json!({ "threadId": thread_id, "input": turn_input(req) });
-    if codex_read_only::requested(req) || side_read_only {
+    if codex_read_only::requested(req) || strict_side_read_only {
         sidechat_codex::apply_turn_read_only(&mut turn_params);
+    } else if forked_side_read_only {
+        sidechat_codex::apply_forked_turn_read_only(&mut turn_params);
     }
     if let Some(check) = decision {
         // Approve → one execution turn (mode "default"); RequestChanges → a

@@ -77,6 +77,9 @@ interface ForkSelection {
   model: string | null;
   effort: string | null;
   providerId: string | null;
+  parentPermission?: ComposerPermission | null;
+  claudeUltracode?: boolean | null;
+  codexServiceTierOverride?: string | null;
 }
 
 export interface SidechatState {
@@ -229,6 +232,9 @@ export interface SidechatStore {
     model?: string | null;
     effort?: string | null;
     providerId?: string | null;
+    parentPermission?: ComposerPermission | null;
+    claudeUltracode?: boolean | null;
+    codexServiceTierOverride?: string | null;
   }) => Promise<void>;
 
   stopBtw: (sessionKey: string) => Promise<void>;
@@ -248,6 +254,8 @@ export interface SidechatStore {
     effort?: string | null;
     providerId?: string | null;
     parentPermission?: ComposerPermission;
+    claudeUltracode?: boolean | null;
+    codexServiceTierOverride?: string | null;
   }) => Promise<void>;
 
   toggleSidechat: (args: {
@@ -277,6 +285,8 @@ export interface SidechatStore {
     effort?: string | null;
     providerId?: string | null;
     parentPermission?: ComposerPermission;
+    claudeUltracode?: boolean | null;
+    codexServiceTierOverride?: string | null;
     /** Host-owned read-only discussions must never replace a running turn. */
     strictBusy?: boolean;
     requestedRunId?: string;
@@ -306,6 +316,9 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
     model,
     effort,
     providerId,
+    parentPermission,
+    claudeUltracode,
+    codexServiceTierOverride,
   }) => {
     const trimmed = question.trim();
     if (!trimmed && images.length === 0) return;
@@ -351,7 +364,7 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
     }));
 
     try {
-      const fallbackTranscript = buildFallbackTranscript(parentMessages);
+      const fallbackTranscript = parentSessionId ? null : buildFallbackTranscript(parentMessages);
       const res = await ipc.sendSideMessage({
         engine,
         workspacePath,
@@ -364,6 +377,9 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
         model: model ?? null,
         effort: effort ?? null,
         providerId: providerId ?? null,
+        ...(parentPermission !== undefined ? { parentPermission } : {}),
+        ...(claudeUltracode !== undefined ? { claudeUltracode } : {}),
+        ...(codexServiceTierOverride !== undefined ? { codexServiceTierOverride } : {}),
         runId,
       });
       onAccepted?.();
@@ -540,6 +556,8 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
     effort,
     providerId,
     parentPermission,
+    claudeUltracode,
+    codexServiceTierOverride,
   }) => {
     set((s) => {
       const existing = s.sidechatBySession[sessionKey];
@@ -588,6 +606,8 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
         effort,
         providerId,
         parentPermission,
+        claudeUltracode,
+        codexServiceTierOverride,
       });
     } else onAccepted?.();
   },
@@ -755,6 +775,8 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
     effort,
     providerId,
     parentPermission,
+    claudeUltracode,
+    codexServiceTierOverride,
     strictBusy,
     requestedRunId,
   }) => {
@@ -817,7 +839,14 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
     const latest = get().sidechatBySession[sessionKey] ?? current;
     const effectiveParentId = latest?.sideSessionId ? latest.parentSessionId : parentSessionId ?? latest?.parentSessionId ?? null;
     const existingSideId = latest?.sideSessionId ?? null;
-    const inherited = { model: model ?? null, effort: effort ?? null, providerId: providerId ?? null };
+    const inherited: ForkSelection = {
+      model: model ?? null,
+      effort: effort ?? null,
+      providerId: providerId ?? null,
+      ...(parentPermission !== undefined ? { parentPermission } : {}),
+      ...(claudeUltracode !== undefined ? { claudeUltracode } : {}),
+      ...(codexServiceTierOverride !== undefined ? { codexServiceTierOverride } : {}),
+    };
     const selection = existingSideId ? latest?.forkSelection ?? inherited : inherited;
 
     sideRunRouting.set(runId, { kind: "sidechat", sessionKey });

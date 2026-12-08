@@ -50,9 +50,13 @@ struct SideRun {
 
 impl SideRun {
     fn new(engine: &str, workspace: &str, read_only: bool, ephemeral: bool) -> Self {
+        Self::with_parent(engine, workspace, read_only, ephemeral, Some(uuid::Uuid::new_v4().to_string()))
+    }
+
+    fn with_parent(engine: &str, workspace: &str, read_only: bool, ephemeral: bool, parent_session_id: Option<String>) -> Self {
         let id = format!("{}{}", if ephemeral { "btw-" } else { "sidechat-" }, uuid::Uuid::new_v4());
         let owner = crate::engine::sidechat::SideSessionOwner {
-            engine: engine.into(), workspace_path: workspace.into(), parent_session_id: Some(uuid::Uuid::new_v4().to_string()),
+            engine: engine.into(), workspace_path: workspace.into(), parent_session_id,
         };
         crate::engine::sidechat::begin_run(&id, owner.clone(), None, read_only, None).unwrap();
         Self { id, owner, session: uuid::Uuid::new_v4().to_string() }
@@ -71,9 +75,11 @@ impl Drop for SideRun {
 }
 
 #[test]
-fn sidechat_admission_requires_executable_mode_and_matching_native_owner() {
+fn sidechat_admission_requires_executable_mode_for_unparented_and_mounts_all_forks_for_cache_prefix() {
     let (relay, _) = fixture();
     for engine in ["claude", "codex", "agy", "cursor"] {
+        // Unparented side runs have no parent cache prefix to mirror: only
+        // executable runs in a self-update workspace mount the host bridge.
         for (workspace, read_only, ephemeral, allowed) in [
             ("G:\\ccgui-custom", false, false, true),
             ("G:\\ccgui-custom\\src-tauri", false, false, true),
@@ -81,9 +87,24 @@ fn sidechat_admission_requires_executable_mode_and_matching_native_owner() {
             ("G:\\ccgui-custom", false, true, false),
             ("G:\\another-project", false, false, false),
         ] {
+            let run = SideRun::with_parent(engine, workspace, read_only, ephemeral, None);
+            let token = run.register(&relay, None).unwrap();
+            assert_eq!(token.is_some(), allowed, "unparented {engine}, {workspace}, read_only={read_only}, ephemeral={ephemeral}");
+            relay.finish(&run.id);
+        }
+        // Forked `/btw` and `/sidechat` runs ALWAYS mount the host MCP server so
+        // their tool schema & MCP instructions match the parent's cache prefix.
+        for (workspace, read_only, ephemeral) in [
+            ("G:\\ccgui-custom", false, false),
+            ("G:\\ccgui-custom", true, false),
+            ("G:\\ccgui-custom", true, true),
+            ("G:\\another-project", false, false),
+            ("G:\\another-project", true, false),
+            ("G:\\another-project", true, true),
+        ] {
             let run = SideRun::new(engine, workspace, read_only, ephemeral);
             let token = run.register(&relay, None).unwrap();
-            assert_eq!(token.is_some(), allowed, "{engine}, {workspace}, read_only={read_only}, ephemeral={ephemeral}");
+            assert!(token.is_some(), "forked {engine}, {workspace}, read_only={read_only}, ephemeral={ephemeral}");
             relay.finish(&run.id);
         }
     }
@@ -96,6 +117,62 @@ fn sidechat_admission_requires_executable_mode_and_matching_native_owner() {
     crate::engine::sidechat::finish_run(&run.id);
     assert!(run.register(&relay, None).unwrap().is_none());
     assert!(relay.inner.lock().runs.is_empty());
+}
+
+#[tokio::test]
+async fn forked_sidechat_and_btw_mirror_parent_mcp_schema_while_blocking_runtime_calls() {
+    use rmcp::ServerHandler;
+    for (workspace, read_only, ephemeral, allow_self_update_call) in [
+        ("G:\\ccgui-custom", true, true, false),
+        ("G:\\ccgui-custom", true, false, false),
+        ("G:\\ccgui-custom", false, false, true),
+        ("G:\\another-project", true, true, false),
+        ("G:\\another-project", false, false, false),
+    ] {
+        let (relay, mut events) = fixture();
+        let parent_token = relay.register("parent-main-run", "claude", Some("parent-sid"), workspace).unwrap();
+        let parent_caps = relay.dispatch(&parent_token, "get_host_capabilities".into(), json!({})).await.unwrap();
+
+        let run = SideRun::new("claude", workspace, read_only, ephemeral);
+        let side_token = run.register(&relay, run.owner.parent_session_id.as_deref()).unwrap().unwrap();
+        let side_caps = relay.dispatch(&side_token, "get_host_capabilities".into(), json!({})).await.unwrap();
+
+        // Advertised MCP capabilities, tool list, and server instructions must
+        // match the parent byte-for-byte so the prompt cache prefix never breaks.
+        assert_eq!(side_caps, parent_caps, "capabilities mismatch for {workspace} ro={read_only} eph={ephemeral}");
+        let parent_server = mcp::server_with_capabilities(
+            RelayClient::new("http://127.0.0.1:12345/host-chat", uuid::Uuid::new_v4().to_string()).unwrap(),
+            Ok(parent_caps),
+        ).unwrap();
+        let side_server = mcp::server_with_capabilities(
+            RelayClient::new("http://127.0.0.1:12345/host-chat", uuid::Uuid::new_v4().to_string()).unwrap(),
+            Ok(side_caps),
+        ).unwrap();
+        let mut parent_tools: Vec<String> = parent_server.visible_tools().list_all().into_iter().map(|t| t.name.to_string()).collect();
+        let mut side_tools: Vec<String> = side_server.visible_tools().list_all().into_iter().map(|t| t.name.to_string()).collect();
+        parent_tools.sort();
+        side_tools.sort();
+        assert_eq!(side_tools, parent_tools);
+        assert_eq!(side_server.get_info().instructions, parent_server.get_info().instructions);
+
+        // Runtime enforcement: non-self-update methods are ALWAYS forbidden.
+        for method in ["list_chats", "list_plugins", "get_workspace_organization", "task_list"] {
+            assert_eq!(
+                relay.dispatch(&side_token, method.into(), json!({})).await.unwrap_err().status,
+                StatusCode::FORBIDDEN,
+            );
+        }
+        // Self-update methods are forbidden for /btw, read-only /sidechat, and
+        // any workspace that does not allow self-update.
+        if !allow_self_update_call {
+            assert_eq!(
+                relay.dispatch(&side_token, "get_self_update_status".into(), json!({})).await.unwrap_err().status,
+                StatusCode::FORBIDDEN,
+            );
+            assert!(events.try_recv().is_err());
+        }
+        relay.finish(&run.id);
+    }
 }
 
 async fn coordinate_owner(relay: &Arc<Relay>, events: &mut mpsc::UnboundedReceiver<RelayEvent>, token: &str) -> crate::live_update::channel::Owner {
