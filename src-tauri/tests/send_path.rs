@@ -127,7 +127,7 @@ async fn fixed_instructions_claude_discussion_keeps_read_only_flags() {
         "runId":run,"fixedInstructions":{"version":"chat-v1","text":"DISCUSSION_FIXED_POLICY"}
     })).unwrap();
     engine::send_side_message(app.state::<AppState>(), "claude".into(), workspace, None, None, "read-only-question".into(),
-        None, false, None, Some("opus".into()), None, None, Some(run.into()), None).await.unwrap();
+        None, false, None, Some("opus".into()), None, None, Some(run.into()), None, None, None, None).await.unwrap();
     wait_for_settlement(&app, &events).await;
     let system = std::fs::read_to_string(fixture.root().join("ws/claude-system.txt")).unwrap();
     assert_eq!(system.matches("DISCUSSION_FIXED_POLICY").count(), 1);
@@ -137,6 +137,364 @@ async fn fixed_instructions_claude_discussion_keeps_read_only_flags() {
     assert!(!args.iter().any(|arg| arg == "--dangerously-skip-permissions"));
     let input = std::fs::read_to_string(fixture.root().join("ws/claude-tasks.ndjson")).unwrap();
     assert!(input.contains("read-only-question") && !input.contains("DISCUSSION_FIXED_POLICY"));
+}
+
+#[tokio::test]
+async fn claude_sidechat_uses_the_parent_channel_and_its_native_history() {
+    let fixture = TestHarness::new().unwrap();
+    let bin = write_fake_cli(&fixture, "claude", false);
+    let side_id = uuid::Uuid::new_v4().to_string();
+    let script = std::fs::read_to_string(&bin).unwrap();
+    std::fs::write(&bin, script.replace("fake-session-123", &side_id)).unwrap();
+    let workspace = fixture.root().join("ws").to_string_lossy().into_owned();
+    let parent = "sidechat-parent";
+    let channel = "parent-claude-channel";
+    let channel_home = fixture.root().join("custom-claude");
+    let project_dir = channel_home.join("projects/fixture");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let source = project_dir.join(format!("{parent}.jsonl"));
+    let original = "{\"type\":\"user\"}\n";
+    std::fs::write(&source, original).unwrap();
+    let local = ccgui_next_lib::config::LOCAL_PROVIDER_ID;
+    std::fs::write(
+        fixture.root().join(".ccgui-next/config.json"),
+        serde_json::json!({ "claude": { "current": local, "providers": {
+            (channel): { "name": "Parent", "env": { "CLAUDE_CONFIG_DIR": channel_home } }
+        }}}).to_string(),
+    ).unwrap();
+    std::fs::write(
+        fixture.root().join(".ccgui-next/settings.json"),
+        serde_json::json!({ "leaderClaudeAccount": local }).to_string(),
+    ).unwrap();
+    let (app, events) = build_app(&fixture);
+    let state = app.state::<AppState>();
+    state.db.remember_session_provider("claude", parent, channel, 1).unwrap();
+
+    engine::send_side_message(
+        app.state::<AppState>(), "claude".into(), workspace.clone(), Some(parent.into()), None,
+        "first side question".into(), None, false, Some("lossy fallback".into()),
+        Some("opus".into()), Some("high".into()), Some(local.into()), Some("sidechat-fork-first".into()), None,
+        Some("auto".into()), Some(true), None,
+    ).await.unwrap();
+    wait_for_settlement(&app, &events).await;
+    let args = haiku_cli_args(&fixture);
+    assert!(args.windows(2).any(|args| args == ["--resume", parent]));
+    assert!(args.iter().any(|arg| arg == "--fork-session"));
+    assert!(!args.iter().any(|arg| arg == "--tools"), "forked sidechat must keep native tools schema: {args:?}");
+    assert!(!args.iter().any(|arg| arg == "--strict-mcp-config"), "forked sidechat must keep ambient MCP schema: {args:?}");
+    let input = std::fs::read_to_string(fixture.root().join("ws/claude-tasks.ndjson")).unwrap();
+    assert!(!input.contains("lossy fallback"));
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+    let provider: String = state.db.0.lock().query_row(
+        "SELECT provider_id FROM session_providers WHERE engine='claude' AND session_id=?1",
+        [&side_id],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(provider, channel);
+    assert_eq!(
+        state.db.session_claude_ultracode(&side_id).unwrap(),
+        Some(true),
+        "adopted forked sidechat must persist parent ultracode flag"
+    );
+
+    std::fs::remove_file(&source).unwrap();
+    let error = engine::send_side_message(
+        app.state::<AppState>(), "claude".into(), workspace.clone(), Some(parent.into()), None,
+        "another side question".into(), None, false, Some("lossy fallback".into()),
+        Some("opus".into()), Some("high".into()), Some(local.into()), Some("sidechat-fork-missing".into()), None,
+        Some("auto".into()), None, None,
+    ).await.err().expect("a native fork with no source history must fail");
+    assert!(error.contains("parent history"), "{error}");
+    assert_eq!(leader_marks(&fixture).len(), 1);
+    engine::cleanup_side_session(
+        app.state::<AppState>(), "claude".into(), side_id, workspace, Some(parent.into()),
+    ).await.unwrap();
+}
+
+#[tokio::test]
+async fn claude_btw_and_forked_sidechat_match_parent_cache_prefix_and_keep_read_only_guards() {
+    if !in_coordinator_child("claude_btw_and_forked_sidechat_match_parent_cache_prefix_and_keep_read_only_guards") {
+        return;
+    }
+    let fixture = TestHarness::new().unwrap();
+    let bin = write_fake_cli(&fixture, "claude", false);
+    let base_script = std::fs::read_to_string(&bin).unwrap();
+    #[cfg(windows)]
+    let capture = "$settingsIdx = [Array]::IndexOf([string[]]$args, '--settings')\r\n$settingsText = if ($settingsIdx -ge 0) { [IO.File]::ReadAllText($args[$settingsIdx + 1]) } else { '' }\r\n[IO.File]::WriteAllText('claude-settings.json', $settingsText)\r\n";
+    #[cfg(unix)]
+    let capture = "settings_file=''\nfor a in \"$@\"; do if [ \"$prev_s\" = 1 ]; then settings_file=\"$a\"; prev_s=0; elif [ \"$a\" = '--settings' ]; then prev_s=1; fi; done\nif [ -n \"$settings_file\" ]; then cat \"$settings_file\" > claude-settings.json; else : > claude-settings.json; fi\n";
+    let patched = if cfg!(windows) {
+        format!("{capture}{base_script}")
+    } else {
+        format!("#!/bin/sh\n{capture}{}", base_script.strip_prefix("#!/bin/sh\n").unwrap())
+    };
+    let parent = format!("parent-cache-{}", uuid::Uuid::new_v4());
+    let btw_id = uuid::Uuid::new_v4().to_string();
+    let side_id = uuid::Uuid::new_v4().to_string();
+    std::fs::write(&bin, patched.replace("fake-session-123", &parent)).unwrap();
+
+    let workspace = fixture.root().join("ws").to_string_lossy().into_owned();
+    let channel = "parent-claude-channel";
+    let channel_home = fixture.root().join("custom-claude");
+    let project_dir = channel_home.join("projects/fixture");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let source = project_dir.join(format!("{parent}.jsonl"));
+    std::fs::write(&source, "{\"type\":\"user\"}\n").unwrap();
+    let local = ccgui_next_lib::config::LOCAL_PROVIDER_ID;
+    std::fs::write(
+        fixture.root().join(".ccgui-next/config.json"),
+        serde_json::json!({ "claude": { "current": local, "providers": {
+            (channel): { "name": "Parent", "env": { "CLAUDE_CONFIG_DIR": channel_home } }
+        }}}).to_string(),
+    ).unwrap();
+    let (app, events) = build_app(&fixture);
+    let state = app.state::<AppState>();
+    register_root_workspace(state.inner(), &workspace);
+    install_recording_coordinator(&app);
+    state.db.remember_session_provider("claude", &parent, channel, 1).unwrap();
+    state.db.remember_claude_ultracode(&parent, true, 1).unwrap();
+
+    // 1. Run parent main chat turn and capture its exact system prompt prefix.
+    engine::send_message(
+        app.state::<AppState>(), "claude".into(), workspace.clone(), Some(parent.clone()),
+        "main prompt".into(), None, Some("opus".into()), Some("high".into()),
+        Some("auto".into()), Some(channel.into()), Some("main-turn".into()),
+        None, Some(true), None, None,
+    ).await.unwrap();
+    wait_for_settlement(&app, &events).await;
+    let parent_system = std::fs::read_to_string(fixture.root().join("ws/claude-system.txt")).unwrap();
+    assert!(parent_system.contains("ccgui-html"), "parent system prompt should include presentation block");
+
+    // 2. Run /btw (`ephemeral=true`) with a different provider arg (`local`) and omitted ultracode:
+    //    must inherit parent channel, parent ultracode, exact system prompt, native tools & MCP,
+    //    and enforce read-only via `permissions.ask` without `disableAllHooks`.
+    std::fs::write(&bin, patched.replace("fake-session-123", &btw_id)).unwrap();
+    events.lock().unwrap().clear();
+    engine::send_side_message(
+        app.state::<AppState>(), "claude".into(), workspace.clone(), Some(parent.clone()), None,
+        "quick btw question".into(), None, true, Some("lossy fallback".into()),
+        Some("opus".into()), Some("high".into()), Some(local.into()),
+        Some("btw-cache-prefix".into()), None, Some("auto".into()), None, None,
+    ).await.unwrap();
+    wait_for_settlement(&app, &events).await;
+    let btw_system = std::fs::read_to_string(fixture.root().join("ws/claude-system.txt")).unwrap();
+    assert_eq!(btw_system, parent_system, "/btw system prompt must match parent byte-for-byte");
+    let btw_args = haiku_cli_args(&fixture);
+    assert!(btw_args.windows(2).any(|w| w == ["--resume", parent.as_str()]));
+    assert!(btw_args.iter().any(|a| a == "--fork-session"));
+    assert!(btw_args.iter().any(|a| a == "--no-session-persistence"));
+    assert!(btw_args.windows(2).any(|w| w == ["--permission-mode", "default"]));
+    assert!(btw_args.windows(2).any(|w| w == ["--permission-prompt-tool", "stdio"]));
+    assert!(btw_args.iter().any(|a| a == "--mcp-config"), "/btw must mount host ccgui MCP to match parent tools schema");
+    assert!(!btw_args.iter().any(|a| a == "--tools"));
+    assert!(!btw_args.iter().any(|a| a == "--strict-mcp-config"));
+    assert!(!btw_args.iter().any(|a| a == "--dangerously-skip-permissions"));
+    assert_eq!(btw_args.iter().filter(|a| *a == "--settings").count(), 1);
+    let btw_settings: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture.root().join("ws/claude-settings.json")).unwrap()
+    ).unwrap();
+    assert_eq!(btw_settings["ultracode"], true);
+    assert!(btw_settings.get("disableAllHooks").is_none());
+    let ask = btw_settings["permissions"]["ask"].as_array().expect("permissions.ask array");
+    assert!(ask.iter().any(|v| v == "Bash") && ask.iter().any(|v| v == "Edit") && ask.iter().any(|v| v == "mcp__*"));
+
+    // 3. Persistent read-only sidechat when parent is in `plan` mode keeps `--permission-mode plan`.
+    std::fs::write(&bin, patched.replace("fake-session-123", &side_id)).unwrap();
+    events.lock().unwrap().clear();
+    engine::send_side_message(
+        app.state::<AppState>(), "claude".into(), workspace.clone(), Some(parent.clone()), None,
+        "plan side question".into(), None, false, None,
+        Some("opus".into()), Some("high".into()), Some(local.into()),
+        Some("sidechat-plan-prefix".into()), None, Some("plan".into()), Some(true), None,
+    ).await.unwrap();
+    wait_for_settlement(&app, &events).await;
+    let plan_system = std::fs::read_to_string(fixture.root().join("ws/claude-system.txt")).unwrap();
+    assert_eq!(plan_system, parent_system);
+    let plan_args = haiku_cli_args(&fixture);
+    assert!(plan_args.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+    assert!(!plan_args.iter().any(|a| a == "--no-session-persistence"));
+    assert!(!plan_args.iter().any(|a| a == "--tools"));
+    assert!(!plan_args.iter().any(|a| a == "--strict-mcp-config"));
+
+    // 4. /btw must fail loudly when parent history is absent (no silent lossy fallback).
+    std::fs::remove_file(&source).unwrap();
+    let error = engine::send_side_message(
+        app.state::<AppState>(), "claude".into(), workspace.clone(), Some(parent.clone()), None,
+        "btw missing parent".into(), None, true, Some("lossy fallback".into()),
+        Some("opus".into()), Some("high".into()), Some(local.into()),
+        Some("btw-missing-parent".into()), None, Some("auto".into()), None, None,
+    ).await.err().expect("/btw with missing parent history must fail closed");
+    assert!(error.contains("parent history"), "{error}");
+    engine::cleanup_side_session(
+        app.state::<AppState>(), "claude".into(), side_id, workspace, Some(parent),
+    ).await.unwrap();
+}
+
+#[tokio::test]
+async fn sidechat_does_not_start_a_new_agy_or_cursor_thread_when_the_native_fork_is_missing() {
+    let fixture = TestHarness::new().unwrap();
+    let workspace = fixture.root().join("ws").to_string_lossy().into_owned();
+    let (app, events) = build_app(&fixture);
+    let parent = uuid::Uuid::new_v4().to_string();
+    for ephemeral in [false, true] {
+        for (engine, missing) in [("agy", "parent conversation file not found"), ("cursor", "parent chat store.db not found")] {
+            let kind = if ephemeral { "btw" } else { "sidechat" };
+            let error = engine::send_side_message(
+                app.state::<AppState>(), engine.into(), workspace.clone(), Some(parent.clone()), None,
+                "side question".into(), None, ephemeral, Some("lossy fallback".into()),
+                None, None, None, Some(format!("sidechat-missing-{kind}-{engine}")), None,
+                None, None, None,
+            ).await.err().expect("a native fork with no source history must fail");
+            assert!(error.contains(missing), "{error}");
+        }
+    }
+    assert!(events.lock().unwrap().is_empty());
+    assert!(app.state::<AppState>().processes.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn codex_sidechat_asks_the_native_server_to_fork_without_a_local_index_entry() {
+    let fixture = TestHarness::new().unwrap();
+    write_fake_codex_responses(&fixture, vec![
+        ("thread/fork", vec![serde_json::json!({
+            "id": REPLY_ID, "error": { "code": -32602, "message": "parent thread unavailable" }
+        })]),
+    ]);
+    let workspace = fixture.root().join("ws").to_string_lossy().into_owned();
+    let (app, events) = build_app(&fixture);
+    let parent = "unindexed-parent";
+    for (ephemeral, run_id, permission) in [
+        (false, "sidechat-codex-fork", Some("bypass".into())),
+        (true, "sidechat-codex-btw-fork", None),
+    ] {
+        events.lock().unwrap().clear();
+        engine::send_side_message(
+            app.state::<AppState>(), "codex".into(), workspace.clone(), Some(parent.into()), None,
+            "side question".into(), None, ephemeral, Some("lossy fallback".into()),
+            Some("gpt-6".into()), None, None, Some(run_id.into()), permission,
+            Some("bypass".into()), None, None,
+        ).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let settled = events.lock().unwrap().iter().any(|event| event["kind"] == "error")
+                && app.state::<AppState>().processes.0.lock().unwrap().is_empty();
+            if settled { break; }
+            assert!(std::time::Instant::now() < deadline, "native fork error did not settle");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    let requests = fake_requests(&fixture);
+    let forks: Vec<_> = requests.iter().filter(|request| request["method"] == "thread/fork").collect();
+    assert_eq!(forks.len(), 2);
+    assert_eq!(forks[0]["params"]["threadId"], parent);
+    assert_eq!(forks[0]["params"]["excludeTurns"], true);
+    assert_eq!(forks[1]["params"]["threadId"], parent);
+    assert_eq!(forks[1]["params"]["ephemeral"], true);
+    assert!(!requests.iter().any(|request| request["method"] == "thread/start" || request["method"] == "turn/start"));
+}
+
+#[tokio::test]
+async fn codex_btw_and_forked_sidechat_match_parent_cache_prefix_and_sandbox() {
+    if !in_coordinator_child("codex_btw_and_forked_sidechat_match_parent_cache_prefix_and_sandbox") {
+        return;
+    }
+    let fixture = TestHarness::new().unwrap();
+    let forked_id = format!("forked-codex-{}", uuid::Uuid::new_v4());
+    let config_resp = serde_json::json!({
+        "id": REPLY_ID,
+        "result": {
+            "config": {
+                "web_search": null,
+                "mcp_servers": { "fastctx": { "command": "fastctx" } }
+            }
+        }
+    });
+    write_fake_codex_responses(&fixture, vec![("config/read", vec![config_resp.clone()])]);
+    let workspace = fixture.root().join("ws").to_string_lossy().into_owned();
+    let (app, events) = build_app(&fixture);
+    register_root_workspace(app.state::<AppState>().inner(), &workspace);
+    install_recording_coordinator(&app);
+
+    // 1. Main parent turn with bypass + priority tier -> capture exact developerInstructions.
+    engine::send_message(
+        app.state::<AppState>(), "codex".into(), workspace.clone(), None,
+        "parent turn".into(), None, Some("gpt-6".into()), Some("high".into()),
+        Some("bypass".into()), None, Some("codex-parent-turn".into()),
+        None, None, None, Some("priority".into()),
+    ).await.unwrap();
+    wait_for_settlement(&app, &events).await;
+    let parent_start = fake_requests(&fixture)
+        .into_iter()
+        .find(|r| r["method"] == "thread/start")
+        .expect("parent thread/start");
+    let parent_dev = parent_start["params"]["developerInstructions"]
+        .as_str()
+        .expect("parent developerInstructions")
+        .to_string();
+    assert!(parent_dev.contains("ccgui-html"));
+
+    // 2. Forked /btw from that bypass parent -> must preserve features, user MCP, ccgui MCP,
+    //    exact developerInstructions, priority tier, and web_search="live", while enforcing
+    //    readOnly sandbox + on-request approval on both thread/fork and turn/start.
+    write_fake_codex_responses(&fixture, vec![
+        ("config/read", vec![config_resp]),
+        ("thread/fork", vec![serde_json::json!({
+            "id": REPLY_ID,
+            "result": {
+                "thread": { "id": forked_id, "ephemeral": true },
+                "model": "gpt-6",
+                "reasoningEffort": "high",
+                "approvalPolicy": "on-request",
+                "sandbox": { "type": "readOnly", "networkAccess": false }
+            }
+        })]),
+        ("turn/start", vec![
+            serde_json::json!({"id": REPLY_ID, "result": {"turn": {"id": "forked-codex-turn"}}}),
+            serde_json::json!({"method": "item/agentMessage/delta", "params": {"threadId": forked_id, "turnId": "forked-codex-turn", "delta": "btw reply"}}),
+            serde_json::json!({"method": "turn/completed", "params": {"threadId": forked_id, "turn": {"id": "forked-codex-turn", "status": "completed"}}}),
+        ]),
+    ]);
+    events.lock().unwrap().clear();
+    let req_path = fixture.root().join("ws/codex-requests.ndjson");
+    let _ = std::fs::remove_file(&req_path);
+    engine::send_side_message(
+        app.state::<AppState>(), "codex".into(), workspace, Some("fake-codex-thread".into()), None,
+        "btw question".into(), None, true, Some("lossy fallback".into()),
+        Some("gpt-6".into()), Some("high".into()), None,
+        Some("btw-codex-prefix".into()), None,
+        Some("bypass".into()), None, Some("priority".into()),
+    ).await.unwrap();
+    wait_for_settlement(&app, &events).await;
+    let raw_args = std::fs::read_to_string(fixture.root().join("ws/codex-args.json")).unwrap();
+    #[cfg(windows)]
+    let codex_args: Vec<String> = serde_json::from_str(&raw_args).unwrap();
+    #[cfg(unix)]
+    let codex_args: Vec<String> = raw_args.lines().map(str::to_string).collect();
+    assert!(!codex_args.iter().any(|a| a.starts_with("features.") && a.ends_with("=false")),
+        "forked Codex must not disable features: {codex_args:?}");
+    assert!(!codex_args.iter().any(|a| a == "web_search=\"disabled\""),
+        "forked Codex must not disable web_search: {codex_args:?}");
+    assert!(!codex_args.iter().any(|a| a.contains("mcp_servers.fastctx.enabled=false")),
+        "forked Codex must not disable user MCP servers: {codex_args:?}");
+    assert!(codex_args.iter().any(|a| a.starts_with("mcp_servers.ccgui.command=")),
+        "forked Codex must mount host ccgui MCP to match parent schema: {codex_args:?}");
+    assert_codex_service_tier(&fixture, "priority");
+
+    let btw_requests = fake_requests(&fixture);
+    let fork = btw_requests.iter().find(|r| r["method"] == "thread/fork").expect("thread/fork");
+    assert_eq!(fork["params"]["threadId"], "fake-codex-thread");
+    assert_eq!(fork["params"]["excludeTurns"], true);
+    assert_eq!(fork["params"]["ephemeral"], true);
+    assert_eq!(fork["params"]["developerInstructions"], parent_dev);
+    assert_eq!(fork["params"]["model"], "gpt-6");
+    assert_eq!(fork["params"]["config"]["model_reasoning_effort"], "high");
+    assert_eq!(fork["params"]["config"]["service_tier"], "priority");
+    assert_eq!(fork["params"]["config"]["web_search"], "live");
+    assert_eq!(fork["params"]["sandbox"], "read-only");
+    assert_eq!(fork["params"]["approvalPolicy"], "on-request");
+    let turn = btw_requests.iter().find(|r| r["method"] == "turn/start").expect("turn/start");
+    assert_eq!(turn["params"]["approvalPolicy"], "on-request");
+    assert_eq!(turn["params"]["sandboxPolicy"], serde_json::json!({"type": "readOnly", "networkAccess": false}));
 }
 
 #[tokio::test]

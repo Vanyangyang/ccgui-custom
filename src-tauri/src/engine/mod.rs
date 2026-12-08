@@ -648,6 +648,7 @@ fn launch_additional_dirs(engine: &str, role_restricted: bool, dirs: Vec<String>
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_launch(
     engine: &str,
     workspace_path: &str,
@@ -666,6 +667,7 @@ fn prepare_launch(
     claude_ultracode: Option<bool>,
     codex_service_tier_override: Option<String>,
     role_policy: Option<role_policy::NativeRolePolicy>,
+    claude_fork_read_only: bool,
 ) -> Result<Launch, String> {
     validate_codex_service_tier_override(engine, codex_service_tier_override.as_deref())?;
     let engine_impl = engine_by_id(engine).ok_or_else(|| format!("unknown engine: {engine}"))?;
@@ -805,6 +807,11 @@ fn prepare_launch(
         build_req.provider_id = Some(claude_profile.as_ref().map_or(
             crate::config::LOCAL_PROVIDER_ID.to_owned(), |profile| profile.id.clone(),
         ));
+        // Forked read-only Claude merges ultracode and permissions.ask into one
+        // `--settings` overlay below so the CLI never sees duplicate flags.
+        if claude_fork_read_only {
+            build_req.claude_ultracode = None;
+        }
         engine_impl.build_command_with_host_chat(&build_req, &bin, host_chat_server)?
     } else if engine == "claude" && provider.is_some() {
         // The channel stages the single --settings overlay, including this switch.
@@ -833,7 +840,16 @@ fn prepare_launch(
     };
     let configured = match (engine, provider.as_ref()) {
         ("claude", Some(provider)) => {
-            claude_channel::apply(&mut built, provider, &channel_env, &req)
+            claude_channel::apply(&mut built, provider, &channel_env, &req).and_then(|()| {
+                if claude_fork_read_only {
+                    claude_channel::apply_fork_read_only_settings(&mut built, req.claude_ultracode)
+                } else {
+                    Ok(())
+                }
+            })
+        }
+        ("claude", None) if claude_fork_read_only => {
+            claude_channel::apply_fork_read_only_settings(&mut built, req.claude_ultracode)
         }
         ("kimi", Some(_)) => kimi::apply_channel(&mut built.command, &channel_env, &req),
         ("codex", Some(provider)) => {
@@ -1384,6 +1400,11 @@ async fn send_reserved(
     // or remote CLIs. Tool constraints restrict execution, not collaboration. The relay separately
     // admits executable Sidechat with only the self-development tool scope.
     let is_side_run = sidechat::is_side_run_id(&run_id);
+    let claude_side_owner = if is_side_run && engine == "claude" {
+        Some(sidechat::run_owner(&run_id)?)
+    } else {
+        None
+    };
     let auto_role_isolation = crate::collaboration_policy::auto_native_role_isolation();
     let local_gui_chat = matches!(engine.as_str(), "claude" | "codex" | "agy" | "cursor")
         && wsl_tp.is_none()
@@ -1453,6 +1474,11 @@ async fn send_reserved(
         && engine == "claude"
         && role_policy.is_some()
         && claude_ultracode == Some(true);
+    let strict_read_only_side = is_side_run && sidechat::is_unparented_read_only_run(&run_id);
+    let forked_read_only_claude =
+        is_side_run && engine == "claude" && sidechat::is_forked_read_only_run(&run_id);
+    let forked_local_side =
+        local_gui_chat && is_side_run && sidechat::has_parent_session(&run_id);
     let mut launch = prepare_launch(
         &engine,
         &native_workspace,
@@ -1471,28 +1497,39 @@ async fn send_reserved(
         allowed_tools,
         wsl_tp.is_some(),
         host_chat_server.as_ref(),
-        // The read-only side branch and role-isolated runs install one
-        // host-owned restrictions overlay below. Do not create an earlier
-        // inline ultracode overlay.
-        if (is_side_run && engine == "claude" && sidechat::is_read_only_run(&run_id)) || role_policy.is_some() { None } else { claude_ultracode }, codex_service_tier_override,
+        // Unparented read-only side runs and role-isolated runs install one
+        // host-owned restrictions overlay below. Forked read-only Claude runs
+        // keep the parent's ultracode setting intact inside their single overlay.
+        if (strict_read_only_side && engine == "claude") || role_policy.is_some() { None } else { claude_ultracode }, codex_service_tier_override,
         role_policy,
+        forked_read_only_claude,
     )?;
     let claude_profile = launch.claude_profile.clone();
-    if is_side_run && engine == "claude" {
+    if let Some(owner) = claude_side_owner {
         let ephemeral = sidechat::is_ephemeral_run_id(&run_id);
-        let fork_session = launch
+        let fork_source = launch
             .req
             .session_id
             .as_deref()
-            .is_some_and(|sid| ephemeral || !sidechat::is_hidden_session("claude", sid));
-        if sidechat::is_read_only_run(&run_id) || ephemeral {
+            .filter(|sid| owner.parent_session_id.as_deref() == Some(*sid));
+        if let Some(source) = fork_source {
+            if wsl_tp.is_none()
+                && !sidechat::claude_fork_history_exists(&launch.built.command, &launch.req.workspace, source)
+            {
+                cleanup_staged_files(&launch.built.cleanup_files);
+                if let Some(restore) = &launch.built.mcp_restore { restore.restore(); }
+                return Err("Claude could not find the parent history in the current channel for a native Sidechat fork".into());
+            }
+        }
+        let fork_session = fork_source.is_some();
+        if strict_read_only_side {
             if let Err(error) = claude_channel::restrict_read_only(&mut launch.built) {
                 cleanup_staged_files(&launch.built.cleanup_files);
                 if let Some(restore) = &launch.built.mcp_restore { restore.restore(); }
                 return Err(error);
             }
         }
-        sidechat::apply_claude_flags(&mut launch.built.command, fork_session, ephemeral, sidechat::is_read_only_run(&run_id));
+        sidechat::apply_claude_flags(&mut launch.built.command, fork_session, ephemeral, strict_read_only_side);
         if fork_session {
             launch.built.preassigned_session_id = None;
             launch.req.session_id = None;
@@ -1507,31 +1544,61 @@ async fn send_reserved(
         claude_haiku_assist::apply(&mut launch.built.command);
     }
     {
-        let instructions = if !ordinary_local_chat {
-            Ok(None)
-        } else if detached_worker {
+        let forked_parent_sid = forked_local_side
+            .then(|| sidechat::parent_session_id(&run_id))
+            .flatten();
+        let forked_parent_used_worker = forked_parent_sid.as_deref().is_some_and(|parent_sid| {
+            crate::worker_host::enabled()
+                && crate::leader::validate_host_worker_session(
+                    &state.db,
+                    &engine,
+                    Some(parent_sid),
+                )
+                .is_ok()
+        });
+        let forked_parent_profile = (!forked_parent_used_worker)
+            .then(|| {
+                forked_parent_sid
+                    .as_deref()
+                    .map(|sid| crate::leader::parent_presentation_profile(&engine, sid, &workspace_path))
+            })
+            .flatten();
+        let instructions = if ordinary_local_chat {
+            if detached_worker {
+                Ok(crate::host_chat::worker_task_instructions())
+            } else {
+                crate::leader::prepare_run(
+                    &state.db,
+                    &run_id,
+                    &engine,
+                    launch.req.session_id.as_deref(),
+                    &workspace_path,
+                    launch.req.permission.as_deref(),
+                )
+            }
+        } else if forked_parent_used_worker {
             Ok(crate::host_chat::worker_task_instructions())
+        } else if let Some(profile) = &forked_parent_profile {
+            Ok(profile.instructions.clone())
         } else {
-            crate::leader::prepare_run(
-                &state.db,
-                &run_id,
-                &engine,
-                launch.req.session_id.as_deref(),
-                &workspace_path,
-                launch.req.permission.as_deref(),
-            )
+            Ok(None)
         };
         if ordinary_local_chat && !detached_worker && instructions.is_ok() {
             leader_registered.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         let instructions = instructions.and_then(|instructions| {
             let plugin = plugin_instructions::lookup(
-                &state.db, &run_id, &engine, &workspace_path, launch.req.session_id.as_deref(),
+                &state.db,
+                &run_id,
+                &engine,
+                &workspace_path,
+                forked_parent_sid.as_deref().or(launch.req.session_id.as_deref()),
             )?;
             if plugin.is_some() && (wsl_tp.is_some() || !(ordinary_local_chat || is_side_run)) {
                 return Err("Plugin fixed instructions require a local chat or native discussion".into());
             }
-            let workspace_routing = if ordinary_local_chat {
+            let mirror_parent_prefix = ordinary_local_chat || forked_parent_sid.is_some();
+            let workspace_routing = if mirror_parent_prefix {
                 crate::workspace_projects::routing_instructions_for_engine(
                     &state.db,
                     &workspace_path,
@@ -1544,14 +1611,23 @@ async fn send_reserved(
                 crate::chat_groups::roster_instructions(
                     &state.db, &engine, launch.req.session_id.as_deref(), &workspace_path,
                 )?
+            } else if let Some(parent_sid) = forked_parent_sid.as_deref().filter(|_| !forked_parent_used_worker) {
+                crate::chat_groups::roster_instructions(
+                    &state.db, &engine, Some(parent_sid), &workspace_path,
+                )?
             } else {
                 None
             };
-            let presented = if crate::leader::is_managed_child(&run_id) {
-                host_instructions::with_collaborator_presentation(&engine, ordinary_local_chat, instructions)
+            let collaborator_presentation = crate::leader::is_managed_child(&run_id)
+                || forked_parent_profile
+                    .as_ref()
+                    .is_some_and(|profile| profile.is_managed_child);
+            let presented = if collaborator_presentation {
+                host_instructions::with_collaborator_presentation(&engine, mirror_parent_prefix, instructions)
             } else {
-                host_instructions::with_chat_presentation(&engine, ordinary_local_chat, instructions)
+                host_instructions::with_chat_presentation(&engine, mirror_parent_prefix, instructions)
             };
+            let plugin_for_cursor = plugin.clone();
             let instructions = role_policy::with_instructions(&engine, launch.req.role_policy, host_instructions::with_group_roster(
                 host_instructions::with_plugin_instructions(
                     host_instructions::with_workspace_routing(
@@ -1571,7 +1647,16 @@ async fn send_reserved(
                     agy::append_host_instructions(&mut launch.built, text)?;
                 }
             } else if engine == "cursor" {
-                if let Some(text) = instructions.as_deref() {
+                // Cursor prepends host instructions onto the new user message
+                // (`stdin_payload`), not the system prompt; forked side runs
+                // keep the prior prefix untouched in `store.db` and only carry
+                // plugin fixed instructions when present.
+                let cursor_text = if is_side_run {
+                    plugin_for_cursor.as_deref()
+                } else {
+                    instructions.as_deref()
+                };
+                if let Some(text) = cursor_text {
                     cursor::append_host_instructions(&mut launch.built, text)?;
                 }
             }
@@ -1724,7 +1809,7 @@ async fn send_reserved(
     let _live_profile = if let Some(profile) = claude_profile.as_ref() {
         let ready = async {
             let route = crate::claude_profiles::verify_send(profile, &launch.req.workspace, &launch.bin).await?;
-            if launch.req.session_id.is_none() {
+            if launch.req.session_id.is_none() && !sidechat::is_ephemeral_run_id(&run_id) {
                 let id = uuid::Uuid::new_v4().to_string();
                 command.args(["--session-id", &id]);
                 state.db.remember_session_provider("claude", &id, &profile.id, request_started_at)?;
@@ -2088,6 +2173,9 @@ pub(crate) async fn send_side_message_inner(
     provider_id: Option<String>,
     run_id: Option<String>,
     permission: Option<String>,
+    parent_permission: Option<String>,
+    claude_ultracode: Option<bool>,
+    codex_service_tier_override: Option<String>,
 ) -> Result<SendResult, String> {
     let _memory_foreground = crate::plugin_memory::foreground();
     crate::workspace_engine_access::ensure_workspace_engine_allowed(&state.db, &workspace_path, &engine)?;
@@ -2112,8 +2200,38 @@ pub(crate) async fn send_side_message_inner(
     if prompt.trim().is_empty() && image_paths.as_ref().is_none_or(Vec::is_empty) {
         return Err("Sidechat question is empty".into());
     }
+    if [&parent_session_id, &side_session_id].iter().any(|id| {
+        id.as_deref()
+            .map(str::trim)
+            .is_some_and(|id| !id.is_empty() && !sidechat::is_safe_session_id(id))
+    }) {
+        return Err("Invalid native Sidechat session ID".into());
+    }
+    let parent_session_id = parent_session_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| sidechat::is_safe_session_id(s));
+    let side_session_id = side_session_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| sidechat::is_safe_session_id(s));
+    if ephemeral && side_session_id.is_some() {
+        return Err("An ephemeral side question cannot resume a persistent Sidechat session".into());
+    }
+    let has_parent = parent_session_id.is_some();
+    let native_fork = has_parent && side_session_id.is_none();
     let read_only = permission.is_none();
-    let permission = Some(sidechat::resolve_side_permission(&engine, ephemeral, permission.as_deref())?);
+    let effective_parent_permission = permission
+        .as_deref()
+        .or(parent_permission.as_deref())
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned);
+    let permission = Some(sidechat::resolve_side_permission_for_fork(
+        &engine,
+        ephemeral,
+        permission.as_deref(),
+        effective_parent_permission.as_deref(),
+        has_parent,
+    )?);
     let prefix = if ephemeral {
         sidechat::BTW_RUN_PREFIX
     } else {
@@ -2130,14 +2248,10 @@ pub(crate) async fn send_side_message_inner(
         }
         None => format!("{prefix}{}", uuid::Uuid::new_v4()),
     };
-    let parent_session_id = parent_session_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| sidechat::is_safe_session_id(s));
-    let side_session_id = side_session_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| sidechat::is_safe_session_id(s));
-    if ephemeral && side_session_id.is_some() {
-        return Err("An ephemeral side question cannot resume a persistent Sidechat session".into());
+    if native_fork && engine != "claude"
+        && wsl_transport::transport_for_workspace(&state.db, &workspace_path).is_some()
+    {
+        return Err(format!("Native {engine} Sidechat forks are unavailable in remote WSL workspaces"));
     }
     let owner = sidechat::SideSessionOwner {
         engine: engine.clone(), workspace_path: workspace_path.clone(), parent_session_id: parent_session_id.clone(),
@@ -2146,7 +2260,72 @@ pub(crate) async fn send_side_message_inner(
         sidechat::validate_session_owner(&owner, sid, Some(&state.db))?;
         if state.processes.get(sid).is_some_and(|e| !e.killed.load(std::sync::atomic::Ordering::SeqCst)) { return Err("Sidechat session is already running".into()); }
     }
-    sidechat::begin_run(&run_id, owner, Some(Arc::clone(&state.db)), read_only)?;
+    let provider_id = match parent_session_id.as_deref() {
+        Some(parent) => sidechat::inherited_fork_provider(
+            &state.db, &engine, side_session_id.as_deref().unwrap_or(parent), provider_id,
+        )?,
+        None => provider_id,
+    };
+    let resolved_claude_ultracode = if engine == "claude" {
+        if let Some(flag) = claude_ultracode {
+            Some(flag)
+        } else if let Some(source_sid) = side_session_id.as_deref().or(parent_session_id.as_deref()) {
+            let stored = crate::db::read_session_claude_ultracode(&state.db.0.lock(), source_sid)?;
+            Some(stored.unwrap_or_else(|| {
+                crate::settings::read_settings()
+                    .unwrap_or_default()
+                    .default_claude_ultracode
+            }))
+        } else {
+            Some(false)
+        }
+    } else {
+        Some(false)
+    };
+    let resolved_codex_tier = if engine == "codex" {
+        if let Some(tier) = codex_service_tier_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            Some(tier.to_owned())
+        } else if let Some(source_sid) = side_session_id.as_deref().or(parent_session_id.as_deref()) {
+            let stored_session = crate::db::codex_session_service_tier::resolve_child(
+                &state.db.0.lock(),
+                None,
+                Some(source_sid),
+            )?;
+            if stored_session.is_some() {
+                stored_session
+            } else if let Some(branch_id) =
+                crate::leader::managed_branch_id_for_session(&state.db, "codex", source_sid)?
+            {
+                let branch_tier = crate::db::codex_session_service_tier::resolve_child(
+                    &state.db.0.lock(),
+                    Some(&branch_id),
+                    Some(source_sid),
+                )?;
+                Some(branch_tier.unwrap_or_else(|| "default".into()))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let fork_provider_id = if !ephemeral && native_fork { provider_id.clone() } else { None };
+    sidechat::begin_run_with_prefix(
+        &run_id,
+        owner,
+        Some(Arc::clone(&state.db)),
+        read_only,
+        fork_provider_id,
+        effective_parent_permission,
+        if has_parent && engine == "claude" { resolved_claude_ultracode } else { None },
+        if has_parent && engine == "codex" { resolved_codex_tier.clone() } else { None },
+    )?;
     if let Some(sid) = side_session_id.as_deref() {
         if let Err(error) = sidechat::register_owned_session(&run_id, sid, Some(&state.db)) {
             sidechat::finish_run(&run_id);
@@ -2171,10 +2350,10 @@ pub(crate) async fn send_side_message_inner(
         } else {
             match engine.as_str() {
                 "claude" => {
-                    let can_fork = parent_session_id.as_deref().is_some_and(|pid| {
+                    let can_fork = native_fork || parent_session_id.as_deref().is_some_and(|pid| {
                         sidechat::claude_session_exists(
                             &engine_home(Some("CLAUDE_CONFIG_DIR"), ".claude"),
-                            std::path::Path::new(&workspace_path),
+                            Path::new(&workspace_path),
                             pid,
                             Some(&state.db),
                         )
@@ -2186,7 +2365,7 @@ pub(crate) async fn send_side_message_inner(
                     }
                 }
                 "codex" => {
-                    let can_fork = parent_session_id
+                    let can_fork = native_fork || parent_session_id
                         .as_deref()
                         .is_some_and(|pid| sidechat::codex_session_exists(pid, Some(&state.db)));
                     sidechat::set_codex_spec(
@@ -2201,19 +2380,24 @@ pub(crate) async fn send_side_message_inner(
                 }
                 "agy" => {
                     if let Some(pid) = parent_session_id {
+                        let home = sidechat::channel_history_home(
+                            &engine, agy::agy_home(), "ANTIGRAVITY_HOME",
+                            Path::new(&workspace_path), provider_id.as_deref(),
+                        )?;
                         let fork_res = tauri::async_runtime::spawn_blocking(move || {
-                            sidechat::fork_agy_conversation(&pid)
+                            sidechat::fork_agy_conversation(&pid, home)
                         })
                         .await
                         .map_err(|e| e.to_string())?;
                         match fork_res {
-                            Ok(forked_id) => {
+                            Ok((forked_id, home)) => {
                                 if let Err(error) = sidechat::register_owned_session(&run_id, &forked_id, Some(&state.db)) {
-                                    sidechat::cleanup_agy_session_in(&agy::agy_home(), &forked_id);
+                                    sidechat::cleanup_agy_session_in(&home, &forked_id);
                                     return Err(error);
                                 }
                                 (Some(forked_id.clone()), false, Some(forked_id))
                             }
+                            Err(error) if native_fork => return Err(error),
                             Err(_) => (None, true, None),
                         }
                     } else {
@@ -2222,19 +2406,25 @@ pub(crate) async fn send_side_message_inner(
                 }
                 "cursor" => {
                     if let Some(pid) = parent_session_id {
+                        let home = sidechat::channel_history_home(
+                            &engine, cursor::cursor_home(), "CURSOR_CONFIG_DIR",
+                            Path::new(&workspace_path), provider_id.as_deref(),
+                        )?;
+                        let fork_home = home.clone();
                         let fork_res = tauri::async_runtime::spawn_blocking(move || {
-                            sidechat::fork_cursor_conversation(&pid)
+                            sidechat::fork_cursor_conversation_in(&fork_home, &pid)
                         })
                         .await
                         .map_err(|e| e.to_string())?;
                         match fork_res {
                             Ok(forked_id) => {
                                 if let Err(error) = sidechat::register_owned_session(&run_id, &forked_id, Some(&state.db)) {
-                                    sidechat::cleanup_cursor_session_in(&cursor::cursor_home(), &forked_id);
+                                    sidechat::cleanup_cursor_session_in(&home, &forked_id);
                                     return Err(error);
                                 }
                                 (Some(forked_id.clone()), false, Some(forked_id))
                             }
+                            Err(error) if native_fork => return Err(error),
                             Err(_) => (None, true, None),
                         }
                     } else {
@@ -2273,8 +2463,9 @@ pub(crate) async fn send_side_message_inner(
         Some(run_id.clone()),
         Some(false),
         None,
+        resolved_claude_ultracode,
         Some(false),
-        Some(false), None,
+        resolved_codex_tier,
     )
     .await };
 
@@ -2322,6 +2513,9 @@ pub async fn send_side_message(
     provider_id: Option<String>,
     run_id: Option<String>,
     permission: Option<String>,
+    parent_permission: Option<String>,
+    claude_ultracode: Option<bool>,
+    codex_service_tier_override: Option<String>,
 ) -> Result<SendResult, String> {
     send_side_message_inner(
         &state,
@@ -2338,6 +2532,9 @@ pub async fn send_side_message(
         provider_id,
         run_id,
         permission,
+        parent_permission,
+        claude_ultracode,
+        codex_service_tier_override,
     )
     .await
 }
@@ -5223,6 +5420,83 @@ mod sidechat_promotion_tests {
     }
 
     #[test]
+    fn claude_sidechat_inherits_the_parent_profile_and_cleans_only_its_history() {
+        let _env_lock = crate::paths::HOME_ENV_LOCK.lock();
+        let root = dunce::canonicalize(std::env::temp_dir()).unwrap()
+            .join(format!("ccgui-sidechat-account-{}", uuid::Uuid::new_v4()));
+        let home = root.join("local");
+        let workspace = root.join("ws");
+        let profile_home = root.join("collaboration");
+        let profile_id = format!("{}{}", crate::claude_profiles::PREFIX, uuid::Uuid::new_v4());
+        let profile = crate::claude_profiles::ClaudeProfile {
+            id: profile_id.clone(),
+            name: "Collaboration fixture".into(),
+            directory: profile_home.clone(),
+        };
+        let project = crate::history::claude_encode_project_path(&workspace.to_string_lossy());
+        let local_project = home.join("projects").join(&project);
+        let profile_project = profile_home.join("projects").join(&project);
+        for dir in [&local_project, &profile_project, &workspace] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let _home_guard = SidechatHomeGuard::set(&home);
+        crate::paths::ensure_dirs().unwrap();
+        let mut config = crate::config::CliConfig::default();
+        config.claude.claude_profiles.push(profile);
+        let save_config = |config: &crate::config::CliConfig| {
+            std::fs::write(crate::paths::config_path(), serde_json::to_vec(config).unwrap()).unwrap();
+        };
+        save_config(&config);
+        std::fs::write(
+            crate::paths::settings_path(),
+            serde_json::json!({ "leaderClaudeAccount": crate::config::LOCAL_PROVIDER_ID }).to_string(),
+        ).unwrap();
+        let db = Arc::new(crate::db::Db::open_at(&home.join("fixture.db")).unwrap());
+        let local = crate::config::LOCAL_PROVIDER_ID;
+        let local_parent = "local-parent";
+        let profile_parent = "profile-parent";
+        std::fs::write(local_project.join("local-parent.jsonl"), "{}\n").unwrap();
+        std::fs::write(profile_project.join("profile-parent.jsonl"), "{}\n").unwrap();
+        db.remember_session_provider("claude", profile_parent, &profile_id, 1).unwrap();
+
+        let selected = sidechat::inherited_fork_provider(
+            &db, "claude", profile_parent, Some(local.into()),
+        ).unwrap();
+        assert_eq!(selected.as_deref(), Some(profile_id.as_str()));
+        let local_command = tokio::process::Command::new("fixture-claude");
+        let mut profile_command = tokio::process::Command::new("fixture-claude");
+        profile_command.env("CLAUDE_CONFIG_DIR", &profile_home);
+        assert!(!sidechat::claude_fork_history_exists(&profile_command, &workspace, local_parent));
+        assert!(sidechat::claude_fork_history_exists(&profile_command, &workspace, profile_parent));
+        assert!(sidechat::claude_fork_history_exists(&local_command, &workspace, local_parent));
+
+        let sid = uuid::Uuid::new_v4().to_string();
+        let run = format!("sidechat-{sid}");
+        let owner = sidechat::SideSessionOwner {
+            engine: "claude".into(),
+            workspace_path: workspace.to_string_lossy().into_owned(),
+            parent_session_id: Some(profile_parent.into()),
+        };
+        let local_copy = local_project.join(format!("{sid}.jsonl"));
+        let profile_copy = profile_project.join(format!("{sid}.jsonl"));
+        std::fs::write(&local_copy, "{}\n").unwrap();
+        std::fs::write(&profile_copy, "{}\n").unwrap();
+        sidechat::begin_run(&run, owner, Some(Arc::clone(&db)), true, selected).unwrap();
+        sidechat::register_owned_session(&run, &sid, Some(&db)).unwrap();
+        sidechat::finish_run(&run);
+        assert_eq!(db.session_provider("claude", &sid).unwrap().as_deref(), Some(profile_id.as_str()));
+
+        config.claude.claude_archived_profiles.append(&mut config.claude.claude_profiles);
+        save_config(&config);
+        sidechat::cleanup_side_session_blocking(Some(&db), "claude", &sid).unwrap();
+        assert!(local_copy.is_file());
+        assert!(!profile_copy.exists());
+        assert!(!sidechat::is_hidden_session("claude", &sid));
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn sidechat_promotion_indexes_hidden_history_before_success() {
         let _env_lock = crate::paths::HOME_ENV_LOCK.lock();
         let home = std::env::temp_dir().join(format!("ccgui-promote-{}", uuid::Uuid::new_v4()));
@@ -5239,7 +5513,7 @@ mod sidechat_promotion_tests {
         std::fs::write(project.join(format!("{sid}.jsonl")), transcript).unwrap();
         let run = format!("sidechat-{}", uuid::Uuid::new_v4());
         let owner = sidechat::SideSessionOwner { engine: "claude".into(), workspace_path: workspace.clone(), parent_session_id: Some(parent.clone()) };
-        sidechat::begin_run(&run, owner, None, true).unwrap();
+        sidechat::begin_run(&run, owner, None, true, None).unwrap();
         sidechat::register_owned_session(&run, &sid, Some(&db)).unwrap();
         sidechat::finish_run(&run);
         crate::history::scanner::scan_with(&db, || {}).unwrap();
@@ -5262,7 +5536,7 @@ mod sidechat_promotion_tests {
         let sid = uuid::Uuid::new_v4().to_string();
         let run = format!("sidechat-{}", uuid::Uuid::new_v4());
         let owner = sidechat::SideSessionOwner { engine: "claude".into(), workspace_path: home.to_string_lossy().to_string(), parent_session_id: None };
-        sidechat::begin_run(&run, owner.clone(), None, true).unwrap();
+        sidechat::begin_run(&run, owner.clone(), None, true, None).unwrap();
         sidechat::register_owned_session(&run, &sid, Some(&db)).unwrap();
         sidechat::finish_run(&run);
         assert!(promote_side_session_inner(&app.state(), "claude".into(), sid.clone(), owner.workspace_path.clone(), None).is_err());
@@ -5284,7 +5558,7 @@ mod sidechat_promotion_tests {
         db.0.lock().execute("INSERT INTO workspaces(id,path,name) VALUES('codex',?1,'test')", [&workspace]).unwrap();
         let owner = sidechat::SideSessionOwner { engine: "codex".into(), workspace_path: workspace, parent_session_id: Some(parent) };
         let run = format!("sidechat-{}", uuid::Uuid::new_v4());
-        sidechat::begin_run(&run, owner.clone(), None, true).unwrap();
+        sidechat::begin_run(&run, owner.clone(), None, true, None).unwrap();
         sidechat::register_owned_session(&run, &sid, Some(db)).unwrap();
         sidechat::finish_run(&run);
         (sid, owner, path)
@@ -5378,7 +5652,7 @@ mod cursor_model_admission_tests {
     }
     fn launch(model: Option<&str>) -> Result<Launch, String> {
         prepare_launch("cursor", "C:/fixture", None, "test".into(), None,
-            model.map(str::to_owned), None, None, vec![], None, None, None, false, None, None, None, None,)
+            model.map(str::to_owned), None, None, vec![], None, None, None, false, None, None, None, None, false)
     }
 
     #[test]

@@ -155,6 +155,67 @@ describe("side run event progress", () => {
 });
 
 describe("Sidechat isolated lifecycle", () => {
+  it("forks using native parent history and keeps its initial launch selection on follow-up", async () => {
+    const initial = {
+      model: "sonnet",
+      effort: "high",
+      providerId: "parent-channel",
+      parentPermission: "bypass" as const,
+      claudeUltracode: true,
+      codexServiceTierOverride: "priority" as const,
+    };
+    await state().sendSidechatMessage({
+      ...args,
+      ...initial,
+      parentMessages: [{ seq: 1, role: "user", text: "parent context", ts: null }],
+      prompt: "inspect",
+    });
+    expect(ipc.sendSideMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+      ...initial, parentSessionId: "parent", sideSessionId: null, fallbackTranscript: null,
+    }));
+    event(state().sidechatBySession[args.sessionKey].runId!, 1, "done", { sessionId: "side" });
+
+    await state().sendSidechatMessage({
+      ...args,
+      model: "opus",
+      effort: "max",
+      providerId: "changed-parent-channel",
+      parentPermission: "plan",
+      claudeUltracode: false,
+      codexServiceTierOverride: "default",
+      prompt: "continue",
+    });
+    expect(ipc.sendSideMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+      ...initial, sideSessionId: "side", fallbackTranscript: null,
+    }));
+  });
+
+  it("forwards parent prefix parameters on /btw and omits fallback transcript when parent exists", async () => {
+    await state().askBtw({
+      ...args,
+      parentMessages: [{ seq: 1, role: "user", text: "secret parent turn", ts: null }],
+      question: "quick prefix check",
+      model: "opus",
+      effort: "high",
+      providerId: "parent-channel",
+      parentPermission: "bypass",
+      claudeUltracode: true,
+      codexServiceTierOverride: "priority",
+    });
+    expect(ipc.sendSideMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+      parentSessionId: "parent",
+      ephemeral: true,
+      fallbackTranscript: null,
+      model: "opus",
+      effort: "high",
+      providerId: "parent-channel",
+      parentPermission: "bypass",
+      claudeUltracode: true,
+      codexServiceTierOverride: "priority",
+    }));
+    expect(vi.mocked(ipc.sendSideMessage).mock.lastCall?.[0].permission ?? null).toBeNull();
+  });
+
   it("defaults to read-only and never grants BTW the Sidechat execution mode", async () => {
     await state().sendSidechatMessage({ ...args, prompt: "inspect", parentPermission: "bypass" });
     expect(ipc.sendSideMessage).toHaveBeenLastCalledWith(expect.objectContaining({ permission: null }));

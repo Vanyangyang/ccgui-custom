@@ -724,7 +724,7 @@ pub(super) fn extract_launch(
             format!("{:x}", Sha256::digest(settings.as_bytes()))
         }),
         has_host_chat: host_chat.is_some(),
-        self_update_only: sidechat::is_side_run_id(run_id),
+        self_update_only: sidechat::is_side_run_id(run_id) && !sidechat::has_parent_session(run_id),
         allows_self_update: ws_allows_self_update,
         leader_child,
         completion_owner,
@@ -1642,9 +1642,13 @@ where
 {
     let profile = &launched.profile;
     let params = session_params(req, launched, plugin_root, mcp_servers, supports_system_prompt_append);
-    let permission = req.role_policy.map(|p| p.permission()).unwrap_or_else(||
-        crate::engine::agy::AgyEngine::new().resolve_permission(req.permission.as_deref())
-    ).to_string();
+    let permission = req.role_policy.map(|p| p.permission()).unwrap_or_else(|| {
+        if req.permission.as_deref() == Some("agent-read-only") {
+            "agent-read-only"
+        } else {
+            crate::engine::agy::AgyEngine::new().resolve_permission(req.permission.as_deref())
+        }
+    }).to_string();
 
     // Snapshot transcript length before `session/load` so resumed turns never
     // mistake historical background tasks for newly spawned ones.
@@ -1820,6 +1824,11 @@ where
     let mut snapshot = parse_config_snapshot(handshake);
     let target_mode = match permission {
         "plan" => "plan",
+        // Forked read-only runs keep normal agent mode ("default") when the
+        // parent wasn't in plan mode, avoiding plan-mode prompt shifts while
+        // denying all write/command permission callbacks at runtime.
+        "agent-read-only" if snapshot.mode_values.contains("default") => "default",
+        "agent-read-only" => "plan",
         _ => "accept-edits",
     };
     if snapshot.current_mode.as_deref() != Some(target_mode) {
@@ -2177,6 +2186,12 @@ fn handle_prompt_line(
         }
         AcpLine::AgentRequest { id, method, params } => {
             if method == "elicitation/create" {
+                if sidechat::is_side_run_id(&core.run_id) {
+                    return InteractiveOutcome::Reply(jsonrpc_result_response(
+                        id,
+                        json!({ "action": "cancel" }),
+                    ));
+                }
                 let reply = park_elicitation_question(core, state, id, params);
                 if reply.is_none() {
                     let req_id = jsonrpc_id_key(id).unwrap_or_else(|| id.to_string());
@@ -2229,8 +2244,11 @@ fn answer_agy_agent_request(
 ) -> Value {
     match method {
         "session/request_permission" => {
-            if permission == "bypass" || (permission.starts_with("role-")
-                && role_permission_allowed(core, state, workspace, permission, params)) {
+            if !sidechat::is_read_only_run(&core.run_id)
+                && (permission == "bypass"
+                    || (permission.starts_with("role-")
+                        && role_permission_allowed(core, state, workspace, permission, params)))
+            {
                 if let Some(option_id) = select_permission_option(params, true) {
                     return jsonrpc_result_response(
                         id,
@@ -2290,7 +2308,11 @@ fn answer_agy_agent_request(
             Err(msg) => jsonrpc_error_response(id, JSONRPC_INVALID_PARAMS, &msg),
         },
         "fs/write_text_file" => {
-            if permission == "plan" || permission == "role-restricted" {
+            if permission == "plan"
+                || permission == "agent-read-only"
+                || permission == "role-restricted"
+                || sidechat::is_read_only_run(&core.run_id)
+            {
                 if permission == "role-restricted" {
                     core.dispatch_event(state,EngineEvent::PermissionDenied {
                         tool: Some("fs/write_text_file".into()),

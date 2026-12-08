@@ -110,6 +110,18 @@ pub(super) fn validate_thread(response: &Value) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn validate_forked_read_only_thread(response: &Value) -> Result<(), String> {
+    if response.get("approvalPolicy") != Some(&json!("on-request"))
+        || response.pointer("/sandbox/type") != Some(&json!("readOnly"))
+        || response.pointer("/sandbox/networkAccess") != Some(&json!(false))
+    {
+        return Err(
+            "Codex Sidechat did not activate a read-only sandbox without network access".into(),
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn apply_thread_read_only(params: &mut Value) {
     params["sandbox"] = json!("read-only");
     params["approvalPolicy"] = json!("never");
@@ -117,6 +129,20 @@ pub(super) fn apply_thread_read_only(params: &mut Value) {
 
 pub(super) fn apply_turn_read_only(params: &mut Value) {
     params["approvalPolicy"] = json!("never");
+    params["sandboxPolicy"] = json!({"type":"readOnly","networkAccess":false});
+}
+
+/// Forked read-only Codex runs keep the parent's features and MCP definitions
+/// intact for prompt-cache prefix parity, while enforcing an OS read-only
+/// sandbox without network access and `on-request` approvals (declined in
+/// `codex_app` because `auto_review` is disabled).
+pub(super) fn apply_forked_thread_read_only(params: &mut Value) {
+    params["sandbox"] = json!("read-only");
+    params["approvalPolicy"] = json!("on-request");
+}
+
+pub(super) fn apply_forked_turn_read_only(params: &mut Value) {
+    params["approvalPolicy"] = json!("on-request");
     params["sandboxPolicy"] = json!({"type":"readOnly","networkAccess":false});
 }
 
@@ -156,6 +182,24 @@ mod tests {
         assert_eq!(turn["sandboxPolicy"], json!({"type":"readOnly","networkAccess":false}));
         assert_eq!(turn["approvalPolicy"], "never");
         assert_eq!(turn["threadId"], "owned-side-session");
+
+        let mut forked_thread = json!({"threadId":"parent-session","sandbox":"danger-full-access","approvalPolicy":"never"});
+        apply_forked_thread_read_only(&mut forked_thread);
+        assert_eq!(forked_thread["sandbox"], "read-only");
+        assert_eq!(forked_thread["approvalPolicy"], "on-request");
+        let mut forked_turn = json!({"threadId":"forked-session"});
+        apply_forked_turn_read_only(&mut forked_turn);
+        assert_eq!(forked_turn["sandboxPolicy"], json!({"type":"readOnly","networkAccess":false}));
+        assert_eq!(forked_turn["approvalPolicy"], "on-request");
+        assert!(validate_forked_read_only_thread(
+            &json!({"approvalPolicy":"on-request","sandbox":{"type":"readOnly","networkAccess":false}})
+        ).is_ok());
+        assert!(validate_forked_read_only_thread(
+            &json!({"approvalPolicy":"never","sandbox":{"type":"readOnly","networkAccess":false}})
+        ).is_err());
+        assert!(validate_forked_read_only_thread(
+            &json!({"approvalPolicy":"on-request","sandbox":{"type":"workspaceWrite","networkAccess":false}})
+        ).is_err());
     }
     fn config() -> Value {
         let mut features = serde_json::Map::new();

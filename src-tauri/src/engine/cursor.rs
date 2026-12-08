@@ -306,6 +306,13 @@ impl Engine for CursorEngine {
         } else if req.permission.as_deref() == Some("ask") {
             cmd.arg("--mode");
             cmd.arg("ask");
+        } else if req.permission.as_deref() == Some("plan-read-only") {
+            cmd.arg("--mode");
+            cmd.arg("plan");
+        } else if req.permission.as_deref() == Some("agent-read-only") {
+            // Forked read-only runs stay in Cursor's default Agent mode (no
+            // `--mode ask` prompt/tool shift) while omitting `--force` and
+            // `--approve-mcps`, so headless `-p` denies edits, shell, and MCP.
         } else {
             match self.resolve_permission(req.permission.as_deref()) {
                 "plan" => {
@@ -388,7 +395,7 @@ impl Engine for CursorEngine {
             Ok(mut built) => {
                 built.command.arg("--plugin-dir");
                 built.command.arg(plugin_dir.as_os_str());
-                if req.role_policy.is_none() && self.resolve_permission(req.permission.as_deref()) == "plan" {
+                if req.role_policy.is_none() && req.permission.as_deref() == Some("plan") {
                     built.command.arg("--approve-mcps");
                 }
                 built.cleanup_files.push(root);
@@ -582,6 +589,36 @@ mod tests {
             EngineEvent::Model(model) => Some(model),
             _ => None,
         })
+    }
+
+    #[test]
+    fn forked_read_only_modes_preserve_agent_or_plan_prefix_without_force_or_mcp_approval() {
+        let engine = CursorEngine::new();
+        let server = json!({"command":"fake-ccgui","args":["--host-chat-mcp"],"env":{"CCGUI_HOST_CHAT_URL":"http://127.0.0.1:1","CCGUI_HOST_CHAT_TOKEN":"t"}});
+        // Forked read-only from auto/bypass parent uses "agent-read-only": keeps
+        // default Agent mode (no `--mode ask`), omits `--force` and `--approve-mcps`,
+        // and still mounts `--plugin-dir` for identical MCP schema prefix.
+        let manual = engine.build_command_with_host_chat(&req(Some("agent-read-only")), "cursor-agent", Some(&server)).unwrap();
+        let manual_args = args(&manual);
+        assert!(!manual_args.contains(&"--mode".into()));
+        assert!(!manual_args.contains(&"--force".into()));
+        assert!(!manual_args.contains(&"--approve-mcps".into()));
+        assert!(manual_args.contains(&"--plugin-dir".into()));
+        crate::engine::cleanup_staged_files(&manual.cleanup_files);
+
+        // Forked read-only from plan parent uses "plan-read-only": keeps
+        // `--mode plan` and `--plugin-dir`, but omits `--approve-mcps`.
+        let plan_ro = engine.build_command_with_host_chat(&req(Some("plan-read-only")), "cursor-agent", Some(&server)).unwrap();
+        let plan_ro_args = args(&plan_ro);
+        assert!(plan_ro_args.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(!plan_ro_args.contains(&"--force".into()));
+        assert!(!plan_ro_args.contains(&"--approve-mcps".into()));
+        assert!(plan_ro_args.contains(&"--plugin-dir".into()));
+        crate::engine::cleanup_staged_files(&plan_ro.cleanup_files);
+
+        // Unparented read-only keeps `--mode ask`.
+        let ask = engine.build_command(&req(Some("ask")), "cursor-agent").unwrap();
+        assert!(args(&ask).windows(2).any(|w| w == ["--mode", "ask"]));
     }
 
     #[test]

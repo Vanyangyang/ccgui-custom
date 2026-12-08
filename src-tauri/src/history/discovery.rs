@@ -1079,32 +1079,30 @@ pub(crate) fn codex_candidates() -> Vec<PathBuf> {
     // own sessions tree.
     let mut homes = vec![crate::engine::codex_home()];
     homes.extend(legacy_provider_homes("codex-provider-homes"));
+    let mut out: Vec<_> = homes.iter().flat_map(|home| codex_candidates_in(home)).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub(crate) fn codex_candidates_in(home: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for home in homes {
-        for root in [home.join("sessions"), home.join("archived_sessions")] {
-            let mut stack = vec![root];
-            while let Some(dir) = stack.pop() {
-                let Ok(entries) = std::fs::read_dir(&dir) else {
-                    continue;
-                };
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() {
-                        stack.push(path);
-                    } else if path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(|n| n.starts_with("rollout-") && (n.ends_with(".jsonl") || n.ends_with(".jsonl.zst")))
-                        .unwrap_or(false)
-                    {
-                        out.push(super::codex_rollout::resolve_path(&path));
-                    }
+    for root in [home.join("sessions"), home.join("archived_sessions")] {
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue; };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.starts_with("rollout-") && (n.ends_with(".jsonl") || n.ends_with(".jsonl.zst"))
+                }) {
+                    out.push(super::codex_rollout::resolve_path(&path));
                 }
             }
         }
     }
-    out.sort();
-    out.dedup();
     out
 }
 

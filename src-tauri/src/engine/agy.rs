@@ -341,7 +341,16 @@ impl Engine for AgyEngine {
         cmd.arg("--print-timeout");
         cmd.arg("60m");
 
-        match req.role_policy.map(|p| p.permission()).unwrap_or_else(|| self.resolve_permission(req.permission.as_deref())) {
+        match req.role_policy.map(|p| p.permission()).unwrap_or_else(|| {
+            // Forked read-only runs use "agent-read-only" so ACP can select
+            // "default" mode for cache-prefix parity; print mode only offers
+            // plan as a non-editing CLI flag.
+            if req.permission.as_deref() == Some("agent-read-only") {
+                "plan"
+            } else {
+                self.resolve_permission(req.permission.as_deref())
+            }
+        }) {
             "bypass" => {
                 if !is_compact {
                     cmd.arg("--disable-slash-commands");

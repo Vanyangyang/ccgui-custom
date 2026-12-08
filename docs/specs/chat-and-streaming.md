@@ -13,10 +13,10 @@
 
 ## 旁聊、预览与交互回答
 
-- **旁聊权限与自开发**：仅四主引擎支持 `/btw`（恒只读）与 `/sidechat`；运行中追问中断上轮收敛；「只读/可执行」按主会话隔离、运行禁切，可执行继承主权不升权；自开发旁聊独立登记且阻塞宿主切换。守卫：`sidechat/launch.test.ts`、`host_chat/sidechat_tests.rs`
+- 四主引擎支持 `/btw`（只读）和 `/sidechat`。旁聊继承主会话渠道、模型和档位，原生分叉失败停发。追问中断上轮。权限按主会话隔离，运行禁切，可执行继承主权。自开发旁聊独立登记，阻塞宿主切换。守卫：`sidechat/launch.test.ts`、`host_chat/sidechat_tests.rs`、`send_path.rs`
 - **旁聊提升与反馈**：转独立对话须非运行且原生验权建索引后解除隐藏，失败留旁聊；附件按主会话隔离；状态仅采真实事件，60s 静默停动画禁超时判败，`turn_complete` 仅回等待。守卫：`SidechatPanel.test.tsx`
 - **图片预览与批注**：桌面经 `read_preview_image_bytes`（≤64MB）走对象 URL 并释放；越界图行内授权且提交复核防改向，预览权与写删隔离，DB 错禁伪缺权；批注导 PNG 附原图（>8MB 仅标图）追草稿不自发。守卫：`image-lightbox.test.tsx`、`image_export.rs`、`image-preview/api.test.ts`
-- **HTML 视图与内嵌图**：仅三引擎 assistant `ccgui-html` 挂 `HtmlAnswer`（非回执）；iframe 仅 `allow-same-origin`，去脚本/外链/`on*` 注 CSP 主题，未闭/超 256KiB 留源码；侧栏/浏览器开、零 JS 宿主批注/待决填草稿；图 8/32MiB·16 张失败优先。守卫：`HtmlAnswer.test.tsx`、`document.test.ts`
+- **HTML 视图与内嵌图**：仅三引擎 assistant 完整 `ccgui-html` 挂 `HtmlAnswer`（非回执）；仅 `allow-same-origin` 去脚本/外链/`on*` 注 CSP，未闭/超 256KiB 留源码；侧栏/浏览器开、零 JS 批注与待决填草稿；图限 8/32MiB·16 张。守卫：`HtmlAnswer.test.tsx`、`document.test.ts`
 
 ## 缓存窗口、整理与交接
 

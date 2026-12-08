@@ -22,6 +22,12 @@ struct SendSideMessageArgs {
     provider_id: Option<String>,
     run_id: Option<String>,
     permission: Option<String>,
+    #[serde(default)]
+    parent_permission: Option<String>,
+    #[serde(default)]
+    claude_ultracode: Option<bool>,
+    #[serde(default)]
+    codex_service_tier_override: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1187,6 +1193,9 @@ pub(super) async fn dispatch(
                 a.provider_id,
                 a.run_id,
                 a.permission,
+                a.parent_permission,
+                a.claude_ultracode,
+                a.codex_service_tier_override,
             )
             .await)
         }
@@ -2093,6 +2102,14 @@ mod follow_up_args_tests {
             raw["permission"] = serde_json::json!(mode);
             assert_eq!(serde_json::from_value::<SendSideMessageArgs>(raw.clone()).unwrap().permission.as_deref(), Some(mode));
         }
+        raw["permission"] = Value::Null;
+        raw["parentPermission"] = serde_json::json!("bypass");
+        raw["claudeUltracode"] = serde_json::json!(true);
+        raw["codexServiceTierOverride"] = serde_json::json!("priority");
+        let parsed = serde_json::from_value::<SendSideMessageArgs>(raw.clone()).unwrap();
+        assert_eq!(parsed.parent_permission.as_deref(), Some("bypass"));
+        assert_eq!(parsed.claude_ultracode, Some(true));
+        assert_eq!(parsed.codex_service_tier_override.as_deref(), Some("priority"));
         raw["permission"] = serde_json::json!(true);
         assert!(serde_json::from_value::<SendSideMessageArgs>(raw).is_err());
     }

@@ -2572,6 +2572,85 @@ pub(crate) fn owned_task_instructions() -> String {
 
 pub(crate) fn managed_child_instructions() -> String { role(true) }
 
+/// Read-only snapshot of the Leader presentation properties a parent session
+/// receives on an ordinary local GUI turn, used by forked `/btw` and
+/// `/sidechat` runs to keep their prompt cache prefix identical to the parent
+/// without registering as a Leader run or granting task authority.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ParentPresentationProfile {
+    pub instructions: Option<String>,
+    pub has_task_tools: bool,
+    pub is_managed_child: bool,
+}
+
+pub(crate) fn parent_presentation_profile(
+    engine: &str,
+    parent_session_id: &str,
+    workspace_path: &str,
+) -> ParentPresentationProfile {
+    if !matches!(engine, "claude" | "codex" | "agy" | "cursor") || parent_session_id.trim().is_empty() {
+        return ParentPresentationProfile::default();
+    }
+    let Some(manager) = MANAGER.get() else {
+        return ParentPresentationProfile::default();
+    };
+    let inner = manager.inner.lock();
+    if let Some(record) = inner.branches.values().find(|record| {
+        record.branch.engine == engine && record.branch.session_id.as_deref() == Some(parent_session_id)
+    }) {
+        let has_task_tools = !inner.shutdown && !fenced(&record.branch.state) && !record.stopping;
+        return ParentPresentationProfile {
+            instructions: Some(role(true)),
+            has_task_tools,
+            is_managed_child: true,
+        };
+    }
+    let parent = identity(engine, parent_session_id, workspace_path);
+    let owns_tasks = inner
+        .branches
+        .values()
+        .any(|record| record.branch.state != "reclaimed" && belongs(&record.branch, &parent));
+    ParentPresentationProfile {
+        instructions: Some(if owns_tasks {
+            owned_task_instructions()
+        } else {
+            role(false)
+        }),
+        has_task_tools: !inner.shutdown,
+        is_managed_child: false,
+    }
+}
+
+/// Read-only lookup of a managed collaboration branch ID for a saved session.
+pub(crate) fn managed_branch_id_for_session(
+    db: &Db,
+    engine: &str,
+    session_id: &str,
+) -> Result<Option<String>, String> {
+    let sid = session_id.trim();
+    if sid.is_empty() || !matches!(engine, "claude" | "codex" | "agy" | "cursor") {
+        return Ok(None);
+    }
+    let conn = db.0.lock();
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='leader_branches')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if !has_table {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT id FROM leader_branches WHERE engine=?1 AND session_id=?2 LIMIT 1",
+        params![engine, sid],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|error| error.to_string())
+}
+
 pub(crate) fn run_owns_tasks(run_id: &str) -> bool {
     MANAGER.get().is_some_and(|manager| {
         let inner = manager.inner.lock();

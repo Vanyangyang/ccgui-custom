@@ -32,6 +32,17 @@ struct SideRun {
     cancelled: bool,
     sessions: HashSet<String>,
     db: Option<Arc<crate::db::Db>>,
+    // The fork inherits this channel before its native session ID is known.
+    fork_provider_id: Option<String>,
+    // Parent session's permission mode for cache-prefix alignment (never grants
+    // execution authority to a read-only run).
+    parent_permission: Option<String>,
+    // Parent session's Claude ultracode setting, persisted onto the forked
+    // session ID so follow-ups and promotions preserve the same prefix.
+    fork_claude_ultracode: Option<bool>,
+    // Parent session's Codex service tier override (managed child sessions),
+    // persisted onto the forked session ID so follow-ups and promotions match.
+    fork_codex_service_tier: Option<String>,
 }
 static SIDE_RUNS: LazyLock<Mutex<HashMap<String, SideRun>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -41,6 +52,21 @@ pub fn begin_run(
     owner: SideSessionOwner,
     db: Option<Arc<crate::db::Db>>,
     read_only: bool,
+    fork_provider_id: Option<String>,
+) -> Result<(), String> {
+    begin_run_with_prefix(run_id, owner, db, read_only, fork_provider_id, None, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn begin_run_with_prefix(
+    run_id: &str,
+    owner: SideSessionOwner,
+    db: Option<Arc<crate::db::Db>>,
+    read_only: bool,
+    fork_provider_id: Option<String>,
+    parent_permission: Option<String>,
+    fork_claude_ultracode: Option<bool>,
+    fork_codex_service_tier: Option<String>,
 ) -> Result<(), String> {
     let mut runs = SIDE_RUNS.lock().unwrap_or_else(|p| p.into_inner());
     if runs.contains_key(run_id) {
@@ -54,6 +80,10 @@ pub fn begin_run(
             cancelled: false,
             sessions: HashSet::new(),
             db,
+            fork_provider_id,
+            parent_permission,
+            fork_claude_ultracode,
+            fork_codex_service_tier,
         },
     );
     Ok(())
@@ -104,6 +134,40 @@ pub fn run_owner(run_id: &str) -> Result<SideSessionOwner, String> {
     }
 }
 
+pub fn run_owner_state(run_id: &str) -> Result<Option<SideSessionOwner>, String> {
+    let runs = SIDE_RUNS.lock().unwrap_or_else(|p| p.into_inner());
+    match runs.get(run_id) {
+        Some(run) if !run.cancelled => Ok(Some(run.owner.clone())),
+        Some(_) => Err("Sidechat request was cancelled".into()),
+        None => Ok(None),
+    }
+}
+
+pub fn parent_session_id(run_id: &str) -> Option<String> {
+    SIDE_RUNS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(run_id)
+        .and_then(|run| run.owner.parent_session_id.clone())
+}
+
+pub fn has_parent_session(run_id: &str) -> bool {
+    is_side_run_id(run_id)
+        && SIDE_RUNS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(run_id)
+            .is_some_and(|run| run.owner.parent_session_id.is_some())
+}
+
+pub fn parent_permission(run_id: &str) -> Option<String> {
+    SIDE_RUNS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(run_id)
+        .and_then(|run| run.parent_permission.clone())
+}
+
 fn persist_owners(db: &crate::db::Db, owners: &HashMap<(String, String), SideSessionOwner>) {
     let entries: Vec<_> = owners
         .iter()
@@ -148,10 +212,44 @@ pub fn register_owned_session(
         }) {
             return Err("Sidechat session already has an active writer".into());
         }
-        runs.get_mut(run_id)
-            .ok_or("Sidechat run was retired")?
-            .sessions
-            .insert(session_id.to_string());
+        let run = runs.get_mut(run_id).ok_or("Sidechat run was retired")?;
+        if !run.sessions.contains(session_id) {
+            if !is_ephemeral_run_id(run_id) && !run.sessions.is_empty() {
+                return Err("The engine returned a different Sidechat session ID".into());
+            }
+            if let (Some(db), Some(provider)) = (db, run.fork_provider_id.as_deref()) {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+                db.remember_session_provider(&owner.engine, session_id, provider, now)?;
+            }
+            if !is_ephemeral_run_id(run_id) {
+                if let (Some(db), Some(ultracode)) = (db, run.fork_claude_ultracode) {
+                    if owner.engine == "claude" {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as i64;
+                        let _ = db.0.lock().execute(
+                            "INSERT INTO session_claude_options(session_id, ultracode, updated_at) VALUES(?1, ?2, ?3)
+                             ON CONFLICT(session_id) DO UPDATE SET ultracode=excluded.ultracode, updated_at=excluded.updated_at",
+                            rusqlite::params![session_id, if ultracode { 1i64 } else { 0i64 }, now],
+                        );
+                    }
+                }
+                if let (Some(db), Some(tier)) = (db, run.fork_codex_service_tier.as_deref()) {
+                    if owner.engine == "codex" {
+                        let _ = crate::db::codex_session_service_tier::set_session(
+                            &db.0.lock(),
+                            session_id,
+                            Some(tier),
+                        );
+                    }
+                }
+            }
+            run.sessions.insert(session_id.to_string());
+        }
     }
     owners.insert(key, owner.clone());
     if let Some(db) = db {
@@ -216,7 +314,31 @@ pub fn is_read_only_run(run_id: &str) -> bool {
             .get(run_id).is_none_or(|run| run.read_only))
 }
 
+/// A read-only side run forked from an existing parent conversation keeps the
+/// parent's prompt cache prefix (tools, MCP schemas, host instructions) and
+/// enforces read-only boundaries at execution time.
+pub fn is_forked_read_only_run(run_id: &str) -> bool {
+    is_read_only_run(run_id) && has_parent_session(run_id)
+}
+
+/// An unparented read-only side run (such as a controlled plugin discussion or
+/// a fresh draft tab with no parent conversation) has no parent cache prefix to
+/// mirror and keeps hard startup tool/MCP lockdown.
+pub fn is_unparented_read_only_run(run_id: &str) -> bool {
+    is_read_only_run(run_id) && !has_parent_session(run_id)
+}
+
 pub fn resolve_side_permission(engine: &str, ephemeral: bool, permission: Option<&str>) -> Result<String, String> {
+    resolve_side_permission_for_fork(engine, ephemeral, permission, None, false)
+}
+
+pub fn resolve_side_permission_for_fork(
+    engine: &str,
+    ephemeral: bool,
+    permission: Option<&str>,
+    parent_permission: Option<&str>,
+    has_parent: bool,
+) -> Result<String, String> {
     if let Some(permission) = permission {
         if ephemeral {
             return Err("An ephemeral side question must remain read-only".into());
@@ -227,10 +349,21 @@ pub fn resolve_side_permission(engine: &str, ephemeral: bool, permission: Option
         }
         return Ok(permission.to_string());
     }
+    let parent_is_plan = has_parent && parent_permission == Some("plan");
     match engine {
-        "claude" | "codex" => Ok("manual".into()),
-        "agy" => Ok("plan".into()),
-        "cursor" => Ok("ask".into()),
+        "claude" | "codex" => Ok(if parent_is_plan { "plan" } else { "manual" }.into()),
+        "agy" => Ok(if has_parent {
+            if parent_is_plan { "plan" } else { "agent-read-only" }
+        } else {
+            "plan"
+        }
+        .into()),
+        "cursor" => Ok(if has_parent {
+            if parent_is_plan { "plan-read-only" } else { "agent-read-only" }
+        } else {
+            "ask"
+        }
+        .into()),
         _ => Err("Unsupported Sidechat engine".into()),
     }
 }
@@ -463,15 +596,18 @@ pub fn format_side_prompt(
 }
 
 /// Add `--fork-session` and/or `--no-session-persistence` to a Claude command.
+/// Only unparented read-only runs strip built-in tools and ambient MCP servers;
+/// forked runs keep the parent's tool/MCP prefix intact and enforce read-only
+/// via `permissions.ask` + `--permission-prompt-tool stdio` denials.
 pub fn apply_claude_flags(
     command: &mut tokio::process::Command,
     fork_session: bool,
     ephemeral: bool,
-    read_only: bool,
+    strict_read_only: bool,
 ) {
-    // A user-configured permission allow rule must not turn a side question
-    // into a write. Restrict built-ins and disable ambient MCP capabilities.
-    if read_only || ephemeral { command.args([
+    // Unparented read-only discussions have no parent prompt cache to share.
+    // Restrict built-ins and disable ambient MCP capabilities up front.
+    if strict_read_only { command.args([
         "--tools",
         "Read,Grep,Glob",
         "--strict-mcp-config",
@@ -484,6 +620,62 @@ pub fn apply_claude_flags(
     if ephemeral {
         command.arg("--no-session-persistence");
     }
+}
+
+pub(super) fn inherited_fork_provider(
+    db: &crate::db::Db,
+    engine: &str,
+    session_id: &str,
+    inherited: Option<String>,
+) -> Result<Option<String>, String> {
+    let provider = db.session_provider(engine, session_id)?.or(inherited);
+    match provider.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => Ok(Some(id.to_owned())),
+        None => crate::config::current_launch_provider_id(engine).map(Some),
+    }
+}
+
+fn history_home(default: PathBuf, workspace: &Path, configured: Option<&std::ffi::OsStr>) -> PathBuf {
+    if crate::development_profile::home().is_some() {
+        return default;
+    }
+    match configured.filter(|path| !path.is_empty()) {
+        Some(path) => workspace.join(path),
+        None => default,
+    }
+}
+
+pub(super) fn channel_history_home(
+    engine: &str,
+    default: PathBuf,
+    env_key: &str,
+    workspace: &Path,
+    provider_id: Option<&str>,
+) -> Result<PathBuf, String> {
+    let env = crate::config::resolve_provider_read_only(engine, provider_id)?
+        .map(|provider| crate::provider_files::channel_env(engine, &provider))
+        .transpose()?;
+    let configured = env.as_ref().and_then(|env| {
+        env.iter().find(|(key, _)| key.eq_ignore_ascii_case(env_key))
+            .map(|(_, value)| std::ffi::OsStr::new(value))
+    });
+    Ok(history_home(default, workspace, configured))
+}
+
+pub(super) fn claude_fork_history_exists(
+    command: &tokio::process::Command,
+    workspace: &Path,
+    parent_session_id: &str,
+) -> bool {
+    let configured = command.as_std().get_envs()
+        .find(|(key, _)| key.to_str().is_some_and(|key| key.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR")))
+        .and_then(|(_, value)| value);
+    let home = history_home(
+        super::engine_home(Some("CLAUDE_CONFIG_DIR"), ".claude"),
+        workspace,
+        configured,
+    );
+    claude_session_exists(&home, workspace, parent_session_id, None)
 }
 
 /// Check if a Claude parent session `.jsonl` file exists and is non-empty on disk.
@@ -597,9 +789,13 @@ fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Option<V
     Some(out)
 }
 
-pub fn fork_agy_conversation(parent_id: &str) -> Result<String, String> {
-    let home = agy_session_home(parent_id)?.ok_or("AGY parent conversation was not found")?;
-    fork_agy_conversation_in(&home, parent_id)
+pub(super) fn fork_agy_conversation(parent_id: &str, channel_home: PathBuf) -> Result<(String, PathBuf), String> {
+    let home = match agy_session_home(parent_id)? {
+        Some(home) if home == super::agy_vertex::app_home() => home,
+        _ => channel_home,
+    };
+    let fork_id = fork_agy_conversation_in(&home, parent_id)?;
+    Ok((fork_id, home))
 }
 
 fn agy_session_home(session_id: &str) -> Result<Option<PathBuf>, String> {
@@ -610,8 +806,8 @@ fn agy_session_home(session_id: &str) -> Result<Option<PathBuf>, String> {
 /// Fork an Antigravity (`agy`) SQLite conversation `<parent_id>.db` into a new
 /// `<fork_id>.db` using SQLite `VACUUM INTO` (safe while the parent conversation
 /// is open/streaming in WAL mode), rewriting the 36-byte `cascade_id` and
-/// `trajectory_id` so `agy --conversation <fork_id> --mode plan` reuses the
-/// warm prompt cache without mutating the parent trajectory.
+/// `trajectory_id` so `agy --conversation <fork_id> --mode plan` receives
+/// the parent trajectory in an independent conversation.
 pub fn fork_agy_conversation_in(home: &Path, parent_id: &str) -> Result<String, String> {
     let parent_uuid = uuid::Uuid::parse_str(parent_id.trim())
         .map_err(|_| format!("invalid AGY conversation UUID: {parent_id}"))?;
@@ -808,10 +1004,6 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-pub fn fork_cursor_conversation(parent_id: &str) -> Result<String, String> {
-    fork_cursor_conversation_in(&crate::engine::cursor::cursor_home(), parent_id)
-}
-
 /// Fork a Cursor CLI (`cursor-agent`) chat `<parent_id>/store.db` into a sibling
 /// `<fork_id>/store.db` using SQLite `VACUUM INTO`, updating `agentId` inside
 /// the hex-encoded `meta` (`key = '0'`) JSON while keeping all content-addressed
@@ -830,14 +1022,14 @@ pub fn fork_cursor_conversation_in(home: &Path, parent_id: &str) -> Result<Strin
     std::fs::create_dir_all(&fork_dir)
         .map_err(|e| format!("create Cursor fork dir {}: {e}", fork_dir.display()))?;
 
-    let src_meta_json = parent_dir.join("meta.json");
-    if src_meta_json.is_file() {
-        let _ = std::fs::copy(&src_meta_json, fork_dir.join("meta.json"));
-    }
-
     let src_db = parent_dir.join("store.db");
     let dst_db = fork_dir.join("store.db");
     let rewrite_result = (|| -> Result<(), String> {
+        let src_meta_json = parent_dir.join("meta.json");
+        if src_meta_json.is_file() {
+            std::fs::copy(&src_meta_json, fork_dir.join("meta.json"))
+                .map_err(|e| format!("copy Cursor parent chat metadata: {e}"))?;
+        }
         let src_conn = rusqlite::Connection::open_with_flags(
             &src_db,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -1027,30 +1219,53 @@ pub fn cleanup_side_session_blocking(
     if !is_hidden_session(engine, sid) {
         return Ok(());
     }
+    let provider_id = db.map(|db| db.session_provider(engine, sid)).transpose()?.flatten();
+    let channel_home = |default, env_key| {
+        let Some(provider) = provider_id.as_deref() else { return Ok(default); };
+        let workspace = SESSION_OWNERS.lock().unwrap_or_else(|p| p.into_inner())
+            .get(&(engine.to_owned(), sid.to_owned()))
+            .map(|owner| PathBuf::from(&owner.workspace_path));
+        match workspace {
+            Some(workspace) => channel_history_home(engine, default, env_key, &workspace, Some(provider)),
+            None => Ok(default),
+        }
+    };
     let mut remains = false;
     match engine {
         "claude" => {
-            let home = crate::engine::engine_home(Some("CLAUDE_CONFIG_DIR"), ".claude");
+            let home = match provider_id.as_deref().filter(|id| crate::claude_profiles::is_profile_id(id)) {
+                Some(id) => crate::claude_profiles::cleanup_directory(id)?,
+                None => channel_home(super::engine_home(Some("CLAUDE_CONFIG_DIR"), ".claude"), "CLAUDE_CONFIG_DIR")?,
+            };
             cleanup_claude_session_in(&home, sid);
             remains = claude_session_exists(&home, Path::new(""), sid, None);
         }
         "codex" => {
-            cleanup_codex_session(sid);
-            remains = codex_session_exists(sid, None);
-        }
-        "agy" => {
-            if let Some(home) = agy_session_home(sid)? {
-                cleanup_agy_session_in(&home, sid);
-                remains = home
-                    .join("conversations")
-                    .join(format!("{sid}.db"))
-                    .exists()
-                    || home.join("brain").join(sid).exists();
+            let default = super::codex_home();
+            let home = channel_home(default.clone(), "CODEX_HOME")?;
+            if home == default {
+                cleanup_codex_session(sid);
+                remains = codex_session_exists(sid, None);
+            } else {
+                use crate::history::discovery::codex_candidates_in;
+                cleanup_codex_candidates(sid, codex_candidates_in(&home));
+                remains = codex_candidates_in(&home).iter().any(|path| matches_codex_session_file(path, sid));
             }
         }
+        "agy" => {
+            let home = if let Some(home) = agy_session_home(sid)? {
+                home
+            } else {
+                channel_home(super::agy::agy_home(), "ANTIGRAVITY_HOME")?
+            };
+            cleanup_agy_session_in(&home, sid);
+            remains = home.join("conversations").join(format!("{sid}.db")).exists()
+                || home.join("brain").join(sid).exists();
+        }
         "cursor" => {
-            cleanup_cursor_session_in(&crate::engine::cursor::cursor_home(), sid);
-            remains = find_cursor_chat_dir(&crate::engine::cursor::cursor_home(), sid).is_some();
+            let home = channel_home(super::cursor::cursor_home(), "CURSOR_CONFIG_DIR")?;
+            cleanup_cursor_session_in(&home, sid);
+            remains = find_cursor_chat_dir(&home, sid).is_some();
         }
         _ => {}
     }
@@ -1155,14 +1370,14 @@ mod tests {
             workspace_path: "/workspace".into(),
             parent_session_id: Some(parent.clone()),
         };
-        begin_run(&run_id, owner.clone(), None, true).unwrap();
-        assert!(begin_run(&run_id, owner.clone(), None, true).is_err());
+        begin_run(&run_id, owner.clone(), None, true, None).unwrap();
+        assert!(begin_run(&run_id, owner.clone(), None, true, None).is_err());
         assert!(register_owned_session(&run_id, &parent, None).is_err());
         assert!(!is_hidden_session("claude", &parent));
         register_owned_session(&run_id, &sid, None).unwrap();
         assert!(validate_session_owner(&owner, &sid, None).is_ok());
         let competing_run = format!("sidechat-{}", uuid::Uuid::new_v4());
-        begin_run(&competing_run, owner.clone(), None, true).unwrap();
+        begin_run(&competing_run, owner.clone(), None, true, None).unwrap();
         assert!(register_owned_session(&competing_run, &sid, None).is_err());
         finish_run(&competing_run);
         let mut foreign = owner.clone();
@@ -1220,18 +1435,28 @@ mod tests {
     }
 
     #[test]
-    fn claude_side_runs_disable_mutating_tools_and_ambient_mcp() {
-        let mut command = tokio::process::Command::new("claude");
-        apply_claude_flags(&mut command, true, true, true);
-        let args: Vec<_> = command
+    fn claude_unparented_read_only_restricts_tools_while_forked_preserves_prefix() {
+        let mut unparented = tokio::process::Command::new("claude");
+        apply_claude_flags(&mut unparented, false, false, true);
+        let args: Vec<_> = unparented
             .as_std()
             .get_args()
             .map(|a| a.to_string_lossy().to_string())
             .collect();
         assert!(args.windows(2).any(|a| a == ["--tools", "Read,Grep,Glob"]));
         assert!(args.contains(&"--strict-mcp-config".into()));
-        assert!(args.contains(&"--fork-session".into()));
-        assert!(args.contains(&"--no-session-persistence".into()));
+
+        // Forked `/btw` keeps built-in tools & MCP config intact for cache reuse.
+        let mut forked_btw = tokio::process::Command::new("claude");
+        apply_claude_flags(&mut forked_btw, true, true, false);
+        let btw_args: Vec<_> = forked_btw
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(btw_args, ["--fork-session", "--no-session-persistence"]);
+        assert!(!btw_args.contains(&"--tools".into()));
+        assert!(!btw_args.contains(&"--strict-mcp-config".into()));
     }
 
     #[test]
@@ -1261,6 +1486,18 @@ mod tests {
             assert!(resolve_side_permission(engine, false, None).is_ok());
             assert!(resolve_side_permission(engine, true, None).is_ok());
         }
+        // Forked read-only runs align permission mode with parent's plan vs
+        // non-plan mode while keeping unparented runs on hard defaults.
+        assert_eq!(resolve_side_permission_for_fork("claude", true, None, Some("bypass"), true).unwrap(), "manual");
+        assert_eq!(resolve_side_permission_for_fork("claude", true, None, Some("plan"), true).unwrap(), "plan");
+        assert_eq!(resolve_side_permission_for_fork("codex", true, None, Some("bypass"), true).unwrap(), "manual");
+        assert_eq!(resolve_side_permission_for_fork("codex", true, None, Some("plan"), true).unwrap(), "plan");
+        assert_eq!(resolve_side_permission_for_fork("agy", true, None, Some("auto"), true).unwrap(), "agent-read-only");
+        assert_eq!(resolve_side_permission_for_fork("agy", true, None, Some("plan"), true).unwrap(), "plan");
+        assert_eq!(resolve_side_permission_for_fork("agy", false, None, Some("auto"), false).unwrap(), "plan");
+        assert_eq!(resolve_side_permission_for_fork("cursor", true, None, Some("bypass"), true).unwrap(), "agent-read-only");
+        assert_eq!(resolve_side_permission_for_fork("cursor", true, None, Some("plan"), true).unwrap(), "plan-read-only");
+        assert_eq!(resolve_side_permission_for_fork("cursor", false, None, Some("bypass"), false).unwrap(), "ask");
     }
 
     #[test]
@@ -1268,7 +1505,7 @@ mod tests {
         let run_id = format!("sidechat-mode-{}", uuid::Uuid::new_v4());
         let owner = SideSessionOwner { engine: "codex".into(), workspace_path: "test".into(), parent_session_id: None };
         for read_only in [true, false, true, false] {
-            begin_run(&run_id, owner.clone(), None, read_only).unwrap();
+            begin_run(&run_id, owner.clone(), None, read_only, None).unwrap();
             assert_eq!(is_read_only_run(&run_id), read_only);
             assert!(run_owner(&run_id).is_ok());
             cancel_run(&run_id);

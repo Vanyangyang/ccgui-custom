@@ -118,6 +118,8 @@ export const SidechatPanel = memo(function SidechatPanel({
         effort: launch.effort,
         providerId: launch.providerId,
         parentPermission: launch.parentPermission,
+        claudeUltracode: launch.claudeUltracode,
+        codexServiceTierOverride: launch.codexServiceTierOverride,
       });
     },
     [active, key],
