@@ -43,8 +43,6 @@ export default defineConfig(() => ({
   ],
   resolve: {
     alias: {
-      // Same React runtime exports, without OpenUI's automatic remote devtools loader.
-      "@openuidev/react-lang": path.resolve(__dirname, "./node_modules/@openuidev/react-lang/dist/index.native.mjs"),
       "@": path.resolve(__dirname, "./src"),
     },
   },

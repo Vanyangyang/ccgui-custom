@@ -24,7 +24,7 @@ function excludedSource(relative) {
 // explicit; the regression audit flags new includes that need classification.
 export const NATIVE_EMBEDDED_INPUTS = [
   'src/i18n/native-startup.json',
-  'src/features/interactive-answer/capability-instructions.txt',
+  'src/features/html-answer/capability-instructions.txt',
   'packages/plugin-sdk/spec/permissions.json',
   'deploy/worker/src/index.js',
   'src-tauri/resources/engine-models/agy.json',

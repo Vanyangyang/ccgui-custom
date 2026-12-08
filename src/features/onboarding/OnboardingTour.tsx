@@ -235,7 +235,7 @@ export function OnboardingTourHost() {
       "btw",
       "imageAnnotation",
       "assistantNotices",
-      "intelligenceUi",
+      "htmlViews",
     ];
     if (
       chatTopics.includes(topic) &&

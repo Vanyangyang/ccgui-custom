@@ -116,7 +116,7 @@ describe("OnboardingTour & OnboardingEntryButton", () => {
     expect(byTestId("onboarding-open-button")).toBeTruthy();
   });
 
-  it("allows freely selecting and viewing all 8 feature guides (proxy, selfUpdate, handoff, sidechat, btw, imageAnnotation, assistantNotices, intelligenceUi)", () => {
+  it("allows freely selecting and viewing all 8 feature guides (proxy, selfUpdate, handoff, sidechat, btw, imageAnnotation, assistantNotices, htmlViews)", () => {
     act(() => {
       useOnboardingStore.getState().openTour("proxy");
     });
@@ -163,11 +163,11 @@ describe("OnboardingTour & OnboardingEntryButton", () => {
     click(byTestId("onboarding-topic-assistantNotices"));
     expect(dialog()?.textContent).toContain("旁白");
 
-    click(byTestId("onboarding-topic-intelligenceUi"));
-    expect(dialog()?.textContent).toContain("Intelligence UI");
+    click(byTestId("onboarding-topic-htmlViews"));
+    expect(dialog()?.textContent).toContain("HTML 视图");
     expect(byTestId("onboarding-interactive-demo")).toBeNull();
-    expect(byTestId("onboarding-instruction")?.textContent).toContain("滑杆");
-    expect(byTestId("onboarding-result")?.textContent).toContain("参数");
+    expect(byTestId("onboarding-instruction")?.textContent).toContain("全屏");
+    expect(byTestId("onboarding-result")?.textContent).toContain("沙箱");
   });
 
   it("keeps each guide still instead of automatically changing demonstrations", () => {
@@ -230,7 +230,7 @@ describe("OnboardingTour & OnboardingEntryButton", () => {
   it.each([
     ["handoff", "handoff-command", "/handoff 继续完成剩余任务", "发送快捷键"],
     ["btw", "btw-overview", "/btw 这段报错是什么意思？", "发送快捷键"],
-    ["intelligenceUi", "intelligence-ui-overview", "请用交互卡比较两种方案", "发送"],
+    ["htmlViews", "html-views-overview", "请把这次重构的分批计划做成 HTML 视图", "发送"],
   ] as const)("focuses the actual %s input without changing or submitting its draft", (topic, step, example, submitInstruction) => {
     mockControlRects();
     const onInput = vi.fn();

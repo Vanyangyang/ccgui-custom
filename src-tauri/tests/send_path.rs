@@ -104,7 +104,7 @@ async fn fixed_instructions_claude_are_staged_on_fresh_and_resumed_turns() {
         wait_for_settlement(&app, &events).await;
         let system = std::fs::read_to_string(fixture.root().join("ws/claude-system.txt")).unwrap();
         assert_eq!(system.matches("KEEP_FIXED_POLICY_中文😀").count(), 1);
-        assert!(system.contains("ccgui-ui"), "native presentation must remain composed");
+        assert!(system.contains("ccgui-html"), "native presentation must remain composed");
         let args = haiku_cli_args(&fixture);
         let at = args.iter().position(|a| a == "--append-system-prompt-file").unwrap();
         assert_eq!(args.iter().filter(|a| *a == "--append-system-prompt-file").count(), 1);
@@ -1240,7 +1240,7 @@ async fn fixed_instructions_codex_resume_after_compaction_preserves_user_config_
     assert_eq!(threads.len(), 2);
     for (index, frame) in threads.iter().enumerate() {
         let instructions = frame["params"]["developerInstructions"].as_str().unwrap();
-        assert!(instructions.contains("USER_CONFIG_GUIDANCE") && instructions.contains("ccgui-ui"));
+        assert!(instructions.contains("USER_CONFIG_GUIDANCE") && instructions.contains("ccgui-html"));
         assert_eq!(instructions.matches(if index == 0 { "POLICY_V1" } else { "POLICY_V2" }).count(), 1);
         assert!(!instructions.contains(if index == 0 { "POLICY_V2" } else { "POLICY_V1" }));
     }
@@ -1453,7 +1453,7 @@ const ORDINARY_TASK_GUIDANCE: &str = concat!(
 
 fn main_role_instructions() -> String {
     format!("{ORDINARY_TASK_GUIDANCE}\n\n{}",
-        include_str!("../../src/features/interactive-answer/capability-instructions.txt"))
+        include_str!("../../src/features/html-answer/capability-instructions.txt"))
 }
 
 async fn first_root_live_case(name: &str, root_engine: &str) {

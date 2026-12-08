@@ -4,7 +4,7 @@
  * (so the transcript the CLI sees matches ours), but the user bubble strips
  * it and shows a small badge instead.
  */
-import { stripInteractiveAnswerPrompt } from "@/features/interactive-answer/prompt";
+import { stripInteractiveAnswerPrompt } from "@/features/html-answer/prompt";
 
 export const AGENT_BLOCK_HEADER = "## Agent Role and Instructions";
 

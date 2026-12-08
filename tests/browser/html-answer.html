@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>GPT 交互式回答试用</title></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>HTML 视图验收</title></head>
 <body style="margin:0">
   <div id="fixture"></div>
   <script>
@@ -12,7 +12,9 @@
     };
     Object.defineProperty(window, "localStorage", { value: memoryStorage() });
     Object.defineProperty(window, "sessionStorage", { value: memoryStorage() });
-    localStorage.setItem("ccgui-next.language", new URLSearchParams(location.search).get("lang") === "en" ? "en" : "zh");
+    const params = new URLSearchParams(location.search);
+    localStorage.setItem("ccgui-next.language", params.get("lang") === "en" ? "en" : "zh");
+    if (params.get("theme") === "dark") document.documentElement.classList.add("dark");
     window.__TAURI_INTERNALS__ = {
       transformCallback() { return 1; }, unregisterCallback() {}, convertFileSrc: p => p,
       metadata: { currentWebview: { label: "main" }, currentWindow: { label: "main" } },
@@ -24,5 +26,5 @@
       },
     };
   </script>
-  <script type="module" src="./interactive-answer.tsx"></script>
+  <script type="module" src="./html-answer.tsx"></script>
 </body></html>

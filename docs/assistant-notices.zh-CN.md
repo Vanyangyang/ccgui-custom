@@ -1,6 +1,6 @@
 # CCGUI 内置助手提醒与独立旁白
 
-完成提醒和独立旁白由 CCGUI 自己的原生服务、持久化存储和透明窗口管理。聊天内的 Intelligence UI 继续作为交互主入口。实现复用 CCGUI 已有的事件发件队列、会话导航与草稿反馈；没有引入外部 Spellcast 源码、样式、字体或运行时依赖。
+完成提醒和独立旁白由 CCGUI 自己的原生服务、持久化存储和透明窗口管理。聊天内的结构化展示使用 [HTML 视图](./html-answer.zh-CN.md)。实现复用 CCGUI 已有的事件发件队列、会话导航与草稿反馈；没有引入外部 Spellcast 源码、样式、字体或运行时依赖。
 
 独立 Spellcast 接入已退役：设置不再提供工作台、连接开关、重连或安装授权，原生与 Web 不再暴露旧查询、写入或宿主命令，也不再探测外部服务。旧 `spellcast-canvas-bridge` 回发插件会持久停用，不能重新启用或安装。应用不会删除原插件文件、登记和历史 KV，也不会自动清理它们；用户手动删除这些数据后，重新安装或启用仍被拒绝，旧检查点照常作为数据保留。内置提醒、旁白和聊天交互回答不需要 Spellcast skill、MCP 或插件。外部 Spellcast 的项目、Canvas 和法阵工作台未被迁入 CCGUI，不以删除连接入口冒充这些能力已内置。
 
@@ -56,22 +56,19 @@ Windows 完成播报为本地合成提示音和一句固定离线语音，不调
 
 通知数据、模型摘要与用户对话不写入诊断日志。这里的摘要限制不等同于通用敏感数据识别器，用户应按实际工作内容决定是否开启主动旁白。
 
-## Intelligence UI 与截图附件
-
-交互回答参数按会话、消息、代码块及源码哈希保存；失败保留输入，修订号冲突不会覆盖其它端。重试先核对存储：原版本未变才重试原写入，已提交且参数一致则恢复成功状态。用户可明确重新加载已保存参数。参数反馈只追加到来源草稿，见 [交互式回答](./interactive-answer.zh-CN.md)。
+## 截图附件
 
 Sidechat 支持截图粘贴、预览、移除及纯图片发送；附件按父会话隔离，发送失败保留。主输入框带图片的 `/btw`、`/sidechat` 仍走相应旁聊链路，继续使用原来的权限限制。
 
 ## 验证入口与部署边界
 
 ```powershell
-corepack pnpm exec vitest run src/features/assistant-notices src/features/settings/SettingsPage.test.tsx src/features/interactive-answer src/main.test.ts
+corepack pnpm exec vitest run src/features/assistant-notices src/features/settings/SettingsPage.test.tsx src/main.test.ts
 corepack pnpm build
 # src-tauri 下串行执行。
 cargo test --lib assistant_notices -- --test-threads=1
 cargo test --lib completion_capture_tests
 cargo test --lib plugins::retirement_tests
-cargo test --lib interactive_answer_state
 cargo test --lib engine::agy_vertex::observer
 ```
 

@@ -34,7 +34,6 @@ pub mod git;
 pub mod git_worktree;
 pub mod image_export;
 pub mod history;
-pub mod interactive_answer_state;
 mod assistant_notices;
 #[cfg(feature = "test-harness")]
 pub use assistant_notices::native_fixture::run as run_assistant_notices_fixture;
@@ -611,9 +610,6 @@ pub fn run() {
             worker_host::runtime_worker_control,
             worker_host::runtime_worker_start,
             development_profile::development_profile_active,
-            interactive_answer_state::interactive_answer_read,
-            interactive_answer_state::interactive_answer_write,
-            interactive_answer_state::interactive_answer_reset,
             assistant_notices::assistant_notices_status,
             assistant_notices::assistant_notices_models,
             assistant_notices::assistant_notices_configure,

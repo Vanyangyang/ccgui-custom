@@ -68,10 +68,10 @@ This distribution maintains a customized build based on upstream `v1.1.0` / `v1.
 - **Cross-Session Messaging**: Asynchronous inter-chat messaging via `list_chats`, `send_message`, and `get_message_status`.
 - **Directory & Authority Preservation**: Cross-workspace collaboration sessions retain their genuine execution directories; main-session permissions and collaboration execution permissions are checked separately. Sidebar project assignment organizes saved chats without relocating working directories; pending cost approvals remain explicit user decisions.
 
-### 3. Lightweight Sidechat, Image Annotation & Interactive Answers (Intelligence UI)
+### 3. Lightweight Sidechat, Image Annotation & HTML Views
 - **Lightweight Sidechat (`/btw` & `/sidechat`)**: Ask temporary `/btw` questions or hold ongoing `/sidechat` dialogues without interrupting main tasks, featuring live Read-Only vs. Execute mode toggles, image attachments, draft insertion, and one-click promotion to a full chat session.
 - **Image Lightbox & Region Annotation**: Open message or draft images in a lightbox, draw up to 9 numbered bounding boxes (`#1`–`#9`) with revision notes, and click "Add to draft" to attach both the image and normalized coordinate metadata.
-- **Intelligence UI**: Interactive structured answer cards with per-session/code-block parameter state persistence, conflict detection, and one-click draft insertion.
+- **HTML Views**: Plans, comparisons and batched schedules render inside the answer as sandboxed HTML views (static HTML, CSS and inline SVG; no scripts or network access) that follow the light/dark theme, with full-screen and view-source controls.
 
 ### 4. Native Assistant Notices & Independent Progress Observer
 - **Desktop Completion Notifications**: Native desktop completion notification overlay, top-bar bell history, exact session focus jump, and Windows offline voice notifications.

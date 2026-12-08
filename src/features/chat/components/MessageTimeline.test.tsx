@@ -153,32 +153,35 @@ describe("timeline search within bounded process history", () => {
     expect(container.textContent).toContain("工具 499 目标🙂");
   });
 
-  it.each(["codex", "claude", "agy"])("renders interactive storage constraints for %s on completion and history reload", async (engine) => {
+  it.each(["codex", "claude", "agy"])("renders a completed ccgui-html fence as a script-less view for %s, including history reload", async (engine) => {
     await import("./Markdown");
-    await import("@/features/interactive-answer/InteractiveAnswer");
-    const source = '```ccgui-ui\nroot = Stack([Select($network, "网络条件", ["可联网", "必须离线"]), Toggle($devices, "多设备"), Text(result)])\n$network = "可联网"\n$devices = true\nresult = $devices ? ($network == "必须离线" ? "本地保存并在联网后同步，需处理冲突" : "通过服务端同步设备") : ($network == "必须离线" ? "本地保存，无需跨设备同步" : "联网存储，无需跨设备同步")\n```';
+    await import("@/features/html-answer/HtmlAnswer");
+    const source = "```ccgui-html\n<h2>分批计划</h2><script>window.parent.hacked = true</script><p onclick=\"x()\">第 2 批待确认</p>\n```";
     const render = async (text: string, live: boolean) => {
       await act(async () => root.render(<MessageRow engine={engine} message={{ seq: 2, role: "assistant", text, ts: null, live }} workspacePath="/ws" turnFinal={!live} />));
     };
     await render(source.slice(0, -3), true);
-    expect(container.querySelector("select")).toBeNull();
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(container.querySelector("[role=status]")?.textContent).toContain("KB");
     await render(source, false);
-    const select = container.querySelector("select")!;
-    expect(select).not.toBeNull();
-    expect(container.textContent).toContain("通过服务端同步设备");
-    await act(async () => {
-      select.value = "必须离线";
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    expect(container.textContent).toContain("本地保存并在联网后同步，需处理冲突");
-    const toggle = container.querySelector('input[role="switch"]') as HTMLInputElement;
-    await act(async () => toggle.click());
-    expect(container.textContent).toContain("本地保存，无需跨设备同步");
+    const frame = container.querySelector("iframe")!;
+    expect(frame).not.toBeNull();
+    expect(frame.getAttribute("sandbox")).toBe("allow-same-origin");
+    const doc = frame.getAttribute("srcdoc")!;
+    expect(doc).toContain("分批计划");
+    expect(doc).not.toContain("<script");
+    expect(doc).not.toContain("onclick");
     await act(async () => root.render(null));
     await render(source, false);
-    expect(container.querySelector("select")).not.toBeNull();
+    expect(container.querySelector("iframe")?.getAttribute("srcdoc")).toContain("第 2 批待确认");
   });
 
+  it("keeps ccgui-html fences as code for engines without the view guidance", async () => {
+    await import("./Markdown");
+    await act(async () => root.render(<MessageRow engine="cursor" message={{ seq: 2, role: "assistant", text: "```ccgui-html\n<h2>x</h2>\n```", ts: null, live: false }} workspacePath="/ws" turnFinal />));
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(container.textContent).toContain("<h2>x</h2>");
+  });
   it("shows a Codex Desktop turn's stage and Desktop's own model in the tail", async () => {
     const messages: Message[] = [{ seq: 1, role: "user", text: "好的", ts: null }];
     const render = async (stage: "running" | "approval") => {

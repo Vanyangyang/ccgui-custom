@@ -53,7 +53,7 @@ import {
 import { SlashCommandPill } from "@/components/application/ai-chat/slash-command-pill";
 import { useSlashCommandStore } from "@/components/application/ai-chat/slash-commands";
 import { internalMessageTitle, parseInternalMessage, type InternalMessageSource } from "./internal-message";
-import { supportsInteractiveAnswer } from "@/features/interactive-answer/prompt";
+import { supportsHtmlAnswer } from "@/features/html-answer/prompt";
 import { registerShortcutHandler } from "@/features/shortcuts/runtime";
 import { TimelineSearchBar } from "./TimelineSearchBar";
 import { findTimelineMatches, paintSearchHighlights } from "./timeline-search";
@@ -359,12 +359,11 @@ const TimelineRowView = memo(function TimelineRowView({
 const LazyMarkdown = lazy(() => import("./Markdown"));
 
 /** Markdown body; the react-markdown/highlight stack loads in a lazy chunk. */
-function Markdown({ text, workspacePath, streaming, interactive, interactiveIdentity }: {
+function Markdown({ text, workspacePath, streaming, htmlViews }: {
   text: string;
   workspacePath: string;
   streaming?: boolean;
-  interactive?: boolean;
-  interactiveIdentity?: string;
+  htmlViews?: boolean;
 }) {
   const { t } = useTranslation();
   return (
@@ -375,7 +374,7 @@ function Markdown({ text, workspacePath, streaming, interactive, interactiveIden
         </div>
       }
     >
-      <LazyMarkdown text={text} workspacePath={workspacePath} streaming={streaming} interactive={interactive} interactiveIdentity={interactiveIdentity} />
+      <LazyMarkdown text={text} workspacePath={workspacePath} streaming={streaming} htmlViews={htmlViews} />
     </Suspense>
   );
 }
@@ -709,8 +708,7 @@ export const MessageRow = memo(function MessageRow({
   return (
     <div className="group flex flex-col text-left">
       {message.images && message.images.length > 0 && <MessageImages images={message.images} workspacePath={workspacePath} />}
-      <Markdown text={text} workspacePath={workspacePath} streaming={message.live} interactive={supportsInteractiveAnswer(engine)}
-        interactiveIdentity={sessionIdentity ? JSON.stringify([sessionIdentity, message.seq]) : undefined} />
+      <Markdown text={text} workspacePath={workspacePath} streaming={message.live} htmlViews={supportsHtmlAnswer(engine)} />
       {showSwarmBanner && (
         <SwarmMessageBanner
           sessionId={swarmSessionId}

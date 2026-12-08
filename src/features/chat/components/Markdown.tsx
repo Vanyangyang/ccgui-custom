@@ -31,7 +31,7 @@ import { ChatLinkContextMenu } from "./ChatLinkContextMenu";
 import { openChatLink } from "@/features/chat/chat-link-navigation";
 import { resolveChatProjectFileLink } from "@/features/chat/project-file-links";
 import { isDesktopVideoLink, openVideoFileLink } from "@/features/chat/video-file-links";
-import { INTERACTIVE_LANGUAGE, isClosedInteractiveFence } from "@/features/interactive-answer/protocol";
+import { HTML_ANSWER_LANGUAGE, isClosedHtmlFence } from "@/features/html-answer/document";
 import {
   formatChatLinkTarget,
   isChatLinkUrl,
@@ -52,8 +52,8 @@ import {
 // Emphasis-only CJK tokenizer (`**“文字”**中文`). It must precede remark-gfm;
 // the package's "after" autolink/strikethrough changes are deliberately omitted.
 const REMARK_PLUGINS = [...cjk.remarkPluginsBefore, remarkGfm, remarkMath, remarkDisplayMath, remarkGithubAlerts];
-const InteractiveAnswer = lazy(() => import("@/features/interactive-answer/InteractiveAnswer"));
-const InteractiveContext = createContext<{ enabled: boolean; source: string; streaming: boolean; identity?: string }>({ enabled: false, source: "", streaming: false });
+const HtmlAnswer = lazy(() => import("@/features/html-answer/HtmlAnswer"));
+const HtmlAnswerContext = createContext<{ enabled: boolean; source: string; streaming: boolean }>({ enabled: false, source: "", streaming: false });
 const FileOpenContext = createContext<((path: string) => void) | undefined>(undefined);
 const ChatOpenContext = createContext<((href: string) => void) | undefined>(undefined);
 /** ReactMarkdown's plugin-list prop type, derived here instead of importing
@@ -204,17 +204,16 @@ function extractText(node: ReactNode): string {
 function CodeBlock({ children, start, end }: { children?: ReactNode; start?: number; end?: number }) {
   const { t } = useTranslation();
   const { copied, copy } = useCopied();
-  const interactive = useContext(InteractiveContext);
+  const htmlAnswer = useContext(HtmlAnswerContext);
 
   const codeProps = isValidElement(children) ? children.props : undefined;
   const language = /language-([\w+-]+)/.exec(codeProps?.className ?? "")?.[1] ?? null;
   const value = extractText(codeProps?.children).replace(/\n$/, "");
 
-  if (interactive.enabled && language === INTERACTIVE_LANGUAGE) {
-    const complete = start !== undefined && end !== undefined && isClosedInteractiveFence(interactive.source.slice(start, end));
-    return <Suspense fallback={<p role="status">{t("interactiveAnswer.generating")}</p>}>
-      <InteractiveAnswer source={value} complete={complete} streaming={interactive.streaming}
-        identity={interactive.identity && start !== undefined ? JSON.stringify([interactive.identity, start]) : undefined} />
+  if (htmlAnswer.enabled && language === HTML_ANSWER_LANGUAGE) {
+    const complete = start !== undefined && end !== undefined && isClosedHtmlFence(htmlAnswer.source.slice(start, end));
+    return <Suspense fallback={<p role="status">{t("htmlAnswer.loading")}</p>}>
+      <HtmlAnswer source={value} complete={complete} streaming={htmlAnswer.streaming} />
     </Suspense>;
   }
 
@@ -254,16 +253,15 @@ export default memo(function Markdown({
   text,
   workspacePath,
   streaming = false,
-  interactive = false,
-  interactiveIdentity,
+  htmlViews = false,
   onOpenFile,
   onOpenChat,
 }: {
   text: string;
   workspacePath: string;
   streaming?: boolean;
-  interactive?: boolean;
-  interactiveIdentity?: string;
+  /** Render `ccgui-html` fences as sandboxed HTML views. */
+  htmlViews?: boolean;
   onOpenFile?: (path: string) => void;
   onOpenChat?: (href: string) => void;
 }) {
@@ -283,7 +281,7 @@ export default memo(function Markdown({
   // not end remark-math's span early; the prepared text feeds both the plan
   // and the renderer so reveal offsets stay aligned with the DOM.
   const mathText = useMemo(() => prepareMathText(text), [text]);
-  const interactiveContext = useMemo(() => ({ enabled: interactive, source: mathText, streaming, identity: interactiveIdentity }), [interactive, mathText, streaming, interactiveIdentity]);
+  const htmlAnswerContext = useMemo(() => ({ enabled: htmlViews, source: mathText, streaming }), [htmlViews, mathText, streaming]);
   const plan = useMemo(createRevealPlan, [mathText, contributions]);
   // Show already-received text on mount (including virtualizer remounts);
   // smooth only subsequent arrivals, never replay a paragraph from empty.
@@ -434,7 +432,7 @@ export default memo(function Markdown({
   }, [hostComponents, contributions]);
 
   return (
-    <ChatOpenContext.Provider value={onOpenChat}><FileOpenContext.Provider value={onOpenFile}><InteractiveContext.Provider value={interactiveContext}>
+    <ChatOpenContext.Provider value={onOpenChat}><FileOpenContext.Provider value={onOpenFile}><HtmlAnswerContext.Provider value={htmlAnswerContext}>
     <div className="prose-chat text-body-regular text-text-primary">
       <ReactMarkdown
         remarkPlugins={remarkPlugins}
@@ -462,6 +460,6 @@ export default memo(function Markdown({
         {mathText}
       </ReactMarkdown>
     </div>
-    </InteractiveContext.Provider></FileOpenContext.Provider></ChatOpenContext.Provider>
+    </HtmlAnswerContext.Provider></FileOpenContext.Provider></ChatOpenContext.Provider>
   );
 });

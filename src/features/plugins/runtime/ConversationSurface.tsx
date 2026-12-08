@@ -138,7 +138,7 @@ const ConversationMessage = memo(function ConversationMessage({ message, workspa
         {images.length > 0 && <MessageImages images={images} workspacePath={workspacePath} />}
         {typeof message.displayText === "string" ? message.displayText : message.text}
         {typeof message.displayText === "string" && message.displayText !== message.text && <details className="mt-2 text-caption-1-regular text-text-secondary">
-          <summary className="cursor-pointer">{t("interactiveAnswer.showSource")}</summary>
+          <summary className="cursor-pointer">{t("htmlAnswer.showSource")}</summary>
           <div className="mt-1 whitespace-pre-wrap break-words">{message.text}</div>
         </details>}
       </div>

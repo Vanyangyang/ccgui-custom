@@ -1194,20 +1194,6 @@ pub(super) async fn dispatch(
             let a: SideSessionArgs = parse_args(&raw)?;
             ser(crate::engine::cleanup_side_session(app.state(), a.engine, a.session_id, a.workspace_path, a.parent_session_id).await)
         }
-        "interactive_answer_read" => {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase", deny_unknown_fields)]
-            struct Args { identity: String, source: String }
-            let a: Args = parse_args(&raw)?;
-            ser(crate::interactive_answer_state::interactive_answer_read(a.identity, a.source))
-        }
-        "interactive_answer_write" | "interactive_answer_reset" => {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase", deny_unknown_fields)]
-            struct Args { identity: String, source: String, expected_revision: u64, values: serde_json::Map<String, Value> }
-            let a: Args = parse_args(&raw)?;
-            ser(crate::interactive_answer_state::interactive_answer_write(a.identity, a.source, a.expected_revision, a.values))
-        }
         "promote_side_session" => {
             let a: SideSessionArgs = parse_args(&raw)?;
             ser(crate::engine::promote_side_session(app.state(), a.engine, a.session_id, a.workspace_path, a.parent_session_id).await)

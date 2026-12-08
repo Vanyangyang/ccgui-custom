@@ -12,7 +12,7 @@ export const ONBOARDING_TOPICS = [
   "btw",
   "imageAnnotation",
   "assistantNotices",
-  "intelligenceUi",
+  "htmlViews",
 ] as const;
 
 export type OnboardingTopicId = (typeof ONBOARDING_TOPICS)[number];
@@ -165,15 +165,15 @@ export const ONBOARDING_STEPS_BY_TOPIC: Record<OnboardingTopicId, OnboardingStep
       },
     },
   ],
-  intelligenceUi: [
+  htmlViews: [
     {
-      id: "intelligence-ui-overview",
+      id: "html-views-overview",
       targets: [COMPOSER_INPUT],
-      titleKey: "onboarding.steps.intelligenceUiTitle",
-      instructionKeys: ["onboarding.steps.intelligenceUiBody", "onboarding.steps.intelligenceUiContinueInstruction"],
-      resultKey: "onboarding.steps.intelligenceUiResult",
+      titleKey: "onboarding.steps.htmlViewsTitle",
+      instructionKeys: ["onboarding.steps.htmlViewsBody", "onboarding.steps.htmlViewsContinueInstruction"],
+      resultKey: "onboarding.steps.htmlViewsResult",
       missingTargetKey: "onboarding.missing.composer",
-      exampleKey: "onboarding.examples.intelligenceUi",
+      exampleKey: "onboarding.examples.htmlViews",
     },
   ],
 };

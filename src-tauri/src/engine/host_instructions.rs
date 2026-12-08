@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 
 pub(super) const STAGING_DIRECTORY: &str = "leader-role-staging";
 
-const CHAT_PRESENTATION: &str = include_str!("../../../src/features/interactive-answer/capability-instructions.txt");
+const CHAT_PRESENTATION: &str = include_str!("../../../src/features/html-answer/capability-instructions.txt");
 
 /// Engines whose ordinary chat renderer supports this protocol; keep aligned
-/// with `supportsInteractiveAnswer` in the interactive-answer frontend. Compose
+/// with `supportsHtmlAnswer` in the html-answer frontend. Compose
 /// with the existing role context: Codex keeps configured developer
 /// instructions, Claude appends it to the system prompt, and AGY loads it from
 /// its per-run host plugin rules.
@@ -43,8 +43,8 @@ pub(super) fn with_chat_presentation(engine: &str, ordinary_chat: bool, role: Op
 }
 
 /// Collaboration sessions report to their main session through receipts,
-/// which never carry cards, so they keep only the image, task-label and
-/// chat-link conventions that follow the card protocol.
+/// which never carry HTML views, so they keep only the image, task-label and
+/// chat-link conventions that follow the view guidance.
 pub(super) fn with_collaborator_presentation(engine: &str, ordinary_chat: bool, role: Option<String>) -> Option<String> {
     append_presentation(engine, ordinary_chat, role, collaborator_presentation())
 }
@@ -196,7 +196,7 @@ mod tests {
 
 {CHAT_PRESENTATION}"));
         let plain = with_chat_presentation("codex", true, None).unwrap();
-        assert!(plain.contains("ccgui-ui"));
+        assert!(plain.contains("ccgui-html"));
         assert_eq!(with_chat_presentation("codex", true, Some(String::new())).unwrap(), plain);
         assert_eq!(with_chat_presentation("codex", true, Some("Leader 🧭".into())).unwrap(), format!("Leader 🧭\n\n{plain}"));
     }
@@ -221,21 +221,23 @@ mod collaborator_presentation_tests {
     use super::*;
 
     #[test]
-    fn collaboration_sessions_keep_conventions_without_the_card_protocol() {
+    fn collaboration_sessions_keep_conventions_without_the_view_guidance() {
         let trimmed = collaborator_presentation();
         assert!(trimmed.starts_with("<ccgui-presentation-capabilities>"));
         assert!(trimmed.trim_end().ends_with("</ccgui-presentation-capabilities>"));
         for kept in ["Images:", "Task labels:", "Chat links:"] {
             assert!(trimmed.contains(kept), "missing {kept}");
         }
-        assert!(!trimmed.contains("ccgui-ui"), "card protocol must not reach collaboration sessions");
-        assert!(trimmed.len() * 3 < CHAT_PRESENTATION.len(), "trimmed={} full={}", trimmed.len(), CHAT_PRESENTATION.len());
+        for dropped in ["ccgui-html", "HTML view", "--ccgui-"] {
+            assert!(!trimmed.contains(dropped), "HTML view guidance must not reach collaboration sessions: {dropped}");
+        }
+        assert!(trimmed.len() * 2 < CHAT_PRESENTATION.len(), "trimmed={} full={}", trimmed.len(), CHAT_PRESENTATION.len());
 
         let child = with_collaborator_presentation("agy", true, Some(crate::leader::managed_child_instructions())).unwrap();
         assert_eq!(child, format!("{}\n\n{trimmed}", crate::leader::managed_child_instructions()));
         assert!(requires_local_host(Some(&child)), "collaboration sessions stay on the local host");
         assert_eq!(with_collaborator_presentation("claude", false, Some("role".into())), Some("role".into()));
-        // Main sessions keep the full protocol.
-        assert!(with_chat_presentation("claude", true, Some("role".into())).unwrap().contains("ccgui-ui"));
+        // Main sessions keep the full guidance.
+        assert!(with_chat_presentation("claude", true, Some("role".into())).unwrap().contains("ccgui-html"));
     }
 }

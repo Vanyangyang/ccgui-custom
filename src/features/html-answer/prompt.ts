@@ -2,9 +2,9 @@ const START = "\n\n<ccgui-interactive-answer-v1>\n";
 const END = "\n</ccgui-interactive-answer-v1>";
 
 /** Engines whose ordinary chats receive the capability instructions and render
- *  `ccgui-ui` fences; keep aligned with `PRESENTATION_ENGINES` in
+ *  `ccgui-html` fences; keep aligned with `PRESENTATION_ENGINES` in
  *  `src-tauri/src/engine/host_instructions.rs`. */
-export function supportsInteractiveAnswer(engine: string | undefined): boolean {
+export function supportsHtmlAnswer(engine: string | undefined): boolean {
   return engine === "codex" || engine === "claude" || engine === "agy";
 }
 

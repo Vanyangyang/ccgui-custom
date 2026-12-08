@@ -29,8 +29,6 @@ trustPolicy: no-downgrade
 
 # Vite's required compiler; no other dependency install scripts are enabled.
 allowBuilds:
-  # Published bundles are ready to use; the optional postinstall only sends telemetry.
-  '@openuidev/lang-core': false
   esbuild: true
 
 # Preserve the trust policy while replacing rejected legacy transitive releases.

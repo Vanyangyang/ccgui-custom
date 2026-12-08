@@ -396,15 +396,12 @@ context-only turn metadata at 768/480/320 px. Use `?lang=en` for English.
 Missing fields stay absent; partial history must not calculate cache ratios or
 whole-turn speed. These fixtures make no model request.
 
-Open `/tests/browser/interactive-answer.html` for GPT interactive answers. It
-renders `tests/fixtures/interactive-answer/gpt-budget.md`, captured from one
-real Codex/GPT generation using synthetic budget inputs, through the production
-Markdown and closed component runtime. Adjust inputs, reset, hide/show the
-answer, replay streaming, and inspect the rejected-action fallback. Check 360 px,
-light/dark themes, keyboard slider input and local state preservation. IPC and
-browser storage are document-local mocks; opening the fixture makes no model
-request and does not use real conversations or settings. This is frontend
-acceptance, separate from installed native-client or Spellcast persistence checks.
+Open `/tests/browser/html-answer.html` (`?theme=dark` for dark mode) for HTML views.
+It renders a synthetic plan through the production Markdown and `HtmlAnswer`:
+check auto height, theme variables, the `<script>` in the sample never running,
+full screen, source view, the unclosed-fence fallback and streaming replay. IPC
+and storage are document-local mocks; the page makes no model request. This is
+browser layout acceptance, not native WebView2 acceptance.
 
 Open `/tests/browser/auto-review.html` (`?lang=en` for English) for the real
 AutoReviewCard, CodexApprovalCard and PermissionMenu. All IPC, localStorage and
