@@ -9,7 +9,8 @@ import { useDismissOnOutsidePress, useTriggerToggle } from "@/utils/use-dismiss-
 import { QUOTA_CREDITS_MAX_AGE, compactQuotaReset, quotaResetCountdown, validSubscriptionQuotaSnapshot } from "../subscription-quota";
 import { QuotaFact, QuotaMeter } from "./quota-meter";
 
-export function SubscriptionQuotaStatus({ engine = "claude", snapshot, loading, refresh, now = Date.now() / 1000, accountSelector }: {
+export function SubscriptionQuotaStatus({ engine = "claude", snapshot, loading, refresh, now = Date.now() / 1000, accountName, accountSelector }: {
+  accountName?: string;
   accountSelector?: ReactNode;
   engine?: "claude" | "codex";
   snapshot?: ClaudeQuotaSnapshot | CodexQuotaSnapshot;
@@ -90,7 +91,9 @@ export function SubscriptionQuotaStatus({ engine = "claude", snapshot, loading, 
       <Dialog aria-label={t(engine === "codex" ? "chat.codexQuotaDetails" : "chat.quotaDetails")} className="flex flex-col gap-3 outline-none">
         {accountSelector}
         <div className="flex flex-col gap-2">
-          <h3 className="text-body-2-medium text-text-secondary">{plan}</h3>
+          <h3 className="text-body-2-medium text-text-secondary [overflow-wrap:anywhere]">
+            {plan}{accountName && ` · ${accountName}`}
+          </h3>
           {(showAccount || showPlan) && <dl className="flex flex-col gap-1 text-caption-1-regular">
             {showAccount && <div className="flex items-start justify-between gap-3">
               <dt className="shrink-0 text-text-tertiary">{t("chat.quotaAccount")}</dt>

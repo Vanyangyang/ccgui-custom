@@ -29,6 +29,7 @@
 - **Claude 本机账号卡与协作**：Windows 代理保护首位只读呈官方配置为「本机账号（默认）」卡，可改名与只读示缓存额度（禁手刷/启 CLI/联网/读凭据），首发送锁账号；设置固定协作与 `session_create` 账号，不可用直拒禁回退；同账号共享按指纹恢复，`claude-quota://changed` 禁含值/身份/凭据，`setup-token` 禁构邮箱/计划。守卫：`ClaudeProfilesSection.test.tsx`、`claude-quota.test.ts`
 - **Codex 与 Cursor 额度安全**：Codex 按 `windowDurationMins`（300/10080）认 5h/7d，无项目覆盖共享 120s 冷却，绑定排模型/effort 等 5 项；白名单落盘禁存邮箱/凭据/路径，失效清除写撤销标记防重启恢复，重连不改采集时间；Cursor 仅显 Auto 与他模型（禁显 Included/On-Demand），切号迟到禁入缓存。守卫：`codex_quota/persistence/tests.rs`、`cursor_quota.rs`、`CursorQuotaStatus.test.tsx`
 - **AGY 额度熔断、BYOK 与赠金**：AGY 仅调 `/usage`/`/credits`（禁读 OAuth/私有接口），版本门控（拦 `1.4.7` 及 `<1.1.11`）+ 熔断防误消费，`disabled:true` 跳过，Argon 无桶映 Gemini；共享 60s 冷却；BYOK 别名存 `customModelLabels` 发原 ID 禁显密钥；Vertex 赠金独立订阅，超 6h 离屏刷 ≤1 次/时，仅需登录（≥8s）或超时显窗。守卫：`agy-quota.test.ts`、`agy_quota.rs`、`AgyQuotaStatus.test.tsx`
+- Claude 额度标题按会话或手选显示账号名称。守卫见 `ClaudeQuotaStatus.test.tsx`。
 
 ## 上下文编辑与 ccusage 聚合
 

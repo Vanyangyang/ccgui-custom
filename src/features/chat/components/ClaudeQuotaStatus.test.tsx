@@ -1,9 +1,18 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { notifyCliConfigChanged, PSEUDO_LOCAL } from "@/features/settings/providers";
 import i18n from "@/lib/i18n";
-import { ClaudeQuotaStatus } from "./ClaudeQuotaStatus";
-import type { ClaudeQuotaSnapshot } from "@/lib/ipc";
+import { invoke } from "@/lib/transport";
+import { ClaudeQuotaControl, ClaudeQuotaStatus } from "./ClaudeQuotaStatus";
+import type { ClaudeQuotaSnapshot, ProviderSection } from "@/lib/ipc";
+
+vi.mock("@/lib/transport", async importOriginal => ({
+  ...await importOriginal<typeof import("@/lib/transport")>(),
+  isWeb: false,
+  invoke: vi.fn(),
+  listen: async () => () => {},
+}));
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 const NOW = 1_900_000_000;
@@ -191,5 +200,73 @@ describe("composer subscription quota status", () => {
     expect(details.textContent).not.toContain("旧数据");
     expect(details.textContent).not.toContain("更新信息");
     expect(details.textContent).not.toContain("来自正常对话");
+  });
+  describe("quota account names", () => {
+    const profile = { id: "__claude_profile__work", name: "工作号", directory: "C:/claude-work" };
+    let config: ProviderSection;
+
+    beforeEach(() => {
+      config = { current: PSEUDO_LOCAL, providers: {}, claudeLocalAccountName: "个人号", claudeProfiles: [profile] };
+      vi.mocked(invoke).mockImplementation(async (command, args) => {
+        if (command === "get_cli_config") return { claude: config };
+        if (command === "claude_quota_read") {
+          const providerId = args?.providerId ?? config.current ?? PSEUDO_LOCAL;
+          if (providerId !== profile.id && providerId !== PSEUDO_LOCAL) {
+            return { status: "unavailable", windows: {}, errorCode: "custom_channel" };
+          }
+          const usedPercentage = providerId === profile.id ? 25 : 70;
+          return { status: "ready", collectedAt: Date.now() / 1000, windows: { fiveHour: { usedPercentage } } };
+        }
+        throw new Error(`Unexpected command: ${command}`);
+      });
+    });
+
+    async function renderControl(providerId?: string) {
+      await act(async () => root.render(<ClaudeQuotaControl providerId={providerId} />));
+    }
+
+    it("labels the same account as the quota when following or manually selecting and reflects a rename", async () => {
+      await i18n.changeLanguage("zh");
+      await renderControl(PSEUDO_LOCAL);
+      const details = await openDetails();
+      const heading = details.querySelector("h3");
+      const select = details.querySelector("select")!;
+      const selectAccount = (id: string) => act(async () => {
+        select.value = id;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+
+      expect(select.value).toBe("");
+      expect(heading?.textContent).toBe("Claude 订阅 · 个人号");
+      config.claudeLocalAccountName = "主账号";
+      await act(async () => notifyCliConfigChanged());
+      expect(heading?.textContent).toBe("Claude 订阅 · 主账号");
+
+      await renderControl(profile.id);
+      expect(heading?.textContent).toBe("Claude 订阅 · 工作号");
+      expect(container.textContent).toContain("5h 剩余 75%");
+      await selectAccount(PSEUDO_LOCAL);
+      expect(heading?.textContent).toBe("Claude 订阅 · 主账号");
+      expect(container.textContent).toContain("5h 剩余 30%");
+      await selectAccount("");
+      expect(heading?.textContent).toBe("Claude 订阅 · 工作号");
+      expect(container.textContent).toContain("5h 剩余 75%");
+    });
+
+    it("gives only the native default a local label when the account name cannot be resolved", async () => {
+      config.current = "custom-channel";
+      await renderControl();
+      const details = await openDetails();
+      const heading = details.querySelector("h3");
+      expect(heading?.textContent).toBe("Claude subscription");
+
+      config.current = null;
+      config.claudeLocalAccountName = " ";
+      await act(async () => notifyCliConfigChanged());
+      expect(heading?.textContent).toBe("Claude subscription · Local account");
+
+      await renderControl("__claude_profile__removed");
+      expect(heading?.textContent).toBe("Claude subscription");
+    });
   });
 });
