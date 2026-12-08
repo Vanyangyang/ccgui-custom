@@ -2599,17 +2599,17 @@ mod tests {
     }
 }
 #[tauri::command]
-pub fn set_window_theme(app: tauri::AppHandle, dark: bool) -> Result<(), String> {
-    // Only Windows consumes these; reference unconditionally so macOS/Linux
-    // builds don't warn.
-    let _ = (&app, dark);
-    #[cfg(target_os = "windows")]
+pub fn set_window_theme(app: tauri::AppHandle, dark: Option<bool>) -> Result<(), String> {
+    #[cfg(windows)]
     {
         use tauri::{Manager, Theme};
         if let Some(window) = app.get_webview_window("main") {
-            let _ = window.set_theme(Some(if dark { Theme::Dark } else { Theme::Light }));
+            let theme = dark.map(|dark| if dark { Theme::Dark } else { Theme::Light });
+            window.set_theme(theme).map_err(|err| err.to_string())?;
         }
     }
+    #[cfg(not(windows))]
+    let _ = (app, dark);
     Ok(())
 }
 

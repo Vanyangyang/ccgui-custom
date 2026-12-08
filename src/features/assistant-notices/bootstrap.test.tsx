@@ -3,7 +3,7 @@ import ReactDOM from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import watchdog from "../../../public/boot-watchdog.js?raw";
 
-const fixture = vi.hoisted(() => ({ failRender: false, mainImport: vi.fn(), settings: vi.fn(), listen: vi.fn() }));
+const fixture = vi.hoisted(() => ({ failRender: false, mainImport: vi.fn(), settings: vi.fn(), listen: vi.fn(), stopThemeSync: vi.fn() }));
 vi.mock("./AssistantNoticesOverlay", () => ({ AssistantNoticesOverlay: () => {
   if (fixture.failRender) throw new Error("Overlay render failed");
   return <article data-notice>Notice remains visible</article>;
@@ -18,7 +18,8 @@ vi.mock("@/lib/ipc", () => ({ ipc: { refreshAppSettings: fixture.settings } }));
 vi.mock("@/lib/transport", () => ({ listen: fixture.listen }));
 vi.mock("@/lib/i18n", () => ({ default: { language: "en", changeLanguage: vi.fn() } }));
 vi.mock("@/features/settings/theme", () => ({
-  applyTheme: vi.fn(), applyAppearanceTokens: vi.fn(), readCachedAppearance: () => ({}), THEME_STORAGE_KEY: "test-theme",
+  applyTheme: vi.fn(), applyCachedTheme: vi.fn(), applyAppearanceTokens: vi.fn(),
+  bindSystemThemeSync: () => fixture.stopThemeSync, readCachedAppearance: () => ({}),
 }));
 vi.mock("@/features/settings/font", () => ({ applyFontPreferences: vi.fn(), readCachedFontPreferences: () => ({}) }));
 vi.mock("@/lib/tauri-unlisten-guard", () => ({ installTauriUnlistenGuard: vi.fn() }));
@@ -35,6 +36,7 @@ beforeEach(() => {
   vi.useFakeTimers(); fixture.failRender = false;
   fixture.settings.mockReset().mockResolvedValue({ theme: "dark", language: "en" });
   fixture.listen.mockReset().mockResolvedValue(vi.fn());
+  fixture.stopThemeSync.mockClear();
   document.body.innerHTML = '<div id="root">Loading</div>';
   delete document.documentElement.dataset.appMounted;
   localStorage.clear(); dismissCrash();
@@ -115,6 +117,7 @@ it("follows settings events and ignores stale reads and post-unmount responses",
   await act(async () => late.resolve({ theme: "dark" }));
   expect(applyTheme).toHaveBeenLastCalledWith("light");
   expect(unlisten).toHaveBeenCalledOnce();
+  expect(fixture.stopThemeSync).toHaveBeenCalledOnce();
   expect(fixture.mainImport).not.toHaveBeenCalled();
 });
 

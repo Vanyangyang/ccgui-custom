@@ -14,10 +14,13 @@ import {
   readCachedBlackRedRowImages,
 } from "./black-red-row-art";
 
-/** localStorage key holding the last applied theme, read pre-paint by bootstrap.tsx. */
+/** Last resolved color scheme for the first paint, independent of the saved preference. */
 export const THEME_STORAGE_KEY = "boardui:theme";
 /** Window event fired by a theme toggle control; carries "dark" | "light". */
 export const THEME_CHANGE_EVENT = "boardui:theme-change";
+
+const SYSTEM_COLOR_SCHEME = "(prefers-color-scheme: dark)";
+let themePreference: string | undefined;
 
 export const THEME_PRESETS = ["mist", "warm", "aurora", "obsidian", "classic", "black-red"] as const;
 export type ThemePreset = (typeof THEME_PRESETS)[number];
@@ -93,21 +96,27 @@ export function readCachedAppearance(): { themePreset: ThemePreset; accentColor:
   };
 }
 
-/**
- * Apply the persisted theme to the document root.
- * "system" resolves through the OS color-scheme media query.
- */
-export function applyTheme(theme: string): void {
-  const dark =
-    theme === "dark" ||
-    (theme === "system" &&
-      typeof window !== "undefined" &&
-      window.matchMedia("(prefers-color-scheme: dark)").matches);
+function applyResolvedTheme(dark: boolean): void {
   document.documentElement.classList.toggle("dark", dark);
-  ipc.setWindowTheme(dark).catch(() => {});
-  // Mirror the applied theme into storage for bootstrap.tsx's pre-paint read.
   writeStorageSafe(THEME_STORAGE_KEY, dark ? "dark" : "light");
   notifyBackdropThemeChanged();
+}
+
+export function applyCachedTheme(): void {
+  const cached = readStorageSafe(THEME_STORAGE_KEY);
+  if (cached === "dark" || cached === "light") applyResolvedTheme(cached === "dark");
+}
+
+/** Apply the selected preference to the page and the native window. */
+export function applyTheme(theme: string): void {
+  themePreference = theme;
+  const dark = theme === "dark" ||
+    (theme === "system" && window.matchMedia?.(SYSTEM_COLOR_SCHEME).matches === true);
+  applyResolvedTheme(dark);
+  // A fixed native theme suppresses OS theme changes in Windows WebView2.
+  void ipc.setWindowTheme(theme === "system" ? null : dark).catch((error) => {
+    console.warn("[theme] Failed to apply native window theme", error);
+  });
 }
 
 export function applyAppearanceFromSettings(
@@ -140,22 +149,15 @@ export function bindThemeChangePersistence(): () => void {
   return () => window.removeEventListener(THEME_CHANGE_EVENT, onChange);
 }
 
-/** Follow OS color-scheme flips while the saved theme is "system". Bound at
- * the app root (not the settings page) so it works without opening Settings.
- * The current setting is re-read on every flip, so no re-subscription is
- * needed when the user changes themes. */
+/** Follow OS color-scheme changes while the active preference is "system". */
 export function bindSystemThemeSync(): () => void {
-  const mq = window.matchMedia("(prefers-color-scheme: dark)");
-  const onChange = () => {
-    ipc
-      .getAppSettings()
-      .then((settings) => {
-        if (settings.theme === "system") applyTheme("system");
-      })
-      .catch(() => {});
+  const media = window.matchMedia?.(SYSTEM_COLOR_SCHEME);
+  const sync = () => {
+    if (media && themePreference === "system") applyResolvedTheme(media.matches);
   };
-  mq.addEventListener("change", onChange);
-  return () => mq.removeEventListener("change", onChange);
+  media?.addEventListener("change", sync);
+  sync();
+  return () => media?.removeEventListener("change", sync);
 }
 
 /** Keep theme/preset/accent in sync when settings://changed broadcasts from

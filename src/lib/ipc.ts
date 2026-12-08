@@ -1699,8 +1699,9 @@ export const ipc = {
     // setPetScale above); invalidate this window's shared read cache too.
     settingsPromise = null;
   },
-  setWindowTheme: (dark: boolean) =>
-    invoke<void>("set_window_theme", { dark }),
+  /** A null preference releases the native theme override. */
+  setWindowTheme: (dark: boolean | null) =>
+    isWeb ? Promise.resolve() : invoke<void>("set_window_theme", { dark }),
   /** 立即重启应用（标题栏样式等需重启生效的设置项用）。 */
   restartApp: () => invoke<void>("restart_app"),
   // engine

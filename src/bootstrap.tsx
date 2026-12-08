@@ -7,9 +7,8 @@ import { isWeb } from "./lib/transport";
 import {
   applyAppearanceFromSettings,
   applyAppearanceTokens,
-  applyTheme,
+  applyCachedTheme,
   readCachedAppearance,
-  THEME_STORAGE_KEY,
 } from "./features/settings/theme";
 import {
   applyBackdropPreferences,
@@ -78,10 +77,8 @@ export function startApp() {
   installGlobalCrashHandlers();
   void getAppVersion().then(setCrashAppVersion);
 
-  // Apply the locally cached theme synchronously, before first paint, so the
-  // window never flashes the wrong color scheme while settings load.
-  const cachedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
-  if (cachedTheme) applyTheme(cachedTheme);
+  // Paint from the last resolved theme while the saved preference loads.
+  applyCachedTheme();
   applyAppearanceTokens(readCachedAppearance(), false);
   applyBackdropPreferences(readCachedBackdropPreferences(), false);
   applyBlackRedRowImages(readCachedBlackRedRowImages(), false);

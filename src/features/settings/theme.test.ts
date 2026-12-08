@@ -25,7 +25,10 @@ import {
   ACCENT_COLOR_STORAGE_KEY,
   applyAppearanceFromSettings,
   applyAppearanceTokens,
+  applyCachedTheme,
+  applyTheme,
   bindCachedAppearanceSync,
+  bindSystemThemeSync,
   normalizeAccentColor,
   normalizeThemePreset,
   readCachedAppearance,
@@ -44,6 +47,7 @@ describe("theme appearance presets and accents", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("normalizes unknown, blank, and uppercase theme presets and accents to defaults", () => {
@@ -113,5 +117,46 @@ describe("theme appearance presets and accents", () => {
     expect(document.documentElement.dataset.accent).toBe("indigo");
 
     stop();
+  });
+
+  it("paints the last resolved theme from cache without forcing a native theme", () => {
+    window.localStorage.setItem(THEME_STORAGE_KEY, "dark");
+    applyCachedTheme();
+    expect(document.documentElement.classList.contains("dark")).toBe(true);
+    expect(setWindowTheme).not.toHaveBeenCalled();
+  });
+
+  it("clears the native override in system mode and follows both color-scheme changes", ({ onTestFinished }) => {
+    const media = Object.assign(new EventTarget(), { matches: true });
+    vi.stubGlobal("matchMedia", vi.fn(() => media));
+    const stop = bindSystemThemeSync();
+    onTestFinished(stop);
+
+    applyTheme("dark");
+    expect(setWindowTheme).toHaveBeenLastCalledWith(true);
+    applyTheme("system");
+    expect(setWindowTheme).toHaveBeenLastCalledWith(null);
+
+    media.matches = false;
+    media.dispatchEvent(new Event("change"));
+    expect(document.documentElement.classList.contains("dark")).toBe(false);
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
+    media.matches = true;
+    media.dispatchEvent(new Event("change"));
+    expect(document.documentElement.classList.contains("dark")).toBe(true);
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("dark");
+    expect(setWindowTheme).toHaveBeenCalledTimes(2);
+    expect(getAppSettings).not.toHaveBeenCalled();
+
+    applyTheme("light");
+    media.dispatchEvent(new Event("change"));
+    expect(document.documentElement.classList.contains("dark")).toBe(false);
+    expect(setWindowTheme).toHaveBeenLastCalledWith(false);
+
+    applyTheme("system");
+    stop();
+    media.matches = false;
+    media.dispatchEvent(new Event("change"));
+    expect(document.documentElement.classList.contains("dark")).toBe(true);
   });
 });

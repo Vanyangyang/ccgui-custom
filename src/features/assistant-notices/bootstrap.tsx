@@ -4,9 +4,10 @@ import i18n from "@/lib/i18n";
 import { ipc } from "@/lib/ipc";
 import {
   applyAppearanceTokens,
+  applyCachedTheme,
   applyTheme,
+  bindSystemThemeSync,
   readCachedAppearance,
-  THEME_STORAGE_KEY,
 } from "@/features/settings/theme";
 import { applyFontPreferences, readCachedFontPreferences } from "@/features/settings/font";
 import { installTauriUnlistenGuard } from "@/lib/tauri-unlisten-guard";
@@ -23,9 +24,7 @@ export function startAssistantNoticesApp(debateWindow = false) {
   let disposed = false;
   let readGeneration = 0;
   let unlisten: (() => void) | undefined;
-  let currentTheme = "";
-  const theme=window.localStorage.getItem(THEME_STORAGE_KEY);
-  if(theme)applyTheme(theme);
+  applyCachedTheme();
   applyAppearanceTokens(readCachedAppearance(), false);
   applyFontPreferences(readCachedFontPreferences());
   document.documentElement.style.background=debateWindow ? "var(--color-background-primary-default)" : "transparent";
@@ -39,7 +38,6 @@ export function startAssistantNoticesApp(debateWindow = false) {
     const turn = ++readGeneration;
     void ipc.refreshAppSettings().then(settings => {
       if (disposed || turn !== readGeneration) return;
-      currentTheme = settings.theme;
       applyTheme(settings.theme);
       applyAppearanceTokens({ themePreset: settings.themePreset, accentColor: settings.accentColor });
       applyFontPreferences({ fontFamily: settings.fontFamily ?? "", codeFontFamily: settings.codeFontFamily ?? "", fontFile: settings.fontFile ?? "", codeFontFile: settings.codeFontFile ?? "" });
@@ -51,15 +49,13 @@ export function startAssistantNoticesApp(debateWindow = false) {
   void listen("settings://changed", refresh).then(stopListening => {
     if (disposed) stopListening(); else { unlisten = stopListening; refresh(); }
   }).catch(() => {});
-  const media = window.matchMedia?.("(prefers-color-scheme: dark)");
-  const systemThemeChanged = () => { if (!disposed && currentTheme === "system") applyTheme("system"); };
-  media?.addEventListener("change", systemThemeChanged);
+  const stopThemeSync = bindSystemThemeSync();
   const stop = () => {
     if (disposed) return;
     disposed = true;
     readGeneration++;
     unlisten?.();
-    media?.removeEventListener("change", systemThemeChanged);
+    stopThemeSync();
     root.unmount();
   };
   if (import.meta.hot) import.meta.hot.dispose(stop);

@@ -23,6 +23,7 @@
 
 ## 主窗口导航、标题栏、落焦与中心面互斥
 
+- **跟随系统主题**：Windows 主窗口在 `system` 偏好下清除原生主题覆盖，主窗口和提醒窗按 `prefers-color-scheme` 更新浅深色，固定主题继续生效，启动缓存仅供首帧绘制。守卫：`theme.test.ts`、`src/features/assistant-notices/bootstrap.test.tsx`
 - **主窗口底栏导航与通知遮罩**：点底栏「已打开页面」以 200ms 高度过渡（减动效即时）展开会话/文件/浏览器/插件/更新说明页签，展开聚焦当前页签、Esc 收起归还入口；通知列表向上展开须临时隐藏原生浏览器防遮挡；系统标题栏或 Web 左侧栏入口在底栏，macOS 侧栏收起时顶边须为系统按钮留位。守卫：无
 - **Windows 自定义标题栏与 Web 降级**：标题栏选「自定义窗口控件」须重启隐藏系统标题栏，聊天与设置共用 40px 顶栏且右端固定最小化/最大化还原/关闭（不随侧栏宽移位，空白拖动、双击最大化）；按当前装饰状态渲染且已有设置更新后直效；Web 禁访原生窗口或显窗口控件。守卫：`src-tauri/src/settings.rs`、`general-web.test.tsx`
 - **`focus-composer` 逐帧落焦与预填草稿末尾光标**：从插件中心/浏览器/文件切回聊天禁单次同步 `focus()`（`.invisible` 切换期静默忽略），须经 `focus-composer.ts` 在时间窗内逐帧重试并在可见框得焦或用户点他处时停手；外部草稿同步重建 editable DOM（`replaceEditableText`）后须将光标置文本末尾。守卫：`focus-composer.test.ts`、`ai-chat-composer.test.tsx`
