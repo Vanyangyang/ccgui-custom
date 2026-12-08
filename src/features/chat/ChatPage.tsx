@@ -22,6 +22,7 @@ import { useGitStore } from "@/features/git/store";
 import { cx } from "@/utils/cx";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { useLayoutPanels } from "./use-layout-panels";
+import { registerSidePanelOpener } from "@/features/html-answer/workbench-store";
 import {
   useChatPageLifecycle,
   useChatShortcutHandlers,
@@ -87,6 +88,7 @@ export default function ChatPage() {
     panelWidth,
     panelCollapsed,
     togglePanelCollapsed,
+    expandPanelTo,
     panelTab,
     setPanelTab,
     sidebarCollapsed,
@@ -118,6 +120,11 @@ export default function ChatPage() {
     if (narrowPanel) setNarrowPanelExpanded((prev) => !prev);
     else togglePanelCollapsed();
   }, [narrowPanel, togglePanelCollapsed]);
+  useEffect(() => registerSidePanelOpener(() => {
+    setPanelTab("plan");
+    if (narrowPanel) setNarrowPanelExpanded(true);
+    else expandPanelTo(560);
+  }), [narrowPanel, setPanelTab, expandPanelTo]);
   const panelToggleLabel = t(panelCollapsedEffective ? "openApp.expandPanel" : "openApp.collapsePanel");
   // Panel width is clamped against the row actually available. Measured off
   // the center row rather than window.innerWidth because the sidebar overlays

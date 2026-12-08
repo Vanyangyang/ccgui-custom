@@ -954,6 +954,7 @@ pub fn run() {
             open_app::open_workspace_in,
             open_app::reveal_in_file_manager,
             open_app::open_local_video,
+            open_app::open_html_preview,
             // terminal
             terminal::terminal_open,
             terminal::terminal_write,

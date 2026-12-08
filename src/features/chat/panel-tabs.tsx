@@ -1,9 +1,11 @@
+import FileText from "lucide-react/dist/esm/icons/file-text";
 import FolderSymlink from "lucide-react/dist/esm/icons/folder-symlink";
 import GitBranch from "lucide-react/dist/esm/icons/git-branch";
 import i18n from "@/lib/i18n";
 import { panelTabRegistry } from "@ccgui/plugin-sdk";
 import { FilesPanel } from "@/features/files/FilesPanel";
 import { ChangesPanel } from "@/features/git/ChangesPanel";
+import { HtmlAnswerSidePanel } from "@/features/html-answer/HtmlAnswerSidePanel";
 
 /**
  * Builtin right-panel tabs, registered through the same extension-point
@@ -31,4 +33,11 @@ panelTabRegistry.register({
   icon: GitBranch,
   order: 1,
   component: ChangesTab,
+});
+panelTabRegistry.register({
+  id: "plan",
+  label: () => i18n.t("htmlAnswer.panelTab"),
+  icon: FileText,
+  order: 2,
+  component: HtmlAnswerSidePanel,
 });

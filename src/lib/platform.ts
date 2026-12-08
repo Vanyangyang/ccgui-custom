@@ -132,3 +132,20 @@ export async function pickFiles(
   if (!selected) return [];
   return Array.isArray(selected) ? selected : [selected];
 }
+
+/**
+ * Open a sanitized standalone HTML preview document in the system browser
+ * (or a new tab backed by a temporary Blob URL in web-access mode).
+ */
+export async function openHtmlPreview(html: string): Promise<void> {
+  if (isWeb) {
+    const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    window.open(url, "_blank", "noopener,noreferrer");
+    window.setTimeout(() => {
+      URL.revokeObjectURL(url);
+    }, 60_000);
+    return;
+  }
+  await tauriInvoke("open_html_preview", { html });
+}

@@ -3,7 +3,7 @@ import { MOBILE_MEDIA } from "@/hooks/use-media-query";
 import { readStoredBool, readStoredNumber, writeStored } from "@/lib/storage";
 
 const PANEL_MIN_WIDTH = 300;
-const PANEL_MAX_WIDTH = 560;
+const PANEL_MAX_WIDTH = 960;
 // Open at the narrowest usable width; users can widen via the resize grip.
 const PANEL_DEFAULT_WIDTH = PANEL_MIN_WIDTH;
 const SIDEBAR_MIN_WIDTH = 200;
@@ -71,6 +71,21 @@ export function useLayoutPanels() {
       writeStored(PANEL_COLLAPSED_KEY, prev ? "0" : "1");
       return !prev;
     });
+  }, []);
+  const expandPanelTo = useCallback((minWidth?: number) => {
+    setPanelCollapsed((prev) => {
+      if (!prev) return prev;
+      writeStored(PANEL_COLLAPSED_KEY, "0");
+      return false;
+    });
+    if (typeof minWidth === "number" && Number.isFinite(minWidth)) {
+      const target = Math.min(PANEL_MAX_WIDTH, Math.max(PANEL_MIN_WIDTH, Math.round(minWidth)));
+      setPanelWidth((prev) => {
+        if (prev >= target) return prev;
+        writeStored(PANEL_WIDTH_KEY, target);
+        return target;
+      });
+    }
   }, []);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => readStoredBool(SIDEBAR_COLLAPSED_KEY, false),
@@ -158,6 +173,7 @@ export function useLayoutPanels() {
     panelWidth,
     panelCollapsed,
     togglePanelCollapsed,
+    expandPanelTo,
     panelTab,
     setPanelTab,
     sidebarCollapsed,

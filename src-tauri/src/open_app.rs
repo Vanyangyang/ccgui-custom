@@ -424,9 +424,216 @@ pub(crate) async fn reveal_in_file_manager(path: String) -> Result<(), String> {
     }
 }
 
+const HTML_PREVIEW_DIR_NAME: &str = "ccgui-html-preview";
+const MAX_HTML_PREVIEW_BYTES: usize = 512 * 1024;
+const MAX_HTML_PREVIEW_FILES: usize = 24;
+
+fn validate_html_preview(html: &str) -> Result<(), String> {
+    if html.trim().is_empty() {
+        return Err("HTML preview content is empty".to_string());
+    }
+    if html.len() > MAX_HTML_PREVIEW_BYTES {
+        return Err(format!(
+            "HTML preview exceeds maximum size of {MAX_HTML_PREVIEW_BYTES} bytes"
+        ));
+    }
+    let lower = html.to_ascii_lowercase();
+    if !lower.contains("content-security-policy") {
+        return Err("HTML preview must include a Content-Security-Policy header".to_string());
+    }
+    if lower.contains("<script") {
+        return Err("HTML preview must not contain script tags".to_string());
+    }
+    Ok(())
+}
+
+fn html_preview_filename(html: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(html.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("plan-{hex}.html")
+}
+
+fn prune_html_preview_dir(dir: &Path, keep_path: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let keep_name = keep_path.file_name();
+    let mut others: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.file_name() == keep_name {
+            continue;
+        }
+        let is_html = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("html"));
+        if !is_html {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let modified = metadata
+            .modified()
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        others.push((modified, path));
+    }
+
+    let max_others = MAX_HTML_PREVIEW_FILES.saturating_sub(1);
+    if others.len() <= max_others {
+        return;
+    }
+    others.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let remove_count = others.len() - max_others;
+    for (_, old_path) in others.into_iter().take(remove_count) {
+        let _ = std::fs::remove_file(old_path);
+    }
+}
+
+/// Validate and write a static HTML preview document into `dir`, pruning the
+/// oldest `.html` preview files once the directory exceeds 24 entries.
+fn write_html_preview_file(dir: &Path, html: &str) -> Result<PathBuf, String> {
+    validate_html_preview(html)?;
+    std::fs::create_dir_all(dir)
+        .map_err(|error| format!("Failed to create HTML preview directory: {error}"))?;
+    let path = dir.join(html_preview_filename(html));
+    std::fs::write(&path, html.as_bytes())
+        .map_err(|error| format!("Failed to write HTML preview file: {error}"))?;
+    prune_html_preview_dir(dir, &path);
+    Ok(path)
+}
+
+/// Write a sanitized, script-free HTML preview document to a temporary file
+/// and open it in the user's default system browser.
+#[tauri::command]
+pub(crate) async fn open_html_preview(html: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = std::env::temp_dir().join(HTML_PREVIEW_DIR_NAME);
+        let path = write_html_preview_file(&dir, &html)?;
+        tauri_plugin_opener::open_path(&path, None::<&str>).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_static_html(body: &str) -> String {
+        format!(
+            "<!doctype html><html><head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\"></head><body>{body}</body></html>"
+        )
+    }
+
+    fn unique_preview_test_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "ccgui-html-preview-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn html_preview_rejects_empty_and_oversized_documents() {
+        let dir = unique_preview_test_dir("size");
+        assert!(write_html_preview_file(&dir, "").is_err());
+        assert!(write_html_preview_file(&dir, "   \n\t  ").is_err());
+
+        let oversized_body = "x".repeat(MAX_HTML_PREVIEW_BYTES);
+        let oversized = sample_static_html(&oversized_body);
+        assert!(oversized.len() > MAX_HTML_PREVIEW_BYTES);
+        assert!(write_html_preview_file(&dir, &oversized).is_err());
+        assert!(!dir.exists());
+
+        let exact_wrapper = sample_static_html("");
+        let exact_body = "a".repeat(MAX_HTML_PREVIEW_BYTES - exact_wrapper.len());
+        let exact_doc = sample_static_html(&exact_body);
+        assert_eq!(exact_doc.len(), MAX_HTML_PREVIEW_BYTES);
+        let written = write_html_preview_file(&dir, &exact_doc).expect("512 KiB boundary allowed");
+        assert!(written.is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn html_preview_rejects_missing_csp_or_script_tags() {
+        let dir = unique_preview_test_dir("security");
+
+        let no_csp = "<!doctype html><html><head></head><body><p>Hello</p></body></html>";
+        assert!(write_html_preview_file(&dir, no_csp).is_err());
+
+        let with_script = sample_static_html("<script>alert(1)</script>");
+        assert!(write_html_preview_file(&dir, &with_script).is_err());
+
+        let with_upper_script = sample_static_html("<SCRIPT src=\"https://evil.test/x.js\"></SCRIPT>");
+        assert!(write_html_preview_file(&dir, &with_upper_script).is_err());
+
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn html_preview_writes_hashed_file_and_prunes_oldest_over_limit() {
+        let dir = unique_preview_test_dir("prune");
+        std::fs::create_dir_all(&dir).unwrap();
+        let unrelated = dir.join("keep.txt");
+        std::fs::write(&unrelated, b"unrelated").unwrap();
+
+        let oldest_html = sample_static_html("<p>plan-0</p>");
+        let oldest_path = write_html_preview_file(&dir, &oldest_html).expect("write oldest");
+        let name = oldest_path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .expect("utf-8 filename");
+        assert!(name.starts_with("plan-"));
+        assert!(name.ends_with(".html"));
+        assert_eq!(name.len(), "plan-".len() + 16 + ".html".len());
+        assert_eq!(std::fs::read_to_string(&oldest_path).unwrap(), oldest_html);
+
+        // Deterministic filename for identical content.
+        let repeat_path = write_html_preview_file(&dir, &oldest_html).expect("idempotent write");
+        assert_eq!(repeat_path, oldest_path);
+
+        // Ensure strictly newer mtime before generating 25 additional previews.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+
+        let mut latest_path = oldest_path.clone();
+        for i in 1..=25 {
+            let doc = sample_static_html(&format!("<p>plan-{i}</p>"));
+            latest_path = write_html_preview_file(&dir, &doc).expect("write preview");
+        }
+
+        let html_files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("html"))
+            })
+            .collect();
+
+        assert_eq!(html_files.len(), MAX_HTML_PREVIEW_FILES);
+        assert!(!oldest_path.exists(), "oldest preview should be pruned");
+        assert!(latest_path.exists(), "latest preview should be kept");
+        assert!(unrelated.exists(), "non-html files must not be pruned");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn system_open_accepts_only_absolute_video_paths() {

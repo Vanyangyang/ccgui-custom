@@ -53,7 +53,7 @@ import {
 // the package's "after" autolink/strikethrough changes are deliberately omitted.
 const REMARK_PLUGINS = [...cjk.remarkPluginsBefore, remarkGfm, remarkMath, remarkDisplayMath, remarkGithubAlerts];
 const HtmlAnswer = lazy(() => import("@/features/html-answer/HtmlAnswer"));
-const HtmlAnswerContext = createContext<{ enabled: boolean; source: string; streaming: boolean }>({ enabled: false, source: "", streaming: false });
+const HtmlAnswerContext = createContext<{ enabled: boolean; source: string; streaming: boolean; workspacePath?: string }>({ enabled: false, source: "", streaming: false, workspacePath: "" });
 const FileOpenContext = createContext<((path: string) => void) | undefined>(undefined);
 const ChatOpenContext = createContext<((href: string) => void) | undefined>(undefined);
 /** ReactMarkdown's plugin-list prop type, derived here instead of importing
@@ -213,7 +213,7 @@ function CodeBlock({ children, start, end }: { children?: ReactNode; start?: num
   if (htmlAnswer.enabled && language === HTML_ANSWER_LANGUAGE) {
     const complete = start !== undefined && end !== undefined && isClosedHtmlFence(htmlAnswer.source.slice(start, end));
     return <Suspense fallback={<p role="status">{t("htmlAnswer.loading")}</p>}>
-      <HtmlAnswer source={value} complete={complete} streaming={htmlAnswer.streaming} />
+      <HtmlAnswer source={value} complete={complete} streaming={htmlAnswer.streaming} workspacePath={htmlAnswer.workspacePath} />
     </Suspense>;
   }
 
@@ -281,7 +281,7 @@ export default memo(function Markdown({
   // not end remark-math's span early; the prepared text feeds both the plan
   // and the renderer so reveal offsets stay aligned with the DOM.
   const mathText = useMemo(() => prepareMathText(text), [text]);
-  const htmlAnswerContext = useMemo(() => ({ enabled: htmlViews, source: mathText, streaming }), [htmlViews, mathText, streaming]);
+  const htmlAnswerContext = useMemo(() => ({ enabled: htmlViews, source: mathText, streaming, workspacePath }), [htmlViews, mathText, streaming, workspacePath]);
   const plan = useMemo(createRevealPlan, [mathText, contributions]);
   // Show already-received text on mount (including virtualizer remounts);
   // smooth only subsequent arrivals, never replay a paragraph from empty.

@@ -396,12 +396,19 @@ context-only turn metadata at 768/480/320 px. Use `?lang=en` for English.
 Missing fields stay absent; partial history must not calculate cache ratios or
 whole-turn speed. These fixtures make no model request.
 
-Open `/tests/browser/html-answer.html` (`?theme=dark` for dark mode) for HTML views.
-It renders a synthetic plan through the production Markdown and `HtmlAnswer`:
-check auto height, theme variables, the `<script>` in the sample never running,
-full screen, source view, the unclosed-fence fallback and streaming replay. IPC
-and storage are document-local mocks; the page makes no model request. This is
-browser layout acceptance, not native WebView2 acceptance.
+Open `/tests/browser/html-answer.html` (`?theme=dark` for dark mode, `&lang=en`
+for English) for HTML views and the plan workbench. It renders synthetic plans
+through the production Markdown, `HtmlAnswer`, and workbench components: check
+the bounded inline preview and inline expand/collapse, auto height shrinking on
+`<details>` collapse, side-panel workbench controls (plan switcher, outline TOC,
+expand/collapse all details, reading/full width, font zoom), Portal full screen
+with Escape pass-through, native image/SVG lightbox, zero-JS host decision
+selection and text-selection annotations inserting structured feedback into the
+mock draft without auto-sending, standalone HTML export / browser-preview mock,
+theme variables, the `<script>` in the sample never running, source view, the
+unclosed-fence fallback and streaming replay. IPC and storage are document-local
+mocks; the page makes no model request. This is browser layout acceptance, not
+native WebView2 acceptance.
 
 Open `/tests/browser/auto-review.html` (`?lang=en` for English) for the real
 AutoReviewCard, CodexApprovalCard and PermissionMenu. All IPC, localStorage and

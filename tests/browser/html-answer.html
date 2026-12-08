@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>HTML 视图验收</title></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="data:,"><title>HTML 视图验收</title></head>
 <body style="margin:0">
   <div id="fixture"></div>
   <script>
@@ -18,10 +18,18 @@
     window.__TAURI_INTERNALS__ = {
       transformCallback() { return 1; }, unregisterCallback() {}, convertFileSrc: p => p,
       metadata: { currentWebview: { label: "main" }, currentWindow: { label: "main" } },
-      async invoke(command) {
+      async invoke(command, payload) {
         if (command === "get_app_settings") return {};
         if (command === "plugin:event|listen") return 1;
         if (command === "plugin:event|unlisten") return null;
+        if (command === "open_html_preview") {
+          window.__HTML_ANSWER_FIXTURE_PREVIEW__ = payload;
+          return null;
+        }
+        if (command === "plugin:opener|open_url" || command === "open_external") {
+          window.__HTML_ANSWER_FIXTURE_EXTERNAL__ = payload;
+          return null;
+        }
         throw new Error("Fixture blocked unexpected IPC: " + command);
       },
     };
