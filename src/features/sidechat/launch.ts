@@ -1,6 +1,6 @@
 import { cursorLaunchModel } from "@/components/application/ai-chat/cursor-models";
 import type { Message } from "@/lib/ipc";
-import { effectivePermission } from "@/features/chat/store/permissions";
+import { resolveSessionPermission } from "@/features/chat/store/permissions";
 import type { ComposerPermission } from "@/components/application/ai-chat/permission-menu";
 import { sessionKey as toSessionKey, useChatStore, type ActiveSession } from "@/features/chat/store";
 import {
@@ -62,6 +62,6 @@ export function resolveSideLaunch(
     model,
     effort,
     providerId,
-    parentPermission: effectivePermission(state.engines, liveActive.engine, state.permission),
+    parentPermission: resolveSessionPermission(state.engines, liveActive, state.permission),
   };
 }

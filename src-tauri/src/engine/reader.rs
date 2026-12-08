@@ -2840,6 +2840,7 @@ mod plan_dispatch_tests {
             },
             Some(Arc::clone(&db)),
             true,
+            None,
         )
         .unwrap();
         crate::mcp::register_run_for_engine(&side_run, "agy", "G:/proj/game");

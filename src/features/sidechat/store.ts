@@ -73,6 +73,12 @@ export interface BtwState {
 
 export type SidechatMode = "read-only" | "execute";
 
+interface ForkSelection {
+  model: string | null;
+  effort: string | null;
+  providerId: string | null;
+}
+
 export interface SidechatState {
   open: boolean;
   /** Absent in older in-memory states means read-only. */
@@ -81,6 +87,7 @@ export interface SidechatState {
   workspacePath: string;
   parentSessionId: string | null;
   sideSessionId: string | null;
+  forkSelection?: ForkSelection;
   runId: string | null;
   streaming: boolean;
   progress?: SideRunProgress;
@@ -494,6 +501,7 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
             workspacePath: btw.workspacePath,
             parentSessionId: existingSc ? existingSc.parentSessionId : btw.parentSessionId,
             sideSessionId: existingSc?.sideSessionId ?? null,
+            forkSelection: existingSc?.forkSelection,
             runId: existingSc?.runId ?? null,
             streaming: existingSc?.streaming ?? false,
             draft: existingSc?.draft ?? "",
@@ -664,6 +672,7 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
           [sessionKey]: {
             ...cur,
             sideSessionId: null,
+            forkSelection: undefined,
             runId: null,
             streaming: false,
             messages: [],
@@ -808,6 +817,8 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
     const latest = get().sidechatBySession[sessionKey] ?? current;
     const effectiveParentId = latest?.sideSessionId ? latest.parentSessionId : parentSessionId ?? latest?.parentSessionId ?? null;
     const existingSideId = latest?.sideSessionId ?? null;
+    const inherited = { model: model ?? null, effort: effort ?? null, providerId: providerId ?? null };
+    const selection = existingSideId ? latest?.forkSelection ?? inherited : inherited;
 
     sideRunRouting.set(runId, { kind: "sidechat", sessionKey });
 
@@ -831,6 +842,7 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
             parentSessionId: effectiveParentId,
             mode,
             sideSessionId: existingSideId,
+            forkSelection: effectiveParentId ? selection : undefined,
             runId,
             streaming: true,
             progress: initialSideRunProgress(),
@@ -847,13 +859,11 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
     });
 
     try {
-      // If we already have a prior Q&A from `continueBtwInSidechat` but no persisted `sideSessionId` yet,
-      // include those seed messages in the fallback transcript if parent session isn't on disk.
+      // A native fork gets history from the engine. For a draft with no
+      // native parent yet, the visible context can seed a fresh thread.
       const latestMessages = get().sidechatBySession[sessionKey]?.messages ?? [];
       const priorSideMessages = latestMessages.slice(0, -1);
-      const fallbackTranscript = existingSideId
-        ? null
-        : buildFallbackTranscript(parentMessages);
+      const fallbackTranscript = existingSideId || effectiveParentId ? null : buildFallbackTranscript(parentMessages);
       const seed = existingSideId ? current?.pendingContext : buildFallbackTranscript(priorSideMessages);
       const promptWithSeed = seed ? `<sidechat-history>\n${seed}\n</sidechat-history>\n\n${trimmed}` : trimmed;
 
@@ -867,9 +877,7 @@ export const useSidechatStore = create<SidechatStore>((set, get) => ({
         ephemeral: false,
         permission: mode === "execute" ? parentPermission : null,
         fallbackTranscript,
-        model: model ?? null,
-        effort: effort ?? null,
-        providerId: providerId ?? null,
+        ...selection,
         runId,
       });
       const submitted = new Set(images);

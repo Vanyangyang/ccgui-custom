@@ -115,6 +115,17 @@ pub(crate) fn find(id: &str) -> Result<Option<ClaudeProfile>, String> {
     from_section(&config::read_config()?.claude, id)
 }
 
+/// History belonging to a forgotten account remains on disk and can still
+/// be discarded by the owner of the Sidechat.
+pub(crate) fn cleanup_directory(id: &str) -> Result<PathBuf, String> {
+    let section = config::read_config()?.claude;
+    let profile = section.claude_profiles.iter()
+        .chain(&section.claude_archived_profiles)
+        .find(|profile| profile.id == id)
+        .ok_or("claude_profile_missing")?;
+    checked_directory(profile)
+}
+
 pub(crate) fn effective_profile(provider: Option<&str>) -> Result<Option<ClaudeProfile>, String> {
     match provider.filter(|id| !id.trim().is_empty()) {
         Some(id) => find(id.trim()),
@@ -175,27 +186,7 @@ pub(crate) fn explicit_provider(provider: Option<String>) -> Result<String, Stri
     if let Some(id) = provider.filter(|id| !id.trim().is_empty()) {
         return Ok(id.trim().to_string());
     }
-    let section = config::read_config()?.claude;
-    let selected = section
-        .current
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty());
-    if let Some(id) = selected {
-        if is_profile_id(id) {
-            return Err("claude_profile_session_bound".into());
-        }
-        if matches!(
-            id,
-            config::LOCAL_PROVIDER_ID
-                | config::LEGACY_LOCAL_CONFIG_TOML_ID
-                | config::DISABLED_PROVIDER_ID
-        ) || config::find_provider(&section, id)?.is_some()
-        {
-            return Ok(id.to_string());
-        }
-    }
-    Ok(config::LOCAL_PROVIDER_ID.to_string())
+    config::current_launch_provider_id("claude")
 }
 
 pub(crate) fn session_route(

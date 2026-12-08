@@ -140,6 +140,118 @@ async fn fixed_instructions_claude_discussion_keeps_read_only_flags() {
 }
 
 #[tokio::test]
+async fn claude_sidechat_uses_the_parent_channel_and_its_native_history() {
+    let fixture = TestHarness::new().unwrap();
+    let bin = write_fake_cli(&fixture, "claude", false);
+    let side_id = uuid::Uuid::new_v4().to_string();
+    let script = std::fs::read_to_string(&bin).unwrap();
+    std::fs::write(&bin, script.replace("fake-session-123", &side_id)).unwrap();
+    let workspace = fixture.root().join("ws").to_string_lossy().into_owned();
+    let parent = "sidechat-parent";
+    let channel = "parent-claude-channel";
+    let channel_home = fixture.root().join("custom-claude");
+    let project_dir = channel_home.join("projects/fixture");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let source = project_dir.join(format!("{parent}.jsonl"));
+    let original = "{\"type\":\"user\"}\n";
+    std::fs::write(&source, original).unwrap();
+    let local = ccgui_next_lib::config::LOCAL_PROVIDER_ID;
+    std::fs::write(
+        fixture.root().join(".ccgui-next/config.json"),
+        serde_json::json!({ "claude": { "current": local, "providers": {
+            (channel): { "name": "Parent", "env": { "CLAUDE_CONFIG_DIR": channel_home } }
+        }}}).to_string(),
+    ).unwrap();
+    std::fs::write(
+        fixture.root().join(".ccgui-next/settings.json"),
+        serde_json::json!({ "leaderClaudeAccount": local }).to_string(),
+    ).unwrap();
+    let (app, events) = build_app(&fixture);
+    let state = app.state::<AppState>();
+    state.db.remember_session_provider("claude", parent, channel, 1).unwrap();
+
+    engine::send_side_message(
+        app.state::<AppState>(), "claude".into(), workspace.clone(), Some(parent.into()), None,
+        "first side question".into(), None, false, Some("lossy fallback".into()),
+        Some("opus".into()), Some("high".into()), Some(local.into()), Some("sidechat-fork-first".into()), None,
+    ).await.unwrap();
+    wait_for_settlement(&app, &events).await;
+    let args = haiku_cli_args(&fixture);
+    assert!(args.windows(2).any(|args| args == ["--resume", parent]));
+    assert!(args.iter().any(|arg| arg == "--fork-session"));
+    let input = std::fs::read_to_string(fixture.root().join("ws/claude-tasks.ndjson")).unwrap();
+    assert!(!input.contains("lossy fallback"));
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+    let provider: String = state.db.0.lock().query_row(
+        "SELECT provider_id FROM session_providers WHERE engine='claude' AND session_id=?1",
+        [&side_id],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(provider, channel);
+
+    std::fs::remove_file(&source).unwrap();
+    let error = engine::send_side_message(
+        app.state::<AppState>(), "claude".into(), workspace.clone(), Some(parent.into()), None,
+        "another side question".into(), None, false, Some("lossy fallback".into()),
+        Some("opus".into()), Some("high".into()), Some(local.into()), Some("sidechat-fork-missing".into()), None,
+    ).await.err().expect("a native fork with no source history must fail");
+    assert!(error.contains("parent history"), "{error}");
+    assert_eq!(leader_marks(&fixture).len(), 1);
+    engine::cleanup_side_session(
+        app.state::<AppState>(), "claude".into(), side_id, workspace, Some(parent.into()),
+    ).await.unwrap();
+}
+
+#[tokio::test]
+async fn sidechat_does_not_start_a_new_agy_or_cursor_thread_when_the_native_fork_is_missing() {
+    let fixture = TestHarness::new().unwrap();
+    let workspace = fixture.root().join("ws").to_string_lossy().into_owned();
+    let (app, events) = build_app(&fixture);
+    let parent = uuid::Uuid::new_v4().to_string();
+    for (engine, missing) in [("agy", "parent conversation file not found"), ("cursor", "parent chat store.db not found")] {
+        let error = engine::send_side_message(
+            app.state::<AppState>(), engine.into(), workspace.clone(), Some(parent.clone()), None,
+            "side question".into(), None, false, Some("lossy fallback".into()),
+            None, None, None, Some(format!("sidechat-missing-{engine}")), None,
+        ).await.err().expect("a native fork with no source history must fail");
+        assert!(error.contains(missing), "{error}");
+    }
+    assert!(events.lock().unwrap().is_empty());
+    assert!(app.state::<AppState>().processes.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn codex_sidechat_asks_the_native_server_to_fork_without_a_local_index_entry() {
+    let fixture = TestHarness::new().unwrap();
+    write_fake_codex_responses(&fixture, vec![
+        ("thread/fork", vec![serde_json::json!({
+            "id": REPLY_ID, "error": { "code": -32602, "message": "parent thread unavailable" }
+        })]),
+    ]);
+    let workspace = fixture.root().join("ws").to_string_lossy().into_owned();
+    let (app, events) = build_app(&fixture);
+    let parent = "unindexed-parent";
+    engine::send_side_message(
+        app.state::<AppState>(), "codex".into(), workspace, Some(parent.into()), None,
+        "side question".into(), None, false, Some("lossy fallback".into()),
+        Some("gpt-6".into()), None, None, Some("sidechat-codex-fork".into()), Some("bypass".into()),
+    ).await.unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let settled = events.lock().unwrap().iter().any(|event| event["kind"] == "error")
+            && app.state::<AppState>().processes.0.lock().unwrap().is_empty();
+        if settled { break; }
+        assert!(std::time::Instant::now() < deadline, "native fork error did not settle");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let requests = fake_requests(&fixture);
+    let fork = requests.iter().find(|request| request["method"] == "thread/fork").unwrap();
+    assert_eq!(fork["params"]["threadId"], parent);
+    assert_eq!(fork["params"]["excludeTurns"], true);
+    assert!(!requests.iter().any(|request| request["method"] == "thread/start" || request["method"] == "turn/start"));
+}
+
+#[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn haiku_assist_disabled_ignores_legacy_choices_without_changing_launch() {
     let fixture = TestHarness::new().unwrap();

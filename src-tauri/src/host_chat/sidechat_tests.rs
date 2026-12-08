@@ -54,7 +54,7 @@ impl SideRun {
         let owner = crate::engine::sidechat::SideSessionOwner {
             engine: engine.into(), workspace_path: workspace.into(), parent_session_id: Some(uuid::Uuid::new_v4().to_string()),
         };
-        crate::engine::sidechat::begin_run(&id, owner.clone(), None, read_only).unwrap();
+        crate::engine::sidechat::begin_run(&id, owner.clone(), None, read_only, None).unwrap();
         Self { id, owner, session: uuid::Uuid::new_v4().to_string() }
     }
 
@@ -136,7 +136,7 @@ async fn sidechat_fork_and_resume_bind_updates_to_the_branch_and_revoke_old_toke
         while events.try_recv().is_ok() {}
         crate::engine::sidechat::finish_run(&run.id);
         run.id = format!("sidechat-{}", uuid::Uuid::new_v4());
-        crate::engine::sidechat::begin_run(&run.id, run.owner.clone(), None, false).unwrap();
+        crate::engine::sidechat::begin_run(&run.id, run.owner.clone(), None, false, None).unwrap();
         let resumed_token = run.register(&relay, Some(&run.session)).unwrap().unwrap();
         let resumed = coordinate_owner(&relay, &mut events, &resumed_token).await;
         assert_eq!(first.session_id, resumed.session_id);

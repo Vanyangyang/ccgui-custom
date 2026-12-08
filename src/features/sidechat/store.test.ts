@@ -155,6 +155,27 @@ describe("side run event progress", () => {
 });
 
 describe("Sidechat isolated lifecycle", () => {
+  it("forks using native parent history and keeps its initial launch selection on follow-up", async () => {
+    const initial = { model: "sonnet", effort: "high", providerId: "parent-channel" };
+    await state().sendSidechatMessage({
+      ...args,
+      ...initial,
+      parentMessages: [{ seq: 1, role: "user", text: "parent context", ts: null }],
+      prompt: "inspect",
+    });
+    expect(ipc.sendSideMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+      ...initial, parentSessionId: "parent", sideSessionId: null, fallbackTranscript: null,
+    }));
+    event(state().sidechatBySession[args.sessionKey].runId!, 1, "done", { sessionId: "side" });
+
+    await state().sendSidechatMessage({
+      ...args, model: "opus", effort: "max", providerId: "changed-parent-channel", prompt: "continue",
+    });
+    expect(ipc.sendSideMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+      ...initial, sideSessionId: "side", fallbackTranscript: null,
+    }));
+  });
+
   it("defaults to read-only and never grants BTW the Sidechat execution mode", async () => {
     await state().sendSidechatMessage({ ...args, prompt: "inspect", parentPermission: "bypass" });
     expect(ipc.sendSideMessage).toHaveBeenLastCalledWith(expect.objectContaining({ permission: null }));

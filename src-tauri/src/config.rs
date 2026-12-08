@@ -214,6 +214,21 @@ fn is_official_provider(id: &str) -> bool {
     id.is_empty() || id == LOCAL_PROVIDER_ID || id == LEGACY_LOCAL_CONFIG_TOML_ID
 }
 
+/// Pin the channel a launch would use when a legacy session has no binding.
+pub(crate) fn current_launch_provider_id(engine: &str) -> Result<String, String> {
+    let config = read_config()?;
+    let section = config.section(engine).ok_or_else(|| format!("unknown engine: {engine}"))?;
+    if let Some(id) = section.current.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+        if crate::claude_profiles::is_profile_id(id) {
+            return Err(if engine == "claude" { "claude_profile_session_bound" } else { "claude_profile_missing" }.into());
+        }
+        if id == DISABLED_PROVIDER_ID || is_official_provider(id) || find_provider(section, id)?.is_some() {
+            return Ok(id.to_owned());
+        }
+    }
+    Ok(LOCAL_PROVIDER_ID.to_owned())
+}
+
 /// Helper to find a provider in a section by exact id or by plugin prefix/suffix match.
 /// For example, "custom_123" matches "plugin_model-switcher_custom_123",
 /// and "plugin_model-switcher_custom_123" matches "custom_123".
